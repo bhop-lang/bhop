@@ -89,6 +89,18 @@ uint64_t bhop_aot_integer_cast(uint64_t bits, uint32_t src, uint32_t dst,
     return (uint64_t)value;
 }
 
+uint64_t bhop_aot_enum_cast(uint64_t value, const uint8_t *tags, size_t count,
+                           const char *file, uint32_t line, uint32_t col)
+{
+    for (size_t i = 0; i < count; i++) {
+        uint64_t tag = 0;
+        for (unsigned j = 0; j < 8; j++)
+            tag |= (uint64_t)tags[8 * i + j] << (8 * j);
+        if (value == tag) return value;
+    }
+    bhop_panic("conversion-out-of-range", "no variant has this value", file, line, col);
+}
+
 void bhop_native_slice_swap(void *data, size_t i, size_t j, size_t elem_size)
 {
     if (i == j || elem_size == 0)
