@@ -4,27 +4,72 @@ _Noreturn void bhop_aot_integer_overflow(void)
     bhop_panic("integer-overflow", "arithmetic overflow", "<aot>", 0, 0);
 }
 
-/* Scalar AOT division uses unsigned magnitudes to avoid C signed overflow.
-   mode encodes the width in bits, unsigned operands (256), and remainder (512). */
-uint64_t bhop_aot_divrem(uint64_t a, uint64_t b, uint32_t mode,
-                         const char *file, uint32_t line, uint32_t col)
+/* The AOT scalar ABI uses 64-bit registers. Narrow signed results are
+   sign-extended, including after a wrapping operation. */
+uint64_t bhop_aot_arithmetic(uint64_t a, uint64_t b, uint32_t mode,
+                             const char *file, uint32_t line, uint32_t col)
 {
     unsigned width = mode & 255;
+    unsigned op = mode >> 16;
+    bool is_signed = !(mode & 256);
+    bool wrapping = (mode & 512) != 0;
     uint64_t mask = UINT64_MAX >> (64 - width);
-    uint64_t sign = mode & 256 ? 0 : UINT64_C(1) << (width - 1);
+    uint64_t sign = UINT64_C(1) << (width - 1);
     a &= mask;
+    uint64_t bits;
+    switch (op) {
+    case '<': case '>':
+        /* The count has its own type. Check its full register before masking. */
+        if (b >= width)
+            bhop_panic("shift-out-of-range", "shift amount out of range", file, line, col);
+        if (op == '<') bits = a << b;
+        else if (is_signed && (a & sign)) bits = ~((~a & mask) >> b);
+        else bits = a >> b;
+        break;
+    case '&': bits = a & b; break;
+    case '|': bits = a | b; break;
+    case '^': bits = a ^ b; break;
+    default: goto arithmetic;
+    }
+    bits &= mask;
+    return is_signed ? (bits ^ sign) - sign : bits;
+
+arithmetic:
     b &= mask;
-    if (b == 0)
+    if ((op == '/' || op == '%') && !b)
         bhop_panic("division-by-zero", "division by zero", file, line, col);
-    if (sign && a == sign && b == mask)
-        bhop_panic("integer-overflow", "arithmetic overflow", file, line, col);
-    bool negative_a = (a & sign) != 0;
-    bool negative_b = (b & sign) != 0;
-    if (negative_a) a = -a & mask;
-    if (negative_b) b = -b & mask;
-    if (mode & 512)
-        return negative_a ? -(a % b) : a % b;
-    return negative_a != negative_b ? -(a / b) : a / b;
+
+    if (is_signed) {
+        bhop_i128 x = (bhop_i128)(a ^ sign) - sign;
+        bhop_i128 y = (bhop_i128)(b ^ sign) - sign;
+        bhop_i128 result;
+        switch (op) {
+        case '+': result = x + y; break;
+        case '-': result = x - y; break;
+        case '*': result = x * y; break;
+        case '/': case '%':
+            if (a == sign && b == mask) goto overflow;
+            result = op == '/' ? (int64_t)x / (int64_t)y : (int64_t)x % (int64_t)y;
+            break;
+        default: abort();
+        }
+        if (!wrapping && (result < -(bhop_i128)sign || result >= (bhop_i128)sign)) goto overflow;
+        return (((uint64_t)result & mask) ^ sign) - sign;
+    }
+    bhop_u128 result;
+    switch (op) {
+    case '+': result = (bhop_u128)a + b; break;
+    case '-': result = (bhop_u128)a - b; break;
+    case '*': result = (bhop_u128)a * b; break;
+    case '/': result = a / b; break;
+    case '%': result = a % b; break;
+    default: abort();
+    }
+    if (!wrapping && result > mask) goto overflow;
+    return (uint64_t)result & mask;
+
+overflow:
+    bhop_panic("integer-overflow", "arithmetic overflow", file, line, col);
 }
 
 void bhop_native_slice_swap(void *data, size_t i, size_t j, size_t elem_size)
