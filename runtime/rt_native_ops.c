@@ -72,6 +72,23 @@ overflow:
     bhop_panic("integer-overflow", "arithmetic overflow", file, line, col);
 }
 
+/* Scalar register conversions. Bits 0..7 carry width, bit 8 marks unsigned
+   values, and bit 9 restricts the destination to Unicode scalar values. */
+uint64_t bhop_aot_integer_cast(uint64_t bits, uint32_t src, uint32_t dst,
+                              const char *file, uint32_t line, uint32_t col)
+{
+    unsigned sw = src & 255, dw = dst & 255;
+    bhop_i128 value = bits & (UINT64_MAX >> (64 - sw));
+    if (!(src & 256) && (bits & (UINT64_C(1) << (sw - 1))))
+        value -= (bhop_i128)1 << sw;
+    bhop_i128 limit = (bhop_i128)1 << (dw - !(dst & 256));
+    bhop_i128 lower = (dst & 256) ? 0 : -limit;
+    if (value < lower || value >= limit ||
+        ((dst & 512) && (value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff))))
+        bhop_panic("conversion-out-of-range", "value out of range for the type", file, line, col);
+    return (uint64_t)value;
+}
+
 void bhop_native_slice_swap(void *data, size_t i, size_t j, size_t elem_size)
 {
     if (i == j || elem_size == 0)
