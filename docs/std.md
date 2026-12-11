@@ -215,6 +215,7 @@ available on `[]u8` through `s.bytes()`, so there is one API, not two (Go's
 |---|---|
 | `len(self) usize` | the length in bytes |
 | `bytes(self) []u8` | the bytes, a view expression (above) |
+| `prefix_bytes(self, budget: usize) str`, `suffix_bytes(self, budget: usize) str` | longest prefix or suffix fitting the byte budget without splitting a Unicode scalar; shares storage and returns the entire string if it fits |
 | `chars(self) Chars` | the `char`s, for `for (c in s.chars())` (below) |
 | `char_indices(self) CharIndices` | each `char` with its byte offset, for `for (i, c in s.char_indices())` |
 | `find(self, sub: str) ?usize` | the offset of the first `sub`; `find("")` is 0 |

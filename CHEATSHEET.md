@@ -63,7 +63,7 @@ pub fn main() {
 `str` is always valid UTF-8 and reference-counted. `s.len()` is in **bytes**, `s[i]` is a `u8` byte,
 and `s[i..j]` traps if `i` or `j` is not a UTF-8 character boundary.
 
-**Use BunnyHopper's standard UTF-8 safe string methods** instead of manual byte indexing or slicing:
+Use `s.prefix_bytes(n)` or `s.suffix_bytes(n)` for a byte budget. For parsing, prefer text methods:
 
 ```c
 fn parse_header(line: str) ?(str, str) {
