@@ -17,3 +17,12 @@ tests with:
 ```sh
 bhopc test pkg/llm
 ```
+
+Railgun enables `OpenAiResponsesClient.retry_transient` for both model turns
+and context summaries. It retries temporary HTTP rejections (408, 429, 500,
+502, 503, 504, 529) and transient connection errors until success or task
+cancellation. Waits start at one second and double up to 30 seconds. A longer
+`Retry-After` (seconds or GMT HTTP date) takes precedence. Authentication,
+recognized hard-quota errors, and failures after successful response headers
+are not replayed. A lost connection before headers may still mean the server
+received the request. Retries are off by default for other Responses client users.

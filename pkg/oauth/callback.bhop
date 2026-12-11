@@ -1,0 +1,197 @@
+// Localhost loopback OAuth 2.0 callback listener (RFC 8252) and browser launcher.
+
+import "std/fmt";
+import "std/fs";
+import "std/os";
+import "std/time";
+
+import "pkg/net";
+
+/// Bound `127.0.0.1:<ephemeral>` TCP listener waiting for a single OAuth redirect callback.
+pub struct LoopbackListener {
+    listener: net.TcpListener;
+    pub port: u16;
+    pub path: str;
+}
+
+/// Binds a loopback listener on `127.0.0.1:0` expecting callbacks at `path` (e.g. `"/auth/callback"`).
+pub fn LoopbackListener.bind(path: str) LoopbackListener ! OAuthError {
+    let listener = net.listen(net.SocketAddr.loopback_v4(0)) catch (e) {
+        fail oauth_err(.Network, fmt.str("failed to bind loopback OAuth listener: {}", e));
+    };
+    let port = listener.local_addr().port;
+    return LoopbackListener{
+        listener = move listener,
+        port = port,
+        path = path,
+    };
+}
+
+/// Returns the full loopback redirect URI (`http://127.0.0.1:<port><path>`).
+pub fn LoopbackListener.redirect_uri(self) str {
+    return fmt.str("http://127.0.0.1:{}{}", self.port, self.path);
+}
+
+/// Returns the expected `Host` header value (`127.0.0.1:<port>`).
+pub fn LoopbackListener.expected_host(self) str {
+    return fmt.str("127.0.0.1:{}", self.port);
+}
+
+/// Strictly parses a raw HTTP/1.1 GET callback request, validating method, path,
+/// single exact `Host` header, unique query parameters, and exact `state` match.
+pub fn parse_loopback_callback(
+    raw_request: str,
+    expected_path: str,
+    expected_host: str,
+    expected_state: str
+) Map[str, str] ! OAuthError {
+    let (head_block, _) = raw_request.cut("\r\n\r\n") ?? (raw_request, "");
+    var line_idx: usize = 0;
+    var first_line = "";
+    var host_count: usize = 0;
+    var matched_host = false;
+
+    for (raw_line in head_block.split_list("\n")) {
+        let line = raw_line.trim_end();
+        if (line_idx == 0) {
+            first_line = line;
+        } else if (line.len() > 0) {
+            if let ((name, val) = line.cut(":")) {
+                if (name.trim().to_ascii_lower() == "host") {
+                    host_count += 1;
+                    if (val.trim() == expected_host) {
+                        matched_host = true;
+                    }
+                }
+            }
+        }
+        line_idx += 1;
+    }
+
+    // Request line: "GET /auth/callback?... HTTP/1.1"
+    let (method, after_method) = first_line.cut(" ") ?? fail oauth_err(.Callback, "malformed HTTP request line");
+    if (method != "GET") {
+        fail oauth_err(.Callback, "callback must use GET");
+    }
+    let (target, _) = after_method.cut(" ") ?? (after_method, "");
+    let (path_part, query) = target.cut("?") ?? fail oauth_err(.Callback, "unexpected callback path");
+    if (path_part != expected_path) {
+        fail oauth_err(.Callback, "unexpected callback path");
+    }
+    if (host_count != 1 || !matched_host) {
+        fail oauth_err(.Callback, "unexpected callback host");
+    }
+
+    let fields = try parse_query_unique(query);
+    var got_state = "";
+    fields.with("state") do(v) { got_state = v; };
+    if (got_state != expected_state) {
+        fail oauth_err(.Callback, "invalid sign-in state");
+    }
+    return move fields;
+}
+
+fn read_http_head(conn: net.TcpConn, timeout_ms: i64) str ! OAuthError {
+    var buf = List[u8].with_capacity(2048);
+    var tmp: [1024]u8 = [1024]{};
+    let deadline = time.now().add(time.Duration.millis(timeout_ms));
+    while (buf.len() < 16384) {
+        let opt_n = conn.try_read(mut tmp[..]) catch fail oauth_err(.Callback, "failed to read callback request");
+        if let (n = opt_n) {
+            if (n == 0) { break; }
+            for (i in 0..n) { buf.push(tmp[i]); }
+            // Check for "\r\n\r\n"
+            if (buf.len() >= 4) {
+                var found = false;
+                var j: usize = 0;
+                while (j + 4 <= buf.len()) {
+                    if (buf[j] == 13 && buf[j + 1] == 10 && buf[j + 2] == 13 && buf[j + 3] == 10) {
+                        found = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if (found) { break; }
+            }
+        } else {
+            if (time.now().cmp(deadline) != .Less) {
+                fail oauth_err(.Callback, "callback request read timed out");
+            }
+            _ = time.sleep(time.Duration.millis(10)) catch fail oauth_err(.Callback, "sign-in cancelled");
+        }
+    }
+    return str.from_utf8_owned(move buf) catch fail oauth_err(.Callback, "callback request was not UTF-8");
+}
+
+fn write_all_conn(conn: net.TcpConn, data: []u8) {
+    var off: usize = 0;
+    let deadline = time.now().add(time.Duration.millis(2000));
+    while (off < data.len()) {
+        let opt_n = conn.try_write(data[off..]) catch return;
+        if let (n = opt_n) {
+            if (n == 0) { return; }
+            off += n;
+        } else {
+            if (time.now().cmp(deadline) != .Less) { return; }
+            _ = time.sleep(time.Duration.millis(10)) catch return;
+        }
+    }
+}
+
+/// Waits for a browser redirect to this loopback listener matching `expected_state`
+/// up to `timeout_secs`. Ignores stray requests (such as `/favicon.ico`) and replies
+/// with a plain-text confirmation page.
+pub fn LoopbackListener.wait_callback(
+    self,
+    expected_state: str,
+    timeout_secs: u64,
+    app_name: str
+) Map[str, str] ! OAuthError {
+    let host = self.expected_host();
+    let deadline = time.now().add(time.Duration.seconds(timeout_secs as i64));
+    while (true) {
+        if (time.now().cmp(deadline) != .Less) {
+            fail oauth_err(.Timeout, "OAuth sign-in timed out waiting for browser callback");
+        }
+        let maybe_conn = self.listener.try_accept() catch (e) {
+            fail oauth_err(.Network, fmt.str("failed to accept callback connection: {}", e));
+        };
+        if let (conn = maybe_conn) {
+            let raw_res = read_http_head(conn, 5000);
+            var parsed: ?Map[str, str] = null;
+            if let (ok(raw) = raw_res) {
+                if let (ok(fields) = parse_loopback_callback(raw, self.path, host, expected_state)) {
+                    parsed = move fields;
+                }
+            }
+            let ok_cb = parsed != null;
+            let status = if (ok_cb) "200 OK" else "400 Bad Request";
+            let msg = if (ok_cb) fmt.str("Authorization received. Return to {} to finish connecting.", app_name) else "Invalid sign-in callback. Return to the sign-in window.";
+            let reply = fmt.str(
+                "HTTP/1.1 {}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                status, msg.len(), msg
+            );
+            let reply_bytes = str_to_bytes(reply);
+            write_all_conn(conn, reply_bytes[..]);
+            if let (fields = move parsed) {
+                return move fields;
+            }
+        } else {
+            _ = time.sleep(time.Duration.millis(25)) catch fail oauth_err(.Timeout, "sign-in cancelled");
+        }
+    }
+}
+
+/// Attempts to open `url` in the system's default browser (`open` on macOS, `xdg-open` on Linux).
+pub fn open_browser(url: str) bool {
+    let has_open = match (fs.metadata("/usr/bin/open")) { ok(_) => true, err(_) => false };
+    let prog = if (has_open) "open" else "xdg-open";
+    var cmd = os.Command.new(prog);
+    cmd.arg(url);
+    cmd.stdin(.Null);
+    cmd.stdout(.Null);
+    cmd.stderr(.Null);
+    var child = cmd.start() catch return false;
+    let status = child.wait() catch return false;
+    return status.success();
+}

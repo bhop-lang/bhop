@@ -1,0 +1,800 @@
+// Sign in with ChatGPT (SIWC) account authorization, credential lifecycle,
+// token rotation, model discovery, and revocation for pkg/railgun.
+
+import "std/encoding";
+import "std/fmt";
+import "std/fs";
+import "std/os";
+import "std/time";
+
+import "pkg/http";
+import "pkg/json";
+import "pkg/oauth";
+import "pkg/posix";
+
+pub const CHATGPT_ISSUER: str = "https://auth.openai.com";
+pub const CHATGPT_RESOURCE: str = "https://api.openai.com/v1";
+pub const CHATGPT_API_BASE: str = "https://api.openai.com";
+pub const CHATGPT_USAGE_URL: str = "https://chatgpt.com/settings/usage";
+
+const CHATGPT_AUTHORIZE_URL: str = "https://auth.openai.com/api/accounts/authorize";
+const CHATGPT_TOKEN_URL: str = "https://auth.openai.com/api/accounts/oauth/token";
+const CHATGPT_JWKS_URL: str = "https://auth.openai.com/.well-known/jwks.json";
+const CHATGPT_DIRECT_SCOPE: str = "chatgpt.tokens.use.direct";
+const CHATGPT_REQUESTED_SCOPES: str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+
+/// Public summary of a stored ChatGPT account registration (never contains tokens).
+pub struct ChatGptAccountInfo {
+    pub client_id: str;
+    pub email: ?str = null;
+    pub active: bool = false;
+    pub connected: bool = false;
+    pub plan_usage_enabled: bool = false;
+}
+
+/// Model entry returned by ChatGPT account model discovery.
+pub struct ChatGptModel {
+    pub slug: str;
+    pub display_name: str;
+    pub visibility: str;
+}
+
+struct ChatGptTokens {
+    access_token: str;
+    refresh_token: str;
+    id_token: ?str = null;
+    scopes: List[str];
+    expires_at: u64;
+    earliest_refresh_at: ?u64 = null;
+}
+
+fn ChatGptTokens.sharing_enabled(self) bool {
+    for (s in self.scopes) {
+        if (s == CHATGPT_DIRECT_SCOPE) { return true; }
+    }
+    return false;
+}
+
+fn ChatGptTokens.clone_tokens(self) ChatGptTokens {
+    var sc = List[str].with_capacity(self.scopes.len());
+    for (s in self.scopes) { sc.push(s); }
+    return ChatGptTokens{
+        access_token = self.access_token,
+        refresh_token = self.refresh_token,
+        id_token = self.id_token,
+        scopes = move sc,
+        expires_at = self.expires_at,
+        earliest_refresh_at = self.earliest_refresh_at,
+    };
+}
+
+struct ChatGptRegistration {
+    client_id: str;
+    subject: ?str = null;
+    email: ?str = null;
+    issuer: str;
+    tokens: ?ChatGptTokens = null;
+}
+
+fn ChatGptRegistration.pending(client_id: str) ChatGptRegistration {
+    return ChatGptRegistration{
+        client_id = client_id,
+        subject = null,
+        email = null,
+        issuer = CHATGPT_ISSUER,
+        tokens = null,
+    };
+}
+
+fn ChatGptRegistration.clone_reg(self) ChatGptRegistration {
+    var tok: ?ChatGptTokens = null;
+    if let (t = self.tokens) {
+        tok = t.clone_tokens();
+    }
+    return ChatGptRegistration{
+        client_id = self.client_id,
+        subject = self.subject,
+        email = self.email,
+        issuer = self.issuer,
+        tokens = move tok,
+    };
+}
+
+struct ChatGptStore {
+    host_id: str;
+    active_account: ?str = null;
+    accounts: List[ChatGptRegistration];
+}
+
+fn ChatGptStore.empty() ChatGptStore {
+    return ChatGptStore{
+        host_id = "",
+        active_account = null,
+        accounts = List[ChatGptRegistration].new(),
+    };
+}
+
+fn ChatGptStore.find_index(self, client_id: str) ?usize {
+    for (i in 0..self.accounts.len()) {
+        if (self.accounts[i].client_id == client_id) {
+            return i;
+        }
+    }
+    return null;
+}
+
+fn now_unix_secs() u64 {
+    let nanos = time.wall().nanos();
+    if (nanos <= 0) { return 0; }
+    return (nanos / 1000000000) as u64;
+}
+
+/// Returns the Railgun home directory (`$RAILGUN_HOME` or `$HOME/.railgun`).
+pub fn railgun_home_dir() str {
+    if let (h = os.env("RAILGUN_HOME")) {
+        if (h.len() > 0) { return h; }
+    }
+    if let (home = os.env("HOME")) {
+        if (home.len() > 0) { return fmt.str("{}/.railgun", home); }
+    }
+    return ".railgun";
+}
+
+/// Returns the ChatGPT credential storage directory (`<railgun_home>/chatgpt`).
+pub fn chatgpt_store_dir() str {
+    return fmt.str("{}/chatgpt", railgun_home_dir());
+}
+
+fn chatgpt_json_str(obj: encoding.Object[json.Value], key: str) ?str {
+    var res: ?str = null;
+    obj.with(key) do(v) {
+        if let (.String(s) = v) { res = s; }
+    };
+    return res;
+}
+
+fn chatgpt_json_u64(obj: encoding.Object[json.Value], key: str) ?u64 {
+    var res: ?u64 = null;
+    obj.with(key) do(v) {
+        if let (.Number(n) = v) {
+            if let (i = n.as_i64()) {
+                if (i >= 0) { res = i as u64; }
+            }
+        }
+    };
+    return res;
+}
+
+fn push_cg_json_str(sb: mut StringBuilder, s: str) {
+    sb.push(json.encode[str](s, json.Options{}) catch "\"\"");
+}
+
+fn encode_store_json(store: ChatGptStore) str {
+    var sb = StringBuilder.new();
+    sb.push("{\n  \"host_id\": ");
+    push_cg_json_str(mut sb, store.host_id);
+    sb.push(",\n  \"active_account\": ");
+    if let (active = store.active_account) {
+        push_cg_json_str(mut sb, active);
+    } else {
+        sb.push("null");
+    }
+    sb.push(",\n  \"accounts\": {");
+    for (i, reg in store.accounts) {
+        if (i > 0) { sb.push(","); }
+        sb.push("\n    ");
+        push_cg_json_str(mut sb, reg.client_id);
+        sb.push(": {\n      \"client_id\": ");
+        push_cg_json_str(mut sb, reg.client_id);
+        sb.push(",\n      \"subject\": ");
+        if let (sub = reg.subject) { push_cg_json_str(mut sb, sub); } else { sb.push("null"); }
+        sb.push(",\n      \"email\": ");
+        if let (em = reg.email) { push_cg_json_str(mut sb, em); } else { sb.push("null"); }
+        sb.push(",\n      \"issuer\": ");
+        push_cg_json_str(mut sb, reg.issuer);
+        sb.push(",\n      \"tokens\": ");
+        if let (t = reg.tokens) {
+            sb.push("{\n        \"access_token\": ");
+            push_cg_json_str(mut sb, t.access_token);
+            sb.push(",\n        \"refresh_token\": ");
+            push_cg_json_str(mut sb, t.refresh_token);
+            sb.push(",\n        \"id_token\": ");
+            if let (idt = t.id_token) { push_cg_json_str(mut sb, idt); } else { sb.push("null"); }
+            sb.push(",\n        \"scopes\": [");
+            for (si in 0..t.scopes.len()) {
+                if (si > 0) { sb.push(", "); }
+                push_cg_json_str(mut sb, t.scopes[si]);
+            }
+            sb.push("],\n        \"expires_at\": ");
+            sb.push(fmt.str("{}", t.expires_at));
+            sb.push(",\n        \"earliest_refresh_at\": ");
+            if let (era = t.earliest_refresh_at) {
+                sb.push(fmt.str("{}", era));
+            } else {
+                sb.push("null");
+            }
+            sb.push("\n      }");
+        } else {
+            sb.push("null");
+        }
+        sb.push("\n    }");
+    }
+    if (store.accounts.len() > 0) {
+        sb.push("\n  ");
+    }
+    sb.push("}\n}\n");
+    return sb.finish();
+}
+
+fn decode_store_json(text: str) ChatGptStore ! str {
+    let val = json.decode_value(text, json.Options{}) catch fail "invalid ChatGPT credential file";
+    var store = ChatGptStore.empty();
+    if let (.Object(root) = val) {
+        store.host_id = chatgpt_json_str(root, "host_id") ?? "";
+        store.active_account = chatgpt_json_str(root, "active_account");
+        root.with("accounts") do(av) {
+            if let (.Object(aobj) = av) {
+                for (k, rv in aobj) {
+                    if let (.Object(ro) = rv) {
+                        let cid = chatgpt_json_str(ro, "client_id") ?? k;
+                        let issuer = chatgpt_json_str(ro, "issuer") ?? CHATGPT_ISSUER;
+                        var tok: ?ChatGptTokens = null;
+                        ro.with("tokens") do(tv) {
+                            if let (.Object(to) = tv) {
+                                var scopes = List[str].new();
+                                to.with("scopes") do(sv) {
+                                    if let (.Array(arr) = sv) {
+                                        for (item in arr) {
+                                            if let (.String(s) = item) { scopes.push(s); }
+                                        }
+                                    }
+                                };
+                                tok = ChatGptTokens{
+                                    access_token = chatgpt_json_str(to, "access_token") ?? "",
+                                    refresh_token = chatgpt_json_str(to, "refresh_token") ?? "",
+                                    id_token = chatgpt_json_str(to, "id_token"),
+                                    scopes = move scopes,
+                                    expires_at = chatgpt_json_u64(to, "expires_at") ?? 0,
+                                    earliest_refresh_at = chatgpt_json_u64(to, "earliest_refresh_at"),
+                                };
+                            }
+                        };
+                        store.accounts.push(ChatGptRegistration{
+                            client_id = cid,
+                            subject = chatgpt_json_str(ro, "subject"),
+                            email = chatgpt_json_str(ro, "email"),
+                            issuer = issuer,
+                            tokens = move tok,
+                        });
+                    }
+                }
+            }
+        };
+        return move store;
+    }
+    fail "invalid ChatGPT credential file";
+}
+
+fn read_store_at(dir: str) ChatGptStore ! str {
+    let path = fmt.str("{}/accounts.json", dir);
+    match (fs.read_to_str(path)) {
+        ok(text) => return try decode_store_json(text),
+        err(e) => {
+            if (e.kind == .NotFound) {
+                return ChatGptStore.empty();
+            }
+            fail fmt.str("failed to read ChatGPT credentials: {}", e);
+        },
+    }
+}
+
+fn ensure_private_dir(dir: str) void ! str {
+    fs.create_dir_all(dir) catch (e) fail fmt.str("failed to create {}: {}", dir, e);
+    let sym = oauth.is_symlink(dir) catch (e) fail fmt.str("{}", e);
+    if (sym) {
+        fail "ChatGPT credential directory must not be a symlink";
+    }
+    oauth.chmod_path(dir, 0o700) catch (e) fail fmt.str("{}", e);
+}
+
+struct LockedChatGptStore {
+    dir: str;
+    lock: posix.FileLock;
+    data: ChatGptStore;
+}
+
+fn LockedChatGptStore.acquire(dir: str) LockedChatGptStore ! str {
+    try ensure_private_dir(dir);
+    let lock_path = fmt.str("{}/.lock", dir);
+    let deadline = time.now().add(time.Duration.seconds(60));
+    while (true) {
+        match (posix.FileLock.acquire(lock_path, .Exclusive, true)) {
+            ok(lk) => {
+                _ = oauth.chmod_path(lock_path, 0o600) catch {};
+                let data = try read_store_at(dir);
+                return LockedChatGptStore{
+                    dir = dir,
+                    lock = move lk,
+                    data = move data,
+                };
+            },
+            err(_) => {
+                if (time.now().cmp(deadline) != .Less) {
+                    fail "ChatGPT credentials are busy; try again shortly";
+                }
+                _ = time.sleep(time.Duration.millis(25)) catch fail "interrupted waiting for credential lock";
+            },
+        }
+    }
+}
+
+fn LockedChatGptStore.save(self) void ! str {
+    let path = fmt.str("{}/accounts.json", self.dir);
+    let suffix = oauth.random_token(16) catch (e) fail fmt.str("{}", e);
+    let tmp = fmt.str("{}/.accounts-{}.tmp", self.dir, suffix);
+    let payload = encode_store_json(self.data);
+    var bytes = List[u8].with_capacity(payload.len());
+    for (b in payload.bytes()) { bytes.push(b); }
+
+    var file = posix.create_new(tmp, 0o600) catch (e) fail fmt.str("failed to create temp credential file: {}", e);
+    file.write_all(bytes[..]) catch (e) {
+        _ = fs.remove(tmp);
+        fail fmt.str("failed to write credentials: {}", e);
+    };
+    file.sync() catch (e) {
+        _ = fs.remove(tmp);
+        fail fmt.str("failed to sync credentials: {}", e);
+    };
+    _ = oauth.chmod_path(tmp, 0o600) catch {};
+    fs.rename(tmp, path) catch (e) {
+        _ = fs.remove(tmp);
+        fail fmt.str("failed to save ChatGPT credentials: {}", e);
+    };
+}
+
+fn to_account_info(store: ChatGptStore, reg: ChatGptRegistration) ChatGptAccountInfo {
+    var active = false;
+    if let (act = store.active_account) {
+        active = act == reg.client_id;
+    }
+    var connected = false;
+    var plan_enabled = false;
+    if let (t = reg.tokens) {
+        connected = true;
+        plan_enabled = t.sharing_enabled();
+    }
+    return ChatGptAccountInfo{
+        client_id = reg.client_id,
+        email = reg.email,
+        active = active,
+        connected = connected,
+        plan_usage_enabled = plan_enabled,
+    };
+}
+
+fn select_registration_index(store: ChatGptStore, client_id: ?str) usize ! str {
+    let target = client_id ?? (store.active_account ?? fail "Connect your ChatGPT plan with: railgun --chatgpt-login");
+    let idx = store.find_index(target) ?? fail fmt.str("ChatGPT account registration {} was not found; run railgun --chatgpt-status", target);
+    return idx;
+}
+
+/// Lists all stored ChatGPT account registrations.
+pub fn chatgpt_accounts() List[ChatGptAccountInfo] ! str {
+    return try chatgpt_accounts_at(chatgpt_store_dir());
+}
+
+pub fn chatgpt_accounts_at(dir: str) List[ChatGptAccountInfo] ! str {
+    let store = try read_store_at(dir);
+    var out = List[ChatGptAccountInfo].with_capacity(store.accounts.len());
+    for (reg in store.accounts) {
+        out.push(to_account_info(store, reg));
+    }
+    return move out;
+}
+
+/// Returns the selected (or active) ChatGPT account registration.
+pub fn chatgpt_selected_account(client_id: ?str) ChatGptAccountInfo ! str {
+    return try chatgpt_selected_account_at(chatgpt_store_dir(), client_id);
+}
+
+pub fn chatgpt_selected_account_at(dir: str, client_id: ?str) ChatGptAccountInfo ! str {
+    let store = try read_store_at(dir);
+    let idx = try select_registration_index(store, client_id);
+    return to_account_info(store, store.accounts[idx]);
+}
+
+/// Owns a single in-flight ChatGPT browser OAuth sign-in attempt.
+pub struct ChatGptPendingSignIn {
+    dir: str;
+    listener: oauth.LoopbackListener;
+    pub authorization_url: str;
+    redirect_uri: str;
+    state: str;
+    nonce: str;
+    verifier: str;
+    returning: ?ChatGptRegistration;
+}
+
+pub fn build_chatgpt_authorize_url(
+    host_id: str,
+    redirect_uri: str,
+    state: str,
+    nonce: str,
+    verifier: str,
+    returning_client_id: ?str,
+    returning_email: ?str,
+    needs_consent: bool
+) str {
+    let challenge = oauth.pkce_challenge_s256(verifier);
+    var pairs = List[(str, str)].new();
+    pairs.push(("client_id", returning_client_id ?? "dynamic_agent_client"));
+    pairs.push(("ext_agent_host_id", host_id));
+    pairs.push(("response_type", "code"));
+    pairs.push(("redirect_uri", redirect_uri));
+    pairs.push(("scope", CHATGPT_REQUESTED_SCOPES));
+    pairs.push(("resource", CHATGPT_RESOURCE));
+    pairs.push(("state", state));
+    pairs.push(("nonce", nonce));
+    pairs.push(("code_challenge_method", "S256"));
+    pairs.push(("code_challenge", challenge));
+    if (returning_client_id != null) {
+        if let (em = returning_email) {
+            if (em.len() > 0) {
+                pairs.push(("login_hint", em));
+            }
+        }
+        if (needs_consent) {
+            pairs.push(("prompt", "consent"));
+        }
+    } else {
+        pairs.push(("agent_name_hint", "Railgun"));
+    }
+    return oauth.build_query_url(CHATGPT_AUTHORIZE_URL, pairs[..]);
+}
+
+/// Begins a Sign in with ChatGPT browser OAuth flow, binding a loopback listener and
+/// returning the authorization URL to open in a browser.
+pub fn chatgpt_begin_sign_in(client_id: ?str, new_account: bool) ChatGptPendingSignIn ! str {
+    return try chatgpt_begin_sign_in_at(chatgpt_store_dir(), client_id, new_account);
+}
+
+pub fn chatgpt_begin_sign_in_at(dir: str, client_id: ?str, new_account: bool) ChatGptPendingSignIn ! str {
+    if (new_account && client_id != null) {
+        fail "--chatgpt-new-account cannot be combined with --chatgpt-account";
+    }
+    var locked = try LockedChatGptStore.acquire(dir);
+    if (locked.data.host_id.len() == 0) {
+        let uid = oauth.uuid_v4() catch (e) fail fmt.str("{}", e);
+        locked.data.host_id = fmt.str("urn:uuid:{}", uid);
+        try locked.save();
+    }
+    let host_id = locked.data.host_id;
+
+    var returning: ?ChatGptRegistration = null;
+    if (!new_account) {
+        let chosen_id = client_id ?? locked.data.active_account;
+        if let (cid = chosen_id) {
+            let idx = try select_registration_index(locked.data, cid);
+            returning = locked.data.accounts[idx].clone_reg();
+        } else if (locked.data.accounts.len() > 0) {
+            returning = locked.data.accounts[0].clone_reg();
+        }
+    }
+
+    let listener = oauth.LoopbackListener.bind("/auth/callback") catch (e) fail fmt.str("{}", e);
+    let redirect_uri = listener.redirect_uri();
+    let state = oauth.random_token(32) catch (e) fail fmt.str("{}", e);
+    let nonce = oauth.random_token(32) catch (e) fail fmt.str("{}", e);
+    let verifier = oauth.random_token(32) catch (e) fail fmt.str("{}", e);
+
+    var ret_cid: ?str = null;
+    var ret_email: ?str = null;
+    var needs_consent = false;
+    if let (r = returning) {
+        ret_cid = r.client_id;
+        ret_email = r.email;
+        if let (t = r.tokens) {
+            if (!t.sharing_enabled()) { needs_consent = true; }
+        }
+    }
+    let auth_url = build_chatgpt_authorize_url(
+        host_id, redirect_uri, state, nonce, verifier,
+        ret_cid, ret_email, needs_consent
+    );
+
+    return ChatGptPendingSignIn{
+        dir = dir,
+        listener = move listener,
+        authorization_url = auth_url,
+        redirect_uri = redirect_uri,
+        state = state,
+        nonce = nonce,
+        verifier = verifier,
+        returning = move returning,
+    };
+}
+
+fn is_valid_client_id(cid: str) bool {
+    if (cid.len() == 0 || cid.len() > 256 || cid == "dynamic_agent_client") {
+        return false;
+    }
+    for (b in cid.bytes()) {
+        let ok = (b >= b'a' && b <= b'z')
+        || (b >= b'A' && b <= b'Z')
+        || (b >= b'0' && b <= b'9')
+        || b == b'_' || b == b'-';
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+fn token_response_into_tokens(resp: oauth.TokenResponse, prev: ?ChatGptTokens) ChatGptTokens ! str {
+    if (resp.token_type.to_ascii_lower() != "bearer"
+    || resp.access_token.len() == 0
+    || resp.refresh_token.len() == 0
+    || resp.expires_in == 0) {
+        fail "ChatGPT returned incomplete OAuth credentials";
+    }
+    var scopes = List[str].new();
+    if let (sc = resp.granted_scope) {
+        for (part in sc.split_list(" ")) {
+            let trimmed = part.trim();
+            if (trimmed.len() > 0) { scopes.push(trimmed); }
+        }
+    } else if let (p = prev) {
+        for (s in p.scopes) { scopes.push(s); }
+    }
+    var id_tok = resp.id_token;
+    if (id_tok == null) {
+        if let (p = prev) { id_tok = p.id_token; }
+    }
+    return ChatGptTokens{
+        access_token = resp.access_token,
+        refresh_token = resp.refresh_token,
+        id_token = id_tok,
+        scopes = move scopes,
+        expires_at = now_unix_secs() + resp.expires_in,
+        earliest_refresh_at = resp.earliest_refresh_at,
+    };
+}
+
+/// Waits for the browser OAuth callback, exchanges the code, verifies the signed ID token
+/// against OpenAI's JWKS, and saves the credentials atomically.
+pub fn ChatGptPendingSignIn.complete(self) ChatGptAccountInfo ! str {
+    let fields = self.listener.wait_callback(self.state, 600, "Railgun") catch (e) {
+        fail fmt.str("ChatGPT sign-in failed: {}", e);
+    };
+
+    var err_val = "";
+    fields.with("error") do(v) { err_val = v; };
+    if (err_val.len() > 0) {
+        if (err_val == "access_denied") {
+            fail "ChatGPT sign-in was declined; run railgun --chatgpt-login when you want to connect";
+        }
+        fail "ChatGPT authorization failed; retry railgun --chatgpt-login";
+    }
+
+    var ret_cid: ?str = null;
+    var ret_sub: ?str = null;
+    if let (r = self.returning) {
+        ret_cid = r.client_id;
+        ret_sub = r.subject;
+    }
+
+    var cb_cid = "";
+    fields.with("client_id") do(v) { cb_cid = v; };
+    if (cb_cid.len() == 0) {
+        if let (rc = ret_cid) { cb_cid = rc; }
+    }
+    if (!is_valid_client_id(cb_cid)) {
+        fail "ChatGPT registration returned an invalid client ID; retry sign-in";
+    }
+    if let (rc = ret_cid) {
+        if (rc != cb_cid) {
+            fail "ChatGPT callback changed the selected client ID; retry sign-in";
+        }
+    }
+
+    var code = "";
+    fields.with("code") do(v) { code = v; };
+    if (code.len() == 0) {
+        fail "ChatGPT callback did not return an authorization code; retry sign-in";
+    }
+
+    // Save issued registration BEFORE exchanging the one-use code so an interrupted
+    // exchange can reuse the same client ID on retry.
+    {
+        var locked = try LockedChatGptStore.acquire(self.dir);
+        if (locked.data.find_index(cb_cid) == null) {
+            locked.data.accounts.push(ChatGptRegistration.pending(cb_cid));
+            try locked.save();
+        }
+    }
+
+    var client = http.Client.new();
+    let token_fields = [6](str, str) {
+        ("grant_type", "authorization_code"),
+        ("client_id", cb_cid),
+        ("code", code),
+        ("code_verifier", self.verifier),
+        ("redirect_uri", self.redirect_uri),
+        ("resource", CHATGPT_RESOURCE),
+    };
+    let resp = oauth.post_form_token(mut client, CHATGPT_TOKEN_URL, token_fields[..]) catch (e) {
+        fail fmt.str("ChatGPT sign-in could not exchange the code ({}); retry with railgun --chatgpt-login", e);
+    };
+
+    let id_token = resp.id_token ?? fail "ChatGPT sign-in did not return an ID token";
+    let jwks = oauth.fetch_jwks(mut client, CHATGPT_JWKS_URL) catch (e) {
+        fail fmt.str("failed to fetch OpenAI signing keys: {}", e);
+    };
+    let claims = oauth.verify_id_token(id_token, CHATGPT_ISSUER, cb_cid, self.nonce, now_unix_secs(), jwks[..]) catch (e) {
+        fail fmt.str("ChatGPT ID-token validation failed: {}", e);
+    };
+
+    if let (expected_sub = ret_sub) {
+        if (claims.sub != expected_sub) {
+            fail "ChatGPT returned a different account; use --chatgpt-new-account";
+        }
+    }
+
+    let tokens = try token_response_into_tokens(resp, null);
+    var locked = try LockedChatGptStore.acquire(self.dir);
+    let idx = locked.data.find_index(cb_cid) ?? fail "saved ChatGPT registration disappeared";
+    if let (saved_sub = locked.data.accounts[idx].subject) {
+        if (saved_sub != claims.sub) {
+            fail "ChatGPT account identity does not match the saved registration";
+        }
+    }
+    locked.data.accounts[idx].subject = claims.sub;
+    locked.data.accounts[idx].email = claims.email;
+    locked.data.accounts[idx].tokens = move tokens;
+    locked.data.active_account = cb_cid;
+    try locked.save();
+    return to_account_info(locked.data, locked.data.accounts[idx]);
+}
+
+fn is_terminal_refresh_error(code: ?str) bool {
+    let c = code ?? return false;
+    return c == "invalid_grant"
+    || c == "invalid_refresh_token"
+    || c == "token_expired"
+    || c == "refresh_token_expired"
+    || c == "refresh_token_invalidated"
+    || c == "refresh_token_reused";
+}
+
+/// Returns a valid bearer access token for `client_id`, rotating the refresh token
+/// under the cross-process credential lock when within 60 seconds of expiry.
+pub fn chatgpt_access_token(client_id: str) str ! str {
+    return try chatgpt_access_token_at(chatgpt_store_dir(), client_id, CHATGPT_TOKEN_URL);
+}
+
+pub fn chatgpt_access_token_at(dir: str, client_id: str, token_url: str) str ! str {
+    var locked = try LockedChatGptStore.acquire(dir);
+    let idx = try select_registration_index(locked.data, client_id);
+    let reg = locked.data.accounts[idx].clone_reg();
+
+    if (reg.issuer != CHATGPT_ISSUER || reg.subject == null) {
+        fail "ChatGPT account identity is not validated; run railgun --chatgpt-login";
+    }
+    let tokens = move reg.tokens ?? fail "ChatGPT is signed out; run railgun --chatgpt-login";
+    if (!tokens.sharing_enabled()) {
+        fail "ChatGPT plan usage is disabled; enable it with railgun --chatgpt-login";
+    }
+
+    let now = now_unix_secs();
+    if (tokens.expires_at > now + 60) {
+        return tokens.access_token;
+    }
+    if let (earliest = tokens.earliest_refresh_at) {
+        if (earliest > now) {
+            fail "ChatGPT token cannot be renewed yet; try again shortly";
+        }
+    }
+
+    var client = http.Client.new();
+    let fields = [4](str, str) {
+        ("grant_type", "refresh_token"),
+        ("client_id", client_id),
+        ("refresh_token", tokens.refresh_token),
+        ("resource", CHATGPT_RESOURCE),
+    };
+    let resp = oauth.post_form_token(mut client, token_url, fields[..]) catch (e) {
+        if (is_terminal_refresh_error(e.code)) {
+            locked.data.accounts[idx].tokens = null;
+            _ = locked.save() catch {};
+            fail "ChatGPT session expired or was revoked; run railgun --chatgpt-login";
+        }
+        fail fmt.str("{}", e);
+    };
+
+    let replacement = try token_response_into_tokens(resp, tokens.clone_tokens());
+    let enabled = replacement.sharing_enabled();
+    let new_access = replacement.access_token;
+    locked.data.accounts[idx].tokens = move replacement;
+    try locked.save();
+    if (!enabled) {
+        fail "ChatGPT plan permission was removed; run railgun --chatgpt-login";
+    }
+    return new_access;
+}
+
+/// Lists models advertised for the given ChatGPT account (`visibility == "list"`).
+pub fn chatgpt_list_models(client_id: str) List[ChatGptModel] ! str {
+    let token = try chatgpt_access_token(client_id);
+    let url = fmt.str("{}/models", CHATGPT_RESOURCE);
+    var req = http.Request.new("GET", url) catch (e) fail fmt.str("{}", e);
+    req.bearer_auth(token) catch (e) fail fmt.str("{}", e);
+    req.set("Accept", "application/json") catch {};
+
+    var client = http.Client.new();
+    var res = client.send(move req) catch (e) fail fmt.str("ChatGPT model discovery failed: {}", e);
+    let status = res.status();
+    let body = res.text(2 * 1024 * 1024) catch (e) {
+        _ = client.release(move res);
+        fail fmt.str("failed to read ChatGPT model catalog: {}", e);
+    };
+    _ = client.release(move res);
+    if (status < 200 || status >= 300) {
+        fail fmt.str("ChatGPT model discovery failed (HTTP {}); check account access with railgun --chatgpt-status", status);
+    }
+    return try parse_chatgpt_models_json(body);
+}
+
+pub fn parse_chatgpt_models_json(body: str) List[ChatGptModel] ! str {
+    let val = json.decode_value(body, json.Options{}) catch fail "invalid ChatGPT model catalog JSON";
+    var out = List[ChatGptModel].new();
+    if let (.Object(root) = val) {
+        root.with("models") do(mv) {
+            if let (.Array(arr) = mv) {
+                for (item in arr) {
+                    if let (.Object(mo) = item) {
+                        let slug = (chatgpt_json_str(mo, "slug") ?? "").trim();
+                        let display = chatgpt_json_str(mo, "display_name") ?? slug;
+                        let vis = chatgpt_json_str(mo, "visibility") ?? "";
+                        if (vis == "list" && slug.len() > 0) {
+                            out.push(ChatGptModel{
+                                slug = slug,
+                                display_name = display,
+                                visibility = vis,
+                            });
+                        }
+                    }
+                }
+            }
+        };
+    }
+    return move out;
+}
+
+fn is_valid_openai_auth_endpoint(endpoint: str) bool {
+    return endpoint.starts_with("https://auth.openai.com/");
+}
+
+/// Revokes the ChatGPT refresh token remotely when possible and clears local tokens.
+/// Returns `true` if remote revocation was confirmed.
+pub fn chatgpt_logout(client_id: ?str) bool ! str {
+    return try chatgpt_logout_at(chatgpt_store_dir(), client_id);
+}
+
+pub fn chatgpt_logout_at(dir: str, client_id: ?str) bool ! str {
+    var locked = try LockedChatGptStore.acquire(dir);
+    let idx = try select_registration_index(locked.data, client_id);
+    let reg = locked.data.accounts[idx].clone_reg();
+    let tokens = move reg.tokens ?? return true;
+
+    var revoked = false;
+    var client = http.Client.new();
+    if let (ok(oidc) = oauth.discover_oidc(mut client, CHATGPT_ISSUER)) {
+        if let (ep = oidc.revocation_endpoint) {
+            if (is_valid_openai_auth_endpoint(ep)) {
+                revoked = oauth.revoke_token(mut client, ep, reg.client_id, tokens.refresh_token, "refresh_token");
+            }
+        }
+    }
+
+    locked.data.accounts[idx].tokens = null;
+    try locked.save();
+    return revoked;
+}
