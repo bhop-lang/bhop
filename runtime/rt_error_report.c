@@ -21,38 +21,6 @@ void bhop_kbuf_arg(bhop_kbuf *b, const bhop_karg *a)
     }
 }
 
-void bhop_kprint(const char *fmt, size_t fmt_len, const bhop_karg *args, size_t nargs)
-{
-    bhop_kbuf b;
-    bhop_kbuf_init(&b);
-    size_t next = 0, lit = 0, i = 0;
-    while (i < fmt_len) {
-        char ch = fmt[i], after = i + 1 < fmt_len ? fmt[i + 1] : 0;
-        /* `{{` is read before `{}`, so `{{}}` is two escaped braces. */
-        bool escape = (ch == '{' && after == '{') || (ch == '}' && after == '}');
-        bool placeholder = ch == '{' && after == '}';
-        if (!escape && !placeholder) {
-            i++;
-            continue;
-        }
-        bhop_kbuf_bytes(&b, fmt + lit, i - lit);
-        if (escape)
-            bhop_kbuf_bytes(&b, &ch, 1);
-        else if (next < nargs)
-            bhop_kbuf_arg(&b, &args[next++]);
-        else
-            bhop_kbuf_bytes(&b, "{!missing}", 10);
-        i += 2;
-        lit = i;
-    }
-    bhop_kbuf_bytes(&b, fmt + lit, fmt_len - lit);
-    for (; next < nargs; next++) {
-        bhop_kbuf_bytes(&b, "{!extra}", 8);
-        bhop_kbuf_arg(&b, &args[next]);
-    }
-    bhop_kbuf_flush(&b);
-}
-
 typedef struct bhop_trace_entry {
     const char *file;
     uint32_t line, col;
