@@ -1,0 +1,111 @@
+// The same key has distinct hot and cold values so selecting one precision for
+// a whole query tile, or for a whole prefill batch, is detectable.
+import "pkg/llmserve" as inkling2;
+import "pkg/ptx";
+import "std/io";
+
+struct ScoreShape: Plain {
+    heads: usize = 1; hd: usize = 8; kv: usize = 8; rel: usize = 1;
+    width: usize = 1041; past: usize = 1024; window: usize = 0; extent: usize = 0;
+    origin: usize = 31; hot_start: usize = 30; cold_end: usize = 48;
+    scale: f32 = 1.0; pad: u32 = 0;
+}
+
+fn check(session: ptx.Session, window: usize, span: usize) void ! ptx.PtxError {
+    let shape = ScoreShape{window = window};
+    var query = [136]f32{};
+    var hot = [8336]f16{};
+    var codes = [384]u8{};
+    let table = [3]f32{4.0, 5.0, 6.0};
+    var zeros = [136]f32{};
+    var scores = [17697]f32{};
+    var out = [136]f32{};
+    for (i in 0..query.len()) { query[i] = 1.0; }
+    for (i in 0..hot.len()) { hot[i] = (1 + (shape.hot_start + i / 8) % 3) as f16; }
+    for (i in 0..codes.len()) { codes[i] = ((i / 8) % 3) as u8; }
+    let group = [1]usize{0};
+    let lut = try session.upload_static[f32](table[..]);
+    let mapping = try session.upload_static[usize](group[..]);
+    var b = ptx.Batch.new();
+    unsafe {
+        b.add[ScoreShape]("inkling_cache_scores", [9]ptx.Transfer{
+            ptx.input[f32](query[..]), ptx.input[f16](hot[..]), ptx.input[u8](codes[..]), lut.bind(),
+            ptx.input[f32](zeros[..]), mapping.bind(), ptx.input[f32](zeros[..]), ptx.input[f32](zeros[..]),
+            ptx.output[f32](mut scores[..])}[..], [1]ScoreShape{shape}[..], [3]u32{131*32,1,2});
+        try b.run(session);
+    }
+    for (token in 0..17 as usize) {
+        let pos = 1024 + token;
+        for (t in 0..pos + 1) {
+            if (window == 0 || pos - t < window) {
+                let level: usize = if (pos - t >= 1024) 4 else 1;
+                let expected = level + (shape.origin + t) % 3;
+                assert(scores[token * 1041 + t] == 8.0 * expected as f32);
+            }
+        }
+    }
+    for (i in 0..scores.len()) { scores[i] = 1.0; }
+    let parts = 1 + (1041 - 1) / span;
+    let count: usize = if (parts == 1) 17 else 16;
+    let stride = count * 8;
+    let weights = try session.upload_static[f32](scores[..]);
+    let hot_rows = try session.upload_static[f16](hot[..]);
+    let cold_rows = try session.upload_static[u8](codes[..]);
+    let gates = try session.upload_static[f32](zeros[..]);
+    let partial = ptx.workspace(0, parts * stride * 4);
+    let dst = if (parts == 1) ptx.output[f32](mut out[0..stride]) else partial.clone();
+    let value_shape = [10]usize{1, 8, 8, 1024 + count, 1024, window, shape.origin, shape.hot_start, shape.cold_end, span};
+    let planes: usize = if (parts == 1) 2 else parts;
+    var v = ptx.Batch.new();
+    unsafe {
+        v.add[usize]("inkling_cache_values", [7]ptx.Transfer{weights.bind(), hot_rows.bind(),
+            cold_rows.bind(), lut.bind(), gates.bind(), mapping.bind(),
+            move dst}[..], value_shape[..], [3]u32{32, 1, planes as u32});
+        if (parts > 1) {
+            v.add[usize]("inkling_cache_value_sum", [3]ptx.Transfer{partial.clone(), gates.bind(),
+                ptx.output[f32](mut out[0..stride])}[..], [2]usize{stride, parts}[..], [3]u32{stride as u32,1,1});
+        }
+        try v.run(session);
+    }
+    for (i in 0..stride) {
+        let pos = 1024 + i / 8;
+        var sum: usize = 0;
+        for (t in 0..pos + 1) {
+            if (window == 0 || pos - t < window) {
+                let level: usize = if (pos - t >= 1024) 4 else 1;
+                sum += level + (shape.origin + t) % 3;
+            }
+        }
+        assert(out[i] == 0.5 * sum as f32);
+    }
+    // Decode at the last query. A local layer binds just its visible suffix.
+    let width: usize = if (window == 0) 1041 else 1024;
+    let origin = shape.origin + 1041 - width;
+    let decode_parts = (width + 31) / 32;
+    var decode = ptx.Batch.new();
+    unsafe {
+        decode.add[usize]("inkling_cache_decode_values", [6]ptx.Transfer{weights.bind(), hot_rows.bind(),
+            cold_rows.bind(), lut.bind(), mapping.bind(), ptx.workspace(0, decode_parts * 8 * 4)}[..],
+            [7]usize{1, 8, 8, width, origin, shape.hot_start, 32}[..], [3]u32{8, 1, decode_parts as u32});
+        decode.add[usize]("inkling_cache_value_sum", [3]ptx.Transfer{ptx.workspace(0, decode_parts * 8 * 4),
+            gates.bind(), ptx.output[f32](mut out[0..8])}[..], [2]usize{8, decode_parts}[..], [3]u32{8, 1, 1});
+        try decode.run(session);
+    }
+    var expected: usize = 0;
+    for (t in 0..width) {
+        let level: usize = if (width - 1 - t >= 1024) 4 else 1;
+        expected += level + (origin + t) % 3;
+    }
+    for (j in 0..8 as usize) { assert(out[j] == 0.5 * expected as f32); }
+
+}
+
+pub fn main() void ! ptx.PtxError {
+    let session = try ptx.Session.open();
+    if (session.compute_capability() >= 80) {
+        try check(session, 0, 1041);
+        try check(session, 1024, 1041);
+        try check(session, 0, 256);
+    }
+    io.print("ok\n");
+}

@@ -1,0 +1,656 @@
+// pkg/kv: in-memory key-value store with lazy + min-heap TTL expiration,
+// atomic integer counters, and glob key matching via pkg/re.
+
+import "std/maps";
+import "std/seq";
+import "std/time";
+
+import "pkg/collections";
+import "pkg/re";
+
+/// A stored value: either arbitrary bytes or an integer counter.
+pub enum Value: Eq, Clone {
+    Bytes(List[u8]);
+    Int(i64);
+}
+
+pub pure fn Value.eq(self, other: Value) bool {
+    match (self) {
+        Bytes(a) => {
+            match (other) {
+                Bytes(b) => return seq.eq[u8](a[..], b[..]),
+                Int(_) => return false,
+            }
+        },
+        Int(a) => {
+            match (other) {
+                Bytes(_) => return false,
+                Int(b) => return a == b,
+            }
+        },
+    }
+}
+
+pub pure fn Value.clone(self) Value {
+    match (self) {
+        Bytes(a) => return .Bytes(seq.from[u8](a[..])),
+        Int(n) => return .Int(n),
+    }
+}
+
+/// Convenience constructor for a UTF-8 string value.
+pub fn Value.from_str(s: str) Value {
+    return .Bytes(seq.from[u8](s.bytes()));
+}
+
+/// Convenience constructor for a byte slice value.
+pub fn Value.from_bytes(b: []u8) Value {
+    return .Bytes(seq.from[u8](b));
+}
+
+/// Options for `Store.set` / `Store.set_at`.
+pub struct SetOpts: Plain {
+    pub ttl: ?time.Duration = null;
+    pub only_if_absent: bool = false; // NX
+    pub only_if_present: bool = false; // XX
+}
+
+/// Errors returned by store operations.
+pub enum StoreError: Plain, Eq, Format {
+    NotAnInteger;
+    Overflow;
+    InvalidPattern;
+}
+
+pub fn StoreError.format(self, f: mut Formatter) {
+    match (self) {
+        NotAnInteger => f.write("value is not an integer or out of range"),
+        Overflow => f.write("increment or decrement would overflow"),
+        InvalidPattern => f.write("invalid key pattern"),
+    }
+}
+
+struct Entry {
+    value: Value;
+    expires_at: ?time.Instant;
+    version: u64;
+}
+
+struct Expiry: Eq, Ord {
+    deadline: time.Instant;
+    key: str;
+    version: u64;
+}
+
+pure fn Expiry.eq(self, other: Expiry) bool {
+    return self.deadline.eq(other.deadline) && self.version == other.version;
+}
+
+pure fn Expiry.cmp(self, other: Expiry) Ordering {
+    // PriorityQueue is a max-heap; reverse ordering so earliest deadline is at top.
+    let c = other.deadline.cmp(self.deadline);
+    if (c != .Equal) { return c; }
+    return other.version.cmp(self.version);
+}
+
+/// In-memory key-value store with O(1) hash lookups and O(log N) TTL expiration.
+pub struct Store {
+    entries: Map[str, Entry];
+    expiries: collections.PriorityQueue[Expiry];
+    next_version: u64;
+}
+
+pub fn Store.new() Store {
+    return Store{
+        entries = Map[str, Entry].new(),
+        expiries = collections.PriorityQueue[Expiry].new(),
+        next_version = 1,
+    };
+}
+
+/// Raw count of entries currently in the map (may include lazily-expired keys).
+pub pure fn Store.len(self) usize {
+    return self.entries.len();
+}
+
+/// Evicts all keys expired at or before `now` and returns the number evicted.
+pub fn Store.evict_expired(mut self, now: time.Instant) usize {
+    var evicted: usize = 0;
+    while (true) {
+        var should_pop = false;
+        var expired = false;
+        var key: str = "";
+        var ver: u64 = 0;
+        self.expiries.peek() do(top) {
+            if (top.deadline.cmp(now) != .Greater) {
+                should_pop = true;
+                expired = true;
+                key = top.key;
+                ver = top.version;
+            } else {
+                // Also discard stale entries at the top so next_expiry stays tight.
+                var live = false;
+                self.entries.with(top.key) do(e) {
+                    if (e.version == top.version && e.expires_at != null) {
+                        live = true;
+                    }
+                };
+                if (!live) {
+                    should_pop = true;
+                }
+            }
+        };
+        if (!should_pop) { break; }
+        _ = self.expiries.pop();
+        if (expired) {
+            var remove_it = false;
+            self.entries.with(key) do(e) {
+                if (e.version == ver) {
+                    remove_it = true;
+                }
+            };
+            if (remove_it) {
+                _ = self.entries.remove(key);
+                evicted += 1;
+            }
+        }
+    }
+    return evicted;
+}
+
+/// Returns the earliest live expiration deadline, discarding stale heap entries.
+pub fn Store.next_expiry(mut self) ?time.Instant {
+    while (true) {
+        var found = false;
+        var deadline: ?time.Instant = null;
+        self.expiries.peek() do(top) {
+            found = true;
+            self.entries.with(top.key) do(e) {
+                if (e.version == top.version && e.expires_at != null) {
+                    deadline = top.deadline;
+                }
+            };
+        };
+        if (!found) { return null; }
+        if let (d = deadline) { return d; }
+        _ = self.expiries.pop();
+    }
+}
+
+fn Store.is_expired(self, key: str, now: time.Instant) bool {
+    var exp = false;
+    self.entries.with(key) do(e) {
+        if let (d = e.expires_at) {
+            if (d.cmp(now) != .Greater) { exp = true; }
+        }
+    };
+    return exp;
+}
+
+fn Store.purge_if_expired(mut self, key: str, now: time.Instant) bool {
+    if (self.is_expired(key, now)) {
+        _ = self.entries.remove(key);
+        return true;
+    }
+    return false;
+}
+
+/// Sets `key` to `value` under `opts` at timestamp `now`.
+/// Returns `true` if the write was applied, `false` if skipped due to NX/XX.
+pub fn Store.set_at(mut self, key: str, value: move Value, opts: SetOpts, now: time.Instant) bool {
+    if (opts.only_if_absent || opts.only_if_present) {
+        _ = self.purge_if_expired(key, now);
+        let present = self.entries.contains(key);
+        if (opts.only_if_absent && present) { return false; }
+        if (opts.only_if_present && !present) { return false; }
+    }
+    let ver = self.next_version;
+    self.next_version += 1;
+    var expires_at: ?time.Instant = null;
+    if let (ttl = opts.ttl) {
+        if ((ttl as i64) <= 0) {
+            // Non-positive TTL immediately expires the key.
+            _ = self.entries.remove(key);
+            return true;
+        }
+        let deadline = now.add(ttl);
+        expires_at = deadline;
+        self.expiries.push(Expiry{ deadline = deadline, key = key, version = ver });
+    }
+    let entry = Entry{ value = move value, expires_at = expires_at, version = ver };
+    _ = self.entries.insert(key, move entry);
+    return true;
+}
+
+/// Sets `key` to raw bytes `val`, reusing the existing entry's byte buffer when
+/// overwriting a live key in place (avoids per-SET allocation).
+pub fn Store.set_bytes_at(mut self, key: str, val: []u8, opts: SetOpts, now: time.Instant) bool {
+    if (!opts.only_if_absent && !opts.only_if_present && opts.ttl == null) {
+        var updated = false;
+        let ver = self.next_version;
+        self.entries.update(key) do(mut e) {
+            updated = true;
+            e.expires_at = null;
+            e.version = ver;
+            var was_int = false;
+            match (mut e.value) {
+                Bytes(bs) => {
+                    bs.clear();
+                    seq.extend[u8](mut bs, val);
+                },
+                Int(_) => {
+                    was_int = true;
+                },
+            }
+            if (was_int) {
+                e.value = .Bytes(seq.from[u8](val));
+            }
+        };
+        if (updated) {
+            self.next_version += 1;
+            return true;
+        }
+    }
+    return self.set_at(key, Value.from_bytes(val), opts, now);
+}
+
+/// Sets `key` to `value` using `time.now()`.
+pub fn Store.set(mut self, key: str, value: move Value, opts: SetOpts) bool {
+    return self.set_at(key, move value, opts, time.now());
+}
+
+/// Runs `body` on the live value of `key` without cloning it.
+/// Returns `true` if `key` existed and was not expired.
+pub fn Store.with_get_at(mut self, key: str, now: time.Instant, body: do(Value)) bool {
+    var expired = false;
+    var found = false;
+    self.entries.with(key) do(e) {
+        if let (d = e.expires_at) {
+            if (d.cmp(now) != .Greater) {
+                expired = true;
+                break;
+            }
+        }
+        found = true;
+        _ = body(e.value);
+    };
+    if (expired) {
+        _ = self.entries.remove(key);
+        return false;
+    }
+    return found;
+}
+
+/// Zero-allocation lookup by raw UTF-8 key bytes.
+/// Runs `body` on the live value without cloning; returns `true` if live.
+pub fn Store.with_get_bytes_at(mut self, key: []u8, now: time.Instant, body: do(Value)) bool {
+    var expired = false;
+    let found = maps.with_bytes[Entry](self.entries, key) do(e) {
+        if let (d = e.expires_at) {
+            if (d.cmp(now) != .Greater) {
+                expired = true;
+                break;
+            }
+        }
+        _ = body(e.value);
+    };
+    if (expired) {
+        _ = maps.remove_bytes[Entry](mut self.entries, key);
+        return false;
+    }
+    return found;
+}
+
+/// Zero-allocation in-place overwrite by raw UTF-8 key bytes when the key
+/// already exists and has no NX/XX/TTL options; allocates a `str` key only
+/// on new insertions.
+pub fn Store.set_raw_at(mut self, key: []u8, val: []u8, opts: SetOpts, now: time.Instant) bool ! Utf8Error {
+    if (!opts.only_if_absent && !opts.only_if_present && opts.ttl == null) {
+        let ver = self.next_version;
+        let updated = maps.update_bytes[Entry](mut self.entries, key) do(mut e) {
+            e.expires_at = null;
+            e.version = ver;
+            var was_int = false;
+            match (mut e.value) {
+                Bytes(bs) => {
+                    bs.clear();
+                    seq.extend[u8](mut bs, val);
+                },
+                Int(_) => {
+                    was_int = true;
+                },
+            }
+            if (was_int) {
+                e.value = .Bytes(seq.from[u8](val));
+            }
+        };
+        if (updated) {
+            self.next_version += 1;
+            return true;
+        }
+    }
+    let key_str = try str.from_utf8(key);
+    return self.set_bytes_at(key_str, val, opts, now);
+}
+
+/// Zero-allocation delete by raw key bytes.
+pub fn Store.del_bytes(mut self, key: []u8) bool {
+    return maps.remove_bytes[Entry](mut self.entries, key) != null;
+}
+
+/// Zero-allocation existence check by raw key bytes.
+pub fn Store.exists_bytes_at(mut self, key: []u8, now: time.Instant) bool {
+    var expired = false;
+    let found = maps.with_bytes[Entry](self.entries, key) do(e) {
+        if let (d = e.expires_at) {
+            if (d.cmp(now) != .Greater) { expired = true; }
+        }
+    };
+    if (expired) {
+        _ = maps.remove_bytes[Entry](mut self.entries, key);
+        return false;
+    }
+    return found;
+}
+
+/// Zero-allocation increment for existing keys by raw key bytes.
+/// Returns `null` if `key` is absent and not valid UTF-8.
+pub fn Store.incr_by_bytes_at(mut self, key: []u8, delta: i64, now: time.Instant) ?i64 ! StoreError {
+    var expired = false;
+    var result: i64 = 0;
+    var err: ?StoreError = null;
+    let found = maps.update_bytes[Entry](mut self.entries, key) do(mut e) {
+        if let (d = e.expires_at) {
+            if (d.cmp(now) != .Greater) {
+                expired = true;
+                break;
+            }
+        }
+        var cur: i64 = 0;
+        match (e.value) {
+            Int(n) => { cur = n; },
+            Bytes(bs) => {
+                if let (parsed = parse_i64_strict(bs[..])) {
+                    cur = parsed;
+                } else {
+                    err = .NotAnInteger;
+                    break;
+                }
+            },
+        }
+        if let (next = checked_add_i64(cur, delta)) {
+            e.value = .Int(next);
+            result = next;
+        } else {
+            err = .Overflow;
+        }
+    };
+    if let (e = err) { fail e; }
+    if (expired) {
+        _ = maps.remove_bytes[Entry](mut self.entries, key);
+    } else if (found) {
+        return result;
+    }
+    let key_str = str.from_utf8(key) catch return null;
+    let ver = self.next_version;
+    self.next_version += 1;
+    let entry = Entry{ value = .Int(delta), expires_at = null, version = ver };
+    _ = self.entries.insert(key_str, move entry);
+    return delta;
+}
+
+/// Returns a clone of the value of `key` at `now`, or `null` if absent/expired.
+pub fn Store.get_at(mut self, key: str, now: time.Instant) ?Value {
+    var out: ?Value = null;
+    _ = self.with_get_at(key, now) do(v) {
+        out = v.clone();
+    };
+    return move out;
+}
+
+/// Returns a clone of the value of `key` using `time.now()`.
+pub fn Store.get(mut self, key: str) ?Value {
+    return self.get_at(key, time.now());
+}
+
+/// Deletes `key`. Returns `true` if an entry was removed.
+pub fn Store.del(mut self, key: str) bool {
+    return self.entries.remove(key) != null;
+}
+
+/// Returns `true` if `key` exists and is not expired at `now`.
+pub fn Store.exists_at(mut self, key: str, now: time.Instant) bool {
+    _ = self.purge_if_expired(key, now);
+    return self.entries.contains(key);
+}
+
+/// Parses a strict signed decimal `i64` (no leading/trailing whitespace).
+pub pure fn parse_i64_strict(bytes: []u8) ?i64 {
+    if (bytes.len() == 0) { return null; }
+    var neg = false;
+    var i: usize = 0;
+    if (bytes[0] == b'-') {
+        neg = true;
+        i = 1;
+    } else if (bytes[0] == b'+') {
+        i = 1;
+    }
+    if (i == bytes.len()) { return null; }
+    // Accumulate as unsigned magnitude to handle i64.MIN (-9223372036854775808).
+    let limit: u64 = if (neg) 9223372036854775808 else 9223372036854775807;
+    var acc: u64 = 0;
+    while (i < bytes.len()) {
+        let b = bytes[i];
+        if (b < b'0' || b > b'9') { return null; }
+        let d = (b - b'0') as u64;
+        if (acc > (limit - d) / 10) { return null; }
+        acc = acc * 10 + d;
+        i += 1;
+    }
+    if (neg) {
+        if (acc == 9223372036854775808) { return i64.MIN; }
+        return -(acc as i64);
+    }
+    return acc as i64;
+}
+
+pure fn checked_add_i64(a: i64, b: i64) ?i64 {
+    if (b > 0 && a > i64.MAX - b) { return null; }
+    if (b < 0 && a < i64.MIN - b) { return null; }
+    return a + b;
+}
+
+/// Atomically increments `key` by `delta`. Missing keys start at 0.
+/// Preserves any existing TTL on `key`.
+pub fn Store.incr_by_at(mut self, key: str, delta: i64, now: time.Instant) i64 ! StoreError {
+    _ = self.purge_if_expired(key, now);
+    var found = false;
+    var result: i64 = 0;
+    var err: ?StoreError = null;
+    self.entries.update(key) do(mut e) {
+        found = true;
+        var cur: i64 = 0;
+        match (e.value) {
+            Int(n) => { cur = n; },
+            Bytes(bs) => {
+                if let (parsed = parse_i64_strict(bs[..])) {
+                    cur = parsed;
+                } else {
+                    err = .NotAnInteger;
+                    break;
+                }
+            },
+        }
+        if let (next = checked_add_i64(cur, delta)) {
+            e.value = .Int(next);
+            result = next;
+        } else {
+            err = .Overflow;
+        }
+    };
+    if let (e = err) { fail e; }
+    if (found) { return result; }
+    let ver = self.next_version;
+    self.next_version += 1;
+    let entry = Entry{ value = .Int(delta), expires_at = null, version = ver };
+    _ = self.entries.insert(key, move entry);
+    return delta;
+}
+
+/// Sets a TTL on an existing live key. Returns `true` if the key existed.
+pub fn Store.expire_at(mut self, key: str, ttl: time.Duration, now: time.Instant) bool {
+    _ = self.purge_if_expired(key, now);
+    if (!self.entries.contains(key)) { return false; }
+    if ((ttl as i64) <= 0) {
+        _ = self.entries.remove(key);
+        return true;
+    }
+    let ver = self.next_version;
+    self.next_version += 1;
+    let deadline = now.add(ttl);
+    self.entries.update(key) do(mut e) {
+        e.expires_at = deadline;
+        e.version = ver;
+    };
+    self.expiries.push(Expiry{ deadline = deadline, key = key, version = ver });
+    return true;
+}
+
+/// Removes the TTL from an existing live key. Returns `true` if a TTL was removed.
+pub fn Store.persist_at(mut self, key: str, now: time.Instant) bool {
+    _ = self.purge_if_expired(key, now);
+    var removed = false;
+    let ver = self.next_version;
+    self.entries.update(key) do(mut e) {
+        if (e.expires_at != null) {
+            e.expires_at = null;
+            e.version = ver;
+            removed = true;
+        }
+    };
+    if (removed) { self.next_version += 1; }
+    return removed;
+}
+
+/// Remaining TTL in milliseconds: `-2` if absent/expired, `-1` if no TTL, else `>= 0`.
+pub fn Store.ttl_ms_at(mut self, key: str, now: time.Instant) i64 {
+    _ = self.purge_if_expired(key, now);
+    var out: i64 = -2;
+    self.entries.with(key) do(e) {
+        if let (d = e.expires_at) {
+            let rem_ns = d.since(now) as i64;
+            if (rem_ns <= 0) {
+                out = 0;
+            } else {
+                out = rem_ns / 1_000_000;
+            }
+        } else {
+            out = -1;
+        }
+    };
+    return out;
+}
+
+/// Number of live keys after evicting expired entries.
+pub fn Store.dbsize_at(mut self, now: time.Instant) usize {
+    _ = self.evict_expired(now);
+    return self.entries.len();
+}
+
+/// Removes all keys and pending expirations.
+pub fn Store.flush(mut self) {
+    self.entries.clear();
+    self.expiries.clear();
+}
+
+/// Translates a Redis glob pattern (`*`, `?`, `[...]`, `\x`) to a full-match regex.
+fn glob_to_regex(glob: str) str {
+    var sb = StringBuilder.new();
+    sb.push("^");
+    let n = glob.len();
+    var i: usize = 0;
+    while (i < n) {
+        let b = glob[i];
+        if (b == b'\\') {
+            if (i + 1 < n) {
+                let next = glob[i + 1];
+                if (next < 0x80) {
+                    sb.push("\\");
+                    sb.push_char(next as char);
+                    i += 2;
+                    continue;
+                }
+            }
+            sb.push("\\\\");
+            i += 1;
+        } else if (b == b'*') {
+            sb.push(".*");
+            i += 1;
+        } else if (b == b'?') {
+            sb.push(".");
+            i += 1;
+        } else if (b == b'[') {
+            sb.push("[");
+            i += 1;
+            if (i < n && glob[i] == b'^') {
+                sb.push("^");
+                i += 1;
+            }
+            while (i < n && glob[i] != b']') {
+                if (glob[i] == b'\\' && i + 1 < n) {
+                    sb.push("\\");
+                    i += 1;
+                }
+                if (glob[i] < 0x80) {
+                    sb.push_char(glob[i] as char);
+                } else {
+                    let start = i;
+                    i += 1;
+                    while (i < n && (glob[i]& 0xC0) == 0x80) { i += 1; }
+                    sb.push_range(glob, start, i);
+                    continue;
+                }
+                i += 1;
+            }
+            if (i < n && glob[i] == b']') {
+                sb.push("]");
+                i += 1;
+            }
+        } else if (b == b'.' || b == b'+' || b == b'(' || b == b')' || b == b'|' || b == b'{' || b == b'}' || b == b'^' || b == b'$') {
+            sb.push("\\");
+            sb.push_char(b as char);
+            i += 1;
+        } else if (b < 0x80) {
+            sb.push_char(b as char);
+            i += 1;
+        } else {
+            let start = i;
+            i += 1;
+            while (i < n && (glob[i]& 0xC0) == 0x80) { i += 1; }
+            sb.push_range(glob, start, i);
+        }
+    }
+    sb.push("$");
+    return sb.finish();
+}
+
+/// Returns all live keys matching the Redis glob `pattern` (via `pkg/re`).
+pub fn Store.keys_at(mut self, pattern: str, now: time.Instant) List[str] ! StoreError {
+    _ = self.evict_expired(now);
+    var out = List[str].new();
+    if (pattern == "*") {
+        for (k, _ in self.entries) {
+            out.push(k);
+        }
+        return move out;
+    }
+    let rx_src = glob_to_regex(pattern);
+    let rx = re.compile(rx_src) catch fail StoreError.InvalidPattern;
+    var cache = rx.new_cache();
+    for (k, _ in self.entries) {
+        if (rx.is_match_with(mut cache, k)) {
+            out.push(k);
+        }
+    }
+    return move out;
+}

@@ -1,0 +1,429 @@
+// PTX-compatible resident Session / DeviceBuffer / Transfer / Batch execution layer
+// on top of Apple Silicon Metal unified-memory (`MTLResourceStorageModeShared`) buffers.
+//
+// Lets shared GPU graphs (`pkg/llmserve`, `inkling2_server`, etc.) submit identical
+// command batches on both macOS Metal and Linux CUDA PTX while preserving zero-copy
+// unified memory on Apple Silicon.
+
+import "pkg/compute";
+
+pub type GpuError = MetalError;
+pub const BLOCK_WIDTH: usize = 128;
+
+pub fn available() bool {
+    return unsafe { bhop_metal_is_available() } != 0;
+}
+
+pub fn has_kernel(name: str) bool {
+    return unsafe { bhop_metal_has_kernel(name.bytes().ptr(), name.len()) } != 0;
+}
+
+/// Persistent Metal execution session backed by a cached pipeline/workspace `Device`.
+pub struct Session {
+    pub dev: Device;
+}
+
+pub fn Session.open() Session ! MetalError {
+    let dev = try Device.default();
+    return Session{ dev = move dev };
+}
+
+/// Device-wide compute capabilities for this session's Metal device.
+pub fn Session.capabilities(self) compute.DeviceCaps ! MetalError {
+    return try self.dev.capabilities();
+}
+
+/// Per-kernel compute capabilities (including pipeline register limits and compiler scratch bounds).
+pub fn Session.kernel_capabilities(self, name: str) compute.DeviceCaps ! MetalError {
+    let (raw, max_inv) = try self.get_cached_pipeline(name);
+    var limits = [4]u32{};
+    unsafe { bhop_metal_pipeline_limits(raw, limits.ptr_mut()); }
+    let width = unsafe { bhop_metal_pipeline_simd_width(raw) } as u32;
+    var cap_inv = unsafe { bhop_metal_pipeline_max_threads(raw) } as u32;
+    if (max_inv > 0 && max_inv < cap_inv) {
+        cap_inv = max_inv;
+    }
+    return compute.DeviceCaps{
+        max_workgroup = [3]u32{ limits[0], limits[1], limits[2] },
+        max_invocations = cap_inv,
+        shared_bytes = limits[3],
+        subgroup_min = width,
+        subgroup_max = width,
+        wave_ops = true,
+    };
+}
+
+/// Returns 0 on Metal (CUDA SM version is PTX-specific; use `capabilities()` for portable queries).
+pub fn Session.compute_capability(self) u32 {
+    return 0;
+}
+
+fn Session.get_cached_pipeline(self, name: str) (*RawPipeline, u32) ! MetalError {
+    if (name.len() == 0) { fail .InvalidArgument; }
+    let dev = self.dev.raw ?? fail MetalError.Unavailable;
+    var max_inv: u32 = 0;
+    var err_buf = [2048]u8{};
+    var err_len: c_size_t = 0;
+    let p = unsafe {
+        bhop_metal_device_get_cached_pipeline(
+            dev, name.bytes().ptr(), name.len(),
+            ptr_of(mut max_inv), ptr_of(mut err_buf[0]), 2048, ptr_of(mut err_len)
+        )
+    };
+    if let (pipe = p) {
+        return (pipe, max_inv);
+    }
+    let n = err_len as usize;
+    let msg = str.from_utf8(err_buf[0..n]) catch "failed to load compiled metal kernel";
+    fail .PipelineFailed(msg);
+}
+
+fn Session.ensure_workspace(self, id: usize, min_bytes: usize) *RawBuffer ! MetalError {
+    let dev = self.dev.raw ?? fail MetalError.Unavailable;
+    let p = unsafe { bhop_metal_device_ensure_workspace(dev, id, min_bytes) };
+    if let (buf = p) {
+        return buf;
+    }
+    fail .AllocFailed;
+}
+
+/// A resident Metal GPU buffer with the same host-transfer surface as `ptx.DeviceBuffer`.
+pub struct DeviceBuffer {
+    buf: Buffer;
+    owner: ?*RawDevice = null;
+}
+
+/// Alias matching `ptx.StaticBuffer` for unified Metal/PTX code.
+pub type StaticBuffer = DeviceBuffer;
+
+pub fn Session.zeros(self, bytes: usize) DeviceBuffer ! MetalError {
+    let size = if (bytes == 0) 16 as usize else bytes;
+    let buf = try self.dev.alloc(size);
+    return DeviceBuffer{ buf = move buf, owner = self.dev.raw };
+}
+
+pub fn Session.upload_static[T: Plain](self, data: []T) DeviceBuffer ! MetalError {
+    if (data.len() == 0) { fail .InvalidArgument; }
+    let buf = try self.dev.buffer_from_bytes(unsafe { raw_slice(ptr_cast[u8](data.ptr()), data.len() * sizeof(T)) });
+    return DeviceBuffer{ buf = move buf, owner = self.dev.raw };
+}
+
+/// Wraps page-aligned memory (such as an `fs.Mmap` GGUF region) without copying.
+pub unsafe fn Session.wrap_static(self, ptr: *const u8, byte_len: usize) DeviceBuffer ! MetalError {
+    let buf = unsafe { try self.dev.wrap_nocopy(ptr, byte_len) };
+    return DeviceBuffer{ buf = move buf, owner = self.dev.raw };
+}
+
+pub pure fn DeviceBuffer.size(self) usize {
+    return self.buf.len();
+}
+
+pub fn DeviceBuffer.belongs_to(self, session: Session) bool {
+    return self.owner == session.dev.raw;
+}
+
+pub fn DeviceBuffer.bind(self) Transfer {
+    let raw = self.buf.raw ?? panic("metal.DeviceBuffer.bind on dropped buffer");
+    return Transfer{ raw_buf = raw, len = self.buf.len() };
+}
+
+pub fn DeviceBuffer.slice(self, offset: usize, size: usize) Transfer ! MetalError {
+    if (offset > self.buf.len() || size > self.buf.len() - offset) {
+        fail .InvalidArgument;
+    }
+    let raw = self.buf.raw ?? fail MetalError.InvalidArgument;
+    return Transfer{ raw_buf = raw, offset = offset, len = size };
+}
+
+fn copy_slice(dst: []mut u8, src: []u8) {
+    for (i in 0..dst.len()) { dst[i] = src[i]; }
+}
+
+fn zero_slice(dst: []mut u8) {
+    for (i in 0..dst.len()) { dst[i] = 0; }
+}
+
+fn copy_raw_bytes(dst: *u8, src: *const u8, len: usize) {
+    copy_slice(mut unsafe { raw_slice_mut(dst, len) }, unsafe { raw_slice(src, len) });
+}
+
+fn zero_raw_bytes(dst: *u8, len: usize) {
+    zero_slice(mut unsafe { raw_slice_mut(dst, len) });
+}
+
+pub fn DeviceBuffer.download(self, offset: usize, dst: []mut u8) void ! MetalError {
+    if (dst.len() == 0) { return; }
+    if (offset > self.buf.len() || dst.len() > self.buf.len() - offset) {
+        fail .InvalidArgument;
+    }
+    let base = self.buf.contents ?? fail MetalError.InvalidArgument;
+    copy_raw_bytes(unsafe { ptr_of(mut dst[0]) }, unsafe { base + offset }, dst.len());
+}
+
+pub fn DeviceBuffer.upload(self, offset: usize, src: []u8) void ! MetalError {
+    if (src.len() == 0) { return; }
+    if (offset > self.buf.len() || src.len() > self.buf.len() - offset) {
+        fail .InvalidArgument;
+    }
+    let base = self.buf.contents ?? fail MetalError.InvalidArgument;
+    copy_raw_bytes(unsafe { base + offset }, unsafe { src.ptr() }, src.len());
+}
+
+pub fn DeviceBuffer.copy_from(self, dst_offset: usize, src: DeviceBuffer, src_offset: usize, len: usize) void ! MetalError {
+    if (len == 0) { return; }
+    if (dst_offset > self.buf.len() || len > self.buf.len() - dst_offset ||
+    src_offset > src.buf.len() || len > src.buf.len() - src_offset) {
+        fail .InvalidArgument;
+    }
+    let db = self.buf.contents ?? fail MetalError.InvalidArgument;
+    let sb = src.buf.contents ?? fail MetalError.InvalidArgument;
+    copy_raw_bytes(unsafe { db + dst_offset }, unsafe { sb + src_offset }, len);
+}
+
+pub fn DeviceBuffer.zero_range(self, offset: usize, len: usize) void ! MetalError {
+    if (len == 0) { return; }
+    if (offset > self.buf.len() || len > self.buf.len() - offset) {
+        fail .InvalidArgument;
+    }
+    let base = self.buf.contents ?? fail MetalError.InvalidArgument;
+    zero_raw_bytes(unsafe { base + offset }, len);
+}
+
+/// Non-owning buffer binding descriptor matching `pkg/ptx`'s `Transfer`.
+pub struct Transfer {
+    raw_buf: ?*RawBuffer = null;
+    input: ?*const u8 = null;
+    output: ?*u8 = null;
+    offset: usize = 0;
+    len: usize = 0;
+    scratch: usize = 0;
+}
+
+pub pure fn Transfer.clone(self) Transfer {
+    return Transfer{
+        raw_buf = self.raw_buf,
+        input = self.input,
+        output = self.output,
+        offset = self.offset,
+        len = self.len,
+        scratch = self.scratch,
+    };
+}
+
+pub fn input[T: Plain](data: []T) Transfer {
+    if (data.len() == 0) { return Transfer{}; }
+    return Transfer{ input = unsafe { ptr_cast[u8](data.ptr()) }, len = data.len() * sizeof(T) };
+}
+
+pub fn output[T: Plain](data: []mut T) Transfer {
+    if (data.len() == 0) { return Transfer{}; }
+    return Transfer{ output = unsafe { ptr_cast[u8](ptr_of(mut data[0])) }, len = data.len() * sizeof(T) };
+}
+
+pub fn workspace(id: usize, bytes: usize) Transfer {
+    return Transfer{ scratch = id + 1, len = bytes };
+}
+
+pub fn workspace_slice(id: usize, offset: usize, bytes: usize) Transfer {
+    return Transfer{ scratch = id + 1, offset = offset, len = bytes };
+}
+
+pub fn workspace_input[T: Plain](id: usize, data: []T) Transfer {
+    var t = input[T](data);
+    t.scratch = id + 1;
+    return t;
+}
+
+struct RecordedCmd {
+    name: str;
+    buffers: List[Transfer];
+    params: List[u8];
+    grid: [3]u32;
+    by_groups: bool = false;
+    cfg: compute.KernelConfig = compute.KernelConfig{ workgroup = [3]u32{ 1, 1, 1 } };
+}
+
+/// Ordered sequence of Metal kernel dispatches mirroring `ptx.Batch`.
+pub struct Batch {
+    commands: List[RecordedCmd];
+}
+
+pub fn Batch.new() Batch {
+    return Batch{ commands = List[RecordedCmd].new() };
+}
+
+pub unsafe fn Batch.add[T: Plain](mut self, name: str, buffers: []Transfer, args: []T, grid: [3]u32) {
+    var bindings = List[Transfer].with_capacity(buffers.len());
+    for (t in buffers) { bindings.push(t.clone()); }
+    var params = List[u8].with_capacity(args.len() * sizeof(T));
+    if (args.len() > 0) {
+        for (b in unsafe { raw_slice(ptr_cast[u8](args.ptr()), args.len() * sizeof(T)) }) {
+            params.push(b);
+        }
+    }
+    self.commands.push(RecordedCmd{ name = name, buffers = move bindings, params = move params, grid = grid });
+}
+
+/// Records an explicit-geometry physical-workgroup dispatch validated against `cfg`.
+pub unsafe fn Batch.add_groups[T: Plain](mut self, name: str, buffers: []Transfer, args: []T,
+    groups: [3]u32, cfg: compute.KernelConfig) {
+    var bindings = List[Transfer].with_capacity(buffers.len());
+    for (t in buffers) { bindings.push(t.clone()); }
+    var params = List[u8].with_capacity(args.len() * sizeof(T));
+    if (args.len() > 0) {
+        for (b in unsafe { raw_slice(ptr_cast[u8](args.ptr()), args.len() * sizeof(T)) }) {
+            params.push(b);
+        }
+    }
+    self.commands.push(RecordedCmd{
+        name = name, buffers = move bindings, params = move params,
+        grid = groups, by_groups = true, cfg = cfg,
+    });
+}
+
+/// Synchronous 1D launch mirroring `ptx.Session.launch`.
+pub unsafe fn Session.launch(self, name: str, transfers: []Transfer, params: []u8, threads: u32) void ! MetalError {
+    unsafe { try self.launch_grid(name, transfers, params, [3]u32{ threads, 1, 1 }); }
+}
+
+/// Synchronous 3D grid launch mirroring `ptx.Session.launch_grid`.
+pub unsafe fn Session.launch_grid(self, name: str, transfers: []Transfer, params: []u8, grid: [3]u32) void ! MetalError {
+    var batch = Batch.new();
+    var bindings = List[Transfer].with_capacity(transfers.len());
+    for (t in transfers) { bindings.push(t.clone()); }
+    var pbuf = List[u8].with_capacity(params.len());
+    for (b in params) { pbuf.push(b); }
+    batch.commands.push(RecordedCmd{
+        name = name, buffers = move bindings, params = move pbuf, grid = grid,
+    });
+    unsafe { try batch.run(self); }
+}
+
+/// Synchronous physical-group launch for an explicit-geometry kernel, mirroring `ptx.Session.launch_groups`.
+pub unsafe fn Session.launch_groups(self, name: str, transfers: []Transfer, params: []u8,
+    groups: [3]u32, cfg: compute.KernelConfig) void ! MetalError {
+    var batch = Batch.new();
+    var bindings = List[Transfer].with_capacity(transfers.len());
+    for (t in transfers) { bindings.push(t.clone()); }
+    var pbuf = List[u8].with_capacity(params.len());
+    for (b in params) { pbuf.push(b); }
+    batch.commands.push(RecordedCmd{
+        name = name, buffers = move bindings, params = move pbuf,
+        grid = groups, by_groups = true, cfg = cfg,
+    });
+    unsafe { try batch.run(self); }
+}
+
+struct OutputCopy {
+    buf_idx: usize;
+    dst: *u8;
+    len: usize;
+}
+
+/// Encodes and synchronously executes all recorded commands in a single Metal `CommandBatch`.
+pub unsafe fn Batch.run(self, session: Session) void ! MetalError {
+    if (self.commands.len() == 0) { return; }
+
+    // Pre-size all referenced workspaces and initialize any `workspace_input` snapshots.
+    for (cmd in self.commands) {
+        for (t in cmd.buffers) {
+            if (t.scratch > 0) {
+                let wid = t.scratch - 1;
+                let need = t.offset + t.len;
+                let raw_ws = try session.ensure_workspace(wid, need);
+                if let (src_ptr = t.input) {
+                    if let (dst_ptr = unsafe { bhop_metal_buffer_contents(raw_ws) }) {
+                        copy_raw_bytes(unsafe { dst_ptr + t.offset }, src_ptr, t.len);
+                    }
+                }
+            }
+        }
+    }
+
+    var staging = List[Buffer].new();
+    var out_copies = List[OutputCopy].new();
+    var cb = try session.dev.batch();
+
+    for (cmd in self.commands) {
+        let (pipe_raw, _) = try session.get_cached_pipeline(cmd.name);
+        if (cmd.by_groups) {
+            if (cmd.grid[0] == 0 || cmd.grid[1] == 0 || cmd.grid[2] == 0) {
+                fail .InvalidArgument;
+            }
+            let caps = try session.kernel_capabilities(cmd.name);
+            caps.validate(cmd.cfg) catch (_) fail MetalError.InvalidArgument;
+        }
+        var refs = List[BufRef].with_capacity(cmd.buffers.len());
+        for (t in cmd.buffers) {
+            if (t.scratch > 0) {
+                let wid = t.scratch - 1;
+                let raw = try session.ensure_workspace(wid, t.offset + t.len);
+                refs.push(BufRef{ raw = raw, offset = t.offset as u64, size = t.len as u64 });
+            } else if let (raw = t.raw_buf) {
+                refs.push(BufRef{ raw = raw, offset = t.offset as u64, size = t.len as u64 });
+            } else if let (src_ptr = t.input) {
+                let sb = try session.dev.buffer_from_bytes(unsafe { raw_slice(src_ptr, t.len) });
+                let raw = sb.raw ?? fail MetalError.AllocFailed;
+                staging.push(move sb);
+                refs.push(BufRef{ raw = raw, offset = 0, size = t.len as u64 });
+            } else if let (dst_ptr = t.output) {
+                let sb = try session.dev.alloc(if (t.len == 0) 16 as usize else t.len);
+                let raw = sb.raw ?? fail MetalError.AllocFailed;
+                let idx = staging.len();
+                staging.push(move sb);
+                out_copies.push(OutputCopy{ buf_idx = idx, dst = dst_ptr, len = t.len });
+                refs.push(BufRef{ raw = raw, offset = 0, size = t.len as u64 });
+            } else {
+                // Empty slice binding: bind a tiny 16-byte scratch buffer so Metal buffer indices stay valid.
+                let sb = try session.dev.alloc(16);
+                let raw = sb.raw ?? fail MetalError.AllocFailed;
+                staging.push(move sb);
+                refs.push(BufRef{ raw = raw, offset = 0, size = 0 });
+            }
+        }
+
+        let gx = cmd.grid[0] as u64;
+        let gy = cmd.grid[1] as u64;
+        let gz = cmd.grid[2] as u64;
+        let tx: u64 = if (cmd.by_groups) cmd.cfg.workgroup[0] as u64 else (if (gx < 128) (if (gx == 0) 1 else gx) else 128);
+        let ty: u64 = if (cmd.by_groups) cmd.cfg.workgroup[1] as u64 else 1;
+        let tz: u64 = if (cmd.by_groups) cmd.cfg.workgroup[2] as u64 else 1;
+        let p_ptr: ?*const u8 = if (cmd.params.len() == 0) null else unsafe { cmd.params.ptr() };
+
+        var raw_bufs = List[?*RawBuffer].with_capacity(refs.len());
+        var raw_offs = List[u64].with_capacity(refs.len());
+        var raw_sizes = List[u64].with_capacity(refs.len());
+        for (r in refs) {
+            raw_bufs.push(r.raw);
+            raw_offs.push(r.offset);
+            raw_sizes.push(r.size);
+        }
+        let desc = RawDispatchDesc{
+            bufs = unsafe { raw_bufs.ptr() },
+            offsets = unsafe { raw_offs.ptr() },
+            sizes = unsafe { raw_sizes.ptr() },
+            bytes_data = p_ptr,
+            bytes_len = cmd.params.len(),
+            gx = gx, gy = gy, gz = gz,
+            tx = tx, ty = ty, tz = tz,
+            nbufs = refs.len() as u32,
+            bytes_index = refs.len() as u32,
+            by_groups = if (cmd.by_groups) 1 else 0,
+            pad = 0,
+        };
+        if let (cb_raw = cb.raw) {
+            let rc = unsafe { bhop_metal_batch_dispatch(cb_raw, pipe_raw, ptr_of(desc)) };
+            if (rc != 0) { fail .ExecutionFailed; }
+        } else {
+            fail .InvalidArgument;
+        }
+    }
+
+    _ = try cb.commit_and_wait();
+
+    for (oc in out_copies) {
+        if let (src_ptr = staging[oc.buf_idx].contents) {
+            copy_raw_bytes(oc.dst, src_ptr, oc.len);
+        }
+    }
+}

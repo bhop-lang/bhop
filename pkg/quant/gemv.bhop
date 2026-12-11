@@ -1,0 +1,438 @@
+// Unified GGML dequantization, row-lookup, and fused dot-product / GEMV dispatch.
+
+import "pkg/gguf";
+
+/// Error returned by `pkg/quant` operations.
+pub enum QuantError {
+    UnsupportedType;
+    ShapeMismatch;
+    BufferTooSmall;
+}
+
+/// Returns the exact byte stride of one row of `cols` elements of type `t`.
+pub pure fn row_bytes(t: gguf.GgmlType, cols: usize) usize {
+    let bs = t.block_size();
+    let ts = t.type_size();
+    return (cols / bs) * ts;
+}
+
+/// Dequantizes a single row of `dst.len()` elements of type `t` from `src` into `dst`.
+pub fn dequant_row(t: gguf.GgmlType, src: []u8, dst: []mut f32) void ! QuantError {
+    let cols = dst.len();
+    let bs = t.block_size();
+    let ts = t.type_size();
+    if (ts == 0 || bs == 0) { fail .UnsupportedType; }
+    if ((cols % bs) != 0) { fail .ShapeMismatch; }
+    if (src.len() < (cols / bs) * ts) { fail .BufferTooSmall; }
+
+    match (t) {
+        .F32 => dequant_f32_row(src, mut dst),
+        .F16 => dequant_f16_row(src, mut dst),
+        .BF16 => dequant_bf16_row(src, mut dst),
+        .Q8_0 => dequant_q8_0_row(src, mut dst),
+        .NVFP4 => dequant_nvfp4_row(src, mut dst),
+        .Q4_K => dequant_q4_k_row(src, mut dst),
+        .Q5_K => dequant_q5_k_row(src, mut dst),
+        .Q6_K => dequant_q6_k_row(src, mut dst),
+        .IQ4_NL => dequant_iq4_nl_row(src, mut dst),
+        .IQ3_XXS => dequant_iq3_xxs_row(src, mut dst),
+        .IQ2_S => dequant_iq2_s_row(src, mut dst),
+        .IQ2_XXS => dequant_iq2_xxs_row(src, mut dst),
+        .IQ2_XS => dequant_iq2_xs_row(src, mut dst),
+        .IQ4_XS => dequant_iq4_xs_row(src, mut dst),
+        .Q2_0 => dequant_q2_0_row(src, mut dst),
+        .IQ1_S => dequant_iq1_s_row(src, mut dst),
+        _ => fail .UnsupportedType,
+    }
+}
+
+/// Dequantizes row `row` (of length `cols`) from a quantized 2D weight tensor (e.g. `token_embd.weight`).
+pub fn dequant_row_at(t: gguf.GgmlType, weights: []u8, row: usize, cols: usize, dst: []mut f32) void ! QuantError {
+    if (dst.len() != cols) { fail .ShapeMismatch; }
+    let rb = row_bytes(t, cols);
+    let off = row * rb;
+    if (off + rb > weights.len()) { fail .BufferTooSmall; }
+    try dequant_row(t, weights[off..off + rb], mut dst);
+}
+
+// ============================================================================
+// Fused quantized dot products (zero intermediate allocation)
+// ============================================================================
+
+pub fn dot_f32_row(src: []u8, x: []f32) f32 {
+    var acc: f32 = 0.0;
+    for (i in 0..x.len()) { acc = acc + rd_f32(src, i * 4) * x[i]; }
+    return acc;
+}
+
+pub fn dot_f16_row(src: []u8, x: []f32) f32 {
+    var acc: f32 = 0.0;
+    for (i in 0..x.len()) { acc = acc + rd_f16(src, i * 2) * x[i]; }
+    return acc;
+}
+
+pub fn dot_bf16_row(src: []u8, x: []f32) f32 {
+    var acc: f32 = 0.0;
+    for (i in 0..x.len()) { acc = acc + rd_bf16(src, i * 2) * x[i]; }
+    return acc;
+}
+
+pub fn dot_q8_0_row(src: []u8, x: []f32) f32 {
+    let nb = x.len() / 32;
+    var acc: f32 = 0.0;
+    for (bi in 0..nb) {
+        let boff = bi * 34;
+        let d = rd_f16(src, boff);
+        let xoff = bi * 32;
+        var bsum: f32 = 0.0;
+        for (j in 0..32 as usize) {
+            bsum = bsum + i8_f32(src[boff + 2 + j]) * x[xoff + j];
+        }
+        acc = acc + d * bsum;
+    }
+    return acc;
+}
+
+pub fn dot_nvfp4_row(src: []u8, x: []f32) f32 {
+    let nb = x.len() / 64;
+    var acc: f32 = 0.0;
+    for (bi in 0..nb) {
+        let boff = bi * 36;
+        for (s in 0..4 as usize) {
+            let d = UE4M3_LUT[src[boff + s] as usize];
+            let qoff = boff + 4 + s * 8;
+            let xoff = bi * 64 + s * 16;
+            var bsum: f32 = 0.0;
+            for (j in 0..8 as usize) {
+                let b = src[qoff + j];
+                bsum = bsum + KVALUES_FP4[(b & 0x0F) as usize] * x[xoff + j]
+                + KVALUES_FP4[(b >> 4) as usize] * x[xoff + 8 + j];
+            }
+            acc = acc + d * bsum;
+        }
+    }
+    return acc;
+}
+
+pub fn dot_q4_k_row(src: []u8, x: []f32) f32 {
+    let nb = x.len() / 256;
+    var acc: f32 = 0.0;
+    for (bi in 0..nb) {
+        let boff = bi * 144;
+        let d = rd_f16(src, boff);
+        let dmin = rd_f16(src, boff + 2);
+        let sc_off = boff + 4;
+        var qoff = boff + 16;
+        var xoff = bi * 256;
+        var is_idx: usize = 0;
+        for (_ in 0..4 as usize) {
+            let (sc0, m0) = get_scale_min_k4(is_idx, src, sc_off);
+            let d1 = d * (sc0 as f32);
+            let min1 = dmin * (m0 as f32);
+            let (sc1, m1) = get_scale_min_k4(is_idx + 1, src, sc_off);
+            let d2 = d * (sc1 as f32);
+            let min2 = dmin * (m1 as f32);
+            var s1: f32 = 0.0;
+            var sx1: f32 = 0.0;
+            var s2: f32 = 0.0;
+            var sx2: f32 = 0.0;
+            for (l in 0..32 as usize) {
+                let q = src[qoff + l];
+                let xv1 = x[xoff + l];
+                let xv2 = x[xoff + 32 + l];
+                s1 = s1 + ((q & 0x0F) as f32) * xv1;
+                sx1 = sx1 + xv1;
+                s2 = s2 + ((q >> 4) as f32) * xv2;
+                sx2 = sx2 + xv2;
+            }
+            acc = acc + (d1 * s1 - min1 * sx1) + (d2 * s2 - min2 * sx2);
+            qoff = qoff + 32;
+            xoff = xoff + 64;
+            is_idx = is_idx + 2;
+        }
+    }
+    return acc;
+}
+
+pub fn dot_q5_k_row(src: []u8, x: []f32) f32 {
+    let nb = x.len() / 256;
+    var acc: f32 = 0.0;
+    for (bi in 0..nb) {
+        let boff = bi * 176;
+        let d = rd_f16(src, boff);
+        let dmin = rd_f16(src, boff + 2);
+        let sc_off = boff + 4;
+        let qh_off = boff + 16;
+        var ql_off = boff + 48;
+        var xoff = bi * 256;
+        var is_idx: usize = 0;
+        var u1: u8 = 1;
+        var u2: u8 = 2;
+        for (_ in 0..4 as usize) {
+            let (sc0, m0) = get_scale_min_k4(is_idx, src, sc_off);
+            let d1 = d * (sc0 as f32);
+            let min1 = dmin * (m0 as f32);
+            let (sc1, m1) = get_scale_min_k4(is_idx + 1, src, sc_off);
+            let d2 = d * (sc1 as f32);
+            let min2 = dmin * (m1 as f32);
+            var s1: f32 = 0.0;
+            var sx1: f32 = 0.0;
+            var s2: f32 = 0.0;
+            var sx2: f32 = 0.0;
+            for (l in 0..32 as usize) {
+                let q = src[ql_off + l];
+                let qh = src[qh_off + l];
+                let h1: u8 = if ((qh & u1) != 0) 16 else 0;
+                let h2: u8 = if ((qh & u2) != 0) 16 else 0;
+                let xv1 = x[xoff + l];
+                let xv2 = x[xoff + 32 + l];
+                s1 = s1 + (((q & 0x0F) + h1) as f32) * xv1;
+                sx1 = sx1 + xv1;
+                s2 = s2 + (((q >> 4) + h2) as f32) * xv2;
+                sx2 = sx2 + xv2;
+            }
+            acc = acc + (d1 * s1 - min1 * sx1) + (d2 * s2 - min2 * sx2);
+            ql_off = ql_off + 32;
+            xoff = xoff + 64;
+            is_idx = is_idx + 2;
+            u1 = u1 << 2;
+            u2 = u2 << 2;
+        }
+    }
+    return acc;
+}
+
+pub fn dot_q6_k_row(src: []u8, x: []f32) f32 {
+    let nb = x.len() / 256;
+    var acc: f32 = 0.0;
+    for (bi in 0..nb) {
+        let boff = bi * 210;
+        var ql_off = boff;
+        var qh_off = boff + 128;
+        var sc_off = boff + 192;
+        let d = rd_f16(src, boff + 208);
+        var xoff = bi * 256;
+        var bsum: f32 = 0.0;
+
+        for (_ in 0..2 as usize) {
+            for (l in 0..32 as usize) {
+                let is_idx = l / 16;
+                let ql0 = src[ql_off + l];
+                let ql1 = src[ql_off + 32 + l];
+                let qh = src[qh_off + l];
+                let q1 = (((ql0 & 0x0F) | (((qh >> 0) & 3) << 4)) as i32) - 32;
+                let q2 = (((ql1 & 0x0F) | (((qh >> 2) & 3) << 4)) as i32) - 32;
+                let q3 = (((ql0 >> 4) | (((qh >> 4) & 3) << 4)) as i32) - 32;
+                let q4 = (((ql1 >> 4) | (((qh >> 6) & 3) << 4)) as i32) - 32;
+                bsum = bsum
+                + i8_f32(src[sc_off + is_idx]) * (q1 as f32) * x[xoff + l]
+                + i8_f32(src[sc_off + is_idx + 2]) * (q2 as f32) * x[xoff + 32 + l]
+                + i8_f32(src[sc_off + is_idx + 4]) * (q3 as f32) * x[xoff + 64 + l]
+                + i8_f32(src[sc_off + is_idx + 6]) * (q4 as f32) * x[xoff + 96 + l];
+            }
+            xoff = xoff + 128;
+            ql_off = ql_off + 64;
+            qh_off = qh_off + 32;
+            sc_off = sc_off + 8;
+        }
+        acc = acc + d * bsum;
+    }
+    return acc;
+}
+
+pub fn dot_iq4_nl_row(src: []u8, x: []f32) f32 {
+    let nb = x.len() / 32;
+    var acc: f32 = 0.0;
+    for (bi in 0..nb) {
+        let boff = bi * 18;
+        let d = rd_f16(src, boff);
+        let qoff = boff + 2;
+        let xoff = bi * 32;
+        var bsum: f32 = 0.0;
+        for (j in 0..16 as usize) {
+            let b = src[qoff + j];
+            bsum = bsum + KVALUES_IQ4NL[(b & 0x0F) as usize] * x[xoff + j]
+            + KVALUES_IQ4NL[(b >> 4) as usize] * x[xoff + 16 + j];
+        }
+        acc = acc + d * bsum;
+    }
+    return acc;
+}
+
+pub fn dot_iq3_xxs_row(src: []u8, x: []f32) f32 {
+    let nb = x.len() / 256;
+    var acc: f32 = 0.0;
+    for (bi in 0..nb) {
+        let boff = bi * 98;
+        let d = rd_f16(src, boff);
+        var qoff = boff + 2;
+        let ss_off = boff + 2 + 64;
+        var xoff = bi * 256;
+
+        for (ib32 in 0..8 as usize) {
+            let aux32 = rd_u32(src, ss_off + 4 * ib32);
+            let db = d * (0.5 + ((aux32 >> 28) as f32)) * 0.5;
+            var s32: f32 = 0.0;
+            for (l in 0..4 as usize) {
+                let signs = KSIGNS_IQ2XS[((aux32 >> ((7 * l) as u32)) & 127) as usize];
+                let g1 = IQ3XXS_GRID[src[qoff + 2 * l] as usize];
+                let g2 = IQ3XXS_GRID[src[qoff + 2 * l + 1] as usize];
+                for (j in 0..4 as usize) {
+                    let v1 = ((g1 >> ((j * 8) as u32)) & 0xFF) as f32;
+                    let v2 = ((g2 >> ((j * 8) as u32)) & 0xFF) as f32;
+                    let s1: f32 = if ((signs & ((1 as u8) << (j as u8))) != 0) - 1.0 else 1.0;
+                    let s2: f32 = if ((signs & ((1 as u8) << ((j + 4) as u8))) != 0) - 1.0 else 1.0;
+                    s32 = s32 + v1 * s1 * x[xoff + j] + v2 * s2 * x[xoff + j + 4];
+                }
+                xoff = xoff + 8;
+            }
+            acc = acc + db * s32;
+            qoff = qoff + 8;
+        }
+    }
+    return acc;
+}
+
+pub fn dot_iq2_s_row(src: []u8, x: []f32) f32 {
+    let nb = x.len() / 256;
+    var acc: f32 = 0.0;
+    for (bi in 0..nb) {
+        let boff = bi * 82;
+        let d = rd_f16(src, boff);
+        var qoff = boff + 2;
+        var soff = boff + 2 + 32;
+        let qh_off = boff + 2 + 64;
+        let sc_off = boff + 2 + 72;
+        var xoff = bi * 256;
+
+        for (ib32 in 0..8 as usize) {
+            let sc_byte = src[sc_off + ib32];
+            let db0 = d * (0.5 + ((sc_byte & 0x0F) as f32)) * 0.25;
+            let db1 = d * (0.5 + ((sc_byte >> 4) as f32)) * 0.25;
+            let qhb = src[qh_off + ib32] as usize;
+            for (l in 0..4 as usize) {
+                let dl = if (l < 2) db0 else db1;
+                let gidx = (src[qoff + l] as usize) | ((qhb << (8 - 2 * l)) & 0x300);
+                let g = IQ2S_GRID[gidx];
+                let signs = src[soff + l];
+                var s8: f32 = 0.0;
+                for (j in 0..8 as usize) {
+                    let v = ((g >> ((j * 8) as u64)) & 0xFF) as f32;
+                    let sg: f32 = if ((signs & ((1 as u8) << (j as u8))) != 0) - 1.0 else 1.0;
+                    s8 = s8 + v * sg * x[xoff + j];
+                }
+                acc = acc + dl * s8;
+                xoff = xoff + 8;
+            }
+            qoff = qoff + 4;
+            soff = soff + 4;
+        }
+    }
+    return acc;
+}
+
+pub fn dot_iq2_xxs_row(src: []u8, x: []f32) f32 {
+    let nb = x.len() / 256;
+    var acc: f32 = 0.0;
+    for (bi in 0..nb) {
+        let boff = bi * 66;
+        let d = rd_f16(src, boff);
+        let qoff = boff + 2;
+        var xoff = bi * 256;
+
+        for (ib32 in 0..8 as usize) {
+            let base = qoff + 8 * ib32;
+            let aux1 = rd_u32(src, base + 4);
+            let db = d * (0.5 + ((aux1 >> 28) as f32)) * 0.25;
+            var s32: f32 = 0.0;
+            for (l in 0..4 as usize) {
+                let g = IQ2XXS_GRID[src[base + l] as usize];
+                let signs = KSIGNS_IQ2XS[((aux1 >> ((7 * l) as u32)) & 127) as usize];
+                for (j in 0..8 as usize) {
+                    let v = ((g >> ((j * 8) as u64)) & 0xFF) as f32;
+                    let sg: f32 = if ((signs & ((1 as u8) << (j as u8))) != 0) - 1.0 else 1.0;
+                    s32 = s32 + v * sg * x[xoff + j];
+                }
+                xoff = xoff + 8;
+            }
+            acc = acc + db * s32;
+        }
+    }
+    return acc;
+}
+
+pub fn dot_iq2_xs_row(src: []u8, x: []f32) f32 {
+    let nb = x.len() / 256;
+    var acc: f32 = 0.0;
+    for (bi in 0..nb) {
+        let boff = bi * 74;
+        let d = rd_f16(src, boff);
+        let qoff = boff + 2;
+        let sc_off = boff + 2 + 64;
+        var xoff = bi * 256;
+
+        for (ib32 in 0..8 as usize) {
+            let sc_byte = src[sc_off + ib32];
+            let db0 = d * (0.5 + ((sc_byte & 0x0F) as f32)) * 0.25;
+            let db1 = d * (0.5 + ((sc_byte >> 4) as f32)) * 0.25;
+            for (l in 0..4 as usize) {
+                let dl = if (l < 2) db0 else db1;
+                let qw = rd_u16(src, qoff + 2 * (4 * ib32 + l));
+                let g = IQ2XS_GRID[(qw & 511) as usize];
+                let signs = KSIGNS_IQ2XS[(qw >> 9) as usize];
+                var s8: f32 = 0.0;
+                for (j in 0..8 as usize) {
+                    let v = ((g >> ((j * 8) as u64)) & 0xFF) as f32;
+                    let sg: f32 = if ((signs & ((1 as u8) << (j as u8))) != 0) - 1.0 else 1.0;
+                    s8 = s8 + v * sg * x[xoff + j];
+                }
+                acc = acc + dl * s8;
+                xoff = xoff + 8;
+            }
+        }
+    }
+    return acc;
+}
+
+/// Computes `dot(row_bytes, x)` for any supported GGML quantization type.
+pub fn dot_row(t: gguf.GgmlType, src: []u8, x: []f32) f32 ! QuantError {
+    let cols = x.len();
+    let bs = t.block_size();
+    let ts = t.type_size();
+    if (ts == 0 || bs == 0) { fail .UnsupportedType; }
+    if ((cols % bs) != 0) { fail .ShapeMismatch; }
+    if (src.len() < (cols / bs) * ts) { fail .BufferTooSmall; }
+
+    return match (t) {
+        .F32 => dot_f32_row(src, x),
+        .F16 => dot_f16_row(src, x),
+        .BF16 => dot_bf16_row(src, x),
+        .Q8_0 => dot_q8_0_row(src, x),
+        .NVFP4 => dot_nvfp4_row(src, x),
+        .Q4_K => dot_q4_k_row(src, x),
+        .Q5_K => dot_q5_k_row(src, x),
+        .Q6_K => dot_q6_k_row(src, x),
+        .IQ4_NL => dot_iq4_nl_row(src, x),
+        .IQ3_XXS => dot_iq3_xxs_row(src, x),
+        .IQ2_S => dot_iq2_s_row(src, x),
+        .IQ2_XXS => dot_iq2_xxs_row(src, x),
+        .IQ2_XS => dot_iq2_xs_row(src, x),
+        _ => fail .UnsupportedType,
+    };
+}
+
+/// Computes quantized matrix-vector multiply `out[r] = dot(W[r, :], x)` for `W: [rows, cols]`.
+pub fn matvec(t: gguf.GgmlType, weights: []u8, rows: usize, cols: usize, x: []f32, out: []mut f32) void ! QuantError {
+    if (x.len() != cols || out.len() != rows) { fail .ShapeMismatch; }
+    let bs = t.block_size();
+    let ts = t.type_size();
+    if (ts == 0 || bs == 0) { fail .UnsupportedType; }
+    if ((cols % bs) != 0) { fail .ShapeMismatch; }
+    let rb = (cols / bs) * ts;
+    if (weights.len() < rows * rb) { fail .BufferTooSmall; }
+
+    for (r in 0..rows) {
+        let off = r * rb;
+        out[r] = try dot_row(t, weights[off..off + rb], x);
+    }
+}

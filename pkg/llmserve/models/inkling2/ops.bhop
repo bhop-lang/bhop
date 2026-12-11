@@ -1,0 +1,124 @@
+// Math primitives and weight-tensor GEMV helpers for `inkling2_loop`.
+
+import "std/math";
+
+import "pkg/gguf";
+import "pkg/quant";
+import "pkg/llmserve/common" as cm;
+
+@inline pure fn tanh_f32(x: f32) f32 {
+    if (x > 15.0) { return 1.0; }
+    if (x < -15.0) { return -1.0; }
+    let e2 = math.exp[f32](2.0 * x);
+    return (e2 - 1.0) / (e2 + 1.0);
+}
+
+/// RMSNorm without learned weight: `out[i] = x[i] / sqrt(mean(x^2) + eps)`.
+fn rms_norm_unit(x: []f32, eps: f32, out: []mut f32) {
+    let n = x.len();
+    var ss: f32 = 0.0;
+    for (i in 0..n) { ss = ss + x[i] * x[i]; }
+    let inv = 1.0 / math.sqrt[f32](ss / (n as f32) + eps);
+    for (i in 0..n) { out[i] = x[i] * inv; }
+}
+
+/// RMSNorm with F32 weight tensor from mmap.
+fn rms_norm_w(m: Model, x: []f32, w: cm.WeightRef, eps: f32, out: []mut f32) {
+    let n = x.len();
+    var ss: f32 = 0.0;
+    for (i in 0..n) { ss = ss + x[i] * x[i]; }
+    let inv = 1.0 / math.sqrt[f32](ss / (n as f32) + eps);
+    m.file.with_bytes_range(w.byte_off, w.byte_len) do(wb) {
+        for (i in 0..n) {
+            let bits = (wb[i * 4] as u32) |
+            ((wb[i * 4 + 1] as u32) << 8) |
+            ((wb[i * 4 + 2] as u32) << 16) |
+            ((wb[i * 4 + 3] as u32) << 24);
+            let wv = unsafe { bitcast[f32](bits) };
+            out[i] = x[i] * inv * wv;
+        }
+    };
+}
+
+/// Reads an F32 vector from `w` into `dst`.
+fn read_f32_vec(m: Model, w: cm.WeightRef, dst: []mut f32) {
+    let n = dst.len();
+    m.file.with_bytes_range(w.byte_off, w.byte_len) do(wb) {
+        for (i in 0..n) {
+            let bits = (wb[i * 4] as u32) |
+            ((wb[i * 4 + 1] as u32) << 8) |
+            ((wb[i * 4 + 2] as u32) << 16) |
+            ((wb[i * 4 + 3] as u32) << 24);
+            dst[i] = unsafe { bitcast[f32](bits) };
+        }
+    };
+}
+
+/// Reads a single F32 scalar at index `idx` from an F32 weight tensor.
+fn read_f32_at(m: Model, w: cm.WeightRef, idx: usize) f32 {
+    var out: f32 = 1.0;
+    if (!w.valid) { return 1.0; }
+    m.file.with_bytes_range(w.byte_off + idx * 4, 4) do(wb) {
+        let bits = (wb[0] as u32) |
+        ((wb[1] as u32) << 8) |
+        ((wb[2] as u32) << 16) |
+        ((wb[3] as u32) << 24);
+        out = unsafe { bitcast[f32](bits) };
+    };
+    return out;
+}
+
+/// Quantized matrix-vector multiply: `out[rows] = W[rows, cols] @ x[cols]`.
+fn matvec_w(m: Model, w: cm.WeightRef, rows: usize, cols: usize, x: []f32, out: []mut f32) void ! cm.InklingError {
+    try matvec_range(m, w, w.byte_off, w.byte_len, rows, cols, x, mut out);
+}
+
+fn matvec_range(m: Model, w: cm.WeightRef, off: usize, size: usize, rows: usize, cols: usize,
+x: []f32, out: []mut f32) void ! cm.InklingError {
+    var err: ?cm.InklingError = cm.InklingError.InvalidModel;
+    m.file.with_bytes_range(off, size) do(wb) {
+        err = null;
+        quant.matvec(w.ggml_type, wb, rows, cols, x, mut out) catch (_) { err = cm.InklingError.InvalidModel; break; };
+    };
+    if let (e = err) { fail e; }
+}
+
+/// Quantized matrix-vector multiply for expert `exp_idx` of a 3D MoE tensor `[cols, rows, n_experts]`.
+fn matvec_expert(m: Model, w: cm.WeightRef, scale_w: cm.WeightRef, exp_idx: usize, rows: usize, cols: usize, x: []f32, out: []mut f32) void ! cm.InklingError {
+    let rb = quant.row_bytes(w.ggml_type, cols);
+    let exp_bytes = rows * rb;
+    let exp_off = w.byte_off + exp_idx * exp_bytes;
+    try matvec_range(m, w, exp_off, exp_bytes, rows, cols, x, mut out);
+    if (scale_w.valid) {
+        let sc = read_f32_at(m, scale_w, exp_idx);
+        for (i in 0..rows) { out[i] = out[i] * sc; }
+    }
+}
+
+/// Per-head optional scale + L2 norm clipping to `threshold`: `x * min(1, threshold / |x|)`.
+fn clip_heads(m: Model, x: []mut f32, n_heads: usize, head_dim: usize, scale_w: cm.WeightRef, threshold: f32) {
+    if (scale_w.valid) {
+        m.file.with_bytes_range(scale_w.byte_off, scale_w.byte_len) do(wb) {
+            for (i in 0..n_heads * head_dim) {
+                let bits = (wb[i * 4] as u32) |
+                ((wb[i * 4 + 1] as u32) << 8) |
+                ((wb[i * 4 + 2] as u32) << 16) |
+                ((wb[i * 4 + 3] as u32) << 24);
+                x[i] = x[i] * (unsafe { bitcast[f32](bits) });
+            }
+        };
+    }
+    for (h in 0..n_heads) {
+        let base = h * head_dim;
+        var ss: f32 = 0.0;
+        for (j in 0..head_dim) {
+            let v = x[base + j];
+            ss = ss + v * v;
+        }
+        let norm = math.sqrt[f32](ss);
+        if (norm > threshold) {
+            let s = threshold / norm;
+            for (j in 0..head_dim) { x[base + j] = x[base + j] * s; }
+        }
+    }
+}

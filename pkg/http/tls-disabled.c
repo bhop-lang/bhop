@@ -1,0 +1,19 @@
+/* Explicit plaintext-only build. Never substitute a TCP connection for TLS. */
+#include "tls.h"
+#include <errno.h>
+int bhop_http_tls_resolve_first(void) { return 0; }
+
+void *bhop_http_tls_open(const uint8_t *host, size_t len, uint16_t port,
+                        const struct native_addr *addr, int *ready)
+{
+    (void)addr;
+    (void)host; (void)len; (void)port;
+    *ready = -ENOSYS;
+    return NULL;
+}
+int bhop_http_tls_step(void *h, int op, uint8_t *dst, const uint8_t *src, size_t len)
+{
+    (void)h; (void)op; (void)dst; (void)src; (void)len;
+    return -ENOSYS;
+}
+void bhop_http_tls_close(void *h) { (void)h; }

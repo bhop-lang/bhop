@@ -1,0 +1,819 @@
+// pkg/bhopvm: Unboxed flat-u64 register stack + handle-heap VM.
+//
+// JIT-ready ABI:
+//   - Every VM register is a raw 8-byte `u64` slot in a single flat `List[u64]`
+//     call stack (`stack[frame.base + reg]`), with zero runtime type tags
+//     (soundness is proved statically by `verify.bhop`).
+//   - Scalars: i64/f64/bool/void live directly in `u64` bits.
+//   - Heap values (str, StringBuilder, List[T], Map[str, V], Struct, Enum, ?T, T ! E)
+//     are `u64` handles into `VmHeap` (with 0 = null sentinel for `?T`).
+//   - Zero heap allocation on `Call` / `Ret` (frames bump `base` in the flat stack).
+
+import "std/fmt";
+
+/// Host capability callback registered by the embedding BunnyHopper program.
+pub struct HostFn {
+    pub sig: HostSig;
+    pub handler: shared fn(List[Value]) Value ! str;
+}
+
+struct CallFrame {
+    fn_idx: usize;
+    pc: usize;
+    base: usize;
+    ret_dst: u16;
+}
+
+struct HeapEnum {
+    type_id: u32;
+    tag: u16;
+    payload: u64;
+}
+
+struct HeapRes {
+    is_err: bool;
+    val: u64;
+}
+
+struct VmHeap {
+    strings: List[str];
+    builders: List[List[str]];
+    lists: List[List[u64]];
+    maps: List[Map[str, u64]];
+    structs: List[List[u64]];
+    enums: List[HeapEnum];
+    opts: List[u64]; // handle 0 = null; handle h > 0 -> opts[h - 1]
+    results: List[HeapRes];
+}
+
+fn VmHeap.new(prog_strings: []str) VmHeap {
+    var strs = List[str].new();
+    strs.push(""); // handle 0 = empty string
+    for (s in prog_strings) {
+        strs.push(s);
+    }
+    return VmHeap{
+        strings = move strs,
+        builders = List[List[str]].new(),
+        lists = List[List[u64]].new(),
+        maps = List[Map[str, u64]].new(),
+        structs = List[List[u64]].new(),
+        enums = List[HeapEnum].new(),
+        opts = List[u64].new(),
+        results = List[HeapRes].new(),
+    };
+}
+
+@inline fn i64_to_u64(x: i64) u64 {
+    return unsafe { bitcast[u64](x) };
+}
+
+@inline fn u64_to_i64(u: u64) i64 {
+    return unsafe { bitcast[i64](u) };
+}
+
+@inline fn f64_to_u64(x: f64) u64 {
+    return unsafe { bitcast[u64](x) };
+}
+
+@inline fn u64_to_f64(u: u64) f64 {
+    return unsafe { bitcast[f64](u) };
+}
+
+/// Configured BunnyHopper Script VM instance with registered host capabilities.
+pub struct Vm {
+    pub config: VmConfig;
+    hosts: List[HostFn];
+}
+
+pub fn Vm.new(config: VmConfig) Vm {
+    return Vm{ config = config, hosts = List[HostFn].new() };
+}
+
+pub fn Vm.default() Vm {
+    return Vm.new(VmConfig{});
+}
+
+/// Register a typed host capability callable from BunnyHopper Script.
+pub fn Vm.register_fn(
+    mut self,
+    name: str,
+    params: move List[ValType],
+    ret_type: ValType,
+    handler: shared fn(List[Value]) Value ! str
+) {
+    self.hosts.push(HostFn{
+        sig = HostSig{ name = name, params = move params, ret_type = ret_type.clone() },
+        handler = handler,
+    });
+}
+
+/// Compile BunnyHopper Script source against this VM's registered host capabilities.
+pub fn Vm.compile(self, src: str) Program ! CompileError {
+    var sigs = List[HostSig].new();
+    for (h in self.hosts) {
+        var ps = List[ValType].new();
+        for (p in h.sig.params) { ps.push(p.clone()); }
+        sigs.push(HostSig{ name = h.sig.name, params = move ps, ret_type = h.sig.ret_type.clone() });
+    }
+    return try compile(src, sigs[..]);
+}
+
+/// Compile, independently verify, and execute BunnyHopper Script source.
+pub fn Vm.eval(self, src: str) RunResult ! VmError {
+    let prog = self.compile(src) catch (ce) fail .Compile(ce);
+    return try self.run(prog);
+}
+
+fn value_matches_type(v: Value, ty: ValType) bool {
+    return match (ty) {
+        .Void => v is .Void,
+        .Int => v is .Int,
+        .Float => v is .Float,
+        .Bool => v is .Bool,
+        .Str => v is .Str,
+        .Builder => v is .Builder,
+        .List(_) => v is .List,
+        .Map(_) => v is .Map,
+        .Opt(_) => v is .Null || v is .Some,
+        .Res(_) => v is .Ok || v is .Err,
+        .Struct(id) => match (v) {
+            .Struct(st) => st.type_id == id,
+            _ => false,
+        },
+        .Enum(id) => match (v) {
+            .Enum(en) => en.type_id == id,
+            _ => false,
+        },
+    };
+}
+
+fn box_word(heap: VmHeap, prog: Program, word: u64, ty: ValType) Value {
+    return match (ty) {
+        .Void => .Void,
+        .Int => .Int(u64_to_i64(word)),
+        .Float => .Float(u64_to_f64(word)),
+        .Bool => .Bool(word != 0),
+        .Str => .Str(heap.strings[word as usize]),
+        .Builder => {
+            var out = List[str].new();
+            for (p in heap.builders[word as usize]) { out.push(p); }
+            return .Builder(move out);
+        },
+        .List(elem) => {
+            var out = List[Value].new();
+            for (item in heap.lists[word as usize]) {
+                out.push(box_word(heap, prog, item, elem));
+            }
+            return .List(move out);
+        },
+        .Map(vt) => {
+            var out = Map[str, Value].new();
+            for (k, vw in heap.maps[word as usize]) {
+                _ = out.insert(k, box_word(heap, prog, vw, vt));
+            }
+            return .Map(move out);
+        },
+        .Opt(inner) => {
+            if (word == 0) { return .Null; }
+            return .Some(box_word(heap, prog, heap.opts[(word - 1) as usize], inner));
+        },
+        .Res(r) => {
+            let hr = heap.results[word as usize];
+            if (hr.is_err) {
+                return .Err(box_word(heap, prog, hr.val, r.err));
+            }
+            return .Ok(box_word(heap, prog, hr.val, r.ok));
+        },
+        .Struct(sid) => {
+            var out = List[Value].new();
+            for (fi, ft in prog.structs[sid as usize].field_types) {
+                out.push(box_word(heap, prog, heap.structs[word as usize][fi], ft));
+            }
+            return .Struct{ type_id = sid, fields = move out };
+        },
+        .Enum(eid) => {
+            let he = heap.enums[word as usize];
+            return .Enum{ type_id = eid, tag = he.tag, payload = box_word(heap, prog, he.payload, prog.enums[eid as usize].payload_types[he.tag as usize]) };
+        },
+    };
+}
+
+fn unbox_value(heap: mut VmHeap, prog: Program, v: Value, ty: ValType) u64 {
+    return match (ty) {
+        .Void => 0,
+        .Int => match (v) { .Int(x) => i64_to_u64(x), _ => 0 },
+        .Float => match (v) { .Float(x) => f64_to_u64(x), _ => 0 },
+        .Bool => match (v) { .Bool(x) => if (x) 1 else 0, _ => 0 },
+        .Str => match (v) {
+            .Str(s) => {
+                let h = heap.strings.len() as u64;
+                heap.strings.push(s);
+                return h;
+            },
+            _ => 0,
+        },
+        .Builder => match (v) {
+            .Builder(parts) => {
+                var out = List[str].new();
+                for (p in parts) { out.push(p); }
+                let h = heap.builders.len() as u64;
+                heap.builders.push(move out);
+                return h;
+            },
+            _ => 0,
+        },
+        .List(elem) => match (v) {
+            .List(xs) => {
+                var out = List[u64].new();
+                for (item in xs) { out.push(unbox_value(mut heap, prog, item, elem)); }
+                let h = heap.lists.len() as u64;
+                heap.lists.push(move out);
+                return h;
+            },
+            _ => 0,
+        },
+        .Map(vt) => match (v) {
+            .Map(m) => {
+                var out = Map[str, u64].new();
+                for (k, val in m) { _ = out.insert(k, unbox_value(mut heap, prog, val, vt)); }
+                let h = heap.maps.len() as u64;
+                heap.maps.push(move out);
+                return h;
+            },
+            _ => 0,
+        },
+        .Opt(inner) => match (v) {
+            .Null => 0,
+            .Some(iv) => {
+                let w = unbox_value(mut heap, prog, iv, inner);
+                heap.opts.push(w);
+                return heap.opts.len() as u64;
+            },
+            _ => 0,
+        },
+        .Res(r) => match (v) {
+            .Ok(ov) => {
+                let w = unbox_value(mut heap, prog, ov, r.ok);
+                let h = heap.results.len() as u64;
+                heap.results.push(HeapRes{ is_err = false, val = w });
+                return h;
+            },
+            .Err(ev) => {
+                let w = unbox_value(mut heap, prog, ev, r.err);
+                let h = heap.results.len() as u64;
+                heap.results.push(HeapRes{ is_err = true, val = w });
+                return h;
+            },
+            _ => 0,
+        },
+        .Struct(sid) => match (v) {
+            .Struct(st) => {
+                var out = List[u64].new();
+                for (fi, ft in prog.structs[sid as usize].field_types) {
+                    out.push(unbox_value(mut heap, prog, st.fields[fi], ft));
+                }
+                let h = heap.structs.len() as u64;
+                heap.structs.push(move out);
+                return h;
+            },
+            _ => 0,
+        },
+        .Enum(eid) => match (v) {
+            .Enum(en) => {
+                let pw = unbox_value(mut heap, prog, en.payload, prog.enums[eid as usize].payload_types[en.tag as usize]);
+                let h = heap.enums.len() as u64;
+                heap.enums.push(HeapEnum{ type_id = eid, tag = en.tag, payload = pw });
+                return h;
+            },
+            _ => 0,
+        },
+    };
+}
+
+@inline fn checked_add(a: i64, b: i64) ?i64 {
+    if (b > 0 && a > i64.MAX - b) { return null; }
+    if (b < 0 && a < i64.MIN - b) { return null; }
+    return a +% b;
+}
+
+@inline fn checked_sub(a: i64, b: i64) ?i64 {
+    if (b < 0 && a > i64.MAX + b) { return null; }
+    if (b > 0 && a < i64.MIN + b) { return null; }
+    return a -% b;
+}
+
+@inline fn checked_mul(a: i64, b: i64) ?i64 {
+    if (a == 0 || b == 0) { return 0; }
+    if ((a == -1 && b == i64.MIN) || (b == -1 && a == i64.MIN)) { return null; }
+    let r = a *% b;
+    if (r / a != b) { return null; }
+    return r;
+}
+
+fn make_trap(kind: TrapKind, fn_name: str, line: u32) VmError {
+    return .Trap{ kind = kind, fn_name = fn_name, line = line };
+}
+
+@inline fn charge_mem(used: mut usize, limit: usize, bytes: usize, fn_name: str, line: u32) void ! VmError {
+    if (bytes > limit || used > limit - bytes) {
+        fail make_trap(.OutOfMemory, fn_name, line);
+    }
+    used += bytes;
+}
+
+/// Independently verify and execute a bytecode `Program`.
+pub fn Vm.run(self, prog: Program) RunResult ! VmError {
+    verify(prog) catch (ve) fail .Verify(ve);
+
+    var host_map = List[usize].new();
+    for (hs in prog.hosts) {
+        var found: ?usize = null;
+        for (hi, hf in self.hosts) {
+            if (hf.sig.name == hs.name && hf.sig.params.len() == hs.params.len() && hf.sig.ret_type.eq(hs.ret_type)) {
+                var ok = true;
+                for (pi, pt in hs.params) {
+                    if (!hf.sig.params[pi].eq(pt)) { ok = false; break; }
+                }
+                if (ok) { found = hi; break; }
+            }
+        }
+        let idx = found ?? fail .Verify(VerifyError{
+            fn_idx = 0,
+            pc = 0,
+            message = fmt.str("unregistered host capability '{}'", hs.name),
+        });
+        host_map.push(idx);
+    }
+
+    var heap = VmHeap.new(prog.strings[..]);
+    var fuel_used: u64 = 0;
+    var mem_used: usize = 0;
+    var steps: u64 = 0;
+
+    // Flat u64 value stack + plain call frame stack (zero per-call heap allocs).
+    var stack = List[u64].with_capacity(256);
+    var frames = List[CallFrame].with_capacity(32);
+
+    let entry_idx = prog.entry as usize;
+    let entry_nregs = prog.fns[entry_idx].reg_types.len();
+    try charge_mem(mut mem_used, self.config.mem_limit, entry_nregs * 8 + 32, prog.fns[entry_idx].name, 0);
+    for (_ in 0..entry_nregs) { stack.push(0); }
+    frames.push(CallFrame{ fn_idx = entry_idx, pc = 0, base = 0, ret_dst = 0 });
+
+    let fuel_limit = self.config.fuel_limit;
+    let mem_limit = self.config.mem_limit;
+    let max_depth = self.config.max_depth as usize;
+
+    while (frames.len() > 0) {
+        let fidx = frames.len() - 1;
+        let cur_fn_idx = frames[fidx].fn_idx;
+        let cur_pc = frames[fidx].pc;
+        let base = frames[fidx].base;
+        let inst = prog.fns[cur_fn_idx].code[cur_pc];
+
+        if (fuel_used >= fuel_limit) {
+            fail make_trap(.OutOfFuel, prog.fns[cur_fn_idx].name, inst.line);
+        }
+        fuel_used += 1;
+        steps += 1;
+        frames[fidx].pc = cur_pc + 1;
+
+        match (inst.op) {
+            .LoadInt => { stack[base + (inst.dst as usize)] = i64_to_u64(inst.imm); },
+            .LoadFloat => { stack[base + (inst.dst as usize)] = f64_to_u64(prog.floats[inst.imm as usize]); },
+            .LoadBool => { stack[base + (inst.dst as usize)] = if (inst.imm != 0) 1 else 0; },
+            .LoadStr => { stack[base + (inst.dst as usize)] = (inst.imm + 1) as u64; },
+            .LoadVoid => { stack[base + (inst.dst as usize)] = 0; },
+            .Move => { stack[base + (inst.dst as usize)] = stack[base + (inst.a as usize)]; },
+            .AddI64 => {
+                let a = u64_to_i64(stack[base + (inst.a as usize)]);
+                let b = u64_to_i64(stack[base + (inst.b as usize)]);
+                let r = checked_add(a, b) ?? fail make_trap(.IntOverflow, prog.fns[cur_fn_idx].name, inst.line);
+                stack[base + (inst.dst as usize)] = i64_to_u64(r);
+            },
+            .SubI64 => {
+                let a = u64_to_i64(stack[base + (inst.a as usize)]);
+                let b = u64_to_i64(stack[base + (inst.b as usize)]);
+                let r = checked_sub(a, b) ?? fail make_trap(.IntOverflow, prog.fns[cur_fn_idx].name, inst.line);
+                stack[base + (inst.dst as usize)] = i64_to_u64(r);
+            },
+            .MulI64 => {
+                let a = u64_to_i64(stack[base + (inst.a as usize)]);
+                let b = u64_to_i64(stack[base + (inst.b as usize)]);
+                let r = checked_mul(a, b) ?? fail make_trap(.IntOverflow, prog.fns[cur_fn_idx].name, inst.line);
+                stack[base + (inst.dst as usize)] = i64_to_u64(r);
+            },
+            .DivI64 => {
+                let a = u64_to_i64(stack[base + (inst.a as usize)]);
+                let b = u64_to_i64(stack[base + (inst.b as usize)]);
+                if (b == 0) { fail make_trap(.DivByZero, prog.fns[cur_fn_idx].name, inst.line); }
+                if (a == i64.MIN && b == -1) { fail make_trap(.IntOverflow, prog.fns[cur_fn_idx].name, inst.line); }
+                stack[base + (inst.dst as usize)] = i64_to_u64(a / b);
+            },
+            .ModI64 => {
+                let a = u64_to_i64(stack[base + (inst.a as usize)]);
+                let b = u64_to_i64(stack[base + (inst.b as usize)]);
+                if (b == 0) { fail make_trap(.DivByZero, prog.fns[cur_fn_idx].name, inst.line); }
+                if (a == i64.MIN && b == -1) { fail make_trap(.IntOverflow, prog.fns[cur_fn_idx].name, inst.line); }
+                stack[base + (inst.dst as usize)] = i64_to_u64(a % b);
+            },
+            .NegI64 => {
+                let a = u64_to_i64(stack[base + (inst.a as usize)]);
+                if (a == i64.MIN) { fail make_trap(.IntOverflow, prog.fns[cur_fn_idx].name, inst.line); }
+                stack[base + (inst.dst as usize)] = i64_to_u64(-a);
+            },
+            .AddF64 => {
+                let a = u64_to_f64(stack[base + (inst.a as usize)]);
+                let b = u64_to_f64(stack[base + (inst.b as usize)]);
+                stack[base + (inst.dst as usize)] = f64_to_u64(a + b);
+            },
+            .SubF64 => {
+                let a = u64_to_f64(stack[base + (inst.a as usize)]);
+                let b = u64_to_f64(stack[base + (inst.b as usize)]);
+                stack[base + (inst.dst as usize)] = f64_to_u64(a - b);
+            },
+            .MulF64 => {
+                let a = u64_to_f64(stack[base + (inst.a as usize)]);
+                let b = u64_to_f64(stack[base + (inst.b as usize)]);
+                stack[base + (inst.dst as usize)] = f64_to_u64(a * b);
+            },
+            .DivF64 => {
+                let a = u64_to_f64(stack[base + (inst.a as usize)]);
+                let b = u64_to_f64(stack[base + (inst.b as usize)]);
+                stack[base + (inst.dst as usize)] = f64_to_u64(a / b);
+            },
+            .NegF64 => {
+                let a = u64_to_f64(stack[base + (inst.a as usize)]);
+                stack[base + (inst.dst as usize)] = f64_to_u64(-a);
+            },
+            .IntToFloat => {
+                let a = u64_to_i64(stack[base + (inst.a as usize)]);
+                stack[base + (inst.dst as usize)] = f64_to_u64(a as f64);
+            },
+            .FloatToInt => {
+                let a = u64_to_f64(stack[base + (inst.a as usize)]);
+                if (a != a || a < -9223372036854775808.0 || a >= 9223372036854775808.0) {
+                    fail make_trap(.IntOverflow, prog.fns[cur_fn_idx].name, inst.line);
+                }
+                stack[base + (inst.dst as usize)] = i64_to_u64(a as i64);
+            },
+            .ToStr => {
+                let v = box_word(heap, prog, stack[base + (inst.a as usize)], prog.fns[cur_fn_idx].reg_types[inst.a as usize]);
+                let s = fmt.str("{}", v);
+                try charge_mem(mut mem_used, mem_limit, s.len() + 24, prog.fns[cur_fn_idx].name, inst.line);
+                let h = heap.strings.len() as u64;
+                heap.strings.push(s);
+                stack[base + (inst.dst as usize)] = h;
+            },
+            .EqI64 => {
+                let r = u64_to_i64(stack[base + (inst.a as usize)]) == u64_to_i64(stack[base + (inst.b as usize)]);
+                stack[base + (inst.dst as usize)] = if (r) 1 else 0;
+            },
+            .LtI64 => {
+                let r = u64_to_i64(stack[base + (inst.a as usize)]) < u64_to_i64(stack[base + (inst.b as usize)]);
+                stack[base + (inst.dst as usize)] = if (r) 1 else 0;
+            },
+            .LeI64 => {
+                let r = u64_to_i64(stack[base + (inst.a as usize)]) <= u64_to_i64(stack[base + (inst.b as usize)]);
+                stack[base + (inst.dst as usize)] = if (r) 1 else 0;
+            },
+            .EqF64 => {
+                let r = u64_to_f64(stack[base + (inst.a as usize)]) == u64_to_f64(stack[base + (inst.b as usize)]);
+                stack[base + (inst.dst as usize)] = if (r) 1 else 0;
+            },
+            .LtF64 => {
+                let r = u64_to_f64(stack[base + (inst.a as usize)]) < u64_to_f64(stack[base + (inst.b as usize)]);
+                stack[base + (inst.dst as usize)] = if (r) 1 else 0;
+            },
+            .LeF64 => {
+                let r = u64_to_f64(stack[base + (inst.a as usize)]) <= u64_to_f64(stack[base + (inst.b as usize)]);
+                stack[base + (inst.dst as usize)] = if (r) 1 else 0;
+            },
+            .EqBool => {
+                let r = (stack[base + (inst.a as usize)] != 0) == (stack[base + (inst.b as usize)] != 0);
+                stack[base + (inst.dst as usize)] = if (r) 1 else 0;
+            },
+            .EqStr => {
+                let a = heap.strings[stack[base + (inst.a as usize)] as usize];
+                let b = heap.strings[stack[base + (inst.b as usize)] as usize];
+                stack[base + (inst.dst as usize)] = if (a == b) 1 else 0;
+            },
+            .Not => {
+                stack[base + (inst.dst as usize)] = if (stack[base + (inst.a as usize)] == 0) 1 else 0;
+            },
+            .StrLen => {
+                let a = heap.strings[stack[base + (inst.a as usize)] as usize];
+                stack[base + (inst.dst as usize)] = a.len() as u64;
+            },
+            .StrContains => {
+                let a = heap.strings[stack[base + (inst.a as usize)] as usize];
+                let b = heap.strings[stack[base + (inst.b as usize)] as usize];
+                stack[base + (inst.dst as usize)] = if (a.contains(b)) 1 else 0;
+            },
+            .StrStartsWith => {
+                let a = heap.strings[stack[base + (inst.a as usize)] as usize];
+                let b = heap.strings[stack[base + (inst.b as usize)] as usize];
+                stack[base + (inst.dst as usize)] = if (a.starts_with(b)) 1 else 0;
+            },
+            .StrEndsWith => {
+                let a = heap.strings[stack[base + (inst.a as usize)] as usize];
+                let b = heap.strings[stack[base + (inst.b as usize)] as usize];
+                stack[base + (inst.dst as usize)] = if (a.ends_with(b)) 1 else 0;
+            },
+            .StrTrim => {
+                let a = heap.strings[stack[base + (inst.a as usize)] as usize];
+                let h = heap.strings.len() as u64;
+                heap.strings.push(a.trim());
+                stack[base + (inst.dst as usize)] = h;
+            },
+            .StrReplace => {
+                let a = heap.strings[stack[base + (inst.a as usize)] as usize];
+                let pat = heap.strings[stack[base + (inst.b as usize)] as usize];
+                let rep = heap.strings[stack[base + (inst.imm as usize)] as usize];
+                let out = a.replace(pat, rep);
+                try charge_mem(mut mem_used, mem_limit, out.len() + 24, prog.fns[cur_fn_idx].name, inst.line);
+                let h = heap.strings.len() as u64;
+                heap.strings.push(out);
+                stack[base + (inst.dst as usize)] = h;
+            },
+            .StrSplit => {
+                let a = heap.strings[stack[base + (inst.a as usize)] as usize];
+                let sep = heap.strings[stack[base + (inst.b as usize)] as usize];
+                var parts = List[u64].new();
+                a.split(sep) do(part) {
+                    let sh = heap.strings.len() as u64;
+                    heap.strings.push(part);
+                    parts.push(sh);
+                };
+                try charge_mem(mut mem_used, mem_limit, parts.len() * 8 + 32, prog.fns[cur_fn_idx].name, inst.line);
+                let lh = heap.lists.len() as u64;
+                heap.lists.push(move parts);
+                stack[base + (inst.dst as usize)] = lh;
+            },
+            .StrByteAt => {
+                let a = heap.strings[stack[base + (inst.a as usize)] as usize];
+                let idx = u64_to_i64(stack[base + (inst.b as usize)]);
+                if (idx < 0 || (idx as usize) >= a.len()) {
+                    fail make_trap(.IndexOutOfBounds, prog.fns[cur_fn_idx].name, inst.line);
+                }
+                stack[base + (inst.dst as usize)] = a[idx as usize] as u64;
+            },
+            .StrSlice => {
+                let a = heap.strings[stack[base + (inst.a as usize)] as usize];
+                let s0 = u64_to_i64(stack[base + (inst.b as usize)]);
+                let s1 = u64_to_i64(stack[base + (inst.imm as usize)]);
+                if (s0 < 0 || s1 < s0 || (s1 as usize) > a.len()) {
+                    fail make_trap(.IndexOutOfBounds, prog.fns[cur_fn_idx].name, inst.line);
+                }
+                let u0 = s0 as usize;
+                let u1 = s1 as usize;
+                if ((u0 < a.len() && (a[u0]& 0xC0) == 0x80) || (u1 < a.len() && (a[u1]& 0xC0) == 0x80)) {
+                    fail make_trap(.IndexOutOfBounds, prog.fns[cur_fn_idx].name, inst.line);
+                }
+                let sub = a[u0..u1];
+                try charge_mem(mut mem_used, mem_limit, sub.len() + 16, prog.fns[cur_fn_idx].name, inst.line);
+                let h = heap.strings.len() as u64;
+                heap.strings.push(sub);
+                stack[base + (inst.dst as usize)] = h;
+            },
+            .NewBuilder => {
+                try charge_mem(mut mem_used, mem_limit, 32, prog.fns[cur_fn_idx].name, inst.line);
+                let h = heap.builders.len() as u64;
+                heap.builders.push(List[str].new());
+                stack[base + (inst.dst as usize)] = h;
+            },
+            .BuilderPush => {
+                let bh = stack[base + (inst.dst as usize)] as usize;
+                let s = heap.strings[stack[base + (inst.a as usize)] as usize];
+                try charge_mem(mut mem_used, mem_limit, s.len() + 16, prog.fns[cur_fn_idx].name, inst.line);
+                heap.builders[bh].push(s);
+            },
+            .BuilderFinish => {
+                let bh = stack[base + (inst.a as usize)] as usize;
+                var sb = StringBuilder.new();
+                for (p in heap.builders[bh]) { sb.push(p); }
+                let out = sb.finish();
+                try charge_mem(mut mem_used, mem_limit, out.len() + 24, prog.fns[cur_fn_idx].name, inst.line);
+                let sh = heap.strings.len() as u64;
+                heap.strings.push(out);
+                stack[base + (inst.dst as usize)] = sh;
+            },
+            .NewList => {
+                try charge_mem(mut mem_used, mem_limit, 32, prog.fns[cur_fn_idx].name, inst.line);
+                let h = heap.lists.len() as u64;
+                heap.lists.push(List[u64].new());
+                stack[base + (inst.dst as usize)] = h;
+            },
+            .ListPush => {
+                try charge_mem(mut mem_used, mem_limit, 8, prog.fns[cur_fn_idx].name, inst.line);
+                let lh = stack[base + (inst.a as usize)] as usize;
+                heap.lists[lh].push(stack[base + (inst.b as usize)]);
+            },
+            .ListGet => {
+                let lh = stack[base + (inst.a as usize)] as usize;
+                let idx = u64_to_i64(stack[base + (inst.b as usize)]);
+                if (idx < 0 || (idx as usize) >= heap.lists[lh].len()) {
+                    fail make_trap(.IndexOutOfBounds, prog.fns[cur_fn_idx].name, inst.line);
+                }
+                stack[base + (inst.dst as usize)] = heap.lists[lh][idx as usize];
+            },
+            .ListSet => {
+                let lh = stack[base + (inst.dst as usize)] as usize;
+                let idx = u64_to_i64(stack[base + (inst.a as usize)]);
+                if (idx < 0 || (idx as usize) >= heap.lists[lh].len()) {
+                    fail make_trap(.IndexOutOfBounds, prog.fns[cur_fn_idx].name, inst.line);
+                }
+                heap.lists[lh][idx as usize] = stack[base + (inst.b as usize)];
+            },
+            .ListLen => {
+                let lh = stack[base + (inst.a as usize)] as usize;
+                stack[base + (inst.dst as usize)] = heap.lists[lh].len() as u64;
+            },
+            .ListPop => {
+                let lh = stack[base + (inst.a as usize)] as usize;
+                if let (w = heap.lists[lh].pop()) {
+                    heap.opts.push(w);
+                    stack[base + (inst.dst as usize)] = heap.opts.len() as u64;
+                } else {
+                    stack[base + (inst.dst as usize)] = 0;
+                }
+            },
+            .NewMap => {
+                try charge_mem(mut mem_used, mem_limit, 64, prog.fns[cur_fn_idx].name, inst.line);
+                let h = heap.maps.len() as u64;
+                heap.maps.push(Map[str, u64].new());
+                stack[base + (inst.dst as usize)] = h;
+            },
+            .MapSet => {
+                let mh = stack[base + (inst.dst as usize)] as usize;
+                let k = heap.strings[stack[base + (inst.a as usize)] as usize];
+                try charge_mem(mut mem_used, mem_limit, k.len() + 32, prog.fns[cur_fn_idx].name, inst.line);
+                _ = heap.maps[mh].insert(k, stack[base + (inst.b as usize)]);
+            },
+            .MapGet => {
+                let mh = stack[base + (inst.a as usize)] as usize;
+                let k = heap.strings[stack[base + (inst.b as usize)] as usize];
+                var found: ?u64 = null;
+                heap.maps[mh].with(k) do(w) { found = w; };
+                if let (w = found) {
+                    heap.opts.push(w);
+                    stack[base + (inst.dst as usize)] = heap.opts.len() as u64;
+                } else {
+                    stack[base + (inst.dst as usize)] = 0;
+                }
+            },
+            .MapHas => {
+                let mh = stack[base + (inst.a as usize)] as usize;
+                let k = heap.strings[stack[base + (inst.b as usize)] as usize];
+                stack[base + (inst.dst as usize)] = if (heap.maps[mh].contains(k)) 1 else 0;
+            },
+            .MapLen => {
+                let mh = stack[base + (inst.a as usize)] as usize;
+                stack[base + (inst.dst as usize)] = heap.maps[mh].len() as u64;
+            },
+            .MapRemove => {
+                let mh = stack[base + (inst.a as usize)] as usize;
+                let k = heap.strings[stack[base + (inst.b as usize)] as usize];
+                _ = heap.maps[mh].remove(k);
+            },
+            .MakeNull => { stack[base + (inst.dst as usize)] = 0; },
+            .MakeSome => {
+                heap.opts.push(stack[base + (inst.a as usize)]);
+                stack[base + (inst.dst as usize)] = heap.opts.len() as u64;
+            },
+            .IsNull => {
+                stack[base + (inst.dst as usize)] = if (stack[base + (inst.a as usize)] == 0) 1 else 0;
+            },
+            .UnwrapOpt => {
+                let oh = stack[base + (inst.a as usize)];
+                if (oh == 0) { fail make_trap(.NullUnwrap, prog.fns[cur_fn_idx].name, inst.line); }
+                stack[base + (inst.dst as usize)] = heap.opts[(oh - 1) as usize];
+            },
+            .MakeOk => {
+                let h = heap.results.len() as u64;
+                heap.results.push(HeapRes{ is_err = false, val = stack[base + (inst.a as usize)] });
+                stack[base + (inst.dst as usize)] = h;
+            },
+            .MakeErr => {
+                let h = heap.results.len() as u64;
+                heap.results.push(HeapRes{ is_err = true, val = stack[base + (inst.a as usize)] });
+                stack[base + (inst.dst as usize)] = h;
+            },
+            .IsErr => {
+                let rh = stack[base + (inst.a as usize)] as usize;
+                stack[base + (inst.dst as usize)] = if (heap.results[rh].is_err) 1 else 0;
+            },
+            .UnwrapOk => {
+                let rh = stack[base + (inst.a as usize)] as usize;
+                if (heap.results[rh].is_err) { fail make_trap(.BadResultUnwrap, prog.fns[cur_fn_idx].name, inst.line); }
+                stack[base + (inst.dst as usize)] = heap.results[rh].val;
+            },
+            .UnwrapErr => {
+                let rh = stack[base + (inst.a as usize)] as usize;
+                if (!heap.results[rh].is_err) { fail make_trap(.BadResultUnwrap, prog.fns[cur_fn_idx].name, inst.line); }
+                stack[base + (inst.dst as usize)] = heap.results[rh].val;
+            },
+            .NewStruct => {
+                let nf = inst.b as usize;
+                try charge_mem(mut mem_used, mem_limit, nf * 8 + 24, prog.fns[cur_fn_idx].name, inst.line);
+                var flds = List[u64].with_capacity(nf);
+                for (fi in 0..nf) {
+                    flds.push(stack[base + (inst.a as usize) + fi]);
+                }
+                let h = heap.structs.len() as u64;
+                heap.structs.push(move flds);
+                stack[base + (inst.dst as usize)] = h;
+            },
+            .GetField => {
+                let sh = stack[base + (inst.a as usize)] as usize;
+                stack[base + (inst.dst as usize)] = heap.structs[sh][inst.b as usize];
+            },
+            .SetField => {
+                let sh = stack[base + (inst.dst as usize)] as usize;
+                heap.structs[sh][inst.a as usize] = stack[base + (inst.b as usize)];
+            },
+            .MakeEnum => {
+                let h = heap.enums.len() as u64;
+                heap.enums.push(HeapEnum{
+                    type_id = inst.imm as u32,
+                    tag = inst.a,
+                    payload = stack[base + (inst.b as usize)],
+                });
+                stack[base + (inst.dst as usize)] = h;
+            },
+            .EnumTag => {
+                let eh = stack[base + (inst.a as usize)] as usize;
+                stack[base + (inst.dst as usize)] = heap.enums[eh].tag as u64;
+            },
+            .EnumPayload => {
+                let eh = stack[base + (inst.a as usize)] as usize;
+                if (heap.enums[eh].tag != inst.b) {
+                    fail make_trap(.BadEnumTag, prog.fns[cur_fn_idx].name, inst.line);
+                }
+                stack[base + (inst.dst as usize)] = heap.enums[eh].payload;
+            },
+            .Jmp => { frames[fidx].pc = inst.imm as usize; },
+            .JmpIfFalse => {
+                if (stack[base + (inst.a as usize)] == 0) {
+                    frames[fidx].pc = inst.imm as usize;
+                }
+            },
+            .Call => {
+                if (frames.len() >= max_depth) {
+                    fail make_trap(.StackOverflow, prog.fns[cur_fn_idx].name, inst.line);
+                }
+                let callee_idx = inst.imm as usize;
+                let caller_nregs = prog.fns[cur_fn_idx].reg_types.len();
+                let callee_nregs = prog.fns[callee_idx].reg_types.len();
+                let new_base = base + caller_nregs;
+                let need = new_base + callee_nregs;
+                if (need > stack.len()) {
+                    try charge_mem(mut mem_used, mem_limit, (need - stack.len()) * 8, prog.fns[cur_fn_idx].name, inst.line);
+                    while (stack.len() < need) { stack.push(0); }
+                }
+                let nargs = inst.b as usize;
+                let arg_base = base + (inst.a as usize);
+                for (ai in 0..nargs) {
+                    stack[new_base + ai] = stack[arg_base + ai];
+                }
+                frames.push(CallFrame{ fn_idx = callee_idx, pc = 0, base = new_base, ret_dst = inst.dst });
+            },
+            .CallHost => {
+                let hi = host_map[inst.imm as usize];
+                var hargs = List[Value].new();
+                for (ai in 0..(inst.b as usize)) {
+                    let w = stack[base + (inst.a as usize) + ai];
+                    hargs.push(box_word(heap, prog, w, self.hosts[hi].sig.params[ai]));
+                }
+                let hres = self.hosts[hi].handler(move hargs) catch (msg) fail make_trap(.HostError(msg), prog.fns[cur_fn_idx].name, inst.line);
+                if (!value_matches_type(hres, self.hosts[hi].sig.ret_type)) {
+                    fail make_trap(.HostError(fmt.str("host '{}' returned wrong type", self.hosts[hi].sig.name)), prog.fns[cur_fn_idx].name, inst.line);
+                }
+                stack[base + (inst.dst as usize)] = unbox_value(mut heap, prog, hres, self.hosts[hi].sig.ret_type);
+            },
+            .Ret => {
+                let ret_word = stack[base + (inst.a as usize)];
+                let popped = frames.pop()!;
+                if (frames.len() == 0) {
+                    let boxed = box_word(heap, prog, ret_word, prog.fns[entry_idx].ret_type);
+                    return RunResult{
+                        value = move boxed,
+                        stats = VmStats{ fuel_used = fuel_used, mem_used = mem_used, steps = steps },
+                    };
+                }
+                let parent_base = frames[frames.len() - 1].base;
+                stack[parent_base + (popped.ret_dst as usize)] = ret_word;
+            },
+            .Trap => {
+                let msg = heap.strings[stack[base + (inst.a as usize)] as usize];
+                fail make_trap(.ExplicitTrap(msg), prog.fns[cur_fn_idx].name, inst.line);
+            },
+        }
+    }
+
+    return RunResult{
+        value = .Void,
+        stats = VmStats{ fuel_used = fuel_used, mem_used = mem_used, steps = steps },
+    };
+}

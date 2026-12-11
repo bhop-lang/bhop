@@ -1,0 +1,122 @@
+// Shared GPU batch recording, workspace view, weight-packing, and grid helpers for `pkg/llmserve`.
+
+import "pkg/gguf";
+@when(target.OS == .Macos)
+import "pkg/metal" as gpu;
+@when(target.OS != .Macos)
+import "pkg/ptx" as gpu;
+
+// Scratch IDs identify device allocations throughout a forward submission. Subviews
+// use f32 element offsets. Stages reuse storage only after the previous last read.
+pub struct GpuView: Plain { pub id: usize; pub offset: usize = 0; }
+pub fn GpuView.at(self, index: usize) GpuView { return GpuView{ id = self.id, offset = self.offset + index }; }
+pub fn GpuView.buf(self, count: usize) gpu.Transfer { return gpu.workspace_slice(self.id, self.offset * 4, count * 4); }
+
+pub fn index_buffer(view: GpuView, count: usize) gpu.Transfer {
+    return view.buf(count * sizeof(usize) / sizeof(f32));
+}
+
+pub fn tile_limit(routes: usize, experts: usize, cols: usize) usize {
+    // Each nonempty expert can leave one partly filled tile.
+    let bound = (routes + (cols - 1) * experts) / cols;
+    return if (bound < routes) bound else routes;
+}
+
+pub fn dims(x: usize, y: usize, z: usize)[3]u32 { return [3]u32{ x as u32, y as u32, z as u32 }; }
+
+pub fn warp_grid(rows: usize, tokens: usize)[3]u32 ! InklingError {
+    if (rows > 0xffffffff / 32 || tokens > 65535) { fail .InvalidModel; }
+    return [3]u32{ (rows * 32) as u32, tokens as u32, 1 };
+}
+
+// Four warps per block project adjacent sixteen-row groups for the same input tile.
+pub fn projection_tile_grid(tiles: usize, rows: usize)[3]u32 {
+    let groups = (rows / 16 + 3) / 4;
+    let gy = if (groups < 65535) groups else 65535 as usize;
+    return dims(tiles * 128, gy, 1 + (groups - 1) / 65535);
+}
+
+pub fn wr_f32(dst: []mut u8, off: usize, v: f32) {
+    let bits = unsafe { bitcast[u32](v) };
+    dst[off] = (bits & 255) as u8;
+    dst[off + 1] = ((bits >> 8) & 255) as u8;
+    dst[off + 2] = ((bits >> 16) & 255) as u8;
+    dst[off + 3] = ((bits >> 24) & 255) as u8;
+}
+
+// Kernel scalar arguments consist of usize dimensions followed by f32 coefficients.
+pub fn record(b: mut gpu.Batch, name: str, bufs: []gpu.Transfer, sizes: []usize, coeff: []f32, grid: [3]u32) {
+    var bytes = [128]u8{};
+    var end: usize = 0;
+    for (v in sizes) {
+        for (i in 0..sizeof(usize)) { bytes[end + i] = ((v >> (8 * i)) & 255) as u8; }
+        end += sizeof(usize);
+    }
+    for (v in coeff) { wr_f32(mut bytes[..], end, v); end += 4; }
+    if (sizes.len() > 0) { end = (end + sizeof(usize) - 1) & ~(sizeof(usize) - 1); }
+    unsafe { b.add[u8](name, bufs, bytes[0..end], grid); }
+}
+
+pub fn record_wg(b: mut gpu.Batch, name: str, bufs: []gpu.Transfer, sizes: []usize, coeff: []f32, groups: [3]u32, shape: [3]u32) {
+    var bytes = [128]u8{};
+    var end: usize = 0;
+    for (v in sizes) {
+        for (i in 0..sizeof(usize)) { bytes[end + i] = ((v >> (8 * i)) & 255) as u8; }
+        end += sizeof(usize);
+    }
+    for (v in coeff) { wr_f32(mut bytes[..], end, v); end += 4; }
+    if (sizes.len() > 0) { end = (end + sizeof(usize) - 1) & ~(sizeof(usize) - 1); }
+    unsafe { b.add_workgroups[u8](name, bufs, bytes[0..end], groups, shape); }
+}
+
+pub fn tensor(weights: gpu.StaticBuffer, w: WeightRef) gpu.Transfer ! InklingError {
+    return weights.slice(w.byte_off, w.byte_len) catch (e) { fail .Ptx(e); };
+}
+
+// A nonzero row count identifies the contents of R_MMA_INPUT. Keep this state
+// local to projections whose inputs and scratch are live throughout the sequence.
+pub struct Q8Packing {
+    pub source: GpuView = GpuView{ id = 0 };
+    pub rows: usize = 0; pub cols: usize = 0; pub columns: bool = false;
+}
+
+// Descriptor for a packed weight slice inside a multi-tensor GPU static buffer.
+pub struct GpuSliceRef: Plain {
+    pub ggml_type: gguf.GgmlType;
+    pub off: usize;
+    pub len: usize;
+    pub valid: bool;
+}
+
+pub pure fn empty_gref() GpuSliceRef {
+    return GpuSliceRef{ ggml_type = .Unknown, off = 0, len = 0, valid = false };
+}
+
+pub fn pack_align64(buf: mut List[u8]) {
+    while ((buf.len() & 63) != 0) { buf.push(0); }
+}
+
+pub fn pack_weight_raw(f: gguf.GgufFile, w: WeightRef, buf: mut List[u8]) GpuSliceRef {
+    if (!w.valid) { return empty_gref(); }
+    pack_align64(mut buf);
+    let off = buf.len();
+    f.with_bytes_range(w.byte_off, w.byte_len) do(bs) {
+        for (i in 0..bs.len()) { buf.push(bs[i]); }
+    };
+    return GpuSliceRef{ ggml_type = w.ggml_type, off = off, len = w.byte_len, valid = true };
+}
+
+pub fn pack_weight_q8_pad16(f: gguf.GgufFile, w: WeightRef, rows: usize, cols: usize, buf: mut List[u8]) GpuSliceRef {
+    if (!w.valid || w.ggml_type != .Q8_0 || (rows & 15) == 0) {
+        return pack_weight_raw(f, w, mut buf);
+    }
+    pack_align64(mut buf);
+    let off = buf.len();
+    f.with_bytes_range(w.byte_off, w.byte_len) do(bs) {
+        for (i in 0..bs.len()) { buf.push(bs[i]); }
+    };
+    let pad_rows = 16 - (rows & 15);
+    let pad_bytes = pad_rows * (cols / 32) * 34;
+    for (_ in 0..pad_bytes) { buf.push(0); }
+    return GpuSliceRef{ ggml_type = w.ggml_type, off = off, len = w.byte_len + pad_bytes, valid = true };
+}

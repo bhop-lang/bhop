@@ -1,0 +1,878 @@
+import "std/math";
+
+import "pkg/gguf";
+@when(target.OS == .Macos)
+import "pkg/metal" as gpu;
+@when(target.OS != .Macos)
+import "pkg/ptx" as gpu;
+import "pkg/quant";
+import "pkg/llmserve/common" as cm;
+
+// Inkling-2-Mini scratch workspace IDs (f32 element offsets).
+const R_CUR: cm.GpuView = cm.GpuView{ id = 0 };
+const R_RESIDUAL: cm.GpuView = cm.GpuView{ id = 1 };
+const R_BLOCKS: cm.GpuView = cm.GpuView{ id = 2 };
+const R_BANK: cm.GpuView = cm.GpuView{ id = 3 };
+const R_BANKOUT: cm.GpuView = cm.GpuView{ id = 4 };
+const R_PRELUDE: cm.GpuView = cm.GpuView{ id = 5 };
+const R_MIXNORM: cm.GpuView = cm.GpuView{ id = 6 };
+const R_MIXSCORES: cm.GpuView = cm.GpuView{ id = 7 };
+const R_MIXED: cm.GpuView = cm.GpuView{ id = 8 };
+const R_MSG: cm.GpuView = cm.GpuView{ id = 9 };
+const R_QIN: cm.GpuView = cm.GpuView{ id = 10 };
+const R_KIN: cm.GpuView = cm.GpuView{ id = 11 };
+const R_VIN: cm.GpuView = cm.GpuView{ id = 12 };
+const R_CINPUT: cm.GpuView = cm.GpuView{ id = 13 };
+const R_CHIDDEN: cm.GpuView = cm.GpuView{ id = 14 };
+const R_Q: cm.GpuView = cm.GpuView{ id = 16 };
+const R_K: cm.GpuView = cm.GpuView{ id = 17 };
+const R_V: cm.GpuView = cm.GpuView{ id = 18 };
+const R_RELATIVE: cm.GpuView = cm.GpuView{ id = 19 };
+const R_SINK: cm.GpuView = cm.GpuView{ id = 20 };
+const R_GATE: cm.GpuView = cm.GpuView{ id = 21 };
+const R_TAPS: cm.GpuView = cm.GpuView{ id = 22 };
+const R_FFBASE: cm.GpuView = cm.GpuView{ id = 23 };
+const R_ROUTER: cm.GpuView = cm.GpuView{ id = 24 };
+const R_ROUTEGATE: cm.GpuView = cm.GpuView{ id = 25 };
+const R_ROUTEDOWN: cm.GpuView = cm.GpuView{ id = 26 };
+const R_MIXWEIGHTS: cm.GpuView = cm.GpuView{ id = 27 };
+const R_EXPERTGU: cm.GpuView = cm.GpuView{ id = 28 };
+const R_EXPERTACT: cm.GpuView = cm.GpuView{ id = 29 };
+const R_EXPERTDOWN: cm.GpuView = cm.GpuView{ id = 30 };
+const R_ATTNSCORES: cm.GpuView = cm.GpuView{ id = 31 };
+const R_ATTENDED: cm.GpuView = cm.GpuView{ id = 32 };
+const R_LOGITS: cm.GpuView = cm.GpuView{ id = 33 };
+const R_EMBED: cm.GpuView = cm.GpuView{ id = 34 };
+
+const R_GROUPED: cm.GpuView = cm.GpuView{ id = 35 };
+const R_COUNTS: cm.GpuView = cm.GpuView{ id = 36 };
+const R_TILES: cm.GpuView = cm.GpuView{ id = 37 };
+
+const R_CANDIDATES: cm.GpuView = cm.GpuView{ id = 38 };
+
+const R_MMA_PARTS: cm.GpuView = cm.GpuView{ id = 39 };
+const R_CONV_INPUT: cm.GpuView = cm.GpuView{ id = 41 };
+const R_MMA_INPUT: cm.GpuView = cm.GpuView{ id = 40 };
+const R_PACKED_ROUTES: cm.GpuView = cm.GpuView{ id = 42 };
+const R_WINDOW_K: cm.GpuView = cm.GpuView{ id = 43 };
+const R_WINDOW_V: cm.GpuView = cm.GpuView{ id = 44 };
+
+fn packed_projection_input(b: mut gpu.Batch, x: cm.GpuView, input_rows: usize, cols: usize, columns: bool,
+packing: mut cm.Q8Packing) usize ! cm.InklingError {
+    let count = input_rows * cols / 32;
+    if (count > 0xffffffff / 32) { fail .InvalidModel; }
+    let packed = count * sizeof(cm.PackedQ8) / sizeof(f32);
+    if (packing.rows != input_rows || packing.cols != cols || packing.columns != columns ||
+    packing.source.id != x.id || packing.source.offset != x.offset) {
+        let inputs = [2]gpu.Transfer{ x.buf(input_rows * cols), R_MMA_INPUT.buf(packed) };
+        if (columns) {
+            cm.record(mut b, "inkling_quantize_q8_columns", inputs[..], [2]usize{ cols / 32, input_rows } [..], [0]f32{} [..], cm.dims(cols, input_rows, 1));
+        } else {
+            cm.record(mut b, "inkling_quantize_q8", inputs[..], [0]usize{} [..], [0]f32{} [..], cm.dims(count * 32, 1, 1));
+        }
+    }
+    packing.source = x;
+    packing.rows = input_rows;
+    packing.cols = cols; packing.columns = columns;
+    return packed;
+}
+
+fn integer_tiles(g: PtxEngine, n: usize, rows: usize, experts: usize, route_cols: usize) bool {
+    return rows % 16 == 0 && g.sm >= 80 && (if (experts == 1) n >= 8 else route_cols >= 16);
+}
+
+fn integer_project(b: mut gpu.Batch, g: PtxEngine, weights: gpu.StaticBuffer, w: cm.WeightRef, x: cm.GpuView, y: cm.GpuView,
+n: usize, rows: usize, cols: usize, routes: move gpu.Transfer, experts: usize, input_rows: usize, route_cols: usize,
+packing: mut cm.Q8Packing) void ! cm.InklingError {
+    let t = w.ggml_type;
+    let blocks = cols / t.block_size();
+    let q8 = t == .Q8_0;
+    let wide = integer_tiles(g, n, rows, experts, route_cols);
+    let shape = [3]usize{ blocks, rows, n };
+    let columns = wide && q8 && experts == 1 && n >= 32 && n <= 65535;
+    let packed = try packed_projection_input(mut b, x, input_rows, cols, columns, mut packing);
+    if (x.id == y.id) { packing.rows = 0; }
+    if (columns) {
+        cm.record(mut b, "inkling_q8_dense_imma", [3]gpu.Transfer{ try cm.tensor(weights, w), R_MMA_INPUT.buf(packed), y.buf(n * rows) } [..],
+        shape[..], [0]f32{} [..], cm.projection_tile_grid((n + 63) / 64, rows));
+        return;
+    }
+    if (wide && !q8) {
+        let tc = if (route_cols >= 64) 64 as usize else if (route_cols >= 32) 32 as usize else 16 as usize;
+        let groups = cm.tile_limit(n, experts, tc);
+        let tile_words = 1 + (2 + tc) * groups;
+        if (tc == 64) {
+            cm.record(mut b, "inkling_nvfp4_imma_64",
+            [6]gpu.Transfer{ try cm.tensor(weights, w), R_MMA_INPUT.buf(packed),
+            y.buf(n * rows), move routes, cm.index_buffer(R_TILES, tile_words), g.scales.bind() } [..], shape[0..2], [0]f32{} [..],
+            cm.projection_tile_grid(groups, rows));
+            return;
+        }
+        let entries = groups * tc * (cols / 32);
+        let size = entries * sizeof(cm.PackedQ8) / sizeof(f32);
+        let pack_k = if (tc == 32) "inkling_pack_q8_routes_32" else "inkling_pack_q8_routes";
+        let imma_k = if (tc == 32) "inkling_nvfp4_imma_32" else "inkling_nvfp4_imma";
+        cm.record(mut b, pack_k,
+        [4]gpu.Transfer{ R_MMA_INPUT.buf(packed), R_PACKED_ROUTES.buf(size),
+        move routes, cm.index_buffer(R_TILES, tile_words) } [..], [1]usize{ cols / 32 } [..], [0]f32{} [..], cm.dims(cols / 4, tc, groups));
+        cm.record(mut b, imma_k,
+        [5]gpu.Transfer{ try cm.tensor(weights, w), R_PACKED_ROUTES.buf(size),
+        y.buf(n * rows), cm.index_buffer(R_TILES, tile_words), g.scales.bind() } [..], shape[0..2], [0]f32{} [..],
+        cm.projection_tile_grid(groups, rows));
+        return;
+    }
+    if (wide) {
+        let tc = if (experts > 1 && route_cols >= 64) 64 as usize else if (experts > 1 && route_cols >= 32) 32 as usize else 16 as usize;
+        let groups = if (experts == 1)(n + 15) / 16 else cm.tile_limit(n, experts, tc);
+        let tiles = if (experts == 1) gpu.input[usize]([0]usize{} [..]) else cm.index_buffer(R_TILES, 1 + (2 + tc) * groups);
+        let args = [5]gpu.Transfer{ try cm.tensor(weights, w), R_MMA_INPUT.buf(packed), y.buf(n * rows), move routes, move tiles };
+        let q8_k = if (tc == 64) "inkling_q8_imma_64" else if (tc == 32) "inkling_q8_imma_32" else "inkling_q8_imma";
+        cm.record(mut b, q8_k,
+        args[..], shape[..], [0]f32{} [..], cm.projection_tile_grid(groups, rows));
+    } else {
+        let args = [5]gpu.Transfer{ try cm.tensor(weights, w), R_MMA_INPUT.buf(packed), y.buf(n * rows),
+        move routes, g.scales.bind() };
+        cm.record(mut b, if (q8) "inkling_q8_dot" else "inkling_nvfp4_dot", args[0..(if (q8) 4 else 5)],
+        shape[0..2], [0]f32 {} [..], try cm.warp_grid(rows, n));
+    }
+}
+
+fn check_projection_shape(w: cm.WeightRef, rows: usize, cols: usize, experts: usize) void ! cm.InklingError {
+    if (cols == 0 || cols % w.ggml_type.block_size() != 0 || rows == 0 ||
+    experts > w.byte_len / quant.row_bytes(w.ggml_type, cols) / rows) { fail .InvalidModel; }
+}
+
+fn project(b: mut gpu.Batch, g: PtxEngine, weights: gpu.StaticBuffer, w: cm.WeightRef, x: cm.GpuView, y: cm.GpuView,
+n: usize, rows: usize, cols: usize, routes: move gpu.Transfer, experts: usize, input_rows: usize, route_cols: usize,
+packing: mut cm.Q8Packing) void ! cm.InklingError {
+    let t = w.ggml_type;
+    let name = match (t) { .F32 => "inkling_f32", .BF16 => "inkling_bf16", .Q8_0 => "inkling_q8",
+    .NVFP4 => "inkling_nvfp4", _ => { fail .Quant(.UnsupportedType); }, };
+    try check_projection_shape(w, rows, cols, experts);
+    if ((g.precision != .Full && experts > 1 && t == .NVFP4) || (g.precision == .Q8Projections && t == .Q8_0)) {
+        try integer_project(mut b, g, weights, w, x, y, n, rows, cols, move routes, experts, input_rows, route_cols, mut packing);
+        return;
+    }
+    let mma = ((t == .NVFP4 && experts > 1) || t == .Q8_0) && rows % 16 == 0;
+    if (mma || packing.source.id == y.id) { packing.rows = 0; }
+    if (mma || ((t == .Q8_0 || t == .NVFP4) && n >= 4 * experts)) {
+        let grouped = experts > 1 && n >= 4 * experts;
+        let blocks = cols / t.block_size();
+        // For narrow decode grids, distribute K across warps. Keep each GGUF
+        // block's result separate so the final sum has the same order as prefill.
+        let split: usize = if (mma && n <= 8 && rows <= 4096 && blocks > 2) 2 else 0;
+        // Dense Q8 warps reuse A across two groups of four input columns.
+        let tile_cols: usize = if (mma && t == .Q8_0 && experts == 1 && n >= 16) 16
+        else if (mma && t == .Q8_0 && experts == 1 && n >= 8 && split == 0) 8 else route_cols;
+        let groups = if (experts == 1)(n + tile_cols - 1) / tile_cols else if (grouped) cm.tile_limit(n, experts, tile_cols) else n;
+        let tiles = if (!grouped) gpu.input[usize]([0]usize{} [..]) else cm.index_buffer(R_TILES, 1 + (2 + tile_cols) * groups);
+        let result = if (split != 0) R_MMA_PARTS.buf(n * blocks * rows) else y.buf(n * rows);
+        // With one expert the only possible route maps token i to slot i.
+        let tile_routes = if (experts == 1) gpu.input[usize]([0]usize{} [..]) else move routes;
+        let src = if (mma) R_MMA_INPUT else x;
+        if (mma) {
+            let size = input_rows * cols;
+            if (size / 2 > 0xffffffff) { fail .InvalidModel; }
+            cm.record(mut b, "inkling_pack_mma", [2]gpu.Transfer{ x.buf(size), src.buf(size) } [..],
+            [0]usize{} [..], [0]f32{} [..], cm.dims(size / 2, 1, 1));
+        }
+        let inputs = [7]gpu.Transfer{ try cm.tensor(weights, w), src.buf(input_rows * cols), move result,
+        move tile_routes, move tiles, (if (mma) g.decoded.bind() else g.levels.bind()), g.scales.bind() };
+        let count: usize = if (t == .Q8_0) 5 else if (mma) 6 else 7;
+        let kernel_name = match (t) {
+            .Q8_0 => if (tile_cols == 16) "inkling_q8_block_mma" else if (mma) "inkling_q8_mma" else "inkling_q8_tile",
+            .NVFP4 => if (tile_cols == 16) "inkling_nvfp4_block_mma" else if (mma) "inkling_nvfp4_mma" else "inkling_nvfp4_tile",
+            _ => { fail .Quant(.UnsupportedType); },
+        };
+        if (mma) {
+            let shards = if (split != 0)(blocks + split - 1) / split else 1 as usize;
+            var grid = try cm.warp_grid(if (tile_cols == 16) rows / 4 else rows / 16, groups);
+            if (shards > 65535) { fail .InvalidModel; }
+            grid[2] = shards as u32;
+            let shape = [5]usize{ blocks, rows, n, split, tile_cols };
+            cm.record(mut b, kernel_name, inputs[0..count], shape[..], [0]f32{} [..], grid);
+            if (split != 0) {
+                cm.record(mut b, "inkling_sum_blocks", [2]gpu.Transfer{ R_MMA_PARTS.buf(n * blocks * rows), y.buf(n * rows) } [..],
+                [2]usize{ blocks, rows } [..], [0]f32{} [..], cm.dims(rows, n, 1));
+            }
+        } else {
+            cm.record(mut b, kernel_name, inputs[0..count], [3]usize{ blocks, rows, n } [..],
+            [0]f32{} [..], try cm.warp_grid(rows, groups));
+        }
+        return;
+    }
+    let inputs = [6]gpu.Transfer{ try cm.tensor(weights, w), x.buf(input_rows * cols), y.buf(n * rows),
+    move routes, g.levels.bind(), g.scales.bind() };
+    let argc: usize = if (t == .NVFP4) 6 else if (t == .Q8_0) 4 else 3;
+    let block_dot = t == .F32 && cols > cm.BLOCK_WIDTH && rows < cols && rows <= 65535 && n <= 65535;
+    if (block_dot && n >= 32 && rows % 16 == 0 && cols % 16 == 0) {
+        if (rows <= 256 && cols >= 256 && cols % 64 == 0) {
+            let part_sz = 4 * n * rows;
+            cm.record(mut b, "inkling_f32_mma_splitk",
+            [3]gpu.Transfer{ try cm.tensor(weights, w), x.buf(input_rows * cols), R_MMA_PARTS.buf(part_sz) } [..],
+            [3]usize{ cols, rows, n } [..], [0]f32{} [..], cm.dims(((n + 63) / 64) * 128, (rows + 31) / 32, 4));
+            cm.record(mut b, "gpu_sum_splitk4",
+            [2]gpu.Transfer{ R_MMA_PARTS.buf(part_sz), y.buf(n * rows) } [..],
+            [2]usize{ n * rows, 0 } [..], [0]f32{} [..], cm.dims(n * rows, 1, 1));
+        } else {
+            cm.record(mut b, "inkling_f32_mma", inputs[0..argc], [4]usize{ cols, rows, n, 0 } [..],
+            [0]f32{} [..], cm.dims(((n + 63) / 64) * 128, (rows + 31) / 32, 1));
+        }
+        return;
+    }
+    if (block_dot && n >= 4) {
+        cm.record(mut b, "inkling_f32_block_batch", inputs[0..argc], [3]usize{ cols, rows, n } [..],
+        [0]f32{} [..], cm.dims(cm.BLOCK_WIDTH, rows, (n + 3) / 4));
+        return;
+    }
+    let grid = if (block_dot) cm.dims(cm.BLOCK_WIDTH, rows, n) else try cm.warp_grid(rows, n);
+    cm.record(mut b, if (block_dot) "inkling_f32_block" else name, inputs[0..argc], [2]usize { cols / t.block_size(), rows } [..], [0]f32 {} [..], grid);
+}
+
+fn dense(b: mut gpu.Batch, g: PtxEngine, wts: gpu.StaticBuffer, w: cm.WeightRef, x: cm.GpuView, y: cm.GpuView,
+n: usize, rows: usize, cols: usize) void ! cm.InklingError {
+    var packing = cm.Q8Packing{};
+    try project(mut b, g, wts, w, x, y, n, rows, cols, gpu.input[u8]([0]u8{} [..]), 1, n, 4, mut packing);
+}
+
+fn device_copy(b: mut gpu.Batch, x: cm.GpuView, y: cm.GpuView, n: usize, d: usize) {
+    cm.record(mut b, "inkling_copy", [2]gpu.Transfer{ x.buf(n * d), y.buf(n * d) } [..],
+    [2]usize{ d, d } [..], [0]f32{} [..], cm.dims(d, n, 1));
+}
+fn device_add(b: mut gpu.Batch, x: cm.GpuView, y: cm.GpuView, dst: cm.GpuView, size: usize) {
+    cm.record(mut b, "inkling_add", [3]gpu.Transfer{ x.buf(size), y.buf(size), dst.buf(size) } [..],
+    [0]usize{} [..], [0]f32{} [..], cm.dims(size, 1, 1));
+}
+
+fn row_norm(b: mut gpu.Batch, wts: gpu.StaticBuffer, x: cm.GpuView, y: move gpu.Transfer, w: cm.WeightRef,
+n: usize, heads: usize, width: usize, src_stride: usize, dst_stride: usize, pos: usize, mode: usize,
+eps: f32, threshold: f32, alpha: f32, floor: f32) void ! cm.InklingError {
+    let bufs = [3]gpu.Transfer{ x.buf((n - 1) * src_stride + heads * width), try cm.tensor(wts, w), move y };
+    var grid = try cm.warp_grid(heads, n);
+    if (width > cm.BLOCK_WIDTH) {
+        if (heads > 65535) { fail .InvalidModel; }
+        grid = cm.dims(cm.BLOCK_WIDTH, heads, n);
+    }
+    cm.record(mut b, "inkling_norm", bufs[..], [6]usize{ width, heads, src_stride, dst_stride, pos, mode } [..],
+    [4]f32{ eps, threshold, alpha, floor } [..], grid);
+}
+fn rms_gpu(b: mut gpu.Batch, wts: gpu.StaticBuffer, x: cm.GpuView, y: cm.GpuView, w: cm.WeightRef,
+n: usize, d: usize, eps: f32) void ! cm.InklingError {
+    try row_norm(mut b, wts, x, y.buf(n * d), w, n, 1, d, d, d, 0, 0, eps, 0.0, 0.0, 1.0);
+}
+
+fn depth_mix(b: mut gpu.Batch, wts: gpu.StaticBuffer, cur: cm.GpuView, bank: cm.GpuView, out: cm.GpuView,
+query: cm.WeightRef, n: usize, d: usize, blocks: usize, queries: usize) void ! cm.InklingError {
+    if (n == 1 && blocks < 64) {
+        cm.record_wg(mut b, "inkling_depth_mix_decode",
+        [4]gpu.Transfer{ bank.buf(blocks * d), cur.buf(d), try cm.tensor(wts, query), out.buf(queries * d) } [..],
+        [2]usize{ d, blocks } [..], [1]f32{ 1.0 / math.sqrt[f32](d as f32) } [..],
+        [3]u32{ queries as u32, 1, 1 }, [3]u32{ 256, 1, 1 });
+        return;
+    }
+    try rms_gpu(mut b, wts, cur, R_MIXNORM, cm.empty_weight(), n, d, 1e-6);
+    let count = (blocks + 1) * queries * n;
+    var grid = try cm.warp_grid(queries, n);
+    if (blocks >= 65535) { fail .InvalidModel; }
+    grid[2] = (blocks + 1) as u32;
+    cm.record(mut b, "inkling_mix_scores", [4]gpu.Transfer{ bank.buf(n * blocks * d), R_MIXNORM.buf(n * d), try cm.tensor(wts, query), R_MIXSCORES.buf(count) } [..],
+    [3]usize{ d, n, blocks } [..], [1]f32{ 1.0 / math.sqrt[f32](d as f32) } [..], grid);
+    cm.record(mut b, "inkling_mix_weights", [1]gpu.Transfer{ R_MIXSCORES.buf(count) } [..],
+    [1]usize{ blocks } [..], [0]f32{} [..], cm.dims(queries * n, 1, 1));
+    cm.record(mut b, "inkling_mix_values", [4]gpu.Transfer{ bank.buf(n * blocks * d), R_MIXNORM.buf(n * d), R_MIXSCORES.buf(count), out.buf(n * queries * d) } [..],
+    [3]usize{ d, n, blocks } [..], [0]f32{} [..], cm.dims(d, n, queries));
+}
+
+fn paired_controller_supported(ctrl: LoopWeights, msg: usize) bool {
+    return ctrl.ctrl_down[msg].ggml_type == .F32 && ctrl.ctrl_gain[msg].ggml_type == .F32 &&
+    ctrl.ctrl_forget[msg].ggml_type == .F32;
+}
+
+fn control_gpu(b: mut gpu.Batch, g: PtxEngine, wts: gpu.StaticBuffer, ctrl: LoopWeights, msg: usize,
+x: cm.GpuView, n: usize, d: usize, rank: usize) void ! cm.InklingError {
+    let v = R_MSG.at(msg * n * d);
+    if (!paired_controller_supported(ctrl, msg)) { fail .InvalidModel; }
+    if (n == 1) {
+        cm.record(mut b, "inkling_norm_pair", [3]gpu.Transfer{ x.buf(d), v.buf(d), R_CINPUT.buf(2 * d) } [..],
+        [1]usize{ d } [..], [1]f32{ 1e-6 } [..], cm.dims(cm.BLOCK_WIDTH, 2, 1));
+        cm.record(mut b, "inkling_f32_block_split4",
+        [3]gpu.Transfer{ try cm.tensor(wts, ctrl.ctrl_down[msg]), R_CINPUT.buf(2 * d), R_CHIDDEN.buf(4 * rank) } [..],
+        [2]usize{ 2 * d, rank } [..], [0]f32{} [..], cm.dims(cm.BLOCK_WIDTH, rank, 4));
+        cm.record(mut b, "inkling_f32_pair_split4",
+        [5]gpu.Transfer{ try cm.tensor(wts, ctrl.ctrl_gain[msg]), try cm.tensor(wts, ctrl.ctrl_forget[msg]),
+        R_CHIDDEN.buf(4 * rank), x.buf(d), v.buf(d) } [..],
+        [2]usize{ rank, d } [..], [0]f32{} [..], cm.dims(d * 32, 1, 1));
+        return;
+    }
+    try row_norm(mut b, wts, x, R_CINPUT.buf((n - 1) * 2 * d + d), cm.empty_weight(), n, 1, d, d, 2 * d, 0, 0, 1e-6, 0.0, 0.0, 1.0);
+    try row_norm(mut b, wts, v, R_CINPUT.at(d).buf((n - 1) * 2 * d + d), cm.empty_weight(), n, 1, d, d, 2 * d, 0, 0, 1e-6, 0.0, 0.0, 1.0);
+    try dense(mut b, g, wts, ctrl.ctrl_down[msg], R_CINPUT, R_CHIDDEN, n, rank, 2 * d);
+    if (n >= 32 && d % 16 == 0 && rank % 16 == 0) {
+        cm.record(mut b, "inkling_f32_pair_mma", [5]gpu.Transfer{ try cm.tensor(wts, ctrl.ctrl_gain[msg]), try cm.tensor(wts, ctrl.ctrl_forget[msg]),
+        R_CHIDDEN.buf(n * rank), x.buf(n * d), v.buf(n * d) } [..], [3]usize{ rank, d, n } [..], [0]f32{} [..],
+        cm.projection_tile_grid((n + 31) / 32, d));
+    } else {
+        cm.record(mut b, "inkling_f32_pair", [5]gpu.Transfer{ try cm.tensor(wts, ctrl.ctrl_gain[msg]), try cm.tensor(wts, ctrl.ctrl_forget[msg]),
+        R_CHIDDEN.buf(n * rank), x.buf(n * d), v.buf(n * d) } [..], [3]usize{ rank, d, n } [..], [0]f32{} [..], try cm.warp_grid(d, n / 4 + n % 4));
+    }
+}
+
+// All mutable sequence storage lives on the device. Host fields describe its shape and append position.
+pub struct ResidentPtxState {
+    cache: gpu.DeviceBuffer; history: gpu.DeviceBuffer;
+    slot_offsets: List[usize]; local_capacity: usize; local_start: usize = 0;
+    max_seq: usize; pos: usize = 0; failed: bool = false;
+    cold4_len: usize = 0; compact_cursor: usize = 0; compact_count: usize = 0;
+}
+
+pub fn ResidentPtxState.cold4_entries(self) usize { return self.cold4_len; }
+pub fn ResidentPtxState.compactions(self) usize { return self.compact_count; }
+pub fn ResidentPtxState.vram_bytes(self) usize { return self.cache.size() + self.history.size(); }
+
+pub fn Model.resident_ptx_state(self, max_seq: usize) ResidentPtxState ! cm.InklingError {
+    if let (g = self.gpu_ptx) {
+        if (max_seq == 0 || self.cfg.n_heads_kv == 0 || self.cfg.n_heads % self.cfg.n_heads_kv != 0 ||
+        self.cfg.conv_len < 2 || self.cfg.attn_res_block == 0 || self.tok_embd.ggml_type != .Q8_0) { fail .InvalidModel; }
+        let kv = self.cfg.n_heads_kv * self.cfg.head_dim;
+        // An extra window amortizes compaction during decode. Global slots retain the full prefix.
+        let window = self.cfg.swa_window;
+        let capacity = if (window > 0 && window <= max_seq / 2) 2 * window else max_seq;
+        let core = self.cfg.loop_end - self.cfg.loop_start;
+        var offsets = List[usize].with_capacity(self.cfg.n_slots);
+        var bytes: usize = 0;
+        let ring_cap = cache_ring_cap(max_seq);
+        for (slot in 0..self.cfg.n_slots) {
+            let phys = if (slot < self.cfg.n_phys) slot else self.cfg.loop_start + (slot - self.cfg.n_phys) % core;
+            offsets.push(bytes);
+            let rows = if (self.layers[phys].is_swa) capacity else max_seq;
+            if (g.cache_tables != null) {
+                if (g.kv_fp4_after > 0 && !self.layers[phys].is_swa) {
+                    let layout = kv4_slot_layout(max_seq, kv, self.cfg.n_heads_kv, g.kv_fp4_after, g.kv_compact_limit);
+                    bytes += layout.total_bytes;
+                } else {
+                    let length = mixed_capacity(self.layers[phys].is_swa, window, max_seq);
+                    bytes += 2 * cache_plane(length, ring_cap, kv);
+                }
+            } else { bytes += 2 * rows * kv * sizeof(f32); }
+        }
+        let hist = self.cfg.n_slots * 2 * (kv + self.cfg.d_model) * (self.cfg.conv_len - 1) * sizeof(f32);
+        return ResidentPtxState{ cache = g.session.zeros(bytes) catch (e) { fail .Ptx(e); },
+        history = g.session.zeros(hist) catch (e) { fail .Ptx(e); }, max_seq = max_seq,
+        slot_offsets = move offsets, local_capacity = capacity };
+    }
+    fail .InvalidModel;
+}
+
+fn resident_range(mem: gpu.DeviceBuffer, off: usize, size: usize) gpu.Transfer ! cm.InklingError {
+    return mem.slice(off * 4, size * 4) catch (e) { fail .Ptx(e); };
+}
+
+fn copy_cache_rows(b: mut gpu.Batch, src: move gpu.Transfer, dst: move gpu.Transfer, rows: usize, kv: usize) {
+    cm.record(mut b, "inkling_copy", [2]gpu.Transfer{ move src, move dst } [..],
+    [2]usize{ kv, kv } [..], [0]f32{} [..], cm.dims(kv, rows, 1));
+}
+
+// Key and value rows have the same layout and advance together.
+struct CacheAppend {
+    first: usize; past: usize; count: usize; kv: usize; window: usize; spill: bool;
+}
+
+fn CacheAppend.destination(self, cache: gpu.DeviceBuffer, base: usize, scratch: cm.GpuView) gpu.Transfer ! cm.InklingError {
+    let count = self.count * self.kv;
+    if (self.spill) { return scratch.at(self.past * self.kv).buf(count); }
+    return try resident_range(cache, base + (self.first + self.past) * self.kv, count);
+}
+
+// On overflow, join the old prefix to the producer's output and keep the suffix for the next batch.
+fn CacheAppend.visible(self, b: mut gpu.Batch, cache: gpu.DeviceBuffer, base: usize, scratch: cm.GpuView) gpu.Transfer ! cm.InklingError {
+    let width = self.past + self.count;
+    let kv = self.kv;
+    let first = base + self.first * kv;
+    if (!self.spill) { return try resident_range(cache, first, width * kv); }
+    if (self.past > 0) {
+        copy_cache_rows(mut b, try resident_range(cache, first, self.past * kv), scratch.buf(self.past * kv), self.past, kv);
+    }
+    let keep = self.window - 1;
+    if (keep > 0) {
+        copy_cache_rows(mut b, scratch.at((width - keep) * kv).buf(keep * kv),
+        try resident_range(cache, base, keep * kv), keep, kv);
+    }
+    return scratch.buf(width * kv);
+}
+
+fn convolution_gpu(b: mut gpu.Batch, wts: gpu.StaticBuffer, state: ResidentPtxState, w: cm.WeightRef, x: cm.GpuView,
+n: usize, c: usize, heads: usize, len: usize, history: usize, dynamic: bool) void ! cm.InklingError {
+    let groups = if (dynamic) heads else 1 as usize;
+    let coefficients = if (dynamic) 2 * len + 1 else len + 1;
+    let taps = R_TAPS.buf(if (dynamic) n * heads * len else 0);
+    let shape = [5]usize{ n, c, len, groups, c / groups };
+    let scale = [1]f32{ 1.0 / math.sqrt[f32](coefficients as f32) };
+    let saved = try resident_range(state.history, history, c * (len - 1));
+    if (n == 1) {
+        cm.record(mut b, "inkling_convolution", [4]gpu.Transfer{ x.buf(c), try cm.tensor(wts, w), move saved, move taps } [..],
+        shape[..], scale[..], cm.dims(c / groups, groups, 1));
+        return;
+    }
+    let raw = (len - 1 + n) * c;
+    cm.record(mut b, "inkling_convolution_input", [3]gpu.Transfer{ x.buf(n * c), move saved, R_CONV_INPUT.buf(raw) } [..],
+    [2]usize{ c, len - 1 } [..], [0]f32{} [..], cm.dims(c, n, 1));
+    cm.record(mut b, "inkling_convolution_batch", [5]gpu.Transfer{ R_CONV_INPUT.buf(raw), try cm.tensor(wts, w),
+    try resident_range(state.history, history, c * (len - 1)), move taps, x.buf(n * c) } [..],
+    shape[..], scale[..], cm.dims(c / groups, groups, n));
+}
+
+fn routed_format(t: gguf.GgmlType) bool {
+    return t == .NVFP4 || t == .Q8_0;
+}
+
+fn resident_moe_supported(lw: LayerWeights) bool {
+    return lw.ffn_gate_inp.ggml_type == .F32 && routed_format(lw.ffn_gate_up_exps.ggml_type) && routed_format(lw.ffn_down_exps.ggml_type);
+}
+
+fn gpu_experts(b: mut gpu.Batch, g: PtxEngine, wts: gpu.StaticBuffer, c: Config, lw: LayerWeights, n: usize) void ! cm.InklingError {
+    let d = c.d_model;
+    let k = c.n_experts_used;
+    let ff = c.d_ff_exp;
+    let e = c.n_experts;
+    let r = n * k;
+    if (!resident_moe_supported(lw) || r > 65535 || k == 0 || k > e) { fail .InvalidModel; }
+    let route_size = r * 2 * sizeof(usize) / sizeof(f32);
+    if (n >= 32 && e % 16 == 0 && d % 16 == 0) {
+        if (e <= 256 && d >= 256 && d % 64 == 0) {
+            let part_sz = 4 * n * e;
+            cm.record(mut b, "inkling_f32_mma_splitk",
+            [3]gpu.Transfer{ try cm.tensor(wts, lw.ffn_gate_inp), R_CUR.buf(n * d), R_MMA_PARTS.buf(part_sz) } [..],
+            [3]usize{ d, e, n } [..], [0]f32{} [..], cm.dims(((n + 63) / 64) * 128, (e + 31) / 32, 4));
+            cm.record(mut b, "gpu_sum_splitk4",
+            [2]gpu.Transfer{ R_MMA_PARTS.buf(part_sz), R_ROUTER.buf(n * e) } [..],
+            [2]usize{ n * e, 1 } [..], [0]f32{} [..], cm.dims(n * e, 1, 1));
+        } else {
+            cm.record(mut b, "inkling_f32_mma", [3]gpu.Transfer{ try cm.tensor(wts, lw.ffn_gate_inp), R_CUR.buf(n * d), R_ROUTER.buf(n * e) } [..],
+            [4]usize{ d, e, n, 1 } [..], [0]f32{} [..], cm.dims(((n + 63) / 64) * 128, (e + 31) / 32, 1));
+        }
+    } else {
+        cm.record(mut b, "inkling_router_scores", [3]gpu.Transfer{ try cm.tensor(wts, lw.ffn_gate_inp), R_CUR.buf(n * d), R_ROUTER.buf(n * e) } [..],
+        [2]usize{ d, e } [..], [0]f32{} [..], try cm.warp_grid(e, n));
+    }
+    cm.record(mut b, "inkling_select_experts", [5]gpu.Transfer{ R_ROUTER.buf(n * e), try cm.tensor(wts, lw.exp_probs_b),
+    R_ROUTEGATE.buf(route_size), R_ROUTEDOWN.buf(route_size), R_MIXWEIGHTS.buf(r) } [..],
+    [2]usize{ e, k } [..], [1]f32{ c.expert_weights_scale } [..], try cm.warp_grid(n, 1));
+    let aligned = e > 1 && (2 * ff) % 16 == 0 && d % 16 == 0;
+    let tile_cols: usize = if (aligned && r >= 64 * e) 64 else if (aligned && r >= 32 * e) 32 else if (aligned && r >= 16 * e) 16 else if (aligned && r >= 8 * e) 8 else 4;
+    if (e > 1 && r >= 4 * e) {
+        let groups = cm.tile_limit(r, e, tile_cols);
+        let expert_grid = try cm.warp_grid(e, 1);
+        cm.record(mut b, "inkling_group_routes", [3]gpu.Transfer{ R_ROUTEGATE.buf(route_size), cm.index_buffer(R_GROUPED, e * n),
+        R_COUNTS.buf(e) } [..], [2]usize{ n, r } [..], [0]f32{} [..], expert_grid);
+        cm.record(mut b, "inkling_route_tiles", [3]gpu.Transfer{ cm.index_buffer(R_GROUPED, e * n), R_COUNTS.buf(e),
+        cm.index_buffer(R_TILES, 1 + (2 + tile_cols) * groups) } [..], [2]usize{ n, tile_cols } [..], [0]f32{} [..], expert_grid);
+    }
+    var packing = cm.Q8Packing{};
+    try project(mut b, g, wts, lw.ffn_gate_up_exps, R_CUR, R_EXPERTGU, r, 2 * ff, d, R_ROUTEGATE.buf(route_size), e, n, tile_cols, mut packing);
+    let down_t = lw.ffn_down_exps.ggml_type;
+    let down_q8 = (g.precision != .Full && e > 1 && down_t == .NVFP4) || (g.precision == .Q8Projections && down_t == .Q8_0);
+    if (down_q8 && ff % 32 == 0) {
+        let act_blocks = r * ff / 32;
+        let act_packed = act_blocks * sizeof(cm.PackedQ8) / sizeof(f32);
+        cm.record(mut b, "inkling_expert_activation_q8", [4]gpu.Transfer{ R_EXPERTGU.buf(r * 2 * ff), R_MMA_INPUT.buf(act_packed), R_ROUTEGATE.buf(route_size),
+        try cm.tensor(wts, lw.ffn_gate_up_scale) } [..], [1]usize{ ff } [..], [2]f32{ c.situ_beta, c.situ_linear_beta } [..], cm.dims(ff, r, 1));
+        packing = cm.Q8Packing{ source = R_EXPERTACT, rows = r, cols = ff, columns = false };
+    } else {
+        cm.record(mut b, "inkling_expert_activation", [4]gpu.Transfer{ R_EXPERTGU.buf(r * 2 * ff), R_EXPERTACT.buf(r * ff), R_ROUTEGATE.buf(route_size),
+        try cm.tensor(wts, lw.ffn_gate_up_scale) } [..], [1]usize{ ff } [..], [2]f32{ c.situ_beta, c.situ_linear_beta } [..], cm.dims(ff, r, 1));
+    }
+    try project(mut b, g, wts, lw.ffn_down_exps, R_EXPERTACT, R_EXPERTDOWN, r, d, ff, R_ROUTEDOWN.buf(route_size), e, r, tile_cols, mut packing);
+    cm.record(mut b, "inkling_expert_mix", [5]gpu.Transfer{ R_EXPERTDOWN.buf(r * d), R_CUR.buf(n * d), R_ROUTEDOWN.buf(route_size),
+    R_MIXWEIGHTS.buf(r), try cm.tensor(wts, lw.ffn_down_scale) } [..], [2]usize{ d, k } [..], [0]f32{} [..], cm.dims(d, n, 1));
+}
+
+struct AttentionProjection { weight: cm.WeightRef; input: cm.GpuView; output: cm.GpuView; rows: usize; }
+
+fn can_pair_projections(g: PtxEngine, a: AttentionProjection, b: AttentionProjection, n: usize) bool {
+    return g.precision == .Q8Projections && a.weight.ggml_type == .Q8_0 && b.weight.ggml_type == .Q8_0 &&
+    a.input.id == b.input.id && a.input.offset == b.input.offset &&
+    !integer_tiles(g, n, a.rows, 1, 0) && !integer_tiles(g, n, b.rows, 1, 0) &&
+    a.rows <= 0xffffffff / 32 && b.rows <= 0xffffffff / 32 - a.rows;
+}
+
+// Fused FlashAttention-2 prefill and split-K FlashDecoding. Neither path
+// materializes the [heads, n, width] score matrix in global memory.
+fn attention_flash(b: mut gpu.Batch, g: PtxEngine, wts: gpu.StaticBuffer, c: Config,
+lw: LayerWeights, keys: gpu.Transfer, values: gpu.Transfer, window: usize,
+n: usize, past: usize, mixed: ?MixedAttention) void ! cm.InklingError {
+    let heads = c.n_heads;
+    let hd = c.head_dim;
+    let kv = c.n_heads_kv * hd;
+    let q = heads * hd;
+    let rel = c.rel_len;
+    let width = past + n;
+    let extent = if (window != 0) window else c.rel_extent;
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+    if let (m = mixed) {
+        if (n == 1) {
+            let span = flash_decode_span(width);
+            let parts = 1 + (width - 1) / span;
+            let stats = parts * heads * 2;
+            let partial = parts * q;
+            if (hd == 128 && heads == 3 * c.n_heads_kv) {
+                cm.record(mut b, "inkling_cache_flash_decode_gqa3", [11]gpu.Transfer{
+                    R_Q.buf(q), keys.clone(), m.key.clone(), values.clone(), m.value.clone(), m.levels.clone(),
+                    try cm.tensor(wts, lw.attn_rel_bias), R_RELATIVE.buf(heads * rel),
+                    R_SINK.buf(heads), R_ATTNSCORES.buf(stats), R_MMA_PARTS.buf(partial)
+                } [..],
+                [8]usize{ heads, kv, rel, width, extent, m.origin, m.ring_mask, span } [..],
+                [1]f32{ scale } [..], cm.dims(parts * 32, c.n_heads_kv, 1));
+            } else {
+                cm.record(mut b, "inkling_cache_flash_decode", [12]gpu.Transfer{
+                    R_Q.buf(q), keys.clone(), m.key.clone(), values.clone(), m.value.clone(), m.levels.clone(),
+                    try cm.tensor(wts, lw.attn_rel_bias), g.head_groups.bind(), R_RELATIVE.buf(heads * rel),
+                    R_SINK.buf(heads), R_ATTNSCORES.buf(stats), R_MMA_PARTS.buf(partial)
+                } [..],
+                [9]usize{ heads, hd, kv, rel, width, extent, m.origin, m.ring_mask, span } [..],
+                [1]f32{ scale } [..], cm.dims(parts * 32, heads, 1));
+            }
+            cm.record(mut b, "inkling_flash_decode_merge", [4]gpu.Transfer{
+                R_ATTNSCORES.buf(stats), R_MMA_PARTS.buf(partial), R_GATE.buf(q), R_ATTENDED.buf(q)
+            } [..],
+            [3]usize{ heads, hd, parts } [..], [0]f32{} [..], cm.dims(heads * 128, 1, 1));
+            return;
+        }
+        if (g.sm >= 89 && hd == 128) {
+            let q_blocks = (n + 63) / 64;
+            cm.record(mut b, "inkling_cache_flash_prefill_sm89", [11]gpu.Transfer{
+                R_Q.buf(n * q), keys.clone(), m.key.clone(), values.clone(), m.value.clone(),
+                try cm.tensor(wts, lw.attn_rel_bias), g.head_groups.bind(), R_RELATIVE.buf(n * heads * rel),
+                R_SINK.buf(n * heads), R_GATE.buf(n * q), R_ATTENDED.buf(n * q)
+            } [..],
+            [10]usize{ heads, kv, rel, width, past, window, extent, m.origin, m.ring_mask, m.cold_end } [..],
+            [1]f32{ scale } [..], cm.dims(q_blocks * 128, heads, 1));
+            return;
+        }
+        let queries = (n + 15) / 16;
+        let col_halves = if (hd > 64) 2 as usize else 1 as usize;
+        cm.record(mut b, "inkling_cache_flash_prefill", [12]gpu.Transfer{
+            R_Q.buf(n * q), keys.clone(), m.key.clone(), values.clone(), m.value.clone(), m.levels.clone(),
+            try cm.tensor(wts, lw.attn_rel_bias), g.head_groups.bind(), R_RELATIVE.buf(n * heads * rel),
+            R_SINK.buf(n * heads), R_GATE.buf(n * q), R_ATTENDED.buf(n * q)
+        } [..],
+        [11]usize{ heads, hd, kv, rel, width, past, window, extent, m.origin, m.ring_mask, m.cold_end } [..],
+        [1]f32{ scale } [..], cm.dims(queries * 32, heads, col_halves));
+        return;
+    }
+    let queries = (n + 15) / 16;
+    let col_halves = if (hd > 64) 2 as usize else 1 as usize;
+    cm.record(mut b, "inkling_flash_prefill", [9]gpu.Transfer{
+        R_Q.buf(n * q), keys.clone(), values.clone(), try cm.tensor(wts, lw.attn_rel_bias),
+        g.head_groups.bind(), R_RELATIVE.buf(n * heads * rel), R_SINK.buf(n * heads),
+        R_GATE.buf(n * q), R_ATTENDED.buf(n * q)
+    } [..],
+    [8]usize{ heads, hd, kv, rel, width, past, window, extent } [..],
+    [1]f32{ scale } [..], cm.dims(queries * 32, heads, col_halves));
+}
+
+fn attention_gpu(b: mut gpu.Batch, g: PtxEngine, wts: gpu.StaticBuffer, c: Config, lw: LayerWeights,
+qin: cm.GpuView, kin: cm.GpuView, vin: cm.GpuView, st: ResidentPtxState, slot: usize, pos: usize, n: usize) void ! cm.InklingError {
+    let d = c.d_model;
+    let heads = c.n_heads;
+    let kh = c.n_heads_kv;
+    let hd = c.head_dim;
+    let q = heads * hd;
+    let kv = kh * hd;
+    let rel = c.rel_len;
+    let len = c.conv_len;
+    let hist = slot * 2 * (kv + d) * (len - 1);
+    // Put consumers of the same normalized input together so they can share its Q8 copy.
+    let projections = [6]AttentionProjection{
+        AttentionProjection{ weight = lw.wq, input = qin, output = R_Q, rows = q },
+        AttentionProjection{ weight = lw.attn_rel, input = qin, output = R_RELATIVE, rows = heads * rel },
+        AttentionProjection{ weight = lw.attn_sink_proj, input = qin, output = R_SINK, rows = heads },
+        AttentionProjection{ weight = lw.wgate, input = qin, output = R_GATE, rows = q },
+        AttentionProjection{ weight = lw.wk, input = kin, output = R_K, rows = kv },
+        AttentionProjection{ weight = lw.wv, input = vin, output = R_V, rows = kv }
+    };
+    var packing = cm.Q8Packing{};
+    var index: usize = 0;
+    while (index < projections.len()) {
+        let p = projections[index];
+        index += 1;
+        if (index < projections.len() && can_pair_projections(g, p, projections[index], n)) {
+            let other = projections[index];
+            try check_projection_shape(p.weight, p.rows, d, 1);
+            try check_projection_shape(other.weight, other.rows, d, 1);
+            let packed = try packed_projection_input(mut b, p.input, n, d, false, mut packing);
+            cm.record(mut b, "inkling_q8_projection_pair", [5]gpu.Transfer{ try cm.tensor(wts, p.weight), try cm.tensor(wts, other.weight),
+            R_MMA_INPUT.buf(packed), p.output.buf(n * p.rows), other.output.buf(n * other.rows) } [..],
+            [3]usize{ d / 32, p.rows, other.rows } [..], [0]f32{} [..], try cm.warp_grid(p.rows + other.rows, n));
+            index += 1;
+            continue;
+        }
+        try project(mut b, g, wts, p.weight, p.input, p.output, n, p.rows, d,
+        gpu.input[u8]([0]u8{} [..]), 1, n, 4, mut packing);
+    }
+    if (!lw.is_swa) { try dense(mut b, g, wts, lw.attn_k_conv_proj, kin, R_TAPS, n, kh * len, d); }
+    try convolution_gpu(mut b, wts, st, lw.attn_k_conv, R_K, n, kv, kh, len, hist, !lw.is_swa);
+    if (!lw.is_swa) { try dense(mut b, g, wts, lw.attn_v_conv_proj, vin, R_TAPS, n, kh * len, d); }
+    try convolution_gpu(mut b, wts, st, lw.attn_v_conv, R_V, n, kv, kh, len, hist + kv * (len - 1), !lw.is_swa);
+    let alpha = if (lw.is_swa) 0.0 else c.log_scale_alpha;
+    let window = if (lw.is_swa) c.swa_window else 0 as usize;
+    let start = if (window > 0) st.local_start else 0 as usize;
+    let capacity = if (window > 0) st.local_capacity else st.max_seq;
+    let spill = pos + n - start > capacity;
+    let kbase = st.slot_offsets[slot] / 4;
+    let vbase = kbase + capacity * kv;
+    let first = if (window > 0 && pos + 1 > window) pos + 1 - window else 0 as usize;
+    let past = pos - first;
+    let width = past + n;
+    let append = CacheAppend{ first = first - start, past = past, count = n, kv = kv, window = window, spill = spill };
+    let kdst = if (g.cache_tables != null) R_K.buf(n * kv) else try append.destination(st.cache, kbase, R_WINDOW_K);
+    let vdst = if (g.cache_tables != null) R_V.buf(n * kv) else try append.destination(st.cache, vbase, R_WINDOW_V);
+    if (hd <= cm.BLOCK_WIDTH && rel <= cm.BLOCK_WIDTH) {
+        cm.record(mut b, "inkling_attention_norm", [10]gpu.Transfer{ R_Q.buf(n * q), R_K.buf(n * kv), R_V.buf(n * kv),
+        R_RELATIVE.buf(n * heads * rel), try cm.tensor(wts, lw.attn_q_clip), try cm.tensor(wts, lw.attn_rel_clip),
+        R_Q.buf(n * q), move kdst, move vdst, R_RELATIVE.buf(n * heads * rel) } [..],
+        [5]usize{ heads, kh, hd, rel, pos } [..], [5]f32{ c.rms_eps, c.qk_clip, c.rel_clip, alpha, c.log_scale_floor } [..],
+        try cm.warp_grid(2 * (heads + kh), n));
+    } else {
+        try row_norm(mut b, wts, R_Q, R_Q.buf(n * q), lw.attn_q_clip, n, heads, hd, q, q, pos, 1, 0.0, c.qk_clip, alpha, c.log_scale_floor);
+        try row_norm(mut b, wts, R_RELATIVE, R_RELATIVE.buf(n * heads * rel), lw.attn_rel_clip, n, heads, rel, heads * rel, heads * rel, pos, 1, 0.0, c.rel_clip, alpha, c.log_scale_floor);
+        try row_norm(mut b, wts, R_K, move kdst, cm.empty_weight(), n, kh, hd, kv, kv, pos, 1, 0.0, c.qk_clip, 0.0, 1.0);
+        try row_norm(mut b, wts, R_V, move vdst, cm.empty_weight(), n, kh, hd, kv, kv, pos, 0, c.rms_eps, 0.0, 0.0, 1.0);
+    }
+    if let (tables = g.cache_tables) {
+        let base = st.slot_offsets[slot];
+        if (g.kv_fp4_after > 0 && !lw.is_swa) {
+            let layout = kv4_slot_layout(st.max_seq, kv, kh, g.kv_fp4_after, g.kv_compact_limit);
+            let (kv4, _, _) = try kv4_append(mut b, tables, st.cache, base, layout, kv, kh, pos, n,
+            st.cold4_len, st.compact_cursor, g.kv_pin_prefix,
+            g.kv_compact_limit > 0, R_K, R_V);
+            try attention_flash_kv4_at(mut b, g, wts, c, lw, kv4, n, 0);
+            try dense(mut b, g, wts, lw.wo, R_ATTENDED, R_CUR, n, d, q);
+            return;
+        }
+        let length = mixed_capacity(lw.is_swa, window, st.max_seq);
+        let ring_cap = cache_ring_cap(st.max_seq);
+        let keys = try cache_append(mut b, tables, st.cache, base, length, ring_cap, kv, pos, n, R_K);
+        let vals = try cache_append(mut b, tables, st.cache, base + cache_plane(length, ring_cap, kv), length, ring_cap, kv, pos, n, R_V);
+        let mixed = MixedAttention{ key = move keys.older, value = move vals.older, levels = tables.decode.bind(), origin = first,
+        ring_mask = ring_cap - 1, cold_end = if (length > CACHE_RECENT) cache_older(pos + n) else 0 as usize };
+        try attention_flash(mut b, g, wts, c, lw, keys.recent, vals.recent, window, n, past, move mixed);
+        try dense(mut b, g, wts, lw.wo, R_ATTENDED, R_CUR, n, d, q);
+        return;
+    }
+    let keys = try append.visible(mut b, st.cache, kbase, R_WINDOW_K);
+    let values = try append.visible(mut b, st.cache, vbase, R_WINDOW_V);
+    if (g.f16_prefill_attention && g.sm >= 80 && n >= 16 && hd <= 128 && hd % 8 == 0) {
+        try attention_flash(mut b, g, wts, c, lw, keys, values, window, n, past, null);
+    } else {
+        let scores = n * heads * width;
+        let extent = if (lw.is_swa) window else c.rel_extent;
+        let visible = if (window != 0 && window < width) window else width;
+        let warps = (visible + 3) / 4;
+        cm.record(mut b, "inkling_attention_scores", [7]gpu.Transfer{ R_Q.buf(n * q), move keys,
+        try cm.tensor(wts, lw.attn_rel_bias), g.head_groups.bind(), R_RELATIVE.buf(n * heads * rel), R_SINK.buf(n * heads), R_ATTNSCORES.buf(scores) } [..],
+        [8]usize{ heads, hd, kv, rel, width, past, window, extent } [..], [1]f32{ 1.0 / math.sqrt[f32](hd as f32) } [..], cm.dims(warps * 32, heads, n));
+        cm.record(mut b, "inkling_attention_softmax", [1]gpu.Transfer{ R_ATTNSCORES.buf(scores) } [..],
+        [4]usize{ heads, width, past, window } [..], [0]f32{} [..], try cm.warp_grid(heads, n));
+        let parallel_context = n == 1 && width >= 32;
+        let value_grid = if (parallel_context) try cm.warp_grid(hd, heads) else cm.dims(hd, heads, (n + 1) / 2);
+        cm.record(mut b, if (parallel_context) "inkling_attention_values_warp" else "inkling_attention_values", [5]gpu.Transfer { R_ATTNSCORES.buf(scores), move values,
+        R_GATE.buf(n * q), g.head_groups.bind(), R_ATTENDED.buf(n * q) } [..], [7]usize { heads, hd, kv, rel, width, past, window } [..], [0]f32 {} [..], value_grid);
+    }
+    try dense(mut b, g, wts, lw.wo, R_ATTENDED, R_CUR, n, d, q);
+}
+
+fn resident_layer(b: mut gpu.Batch, m: Model, g: PtxEngine, wts: gpu.StaticBuffer, st: ResidentPtxState,
+phys: usize, slot: usize, loop_idx: ?usize, blocks: mut usize, n: usize, pos: usize) void ! cm.InklingError {
+    let lw = m.layers[phys];
+    let d = m.cfg.d_model;
+    let size = n * d;
+    device_copy(mut b, R_CUR, R_RESIDUAL, n, d);
+    var qs = R_CUR;
+    var ks = R_CUR;
+    var vs = R_CUR;
+    if (lw.attn_res_query.valid) {
+        try depth_mix(mut b, wts, R_CUR, R_BLOCKS, R_MIXED, lw.attn_res_query, n, d, blocks, if (lw.is_swa) 1 else 3);
+        qs = R_MIXED; ks = if (lw.is_swa) qs else R_MIXED.at(size);
+        vs = if (lw.is_swa) qs else R_MIXED.at(2 * size);
+    }
+    if let (idx = loop_idx) {
+        device_copy(mut b, qs, R_QIN, n, d); device_copy(mut b, ks, R_KIN, n, d); device_copy(mut b, vs, R_VIN, n, d);
+        try control_gpu(mut b, g, wts, m.loop_layers[idx], 0, R_QIN, n, d, m.cfg.loop_gate_rank);
+        try control_gpu(mut b, g, wts, m.loop_layers[idx], 1, R_KIN, n, d, m.cfg.loop_gate_rank);
+        try control_gpu(mut b, g, wts, m.loop_layers[idx], 2, R_VIN, n, d, m.cfg.loop_gate_rank);
+        qs = R_QIN; ks = R_KIN; vs = R_VIN;
+    }
+    let share_input = lw.is_swa && loop_idx == null;
+    if (n == 1 && !share_input) {
+        let wq = if (lw.is_swa) lw.attn_norm else lw.attn_q_inp_norm;
+        let wk = if (lw.is_swa) lw.attn_norm else lw.attn_k_inp_norm;
+        let wv = if (lw.is_swa) lw.attn_norm else lw.attn_v_inp_norm;
+        cm.record(mut b, "inkling_norm_triple", [9]gpu.Transfer{
+            qs.buf(d), try cm.tensor(wts, wq), R_QIN.buf(d),
+            ks.buf(d), try cm.tensor(wts, wk), R_KIN.buf(d),
+            vs.buf(d), try cm.tensor(wts, wv), R_VIN.buf(d)
+        } [..], [1]usize{ d } [..], [1]f32{ m.cfg.rms_eps } [..], cm.dims(cm.BLOCK_WIDTH, 3, 1));
+    } else {
+        try rms_gpu(mut b, wts, qs, R_QIN, if (lw.is_swa) lw.attn_norm else lw.attn_q_inp_norm, n, d, m.cfg.rms_eps);
+        if (!share_input) {
+            try rms_gpu(mut b, wts, ks, R_KIN, if (lw.is_swa) lw.attn_norm else lw.attn_k_inp_norm, n, d, m.cfg.rms_eps);
+            try rms_gpu(mut b, wts, vs, R_VIN, if (lw.is_swa) lw.attn_norm else lw.attn_v_inp_norm, n, d, m.cfg.rms_eps);
+        }
+    }
+    try attention_gpu(mut b, g, wts, m.cfg, lw, R_QIN, if (share_input) R_QIN else R_KIN,
+    if (share_input) R_QIN else R_VIN, st, slot, pos, n);
+    let kv = m.cfg.n_heads_kv * m.cfg.head_dim;
+    let len = m.cfg.conv_len;
+    let hist = (slot * 2 * (kv + d) + 2 * kv) * (len - 1);
+    let conv_scale = 1.0 / math.sqrt[f32]((len + 1) as f32);
+    if (n == 1 && phys % m.cfg.attn_res_block != 0) {
+        let saved = try resident_range(st.history, hist, d * (len - 1));
+        cm.record(mut b, "inkling_conv_add_decode",
+        [5]gpu.Transfer{ R_CUR.buf(d), try cm.tensor(wts, lw.attn_post_conv), move saved, R_RESIDUAL.buf(d), R_FFBASE.buf(d) } [..],
+        [1]usize{ len } [..], [1]f32{ conv_scale } [..], cm.dims(d, 1, 1));
+    } else {
+        try convolution_gpu(mut b, wts, st, lw.attn_post_conv, R_CUR, n, d, 1, len, hist, false);
+        if (phys % m.cfg.attn_res_block == 0) {
+            try rms_gpu(mut b, wts, R_RESIDUAL, R_BLOCKS.at(blocks * size), cm.empty_weight(), n, d, 1e-6);
+            blocks += 1;
+        } else { device_add(mut b, R_RESIDUAL, R_CUR, R_CUR, size); }
+        device_copy(mut b, R_CUR, R_FFBASE, n, d);
+    }
+    try depth_mix(mut b, wts, R_CUR, R_BLOCKS, R_MIXED, lw.ffn_res_query, n, d, blocks, 1);
+    if let (idx = loop_idx) { try control_gpu(mut b, g, wts, m.loop_layers[idx], 3, R_MIXED, n, d, m.cfg.loop_gate_rank); }
+    try rms_gpu(mut b, wts, R_MIXED, R_CUR, lw.ffn_norm, n, d, m.cfg.rms_eps);
+    try gpu_experts(mut b, g, wts, m.cfg, lw, n);
+    if (n == 1) {
+        let saved = try resident_range(st.history, hist + d * (len - 1), d * (len - 1));
+        cm.record(mut b, "inkling_conv_add_decode",
+        [5]gpu.Transfer{ R_CUR.buf(d), try cm.tensor(wts, lw.ffn_post_conv), move saved, R_FFBASE.buf(d), gpu.input[f32]([0]f32{} [..]) } [..],
+        [1]usize{ len } [..], [1]f32{ conv_scale } [..], cm.dims(d, 1, 1));
+    } else {
+        try convolution_gpu(mut b, wts, st, lw.ffn_post_conv, R_CUR, n, d, 1, len, hist + d * (len - 1), false);
+        device_add(mut b, R_FFBASE, R_CUR, R_CUR, size);
+    }
+}
+
+fn encode_resident(b: mut gpu.Batch, m: Model, g: PtxEngine, wts: gpu.StaticBuffer, st: ResidentPtxState,
+ids: []u32, pos: usize, with_head: bool, logits: []mut f32, pred: []mut u32) void ! cm.InklingError {
+    let n = ids.len();
+    let d = m.cfg.d_model;
+    let size = n * d;
+    cm.record(mut b, "inkling_embed_q8", [3]gpu.Transfer{ try cm.tensor(wts, m.tok_embd), gpu.input[u32](ids), R_EMBED.buf(size) } [..],
+    [1]usize{ d } [..], [0]f32{} [..], cm.dims(d, n, 1));
+    try rms_gpu(mut b, wts, R_EMBED, R_CUR, m.tok_norm, n, d, m.cfg.rms_eps);
+    var blocks: usize = 0;
+    for (i in 0..m.cfg.loop_start) { try resident_layer(mut b, m, g, wts, st, i, i, null, mut blocks, n, pos); }
+    device_copy(mut b, R_CUR, R_PRELUDE, n, d);
+    let pre = blocks;
+    let core = m.cfg.loop_end - m.cfg.loop_start;
+    for (pass in 0..m.cfg.loop_count) {
+        var bank: usize = 0;
+        if (pass > 0) {
+            bank = if (blocks > pre + 1) blocks - pre - 1 else 0;
+            if (bank > 0) { device_copy(mut b, R_BLOCKS.at((pre + 1) * size), R_BANK, 1, bank * size); }
+            device_copy(mut b, R_CUR, R_BANKOUT, n, d);
+            device_copy(mut b, R_PRELUDE, R_CUR, n, d);
+            blocks = pre;
+        }
+        for (off in 0..core) {
+            let phys = m.cfg.loop_start + off;
+            var idx: ?usize = null;
+            let slot = if (pass == 0) phys else m.cfg.n_phys + (pass - 1) * core + off;
+            if (pass > 0) {
+                try depth_mix(mut b, wts, R_BANKOUT, R_BANK, R_MSG, m.loop_layers[off].msg_query, n, d, bank, 4);
+                idx = off;
+            }
+            try resident_layer(mut b, m, g, wts, st, phys, slot, idx, mut blocks, n, pos);
+        }
+    }
+    for (i in m.cfg.loop_end..m.cfg.n_phys) { try resident_layer(mut b, m, g, wts, st, i, i, null, mut blocks, n, pos); }
+    if (with_head) {
+        try depth_mix(mut b, wts, R_CUR, R_BLOCKS, R_MIXED, m.output_res_query, n, d, blocks, 1);
+        try rms_gpu(mut b, wts, R_MIXED.at((n - 1) * d), R_CUR, m.output_norm, 1, d, m.cfg.rms_eps);
+        let vocab = m.cfg.vocab_unpadded;
+        try dense(mut b, g, wts, m.output, R_CUR, R_LOGITS, 1, vocab, d);
+        let output = if (logits.len() > 0) gpu.output[f32](mut logits) else R_EMBED.buf(vocab);
+        cm.record(mut b, "inkling_softcap", [2]gpu.Transfer{ R_LOGITS.buf(vocab), move output } [..],
+        [0]usize{} [..], [1]f32{ m.cfg.logit_softcap } [..], cm.dims(vocab, 1, 1));
+        if (logits.len() == 0) {
+            let groups = (vocab + 255) / 256;
+            let part = [2]u32{ vocab as u32, 256 };
+            let final = [2]u32{ groups as u32, groups as u32 };
+            let parts = [3]gpu.Transfer{ R_EMBED.buf(vocab), gpu.input[u32]([0]u32{} [..]), R_CANDIDATES.buf(groups) };
+            let finish = [3]gpu.Transfer{ R_EMBED.buf(vocab), R_CANDIDATES.buf(groups), gpu.output[u32](mut pred) };
+            unsafe {
+                b.add[u32]("inkling_argmax", parts[..], part[..], try cm.warp_grid(groups, 1));
+                b.add[u32]("inkling_argmax", finish[..], final[..], cm.dims(32, 1, 1));
+            }
+        }
+    }
+}
+
+fn Model.resident_run(self, st: mut ResidentPtxState, ids: []u32, batch: usize, with_head: bool, logits: []mut f32) u32 ! cm.InklingError {
+    if (ids.len() == 0 || batch == 0 || st.failed || self.cfg.n_experts_used == 0 || self.cfg.n_experts_used > 65535 ||
+    (logits.len() != 0 && logits.len() != self.cfg.vocab_unpadded)) { fail .InvalidModel; }
+    for (id in ids) { if ((id as usize) >= self.cfg.vocab_padded) { fail .InvalidModel; } }
+    if let (g = self.gpu_ptx) {
+        if (g.kv_compact_limit == 0 && (st.pos > st.max_seq || ids.len() > st.max_seq - st.pos)) { fail .ContextFull; }
+        if (!st.cache.belongs_to(g.session)) { fail .InvalidModel; }
+        let route_max = (65535 as usize) / self.cfg.n_experts_used;
+        let max_n = if (g.cache_tables != null && route_max > CACHE_RECENT) CACHE_RECENT else route_max;
+        let kv = self.cfg.n_heads_kv * self.cfg.head_dim;
+        var off: usize = 0;
+        var pred = [1]u32{};
+        while (off < ids.len()) {
+            let remain = ids.len() - off;
+            let size = if (remain < batch) remain else batch;
+            let n = if (size < max_n) size else max_n;
+            var b = gpu.Batch.new();
+            try encode_resident(mut b, self, g, g.weights, st, ids[off..off + n], st.pos, with_head && n == remain, mut logits, mut pred[..]);
+            unsafe { b.run(g.session) catch (e) { st.failed = true; fail .Ptx(e); }; }
+            if (g.kv_fp4_after > 0) {
+                let layout = kv4_slot_layout(st.max_seq, kv, self.cfg.n_heads_kv, g.kv_fp4_after, g.kv_compact_limit);
+                let warm_thresh = CACHE_RECENT + layout.warm_window;
+                let age2_start = if (st.pos > warm_thresh) st.pos - warm_thresh else 0 as usize;
+                let age2_end = if (st.pos + n > warm_thresh) st.pos + n - warm_thresh else 0 as usize;
+                let (new_len, new_cur, did_compact, _, _) = kv4_plan_compact(
+                    st.cold4_len, layout.cold4_cap, st.compact_cursor, g.kv_pin_prefix,
+                    age2_end - age2_start, g.kv_compact_limit > 0
+                );
+                st.cold4_len = new_len;
+                st.compact_cursor = new_cur;
+                if (did_compact) { st.compact_count += 1; }
+            }
+            off += n; st.pos += n;
+            if (st.pos - st.local_start > st.local_capacity) { st.local_start = st.pos - (self.cfg.swa_window - 1); }
+        }
+        return pred[0];
+    }
+    fail .InvalidModel;
+}
+
+/// Appends a prompt or a single decode token and returns the GPU-selected next token.
+pub fn Model.predict_ptx(self, st: mut ResidentPtxState, ids: []u32, batch: usize) u32 ! cm.InklingError {
+    var empty = [0]f32{};
+    return try self.resident_run(mut st, ids, batch, true, mut empty[..]);
+}
+
+/// Returns final-token logits for scoring and differential tests. Intermediate state stays resident.
+pub fn Model.logits_ptx(self, st: mut ResidentPtxState, ids: []u32, batch: usize, out: []mut f32) void ! cm.InklingError {
+    if (out.len() != self.cfg.vocab_unpadded) { fail .InvalidModel; }
+    _ = try self.resident_run(mut st, ids, batch, true, mut out);
+}
+
+/// Batched prefill for callers using State. The prefix must belong to this resident sequence.
+pub fn Model.prefill_ptx(self, st: mut State, ids: []u32, start: usize, batch_size: usize) void ! cm.InklingError {
+    if (ids.len() == 0 || batch_size == 0 || batch_size > 65535 || self.gpu_ptx == null) { fail .InvalidModel; }
+    if (start > st.max_seq || ids.len() > st.max_seq - start) { fail .ContextFull; }
+    for (id in ids) { if ((id as usize) >= self.cfg.vocab_padded) { fail .InvalidModel; } }
+    try append_resident(self, mut st, ids, start, batch_size, true);
+}
+
+fn append_resident(m: Model, st: mut State, ids: []u32, pos: usize, batch: usize, logits: bool) void ! cm.InklingError {
+    if (pos != 0 && st.resident.len() == 0) { fail .InvalidModel; }
+    if (pos == 0) { st.resident.clear(); }
+    if (st.resident.len() == 0) { st.resident.push(try m.resident_ptx_state(st.max_seq)); }
+    if (st.resident[0].pos != pos) { fail .InvalidModel; }
+    _ = try m.resident_run(mut st.resident[0], ids, batch, logits, mut st.logits[0..m.cfg.vocab_unpadded]);
+}

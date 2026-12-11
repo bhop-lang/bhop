@@ -1,0 +1,284 @@
+import "std/math";
+import "pkg/llmserve/common" as cm;
+
+// All time indices are relative to the first cache position visible to this batch.
+kernel fn inkling_attention_scores(query: []f32, keys: []f32, relative: []f32, group: []usize, r: []f32, sink: []f32,
+score: []mut f32, heads: usize, hd: usize, kv: usize, rel: usize,
+width: usize, past: usize, window: usize, extent: usize, scale: f32,
+grid: (usize, usize, usize)) {
+    let (id, h, token) = grid;
+    let lane = id & 31;
+    let pos = past + token;
+    let first = if (window != 0 && pos + 1 > window) pos + 1 - window else 0 as usize;
+    var t = first + (id >> 5) * 4;
+    if (t > pos) { return; }
+    let head = token * heads + h;
+    let q = head * hd;
+    let key_head = group[h] * hd;
+    let k = t * kv + key_head;
+    let dist = pos - t;
+    // A complete four-key tile shares both query vectors across its scores.
+    if (dist >= 3 && (dist < extent || dist - 3 >= extent)) {
+        var d0: f32 = 0.0; var d1: f32 = 0.0; var d2: f32 = 0.0; var d3: f32 = 0.0;
+        var j = lane;
+        while (j < hd) {
+            let v = query[q + j];
+            d0 += v * keys[k + j]; d1 += v * keys[k + kv + j];
+            d2 += v * keys[k + 2 * kv + j]; d3 += v * keys[k + 3 * kv + j];
+            j += 32;
+        }
+        let dots = subgroup.sum(f32x4{ d0, d1, d2, d3 });
+        var biases = f32x4(0.0);
+        if (dist < extent) {
+            var b0: f32 = 0.0; var b1: f32 = 0.0; var b2: f32 = 0.0; var b3: f32 = 0.0;
+            j = lane;
+            while (j < rel) {
+                let v = r[head * rel + j];
+                b0 += v * relative[dist * rel + j]; b1 += v * relative[(dist - 1) * rel + j];
+                b2 += v * relative[(dist - 2) * rel + j]; b3 += v * relative[(dist - 3) * rel + j];
+                j += 32;
+            }
+            biases = subgroup.sum(f32x4{ b0, b1, b2, b3 });
+        }
+        if (lane == 0) {
+            let at = head * width + t; let z = sink[head];
+            score[at] = dots.x * scale + biases.x - z;
+            score[at + 1] = dots.y * scale + biases.y - z;
+            score[at + 2] = dots.z * scale + biases.z - z;
+            score[at + 3] = dots.w * scale + biases.w - z;
+        }
+        return;
+    }
+    let limit = t + 4;
+    while (t < limit && t <= pos) {
+        let k = t * kv + key_head;
+        var dot: f32 = 0.0;
+        var j = lane;
+        while (j < hd) { dot += query[q + j] * keys[k + j]; j += 32; }
+        var bias: f32 = 0.0;
+        let dist = pos - t;
+        if (dist < extent) {
+            j = lane;
+            while (j < rel) { bias += r[head * rel + j] * relative[dist * rel + j]; j += 32; }
+            bias = subgroup.sum(bias);
+        }
+        let qk = subgroup.sum(dot);
+        if (lane == 0) { score[head * width + t] = qk * scale + bias - sink[head]; }
+        t += 1;
+    }
+}
+
+kernel fn inkling_attention_softmax(scores: []mut f32, heads: usize, width: usize, past: usize,
+window: usize, grid: (usize, usize)) {
+    let (id, token) = grid;
+    let h = id >> 5;
+    let lane = id & 31;
+    let end = past + token + 1;
+    let first = if (window != 0 && end > window) end - window else 0 as usize;
+    let base = (token * heads + h) * width;
+    var mx: f32 = 0.0;
+    var t = first + lane;
+    while (t < end) { let s = scores[base + t]; if (s > mx) { mx = s; } t += 32; }
+    mx = subgroup.max(mx);
+    var denom: f32 = 0.0;
+    t = first + lane;
+    while (t < end) {
+        let v = math.exp2[f32]((scores[base + t] - mx) * 1.4426950408889634);
+        scores[base + t] = v;
+        denom += v;
+        t += 32;
+    }
+    let inv = 1.0 / (subgroup.sum(denom) + math.exp2[f32](-mx * 1.4426950408889634));
+    t = first + lane;
+    while (t < end) { scores[base + t] *= inv; t += 32; }
+}
+
+// Adjacent queries share cached values. Accumulate their common context in time order.
+kernel fn inkling_attention_values(scores: []f32, values: []f32, gates: []f32, group: []usize,
+out: []mut f32, heads: usize, hd: usize, kv: usize, rel: usize,
+width: usize, past: usize, window: usize, grid: (usize, usize, usize)) {
+    let (j, h, pair) = grid;
+    let token = 2 * pair;
+    let next = token + 1 < width - past;
+    let end = past + token + 1;
+    var t = if (window != 0 && end > window) end - window else 0 as usize;
+    let head = token * heads + h;
+    let v = group[h] * hd + j;
+    var a: f32 = 0.0; var b: f32 = 0.0;
+    let off = head * width;
+    let other = if (next) off + heads * width else off;
+    if (window != 0 && end >= window) {
+        a += scores[off + t] * values[t * kv + v];
+        t += 1;
+    }
+    while (t + 3 < end) {
+        let v0 = values[t * kv + v];
+        let v1 = values[(t + 1) * kv + v];
+        let v2 = values[(t + 2) * kv + v];
+        let v3 = values[(t + 3) * kv + v];
+        a += scores[off + t] * v0; b += scores[other + t] * v0;
+        a += scores[off + t + 1] * v1; b += scores[other + t + 1] * v1;
+        a += scores[off + t + 2] * v2; b += scores[other + t + 2] * v2;
+        a += scores[off + t + 3] * v3; b += scores[other + t + 3] * v3;
+        t += 4;
+    }
+    while (t < end) {
+        let value = values[t * kv + v];
+        a += scores[off + t] * value; b += scores[other + t] * value; t += 1;
+    }
+    let gate = gates[head * hd + j];
+    out[head * hd + j] = a * (1.0 / (1.0 + math.exp2[f32](-gate * 1.4426950408889634)));
+    if (next) {
+        b += scores[other + end] * values[end * kv + v];
+        let dest = (head + heads) * hd + j;
+        out[dest] = b * (1.0 / (1.0 + math.exp2[f32](-gates[dest] * 1.4426950408889634)));
+    }
+}
+
+// Parallelize the context sum when there is only one output query.
+kernel fn inkling_attention_values_warp(scores: []f32, values: []f32, gates: []f32, group: []usize,
+out: []mut f32, heads: usize, hd: usize, kv: usize, rel: usize,
+width: usize, past: usize, window: usize, grid: (usize, usize, usize)) {
+    let (id, h, token) = grid;
+    let j = id >> 5;
+    let lane = id & 31;
+    let end = past + token + 1;
+    let first = if (window != 0 && end > window) end - window else 0 as usize;
+    let head = token * heads + h;
+    let v = group[h] * hd + j;
+    var sum: f32 = 0.0;
+    var t = first + lane;
+    while (t < end) { sum += scores[head * width + t] * values[t * kv + v]; t += 32; }
+    let dot = subgroup.sum(sum);
+    if (lane == 0) {
+        let gate = gates[head * hd + j];
+        out[head * hd + j] = dot * (1.0 / (1.0 + math.exp2[f32](-gate * 1.4426950408889634)));
+    }
+}
+
+// The first query in a tile has the earliest visible key.
+@inline kernel fn attention_tile_start(past: usize, tile: usize, window: usize) usize {
+    let end = past + tile * 16 + 1;
+    return if (window != 0 && end > window) end - window else 0 as usize;
+}
+
+@inline kernel fn gated_attention_output(out: []mut f32, gate: []f32, token: usize, h: usize,
+j: usize, heads: usize, hd: usize, n: usize, value: f32) {
+    if (token >= n) { return; }
+    let at = (token * heads + h) * hd + j;
+    out[at] = value * (1.0 / (1.0 + math.exp2[f32](-gate[at] * 1.4426950408889634)));
+}
+
+@inline kernel fn fp32_v_mma(o: f32x4, values: []f32, p0: f32, p1: f32, p2: f32, p3: f32,
+col: usize, hd: usize, col_base: usize, row: usize,
+kv: usize, width: usize, t0: usize, t1: usize) f32x4 {
+    if (col >= hd) { return o; }
+    let v_col = col_base + col + row;
+    let b0 = values[cm.padded_token(t0, width) * kv + v_col];
+    let b1 = values[cm.padded_token(t1, width) * kv + v_col];
+    return cm.warp_mma_f16(p0, p1, p2, p3, b0, b1, o);
+}
+
+// Fused warp-level FlashAttention-2 prefill for the FP32 KV cache.
+kernel fn inkling_flash_prefill(query: []f32, keys: []f32, values: []f32,
+relative: []f32, group: []usize, r: []f32, sink: []f32,
+gates: []f32, out: []mut f32,
+heads: usize, hd: usize, kv: usize, rel: usize,
+width: usize, past: usize, window: usize, extent: usize,
+scale: f32, grid: (usize, usize, usize)) {
+    let (id, h, col_half) = grid;
+    let lane = id & 31;
+    let tile = id >> 5;
+    let row = lane >> 2;
+    let pair = (lane & 3) * 2;
+    let col0 = col_half * 64;
+    if (col0 >= hd) { return; }
+    let tok0 = tile * 16 + row;
+    let tok1 = tok0 + 8;
+    let n = width - past;
+    let ptok0 = cm.padded_token(tok0, n);
+    let ptok1 = cm.padded_token(tok1, n);
+    let q0 = (ptok0 * heads + h) * hd;
+    let q1 = (ptok1 * heads + h) * hd;
+    let r0 = (ptok0 * heads + h) * rel;
+    let r1 = (ptok1 * heads + h) * rel;
+    let z0 = sink[ptok0 * heads + h];
+    let z1 = sink[ptok1 * heads + h];
+    let col_base = group[h] * hd;
+
+    var m0: f32 = 0.0; var l0: f32 = 1.0;
+    var m1: f32 = 0.0; var l1: f32 = 1.0;
+    var o0 = f32x4(0.0); var o1 = f32x4(0.0); var o2 = f32x4(0.0); var o3 = f32x4(0.0);
+    var o4 = f32x4(0.0); var o5 = f32x4(0.0); var o6 = f32x4(0.0); var o7 = f32x4(0.0);
+
+    let earliest = past + tile * 16;
+    var first = attention_tile_start(past, tile, window);
+    let end_key = if (earliest + 16 < width) earliest + 16 else width;
+    while (first < end_key) {
+        let k_row = cm.padded_token(first + row, width) * kv + col_base;
+        var acc = f32x4(0.0);
+        var j = pair;
+        while (j < hd) {
+            acc = cm.warp_mma_f16(query[q0 + j], query[q0 + j + 1], query[q1 + j], query[q1 + j + 1],
+            keys[k_row + j], keys[k_row + j + 1], acc);
+            j += 8;
+        }
+        let t0 = first + pair;
+        let t1 = t0 + 1;
+        let v0 = tok0 < n && t0 <= past + tok0 && (window == 0 || past + tok0 - t0 < window);
+        let v1 = tok0 < n && t1 <= past + tok0 && (window == 0 || past + tok0 - t1 < window);
+        let v2 = tok1 < n && t0 <= past + tok1 && (window == 0 || past + tok1 - t0 < window);
+        let v3 = tok1 < n && t1 <= past + tok1 && (window == 0 || past + tok1 - t1 < window);
+
+        let s0 = if (v0) acc.x * scale + rel_dot(r, relative, r0, past + tok0 - t0, rel, extent) - z0 else -1.0e30;
+        let s1 = if (v1) acc.y * scale + rel_dot(r, relative, r0, past + tok0 - t1, rel, extent) - z0 else -1.0e30;
+        let s2 = if (v2) acc.z * scale + rel_dot(r, relative, r1, past + tok1 - t0, rel, extent) - z1 else -1.0e30;
+        let s3 = if (v3) acc.w * scale + rel_dot(r, relative, r1, past + tok1 - t1, rel, extent) - z1 else -1.0e30;
+
+        let mt0 = cm.warp_quad_max_f32(if (s0 > s1) s0 else s1);
+        let mt1 = cm.warp_quad_max_f32(if (s2 > s3) s2 else s3);
+        let m0_new = if (mt0 > m0) mt0 else m0;
+        let m1_new = if (mt1 > m1) mt1 else m1;
+        if (m0_new > m0 || m1_new > m1) {
+            let a0 = math.exp2[f32]((m0 - m0_new) * 1.4426950408889634);
+            let a1 = math.exp2[f32]((m1 - m1_new) * 1.4426950408889634);
+            o0 = scale_o_tile(o0, a0, a1); o1 = scale_o_tile(o1, a0, a1);
+            o2 = scale_o_tile(o2, a0, a1); o3 = scale_o_tile(o3, a0, a1);
+            o4 = scale_o_tile(o4, a0, a1); o5 = scale_o_tile(o5, a0, a1);
+            o6 = scale_o_tile(o6, a0, a1); o7 = scale_o_tile(o7, a0, a1);
+            l0 *= a0;
+            l1 *= a1;
+            m0 = m0_new;
+            m1 = m1_new;
+        }
+
+        let p0 = if (v0) math.exp2[f32]((s0 - m0) * 1.4426950408889634) else 0.0;
+        let p1 = if (v1) math.exp2[f32]((s1 - m0) * 1.4426950408889634) else 0.0;
+        let p2 = if (v2) math.exp2[f32]((s2 - m1) * 1.4426950408889634) else 0.0;
+        let p3 = if (v3) math.exp2[f32]((s3 - m1) * 1.4426950408889634) else 0.0;
+
+        l0 += cm.warp_quad_sum_f32(p0 + p1);
+        l1 += cm.warp_quad_sum_f32(p2 + p3);
+
+        o0 = fp32_v_mma(o0, values, p0, p1, p2, p3, col0, hd, col_base, row, kv, width, t0, t1);
+        o1 = fp32_v_mma(o1, values, p0, p1, p2, p3, col0 + 8, hd, col_base, row, kv, width, t0, t1);
+        o2 = fp32_v_mma(o2, values, p0, p1, p2, p3, col0 + 16, hd, col_base, row, kv, width, t0, t1);
+        o3 = fp32_v_mma(o3, values, p0, p1, p2, p3, col0 + 24, hd, col_base, row, kv, width, t0, t1);
+        o4 = fp32_v_mma(o4, values, p0, p1, p2, p3, col0 + 32, hd, col_base, row, kv, width, t0, t1);
+        o5 = fp32_v_mma(o5, values, p0, p1, p2, p3, col0 + 40, hd, col_base, row, kv, width, t0, t1);
+        o6 = fp32_v_mma(o6, values, p0, p1, p2, p3, col0 + 48, hd, col_base, row, kv, width, t0, t1);
+        o7 = fp32_v_mma(o7, values, p0, p1, p2, p3, col0 + 56, hd, col_base, row, kv, width, t0, t1);
+        first += 8;
+    }
+
+    let inv0 = 1.0 / l0;
+    let inv1 = 1.0 / l1;
+    store_o_tile(mut out, gates, o0, col0, hd, pair, tok0, tok1, h, heads, n, inv0, inv1);
+    store_o_tile(mut out, gates, o1, col0 + 8, hd, pair, tok0, tok1, h, heads, n, inv0, inv1);
+    store_o_tile(mut out, gates, o2, col0 + 16, hd, pair, tok0, tok1, h, heads, n, inv0, inv1);
+    store_o_tile(mut out, gates, o3, col0 + 24, hd, pair, tok0, tok1, h, heads, n, inv0, inv1);
+    store_o_tile(mut out, gates, o4, col0 + 32, hd, pair, tok0, tok1, h, heads, n, inv0, inv1);
+    store_o_tile(mut out, gates, o5, col0 + 40, hd, pair, tok0, tok1, h, heads, n, inv0, inv1);
+    store_o_tile(mut out, gates, o6, col0 + 48, hd, pair, tok0, tok1, h, heads, n, inv0, inv1);
+    store_o_tile(mut out, gates, o7, col0 + 56, hd, pair, tok0, tok1, h, heads, n, inv0, inv1);
+}

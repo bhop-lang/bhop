@@ -1,0 +1,625 @@
+// std/os: the command line, the environment, exit, child processes and
+// descriptor readiness (docs/std.md 6 and 8).
+//
+// Written over the C functions of `shim.c`, next to this file (spec
+// 13.4), and the runtime's functions for exit and children. A child is
+// started with `posix_spawnp`, and every descriptor std opens is
+// close-on-exec, so a child inherits only the streams it is given. This
+// process's ends of the pipes to a child are non-blocking, and the runtime
+// reads and writes them as blocking operations (`bhop_fd_read`,
+// `bhop_fd_write`): a task that would block waits for the pipe to be
+// ready, suspending only itself, and fails with `Cancelled` when its code
+// is cancelled. `Child.wait` waits for the child's end in the same way (a
+// pidfd on Linux), then reaps it.
+
+import "std/fs";
+import "std/io";
+import "std/math";
+import "std/wait";
+
+// ---- C ------------------------------------------------------------------------
+
+extern fn bhop_std_os_argc() c_int;
+extern fn bhop_std_os_arg(i: c_int) ?cstr;
+extern fn bhop_std_os_environ_at(i: c_size_t) ?cstr;
+extern fn bhop_std_os_default_temp_dir() cstr;
+extern fn bhop_std_os_errno(which: c_int) c_int;
+extern fn bhop_std_os_close_fd(fd: c_int) c_int;
+extern fn bhop_std_os_spawn(prog: cstr, args: *const u8, args_len: c_size_t, env: ?*const u8, env_len: c_size_t,
+dir: ?cstr, modes: *const i32, fds: *const i32, process: *isize, mine: *i32) c_int;
+
+// The runtime's (runtime/bhop_rt.c, "I/O readiness" and "Standard streams
+// and processes").
+extern fn bhop_os_exit(code: c_int);
+extern fn bhop_fd_read(fd: c_int, p: *u8, n: u64) i64;
+extern fn bhop_fd_write(fd: c_int, p: ?*const u8, n: u64) i64;
+extern fn bhop_wait_fd(fd: c_int, events: u32, until: i64) c_int;
+extern fn bhop_wait_fds(fds: *const i32, n: u32, events: u32, until: i64) c_int;
+extern fn bhop_child_watch(process: isize, err: *c_int) ?*c_void;
+extern fn bhop_child_wait(child: *c_void, code: *c_int, sig: *c_int) c_int;
+extern fn bhop_child_kill(child: *c_void) c_int;
+extern fn bhop_child_end(child: *c_void);
+extern fn bhop_child_release(child: *c_void);
+
+const BHOP_FD_READ: u32 = 1;
+const BHOP_FD_WRITE: u32 = 2;
+
+// The errno values of bhop_std_os_errno.
+const E_NOSYS: c_int = 0;
+
+// The bytes of a C string.
+fn bytes_of(s: cstr) List[u8] {
+    var out = List[u8].new();
+    unsafe {
+        let n = s.len();
+        out.reserve(n);
+        for (b in raw_slice(s.ptr(), n)) {
+            out.push(math.truncate[u8](b));
+        }
+    }
+    return move out;
+}
+
+// Appends the bytes of `s` and a NUL to `out`; a NUL in `s` is
+// `InvalidInput`.
+fn push_c(out: mut List[u8], s: str, op: io.IoOp) void ! io.IoError {
+    out.reserve(s.len() + 1);
+    for (x in s.bytes()) {
+        if (x == 0) {
+            fail io.IoError.of(.InvalidInput, op, s);
+        }
+        out.push(x);
+    }
+    out.push(0);
+}
+
+// The bytes of `s` and a NUL.
+fn c_bytes(s: str, op: io.IoOp) List[u8] ! io.IoError {
+    var b = List[u8].new();
+    try push_c(mut b, s, op);
+    return move b;
+}
+
+fn c_of(b: []u8) cstr {
+    return unsafe { cstr.from_ptr(b.ptr()) };
+}
+
+// ---- Arguments and the environment --------------------------------------------
+
+/// An argument that is not UTF-8, at `index` in the command line.
+pub struct ArgError: Format {
+    pub index: usize;
+}
+
+pub fn ArgError.format(self, f: mut Formatter) {
+    f.print("ArgError{{ index = {} }}", self.index);
+}
+
+/// The `index`-th command-line argument if present and valid UTF-8, else `null`.
+pub fn arg(index: usize) ?str {
+    let n = unsafe { bhop_std_os_argc() };
+    if (n <= 0 || index >= (n as usize)) { return null; }
+    let a = unsafe { bhop_std_os_arg(index as c_int) } ?? return null;
+    return str.from_utf8(bytes_of(a)) catch return null;
+}
+
+/// The command line: the program's name, then its arguments.
+pub fn args() List[str] ! ArgError {
+    let n = unsafe { bhop_std_os_argc() };
+    var out = List[str].new();
+    for (i in 0..n) {
+        let a = unsafe { bhop_std_os_arg(i) } ?? break;
+        let s = str.from_utf8(bytes_of(a)) catch fail ArgError{ index = i as usize };
+        out.push(s);
+    }
+    return move out;
+}
+
+/// The command line as bytes, the program's name included; it always
+/// succeeds.
+pub fn args_bytes() List[List[u8]] {
+    let n = unsafe { bhop_std_os_argc() };
+    var out = List[List[u8]].new();
+    for (i in 0..n) {
+        let a = unsafe { bhop_std_os_arg(i) } ?? break;
+        out.push(bytes_of(a));
+    }
+    return move out;
+}
+
+// The name and value of the environment entry `b`, or null when it has
+// no `=` after a non-empty name, or is not UTF-8.
+fn entry_of(b: []u8) ?(str, str) {
+    var eq: usize = 0;
+    while (eq < b.len() && b[eq] != b'=') {
+        eq += 1;
+    }
+    if (eq == 0 || eq == b.len()) {
+        return null;
+    }
+    let name = str.from_utf8(b[..eq]) catch return null;
+    let value = str.from_utf8(b[eq + 1..]) catch return null;
+    return (name, value);
+}
+
+/// Every environment variable, in the order of the environment, less
+/// those whose name or value is not UTF-8; a name ends at its first `=`.
+/// Of a name given twice, the first is kept, as `env` finds it.
+pub fn env_all() Map[str, str] {
+    var out = Map[str, str].new();
+    var i: usize = 0;
+    while (true) {
+        let e = unsafe { bhop_std_os_environ_at(i) } ?? break;
+        i += 1;
+        let (name, value) = entry_of(bytes_of(e)) ?? continue;
+        if (!out.contains(name)) {
+            _ = out.insert(name, value);
+        }
+    }
+    return move out;
+}
+
+/// The value of the environment variable `name`, or null when it is not
+/// set or not UTF-8. An empty name, or one holding `=` or a NUL, is never
+/// set.
+pub fn env(name: str) ?str {
+    if (name.len() == 0) {
+        return null;
+    }
+    for (x in name.bytes()) {
+        if (x == b'=' || x == 0) {
+            return null;
+        }
+    }
+    var i: usize = 0;
+    while (true) {
+        let e = unsafe { bhop_std_os_environ_at(i) } ?? return null;
+        i += 1;
+        let b = bytes_of(e);
+        if (b.len() > name.len() && b[name.len()] == b'=' && starts_with(b, name)) {
+            let (_, value) = entry_of(b) ?? return null;
+            return value;
+        }
+    }
+    return null;
+}
+
+// Whether `b` starts with the bytes of `s`.
+fn starts_with(b: []u8, s: str) bool {
+    if (b.len() < s.len()) {
+        return false;
+    }
+    for (i, x in s.bytes()) {
+        if (b[i] != x) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The directory for temporary files: TMPDIR when it is set and not
+/// empty, else the platform default. The directory is neither created nor checked.
+pub fn temp_dir() str {
+    let t = env("TMPDIR") ?? "";
+    if (t.len() > 0) { return t; }
+    let path = unsafe { bhop_std_os_default_temp_dir() };
+    return str.from_utf8(bytes_of(path)) catch ".";
+}
+
+/// Ends the process at once with status `code`, after flushing what
+/// `io.print` buffered; no `defer`, `errdefer` or `drop` runs.
+pub fn exit(code: i32) never {
+    unsafe { bhop_os_exit(code); }
+    panic("os.exit returned");
+}
+
+// ---- Command ----------------------------------------------------------------------
+
+/// What a child's standard stream is connected to.
+pub enum Stdio {
+    Inherit;
+    Pipe;
+    Null;
+    File{ file: fs.File; }
+}
+
+// The stream modes of bhop_std_os_spawn.
+const MODE_INHERIT: i32 = 1;
+const MODE_PIPE: i32 = 2;
+const MODE_NULL: i32 = 3;
+const MODE_FILE: i32 = 4;
+
+/// A program to run, with its arguments, environment, directory and
+/// streams. Owned, so it may be moved to a task that runs it.
+pub struct Command {
+    program: str;
+    argv: List[str];
+    changes: List[(str, str)];
+    cwd: ?str;
+    stdin_s: ?Stdio;
+    stdout_s: ?Stdio;
+    stderr_s: ?Stdio;
+}
+
+/// A command that runs `program`: looked up in PATH unless it holds `/`.
+pub fn Command.new(program: str) Command {
+    return Command{ program = program, argv = .new(), changes = .new(), cwd = null,
+    stdin_s = null, stdout_s = null, stderr_s = null };
+}
+
+/// Adds an argument.
+pub fn Command.arg(mut self, a: str) {
+    self.argv.push(a);
+}
+
+/// Adds arguments, in order.
+pub fn Command.args(mut self, a: []str) {
+    for (x in a) {
+        self.argv.push(x);
+    }
+}
+
+/// Sets an environment variable of the child; the last setting of a name
+/// wins.
+pub fn Command.env(mut self, name: str, value: str) {
+    self.changes.push((name, value));
+}
+
+/// Sets the child's working directory.
+pub fn Command.dir(mut self, path: str) {
+    self.cwd = path;
+}
+
+/// Connects the child's standard input.
+pub fn Command.stdin(mut self, s: move Stdio) {
+    self.stdin_s = move s;
+}
+
+/// Connects the child's standard output.
+pub fn Command.stdout(mut self, s: move Stdio) {
+    self.stdout_s = move s;
+}
+
+/// Connects the child's standard error.
+pub fn Command.stderr(mut self, s: move Stdio) {
+    self.stderr_s = move s;
+}
+
+// The mode of a stream set to `s`, `dflt` when it is not set, and its
+// descriptor for MODE_FILE.
+fn mode_of(s: ?Stdio, dflt: i32)(i32, i32) {
+    if let (x = s) {
+        return match (x) {
+            Inherit => (MODE_INHERIT, -1),
+            Pipe => (MODE_PIPE, -1),
+            Null => (MODE_NULL, -1),
+            File(f) => (MODE_FILE, f.file.raw_fd()),
+        };
+    }
+    return (dflt, -1);
+}
+
+/// The operation to wait for on an owned descriptor.
+pub enum FdInterest { Read; Write; }
+
+/// Owns one open descriptor. Dropping the owner closes the descriptor.
+pub struct OwnedFd {
+    fd: i32;
+}
+
+/// Takes sole ownership of a valid open descriptor. The caller must not
+/// retain ownership or allow anyone else to close it. This does not change
+/// the descriptor's flags or access mode.
+pub unsafe fn OwnedFd.from_raw_fd(fd: i32) OwnedFd {
+    return OwnedFd{ fd = fd };
+}
+
+/// The descriptor number, without transferring ownership. It is not valid
+/// for foreign operations after the owner closes it.
+pub fn OwnedFd.raw_fd(self) i32 {
+    return self.fd;
+}
+
+/// Waits for readiness using the current task's cancellation and deadline.
+/// Readiness is advisory: retry a nonblocking operation after waiting.
+/// The borrowed owner keeps the descriptor open through wait cleanup.
+pub fn OwnedFd.wait_ready(self, interest: FdInterest) void ! io.IoError {
+    let events = match (interest) {
+        .Read => BHOP_FD_READ,
+        .Write => BHOP_FD_WRITE,
+    };
+    let result = unsafe { bhop_wait_fd(self.fd, events, i64.MAX) };
+    if (result < 0) {
+        fail io.IoError.os(-result, .Wait, null);
+    }
+}
+
+/// Consumes the owner even on error. Never retries closing the descriptor.
+pub fn OwnedFd.close(move self) void ! io.IoError {
+    var owner = move self;
+    let fd = owner.fd;
+    owner.fd = -1;
+    let result = unsafe { bhop_std_os_close_fd(fd) };
+    if (result < 0) {
+        fail io.IoError.os(-result, .Close, null);
+    }
+}
+
+fn OwnedFd.drop(mut self) {
+    if (self.fd >= 0) {
+        _ = unsafe { bhop_std_os_close_fd(self.fd) };
+    }
+}
+
+/// One end of a pipe to a child: a `Sink` for its standard input, a
+/// `Source` for its output. Owned; `drop` closes it.
+pub struct Pipe: io.Source, io.Sink {
+    f: fs.File;
+}
+
+pub fn Pipe.read_watch(self) wait.ReadWatch ! io.IoError {
+    return self.f.read_watch();
+}
+
+pub fn Pipe.fill(mut self, dst: mut List[u8]) usize ! io.IoError {
+    var r: i64 = 0;
+    let fd = self.f.raw_fd();
+    unsafe {
+        dst.fill_spare() do(mut room, mut n) {
+            r = unsafe { bhop_fd_read(fd, room.ptr_mut(), room.len() as u64) };
+            if (r > 0) {
+                n = r as usize;
+            }
+        };
+    }
+    if (r < 0) {
+        fail io.IoError.os((-r) as i32, .Read, null);
+    }
+    return r as usize;
+}
+
+pub fn Pipe.send_to(mut self, sink: mut dyn io.Sink, limit: u64) ?u64 ! io.IoError {
+    return null;
+}
+
+/// One write, a blocking operation: of `head` when it is not empty, else
+/// of `data` when `splat` is not 0. It may be short.
+pub fn Pipe.drain(mut self, head: []u8, data: []u8, splat: usize) usize ! io.IoError {
+    var r: i64 = 0;
+    if (head.len() > 0) {
+        r = unsafe { bhop_fd_write(self.f.raw_fd(), head.ptr(), head.len() as u64) };
+    } else if (splat > 0 && data.len() > 0) {
+        r = unsafe { bhop_fd_write(self.f.raw_fd(), data.ptr(), data.len() as u64) };
+    }
+    if (r < 0) {
+        fail io.IoError.os((-r) as i32, .Write, null);
+    }
+    return r as usize;
+}
+
+pub fn Pipe.flush(mut self) void ! io.IoError {
+}
+
+/// How a child ended. Plain.
+pub struct ExitStatus: Plain, Eq {
+    status: i32; // the exit status, or -1
+    sig: i32; // signal number, 0 for an exit code, -1 if unavailable
+}
+
+pub pure fn ExitStatus.eq(self, other: ExitStatus) bool {
+    return self.status == other.status && self.sig == other.sig;
+}
+
+/// The exit status, or null when a signal ended the child.
+pub fn ExitStatus.code(self) ?i32 {
+    if (self.sig != 0) {
+        return null;
+    }
+    return self.status;
+}
+
+/// The number of the signal that ended the child, or null.
+pub fn ExitStatus.signal(self) ?i32 {
+    if (self.sig <= 0) {
+        return null;
+    }
+    return self.sig;
+}
+
+/// Whether the exit status is 0.
+pub fn ExitStatus.success(self) bool {
+    return self.sig == 0 && self.status == 0;
+}
+
+/// A running child, with a pipe for each stream set to `Pipe`.
+pub struct Child {
+    pub stdin: ?Pipe;
+    pub stdout: ?Pipe;
+    pub stderr: ?Pipe;
+    rec: *c_void; // the runtime's record of the child
+}
+
+fn Child.drop(mut self) {
+    unsafe { bhop_child_release(self.rec); }
+}
+
+/// Closes the child's standard input if this still holds it, then waits
+/// for the child to end. Cancelling it kills the child: `Cancelled`, op
+/// `Wait`.
+pub fn Child.wait(mut self) ExitStatus ! io.IoError {
+    self.stdin = null;
+    var code: c_int = 0;
+    var sig: c_int = 0;
+    if (unsafe { bhop_child_wait(self.rec, ptr_of(mut code), ptr_of(mut sig)) } != 0) {
+        fail io.IoError.of(.Cancelled, .Wait, null);
+    }
+    return ExitStatus{ status = code, sig = sig };
+}
+
+/// Forcibly terminates the child, unless it has ended.
+pub fn Child.kill(mut self) void ! io.IoError {
+    let r = unsafe { bhop_child_kill(self.rec) };
+    if (r != 0) {
+        fail io.IoError.os(r, .Kill, null);
+    }
+}
+
+/// What `output` collects.
+pub struct Output {
+    pub status: ExitStatus;
+    pub stdout: List[u8];
+    pub stderr: List[u8];
+}
+
+/// Starts the child; streams not set are inherited.
+pub fn Command.start(mut self) Child ! io.IoError {
+    return try self.launch(MODE_INHERIT, MODE_INHERIT, MODE_INHERIT);
+}
+
+/// Runs the child to its end, with standard input `Null` and standard
+/// output and error `Pipe` unless set, and collects its output. Cancelled,
+/// it kills and reaps the child; in cancelled code it starts none.
+pub fn Command.output(mut self) Output ! io.IoError {
+    if (builtin.is_cancelled()) {
+        fail io.IoError.of(.Cancelled, .Wait, null);
+    }
+    var child = try self.launch(MODE_NULL, MODE_PIPE, MODE_PIPE);
+    var out = List[u8].new();
+    var err = List[u8].new();
+    var po = take(mut child.stdout);
+    var pe = take(mut child.stderr);
+    var fds = [2]i32{ -1, -1 };
+    while (po != null || pe != null) {
+        fds[0] = if (po != null) po!.f.raw_fd() else -1;
+        fds[1] = if (pe != null) pe!.f.raw_fd() else -1;
+        let ready = unsafe { bhop_wait_fds(fds.ptr(), 2, BHOP_FD_READ, i64.MAX) };
+        if (ready < 0) {
+            fail killed(mut child, io.IoError.os(-ready, .Read, null));
+        }
+        if ((ready & 1) != 0) {
+            let more = collect(mut po!, mut out) catch (e) fail killed(mut child, e);
+            if (!more) {
+                po = null;
+            }
+        }
+        if ((ready & 2) != 0) {
+            let more = collect(mut pe!, mut err) catch (e) fail killed(mut child, e);
+            if (!more) {
+                pe = null;
+            }
+        }
+    }
+    let status = child.wait() catch (e) fail killed(mut child, e);
+    return Output{ status = status, stdout = move out, stderr = move err };
+}
+
+// The error `e` of `output`'s reads and wait; a cancelled one kills and
+// reaps the child, and is the error of a cancelled wait (std.md 6).
+fn killed(child: mut Child, e: io.IoError) io.IoError {
+    if (e.kind != .Cancelled) {
+        return e;
+    }
+    unsafe { bhop_child_end(child.rec); }
+    return io.IoError.of(.Cancelled, .Wait, null);
+}
+
+// One read from `p` onto `out`; false at the end.
+fn collect(p: mut Pipe, out: mut List[u8]) bool ! io.IoError {
+    if (out.capacity() - out.len() < 4096) {
+        out.reserve(if (out.len() < 4096) 4096 else out.len());
+    }
+    let n = try p.fill(mut out);
+    return n > 0;
+}
+
+// The `env` changes as entries "NAME=value" and NULs, the last change of a
+// name only.
+fn Command.env_blob(self) List[u8] ! io.IoError {
+    var b = List[u8].new();
+    for (k, ch in self.changes) {
+        var later = false;
+        for (j in k + 1..self.changes.len()) {
+            if (self.changes[j].0 == ch.0) {
+                later = true;
+            }
+        }
+        if (later) {
+            continue;
+        }
+        if (ch.0 .len() == 0 || ch.0 .contains("=")) {
+            fail io.IoError.of(.InvalidInput, .Spawn, ch.0);
+        }
+        for (x in ch.0 .bytes()) {
+            if (x == 0) {
+                fail io.IoError.of(.InvalidInput, .Spawn, ch.0);
+            }
+            b.push(x);
+        }
+        b.push(b'=');
+        try push_c(mut b, ch.1, .Spawn);
+    }
+    return move b;
+}
+
+// Starts the child, with modes `d0`, `d1`, `d2` for streams not set.
+fn Command.launch(mut self, d0: i32, d1: i32, d2: i32) Child ! io.IoError {
+    let prog = try c_bytes(self.program, .Spawn);
+    var argv = List[u8].new();
+    try push_c(mut argv, self.program, .Spawn);
+    for (a in self.argv) {
+        try push_c(mut argv, a, .Spawn);
+    }
+    let envb = try self.env_blob();
+    var dir = List[u8].new();
+    if let (d = self.cwd) {
+        dir = try c_bytes(d, .Spawn);
+    }
+
+    let (m0, f0) = mode_of(self.stdin_s, d0);
+    let (m1, f1) = mode_of(self.stdout_s, d1);
+    let (m2, f2) = mode_of(self.stderr_s, d2);
+    let modes = [3]i32{ m0, m1, m2 };
+    let fds = [3]i32{ f0, f1, f2 };
+    var mine = [3]i32{ -1, -1, -1 };
+    var process: isize = 0;
+
+    // What this process wrote to its standard output comes first.
+    io.flush();
+
+    let r = unsafe {
+        bhop_std_os_spawn(c_of(prog), argv.ptr(), argv.len(), envb.ptr(), envb.len(),
+        if (self.cwd != null) c_of(dir) else null, modes.ptr(), fds.ptr(),
+        ptr_of(mut process), mine.ptr_mut())
+    };
+    if (r != 0) {
+        fail io.IoError.os(r, .Spawn, self.program);
+    }
+    var watch_err: c_int = 0;
+    let rec = unsafe { bhop_child_watch(process, ptr_of(mut watch_err)) };
+    if (rec == null) {
+        // The runtime has killed and reaped the child: it cannot wait for
+        // it as a blocking operation. The pipes close with `mine`.
+        for (fd in mine) {
+            if (fd >= 0) {
+                _ = unsafe { fs.File.from_raw_fd(fd) };
+            }
+        }
+        var e = io.IoError.os(watch_err, .Spawn, self.program);
+        if (watch_err == unsafe { bhop_std_os_errno(E_NOSYS) }) {
+            e.kind = .Other;
+            e.detail = "waiting for a child needs pidfd_open, Linux 5.3 or later";
+        }
+        fail e;
+    }
+    var child = Child{ stdin = null, stdout = null, stderr = null, rec = rec! };
+    if (mine[0] >= 0) {
+        child.stdin = Pipe{ f = unsafe { fs.File.from_raw_fd(mine[0]) } };
+    }
+    if (mine[1] >= 0) {
+        child.stdout = Pipe{ f = unsafe { fs.File.from_raw_fd(mine[1]) } };
+    }
+    if (mine[2] >= 0) {
+        child.stderr = Pipe{ f = unsafe { fs.File.from_raw_fd(mine[2]) } };
+    }
+    return move child;
+}

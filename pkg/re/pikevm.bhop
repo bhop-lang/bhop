@@ -1,0 +1,444 @@
+// PikeVM: linear-time Thompson NFA simulation with leftmost-first priority
+// and full capture group tracking. Reusable `Cache` allows zero-allocation
+// matching in hot loops while keeping `Regex` immutable and `Send`.
+
+struct SparseSet {
+    dense: List[usize];
+    sparse: List[usize];
+}
+
+fn SparseSet.new(cap: usize) SparseSet {
+    var dense = List[usize].new();
+    dense.reserve(cap);
+    var sparse = List[usize].new();
+    sparse.reserve(cap);
+    for (_ in (0 as usize)..cap) { sparse.push(0); }
+    return SparseSet{ dense = move dense, sparse = move sparse };
+}
+
+@inline fn SparseSet.clear(mut self) {
+    self.dense.clear();
+}
+
+@inline fn SparseSet.contains(self, id: usize) bool {
+    let idx = self.sparse[id];
+    return idx < self.dense.len() && self.dense[idx] == id;
+}
+
+@inline fn SparseSet.insert(mut self, id: usize) bool {
+    if (self.contains(id)) { return false; }
+    let idx = self.dense.len();
+    self.sparse[id] = idx;
+    self.dense.push(id);
+    return true;
+}
+
+struct StackFrame: Plain {
+    kind: u8; // 0 = Explore(pc), 1 = Restore(slot, prev_val, has_val)
+    a: usize;
+    b: usize;
+    has_val: bool;
+}
+
+struct BtFrame: Plain {
+    kind: u8; // 0 = Try(pc, at), 1 = Restore(slot, prev_val, has_val)
+    a: usize;
+    b: usize;
+    has_val: bool;
+}
+
+const BT_MAX_BITS: usize = 32768;
+
+/// Caller-owned reusable matching scratch. Create one per worker or hot loop
+/// via `Regex.new_cache()` to avoid per-call allocations.
+pub struct Cache {
+    nfa_len: usize;
+    slot_len: usize;
+    curr_set: SparseSet;
+    next_set: SparseSet;
+    curr_slots: List[?usize];
+    next_slots: List[?usize];
+    work_slots: List[?usize];
+    best_slots: List[?usize];
+    stack: List[StackFrame];
+    bt_visited: List[u64];
+    bt_stack: List[BtFrame];
+    dfa: LazyDfa;
+    rev_dfa: LazyDfa;
+}
+
+fn Cache.for_nfa(nfa: Nfa) Cache {
+    let n = nfa.insts.len();
+    let rn = nfa.rev_insts.len();
+    let s = nfa.capture_count * 2;
+    var curr_slots = List[?usize].new();
+    curr_slots.reserve(n * s);
+    var next_slots = List[?usize].new();
+    next_slots.reserve(n * s);
+    var work_slots = List[?usize].new();
+    work_slots.reserve(s);
+    var best_slots = List[?usize].new();
+    best_slots.reserve(s);
+    for (_ in (0 as usize)..n * s) {
+        curr_slots.push(null);
+        next_slots.push(null);
+    }
+    for (_ in (0 as usize)..s) {
+        work_slots.push(null);
+        best_slots.push(null);
+    }
+    var stack = List[StackFrame].new();
+    stack.reserve(64);
+    var bt_visited = List[u64].new();
+    var bt_stack = List[BtFrame].new();
+    bt_stack.reserve(64);
+    return Cache{
+        nfa_len = n,
+        slot_len = s,
+        curr_set = SparseSet.new(n),
+        next_set = SparseSet.new(n),
+        curr_slots = move curr_slots,
+        next_slots = move next_slots,
+        work_slots = move work_slots,
+        best_slots = move best_slots,
+        stack = move stack,
+        bt_visited = move bt_visited,
+        bt_stack = move bt_stack,
+        dfa = LazyDfa.new(n),
+        rev_dfa = LazyDfa.new(if (rn > 0) rn else 1),
+    };
+}
+
+fn Cache.ensure_nfa(mut self, nfa: Nfa) {
+    let n = nfa.insts.len();
+    let s = nfa.capture_count * 2;
+    if (self.nfa_len == n && self.slot_len == s) { return; }
+    self = Cache.for_nfa(nfa);
+}
+
+@inline fn is_ascii_word_byte(b: u8) bool {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') ||
+    (b >= b'0' && b <= b'9') || b == b'_';
+}
+
+@inline fn decode_utf8_at(haystack: []u8, at: usize) u32 {
+    let b0 = haystack[at] as u32;
+    if (b0 < 0x80) { return b0; }
+    if ((b0 & 0xE0) == 0xC0) {
+        return ((b0 & 0x1F) << 6) | ((haystack[at + 1] as u32) & 0x3F);
+    }
+    if ((b0 & 0xF0) == 0xE0) {
+        return ((b0 & 0x0F) << 12) | (((haystack[at + 1] as u32) & 0x3F) << 6) |
+        ((haystack[at + 2] as u32) & 0x3F);
+    }
+    return ((b0 & 0x07) << 18) | (((haystack[at + 1] as u32) & 0x3F) << 12) |
+    (((haystack[at + 2] as u32) & 0x3F) << 6) | ((haystack[at + 3] as u32) & 0x3F);
+}
+
+@inline fn decode_utf8_before(haystack: []u8, at: usize) u32 {
+    var p = at - 1;
+    while (p > 0 && (haystack[p]& 0xC0) == 0x80) { p -= 1; }
+    return decode_utf8_at(haystack, p);
+}
+
+@inline fn check_look(kind: LookKind, haystack: []u8, at: usize) bool {
+    let n = haystack.len();
+    match (kind) {
+        .StartText => return at == 0,
+        .EndText => return at == n,
+        .StartLine => return at == 0 || haystack[at - 1] == b'\n',
+        .EndLine => return at == n || haystack[at] == b'\n',
+        .StartLineCRLF => {
+            if (at == 0) { return true; }
+            let prev = haystack[at - 1];
+            if (prev == b'\n') { return true; }
+            if (prev == b'\r' && (at == n || haystack[at] != b'\n')) { return true; }
+            return false;
+        },
+        .EndLineCRLF => {
+            if (at == n) { return true; }
+            let cur = haystack[at];
+            if (cur == b'\r') { return true; }
+            if (cur == b'\n' && (at == 0 || haystack[at - 1] != b'\r')) { return true; }
+            return false;
+        },
+        .WordAscii => {
+            let before = at > 0 && is_ascii_word_byte(haystack[at - 1]);
+            let after = at < n && is_ascii_word_byte(haystack[at]);
+            return before != after;
+        },
+        .NotWordAscii => {
+            let before = at > 0 && is_ascii_word_byte(haystack[at - 1]);
+            let after = at < n && is_ascii_word_byte(haystack[at]);
+            return before == after;
+        },
+        .WordUnicode => {
+            let before = at > 0 && is_unicode_word_char(decode_utf8_before(haystack, at));
+            let after = at < n && is_unicode_word_char(decode_utf8_at(haystack, at));
+            return before != after;
+        },
+        .NotWordUnicode => {
+            let before = at > 0 && is_unicode_word_char(decode_utf8_before(haystack, at));
+            let after = at < n && is_unicode_word_char(decode_utf8_at(haystack, at));
+            return before == after;
+        },
+    }
+}
+
+// Compute epsilon-closure from `start_pc` at byte offset `at`, inserting
+// reachable non-epsilon states into `dst_set` and copying `work_slots` into
+// `dst_slots` (when `num_slots > 0`).
+fn epsilon_closure(
+    nfa: Nfa,
+    haystack: []u8,
+    at: usize,
+    start_pc: usize,
+    num_slots: usize,
+    dst_set: mut SparseSet,
+    dst_slots: mut List[?usize],
+    work_slots: mut List[?usize],
+    stack: mut List[StackFrame]
+) {
+    stack.clear();
+    stack.push(StackFrame{ kind = 0, a = start_pc, b = 0, has_val = false });
+    while (stack.len() > 0) {
+        let frame = stack.pop()!;
+        if (frame.kind == 1) {
+            if (frame.a < num_slots) {
+                work_slots[frame.a] = if (frame.has_val) frame.b else null;
+            }
+            continue;
+        }
+        var pc = frame.a;
+        while (true) {
+            if (!dst_set.insert(pc)) { break; }
+            match (nfa.insts[pc]) {
+                Goto(next) => { pc = next; },
+                Look(l) => {
+                    if (!check_look(l.kind, haystack, at)) { break; }
+                    pc = l.next;
+                },
+                Split(sp) => {
+                    // Push `b` first so `a` is explored first (leftmost-first priority).
+                    stack.push(StackFrame{ kind = 0, a = sp.b, b = 0, has_val = false });
+                    pc = sp.a;
+                },
+                Capture(cap) => {
+                    if (cap.slot < num_slots) {
+                        let prev = work_slots[cap.slot];
+                        stack.push(StackFrame{
+                            kind = 1,
+                            a = cap.slot,
+                            b = prev ?? 0,
+                            has_val = prev != null,
+                        });
+                        work_slots[cap.slot] = at;
+                    }
+                    pc = cap.next;
+                },
+                Match, Byte(_), Sparse(_) => {
+                    if (num_slots > 0) {
+                        let base = pc * num_slots;
+                        for (k in (0 as usize)..num_slots) {
+                            dst_slots[base + k] = work_slots[k];
+                        }
+                    }
+                    break;
+                },
+            }
+        }
+    }
+}
+
+fn is_utf8_boundary(haystack: []u8, pos: usize) bool {
+    return pos == 0 || pos >= haystack.len() || (haystack[pos]& 0xC0) != 0x80;
+}
+
+// Run PikeVM on `haystack` starting at byte offset `start` (must be <= haystack.len()).
+// If `anchored` is true, only matches starting at `start` are considered.
+// `num_slots` is 0 for `is_match`, 2 for `find`, or `nfa.capture_count * 2` for `captures`.
+// Returns true if a match was found (with results in `cache.best_slots[..num_slots]`).
+fn pikevm_search(
+    nfa: Nfa,
+    cache: mut Cache,
+    haystack: []u8,
+    start: usize,
+    end_bound: usize,
+    anchored: bool,
+    num_slots: usize
+) bool {
+    var search_start = start;
+    if (!is_utf8_boundary(haystack, search_start)) {
+        if (anchored) { return false; }
+        while (search_start <= end_bound && !is_utf8_boundary(haystack, search_start)) {
+            search_start += 1;
+        }
+        if (search_start > end_bound) { return false; }
+    }
+    cache.ensure_nfa(nfa);
+    cache.curr_set.clear();
+    cache.next_set.clear();
+    for (k in (0 as usize)..num_slots) {
+        cache.work_slots[k] = null;
+        cache.best_slots[k] = null;
+    }
+    let start_pc = if (anchored) nfa.start_anchored else nfa.start_unanchored;
+    epsilon_closure(nfa, haystack, search_start, start_pc, num_slots,
+    mut cache.curr_set, mut cache.curr_slots, mut cache.work_slots, mut cache.stack);
+
+    var matched = false;
+    var at = search_start;
+    while (at <= end_bound) {
+        if (cache.curr_set.dense.len() == 0) { break; }
+        cache.next_set.clear();
+        let has_byte = at < end_bound;
+        let b: u8 = if (has_byte) haystack[at] else 0;
+        for (idx in (0 as usize)..cache.curr_set.dense.len()) {
+            let pc = cache.curr_set.dense[idx];
+            match (nfa.insts[pc]) {
+                Match => {
+                    matched = true;
+                    if (num_slots > 0) {
+                        let base = pc * num_slots;
+                        for (k in (0 as usize)..num_slots) {
+                            cache.best_slots[k] = cache.curr_slots[base + k];
+                        }
+                    }
+                    // Leftmost-first: lower-priority threads in `curr_set` cannot beat this match.
+                    break;
+                },
+                Byte(br) => {
+                    if (has_byte && b >= br.lo && b <= br.hi) {
+                        if (num_slots > 0) {
+                            let base = pc * num_slots;
+                            for (k in (0 as usize)..num_slots) {
+                                cache.work_slots[k] = cache.curr_slots[base + k];
+                            }
+                        }
+                        epsilon_closure(nfa, haystack, at + 1, br.next, num_slots,
+                        mut cache.next_set, mut cache.next_slots, mut cache.work_slots, mut cache.stack);
+                    }
+                },
+                Sparse(sp) => {
+                    if (has_byte) {
+                        for (t_i in sp.start..sp.start + sp.len) {
+                            let tr = nfa.trans[t_i];
+                            if (b >= tr.lo && b <= tr.hi) {
+                                if (num_slots > 0) {
+                                    let base = pc * num_slots;
+                                    for (k in (0 as usize)..num_slots) {
+                                        cache.work_slots[k] = cache.curr_slots[base + k];
+                                    }
+                                }
+                                epsilon_closure(nfa, haystack, at + 1, tr.next, num_slots,
+                                mut cache.next_set, mut cache.next_slots, mut cache.work_slots, mut cache.stack);
+                                break;
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        // For is_match (num_slots == 0), stop as soon as any match is found.
+        if (matched && num_slots == 0) { return true; }
+        swap(mut cache.curr_set, mut cache.next_set);
+        swap(mut cache.curr_slots, mut cache.next_slots);
+        at += 1;
+    }
+    return matched;
+}
+
+// Linear-time Bounded Backtracker for anchored capture extraction on small
+// match windows [start, end_bound]. Mutates `cache.best_slots` in place with
+// zero slot-table copies; guaranteed O(window_len * nfa_len) via visited bitset.
+fn backtrack_captures(
+    nfa: Nfa,
+    cache: mut Cache,
+    haystack: []u8,
+    start: usize,
+    end_bound: usize,
+    num_slots: usize
+) bool {
+    let nfa_len = nfa.insts.len();
+    let stride = end_bound - start + 1;
+    let total_bits = nfa_len * stride;
+    let words = (total_bits + 63) / 64;
+    if (cache.bt_visited.len() < words) {
+        cache.bt_visited.reserve(words - cache.bt_visited.len());
+        while (cache.bt_visited.len() < words) { cache.bt_visited.push(0); }
+    }
+    for (w in (0 as usize)..words) { cache.bt_visited[w] = 0; }
+    for (k in (0 as usize)..num_slots) { cache.best_slots[k] = null; }
+    cache.bt_stack.clear();
+    cache.bt_stack.push(BtFrame{ kind = 0, a = nfa.start_anchored, b = start, has_val = false });
+
+    while (cache.bt_stack.len() > 0) {
+        let frame = cache.bt_stack.pop()!;
+        if (frame.kind == 1) {
+            if (frame.a < num_slots) {
+                cache.best_slots[frame.a] = if (frame.has_val) frame.b else null;
+            }
+            continue;
+        }
+        var pc = frame.a;
+        var at = frame.b;
+        while (true) {
+            let bit_idx = pc * stride + (at - start);
+            let word = bit_idx >> 6;
+            let mask: u64 = (1 as u64) << ((bit_idx & 63) as u64);
+            if ((cache.bt_visited[word]& mask) != 0) { break; }
+            cache.bt_visited[word] |= mask;
+            match (nfa.insts[pc]) {
+                Match => return true,
+                Goto(next) => { pc = next; },
+                Split(sp) => {
+                    cache.bt_stack.push(BtFrame{ kind = 0, a = sp.b, b = at, has_val = false });
+                    pc = sp.a;
+                },
+                Capture(cap) => {
+                    if (cap.slot < num_slots) {
+                        let prev = cache.best_slots[cap.slot];
+                        cache.bt_stack.push(BtFrame{
+                            kind = 1,
+                            a = cap.slot,
+                            b = prev ?? 0,
+                            has_val = prev != null,
+                        });
+                        cache.best_slots[cap.slot] = at;
+                    }
+                    pc = cap.next;
+                },
+                Byte(br) => {
+                    if (at >= end_bound) { break; }
+                    let b = haystack[at];
+                    if (b < br.lo || b > br.hi) { break; }
+                    at += 1;
+                    pc = br.next;
+                },
+                Sparse(sp) => {
+                    if (at >= end_bound) { break; }
+                    let b = haystack[at];
+                    var found = false;
+                    var next_pc: usize = 0;
+                    for (t_i in sp.start..sp.start + sp.len) {
+                        let tr = nfa.trans[t_i];
+                        if (b >= tr.lo && b <= tr.hi) {
+                            next_pc = tr.next;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) { break; }
+                    at += 1;
+                    pc = next_pc;
+                },
+                Look(l) => {
+                    if (!check_look(l.kind, haystack, at)) { break; }
+                    pc = l.next;
+                },
+            }
+        }
+    }
+    return false;
+}

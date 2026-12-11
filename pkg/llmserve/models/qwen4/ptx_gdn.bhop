@@ -1,0 +1,415 @@
+// 2-Stage Chunked Parallel WY Gated Delta Net (GDN) prefill kernels using FP16 Tensor Core MMAs
+// (`tile[f16, 16, 16]` + `subgroup.mma` with `ldmatrix.x4`).
+//
+// Stage 1 (`qwen4_gdn_wy_prep`): 1 block per (32-token chunk, value head) = 1,024 blocks for n=1024.
+// Computes G, beta, A_inv = (I + L)^{-1}, and causal M = exp(G_r - G_c) * (Q @ K^T) once per head.
+//
+// Stage 2 (`qwen4_gdn_wy_recur`): 4 blocks per value head (V_tile = 32, D = 128, 24 KiB smem).
+// Pure Tensor Core MMA recurrence with FP32 state kept in warp registers across all chunks.
+
+import "std/math";
+
+// Stage 1: Grid = dims(128, ((n + 31) / 32) * nv, 1), hd == 128.
+@workgroup_size(128, 2)
+kernel fn qwen4_gdn_wy_prep(
+    conv_out: []f32, ba: []f32, dt_bias: []f32, ssm_a: []f32,
+    gdn_a: []mut f16, gdn_m: []mut f16, gdn_g: []mut f32,
+    nk: usize, nv: usize, n: usize
+) {
+    let bid = workgroup.id_y();
+    let c_idx = bid / nv;
+    let h = bid % nv;
+    let t0 = c_idx * 32;
+    if (t0 >= n) { return; }
+
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane() as usize;
+    let kh = h & (nk - 1);
+    let kdim = nk * 128;
+    let vdim = nv * 128;
+    let conv_dim = 2 * kdim + vdim;
+    let z16: f16 = (0.0 as f32) as f16;
+
+    @workgroup var smem_k: [4096]f16;
+    @workgroup var smem_q: [4096]f16;
+    @workgroup var smem_mat: [1024]f32;
+    @workgroup var smem_inv: [1024]f32;
+    @workgroup var smem_g: [32]f32;
+    @workgroup var smem_beta: [32]f32;
+
+    let wr = (sg >> 1) * 16;
+    let wc = (sg & 1) * 16;
+
+    // 1. Load Q[32, 128] and K[32, 128] into shared f16 (ILP=4), and compute beta/g in parallel on warp 0.
+    if (t0 + 32 <= n) {
+        let q_col = kh * 128 + tid;
+        let k_col = kdim + q_col;
+        for (r4 in 0..8 as usize) {
+            let r = r4 << 2;
+            let b0 = (t0 + r) * conv_dim;
+            let b1 = b0 + conv_dim;
+            let b2 = b1 + conv_dim;
+            let b3 = b2 + conv_dim;
+            let q0 = conv_out[b0 + q_col] as f16; let k0 = conv_out[b0 + k_col] as f16;
+            let q1 = conv_out[b1 + q_col] as f16; let k1 = conv_out[b1 + k_col] as f16;
+            let q2 = conv_out[b2 + q_col] as f16; let k2 = conv_out[b2 + k_col] as f16;
+            let q3 = conv_out[b3 + q_col] as f16; let k3 = conv_out[b3 + k_col] as f16;
+            smem_q[r * 128 + tid] = q0;       smem_k[r * 128 + tid] = k0;
+            smem_q[(r + 1) * 128 + tid] = q1; smem_k[(r + 1) * 128 + tid] = k1;
+            smem_q[(r + 2) * 128 + tid] = q2; smem_k[(r + 2) * 128 + tid] = k2;
+            smem_q[(r + 3) * 128 + tid] = q3; smem_k[(r + 3) * 128 + tid] = k3;
+        }
+    } else {
+        for (r in 0..32 as usize) {
+            if (t0 + r < n) {
+                let c_base = (t0 + r) * conv_dim;
+                smem_q[r * 128 + tid] = conv_out[c_base + kh * 128 + tid] as f16;
+                smem_k[r * 128 + tid] = conv_out[c_base + kdim + kh * 128 + tid] as f16;
+            } else {
+                smem_q[r * 128 + tid] = z16;
+                smem_k[r * 128 + tid] = z16;
+            }
+        }
+    }
+    if (sg == 0) {
+        if (t0 + lane < n) {
+            let ba_base = (t0 + lane) * 2 * nv;
+            smem_beta[lane] = 1.0 / (1.0 + math.exp[f32](-ba[ba_base + h]));
+            let a_in = ba[ba_base + nv + h] + dt_bias[h];
+            let sp = if (a_in > 20.0) a_in else if (a_in < -20.0) math.exp[f32](a_in) else math.log[f32](1.0 + math.exp[f32](a_in));
+            smem_g[lane] = ssm_a[h] * sp;
+        } else {
+            smem_beta[lane] = 0.0;
+            smem_g[lane] = 0.0;
+        }
+    }
+    workgroup.barrier();
+
+    if (tid == 0) {
+        var cum: f32 = 0.0;
+        let g_out = bid * 64;
+        for (r in 0..32 as usize) {
+            cum += smem_g[r];
+            smem_g[r] = cum;
+            gdn_g[g_out + r] = cum;
+            gdn_g[g_out + 32 + r] = smem_beta[r];
+        }
+    }
+    workgroup.barrier();
+
+    // 2. Compute K @ K^T [32, 32] via FP16 Tensor Core MMAs.
+    var kk = tile[f32, 16, 16].zero();
+    for (ki in 0..8 as usize) {
+        let tk_row = tile[f16, 16, 16].load(smem_k[..], wr * 128 + ki * 16, 128);
+        let tk_col = tile[f16, 16, 16].load_t(smem_k[..], wc * 128 + ki * 16, 128);
+        kk = subgroup.mma(tk_row, tk_col, kk);
+    }
+    kk.store(mut smem_mat[..], wr * 32 + wc, 32);
+    workgroup.barrier();
+
+    // 3. Form strictly lower-triangular L and initialize smem_inv = I.
+    for (step in 0..8 as usize) {
+        let idx = step * 128 + tid;
+        let r = idx >> 5;
+        let c = idx & 31;
+        smem_mat[idx] = if (r > c) smem_beta[r] * math.exp[f32](smem_g[r] - smem_g[c]) * smem_mat[idx] else 0.0;
+        smem_inv[idx] = if (r == c) 1.0 else 0.0;
+    }
+    workgroup.barrier();
+
+    // Invert (I + L) -> smem_inv in parallel across 32 columns (warp 0).
+    if (sg == 0) {
+        var r = lane + 1;
+        while (r < 32) {
+            var acc: f32 = 0.0;
+            var s = lane;
+            while (s < r) {
+                acc -= smem_mat[r * 32 + s] * smem_inv[s * 32 + lane];
+                s += 1;
+            }
+            smem_inv[r * 32 + lane] = acc;
+            r += 1;
+        }
+    }
+    workgroup.barrier();
+
+    let mat_out = bid * 1024;
+    for (step in 0..8 as usize) {
+        let idx = step * 128 + tid;
+        gdn_a[mat_out + idx] = smem_inv[idx] as f16;
+    }
+
+    // 4. Compute Q @ K^T [32, 32] via FP16 Tensor Core MMAs -> causal M in gdn_m.
+    var qk = tile[f32, 16, 16].zero();
+    for (ki in 0..8 as usize) {
+        let tq_row = tile[f16, 16, 16].load(smem_q[..], wr * 128 + ki * 16, 128);
+        let tk_col = tile[f16, 16, 16].load_t(smem_k[..], wc * 128 + ki * 16, 128);
+        qk = subgroup.mma(tq_row, tk_col, qk);
+    }
+    qk.store(mut smem_mat[..], wr * 32 + wc, 32);
+    workgroup.barrier();
+
+    for (step in 0..8 as usize) {
+        let idx = step * 128 + tid;
+        let r = idx >> 5;
+        let c = idx & 31;
+        gdn_m[mat_out + idx] = if (r >= c) (math.exp[f32](smem_g[r] - smem_g[c]) * smem_mat[idx]) as f16 else z16;
+    }
+}
+
+// Stage 2: Grid = dims(128, nv * 4, 1), hd == 128, separate smem_k and smem_q (zero K reload!).
+@workgroup_size(128, 2)
+kernel fn qwen4_gdn_wy_recur(
+    conv_out: []f32, gdn_a: []f16, gdn_m: []f16, gdn_g: []f32,
+    state: []mut f32, rec_out: []mut f32,
+    nk: usize, nv: usize, n: usize
+) {
+    let bid = workgroup.id_y();
+    let h = bid >> 2;
+    let v_base = (bid & 3) * 32;
+    if (h >= nv) { return; }
+
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let kh = h & (nk - 1);
+    let kdim = nk * 128;
+    let vdim = nv * 128;
+    let conv_dim = 2 * kdim + vdim;
+    let z16: f16 = (0.0 as f32) as f16;
+
+    @workgroup var smem_k: [4352]f16;    // 32 x 136 (bank-conflict-free)
+    @workgroup var smem_q: [4352]f16;    // 32 x 136 (separate Q buffer -> K never reloaded!)
+    @workgroup var smem_s: [4352]f16;    // 32 x 136 (bank-conflict-free)
+    @workgroup var smem_tmp: [1024]f32;
+    @workgroup var smem_mat16: [1280]f16; // 32 x 40 (bank-conflict-free)
+    @workgroup var smem_del16: [1280]f16; // 32 x 40 (bank-conflict-free)
+    @workgroup var smem_g: [32]f32;
+    @workgroup var smem_eg: [32]f32;
+    @workgroup var smem_eg2: [32]f32;
+    @workgroup var smem_beta: [32]f32;
+
+    let wr = (sg >> 1) * 16;
+    let wc = (sg & 1) * 16;
+    let v_half = wr;
+    let k_half = (sg & 1) * 64;
+
+    let st_base = (h * 128 + v_base + v_half) * 128 + k_half;
+    var s0 = tile[f32, 16, 16].load(state, st_base, 128);
+    var s1 = tile[f32, 16, 16].load(state, st_base + 16, 128);
+    var s2 = tile[f32, 16, 16].load(state, st_base + 32, 128);
+    var s3 = tile[f32, 16, 16].load(state, st_base + 48, 128);
+
+    var c_idx: usize = 0;
+    var t0: usize = 0;
+    while (t0 < n) {
+        let ch_id = c_idx * nv + h;
+        let mat_in = ch_id * 1024;
+        let g_in = ch_id * 64;
+        let full = t0 + 32 <= n;
+        let last = if (full) 31 as usize else n - t0 - 1;
+        let g_last = gdn_g[g_in + last];
+
+        // 1. Load K[32, 128] -> smem_k (ILP=4), stage S -> smem_s, load A_inv -> smem_mat16, load G/eg/eg2/beta.
+        if (full) {
+            let k_col = kdim + kh * 128 + tid;
+            for (r4 in 0..8 as usize) {
+                let r = r4 << 2;
+                let k0 = conv_out[(t0 + r) * conv_dim + k_col] as f16;
+                let k1 = conv_out[(t0 + r + 1) * conv_dim + k_col] as f16;
+                let k2 = conv_out[(t0 + r + 2) * conv_dim + k_col] as f16;
+                let k3 = conv_out[(t0 + r + 3) * conv_dim + k_col] as f16;
+                smem_k[r * 136 + tid] = k0;
+                smem_k[(r + 1) * 136 + tid] = k1;
+                smem_k[(r + 2) * 136 + tid] = k2;
+                smem_k[(r + 3) * 136 + tid] = k3;
+            }
+        } else {
+            for (r in 0..32 as usize) {
+                if (t0 + r < n) {
+                    smem_k[r * 136 + tid] = conv_out[(t0 + r) * conv_dim + kdim + kh * 128 + tid] as f16;
+                } else {
+                    smem_k[r * 136 + tid] = z16;
+                }
+            }
+        }
+        s0.cast_f16().store(mut smem_s[..], v_half * 136 + k_half, 136);
+        s1.cast_f16().store(mut smem_s[..], v_half * 136 + k_half + 16, 136);
+        s2.cast_f16().store(mut smem_s[..], v_half * 136 + k_half + 32, 136);
+        s3.cast_f16().store(mut smem_s[..], v_half * 136 + k_half + 48, 136);
+        for (step in 0..2 as usize) {
+            let idx0 = (step * 4) * 128 + tid;
+            let idx1 = idx0 + 128;
+            let idx2 = idx0 + 256;
+            let idx3 = idx0 + 384;
+            let a0 = gdn_a[mat_in + idx0];
+            let a1 = gdn_a[mat_in + idx1];
+            let a2 = gdn_a[mat_in + idx2];
+            let a3 = gdn_a[mat_in + idx3];
+            let c = tid & 31;
+            smem_mat16[(idx0 >> 5) * 40 + c] = a0;
+            smem_mat16[(idx1 >> 5) * 40 + c] = a1;
+            smem_mat16[(idx2 >> 5) * 40 + c] = a2;
+            smem_mat16[(idx3 >> 5) * 40 + c] = a3;
+        }
+        if (tid < 32) {
+            let gv = gdn_g[g_in + tid];
+            smem_g[tid] = gv;
+            smem_eg[tid] = math.exp[f32](gv);
+            smem_eg2[tid] = math.exp[f32](g_last - gv);
+            smem_beta[tid] = gdn_g[g_in + 32 + tid];
+        }
+        workgroup.barrier();
+
+        // 2. Compute K @ S^T [32, 32] via Tensor Core MMAs.
+        var ks = tile[f32, 16, 16].zero();
+        for (ki in 0..8 as usize) {
+            let tk_row = tile[f16, 16, 16].load(smem_k[..], wr * 136 + ki * 16, 136);
+            let ts_col = tile[f16, 16, 16].load_t(smem_s[..], wc * 136 + ki * 16, 136);
+            ks = subgroup.mma(tk_row, ts_col, ks);
+        }
+        ks.store(mut smem_tmp[..], wr * 32 + wc, 32);
+        workgroup.barrier();
+
+        // 3. RHS = beta * (V - exp(G) * (K @ S^T)) -> smem_del16.
+        if (full) {
+            let c = tid & 31;
+            let v_col = 2 * kdim + h * 128 + v_base + c;
+            for (step in 0..2 as usize) {
+                let idx0 = (step * 4) * 128 + tid;
+                let idx1 = idx0 + 128;
+                let idx2 = idx0 + 256;
+                let idx3 = idx0 + 384;
+                let r0 = idx0 >> 5; let r1 = idx1 >> 5; let r2 = idx2 >> 5; let r3 = idx3 >> 5;
+                let v0 = conv_out[(t0 + r0) * conv_dim + v_col];
+                let v1 = conv_out[(t0 + r1) * conv_dim + v_col];
+                let v2 = conv_out[(t0 + r2) * conv_dim + v_col];
+                let v3 = conv_out[(t0 + r3) * conv_dim + v_col];
+                smem_del16[r0 * 40 + c] = (smem_beta[r0] * (v0 - smem_eg[r0] * smem_tmp[idx0])) as f16;
+                smem_del16[r1 * 40 + c] = (smem_beta[r1] * (v1 - smem_eg[r1] * smem_tmp[idx1])) as f16;
+                smem_del16[r2 * 40 + c] = (smem_beta[r2] * (v2 - smem_eg[r2] * smem_tmp[idx2])) as f16;
+                smem_del16[r3 * 40 + c] = (smem_beta[r3] * (v3 - smem_eg[r3] * smem_tmp[idx3])) as f16;
+            }
+        } else {
+            for (step in 0..8 as usize) {
+                let idx = step * 128 + tid;
+                let r = idx >> 5;
+                let c = idx & 31;
+                let v_val = if (t0 + r < n) conv_out[(t0 + r) * conv_dim + 2 * kdim + h * 128 + v_base + c] else 0.0;
+                smem_del16[r * 40 + c] = (smem_beta[r] * (v_val - smem_eg[r] * smem_tmp[idx])) as f16;
+            }
+        }
+        workgroup.barrier();
+
+        // 4. Delta = A_inv @ RHS via Tensor Core MMAs -> smem_tmp.
+        var del = tile[f32, 16, 16].zero();
+        for (ki in 0..2 as usize) {
+            let ta = tile[f16, 16, 16].load(smem_mat16[..], wr * 40 + ki * 16, 40);
+            let tr = tile[f16, 16, 16].load(smem_del16[..], ki * 16 * 40 + wc, 40);
+            del = subgroup.mma(ta, tr, del);
+        }
+        del.store(mut smem_tmp[..], wr * 32 + wc, 32);
+        workgroup.barrier();
+
+        // 5. Stage Delta -> smem_del16, load Q -> smem_q (ILP=4), load M -> smem_mat16, scale K in-place!
+        for (step in 0..2 as usize) {
+            let idx0 = (step * 4) * 128 + tid;
+            let idx1 = idx0 + 128;
+            let idx2 = idx0 + 256;
+            let idx3 = idx0 + 384;
+            let m0 = gdn_m[mat_in + idx0];
+            let m1 = gdn_m[mat_in + idx1];
+            let m2 = gdn_m[mat_in + idx2];
+            let m3 = gdn_m[mat_in + idx3];
+            let c = tid & 31;
+            smem_del16[(idx0 >> 5) * 40 + c] = smem_tmp[idx0] as f16;
+            smem_del16[(idx1 >> 5) * 40 + c] = smem_tmp[idx1] as f16;
+            smem_del16[(idx2 >> 5) * 40 + c] = smem_tmp[idx2] as f16;
+            smem_del16[(idx3 >> 5) * 40 + c] = smem_tmp[idx3] as f16;
+            smem_mat16[(idx0 >> 5) * 40 + c] = m0;
+            smem_mat16[(idx1 >> 5) * 40 + c] = m1;
+            smem_mat16[(idx2 >> 5) * 40 + c] = m2;
+            smem_mat16[(idx3 >> 5) * 40 + c] = m3;
+        }
+        if (full) {
+            let q_col = kh * 128 + tid;
+            for (r4 in 0..8 as usize) {
+                let r = r4 << 2;
+                let q0 = conv_out[(t0 + r) * conv_dim + q_col] as f16;
+                let q1 = conv_out[(t0 + r + 1) * conv_dim + q_col] as f16;
+                let q2 = conv_out[(t0 + r + 2) * conv_dim + q_col] as f16;
+                let q3 = conv_out[(t0 + r + 3) * conv_dim + q_col] as f16;
+                smem_q[r * 136 + tid] = q0;
+                smem_q[(r + 1) * 136 + tid] = q1;
+                smem_q[(r + 2) * 136 + tid] = q2;
+                smem_q[(r + 3) * 136 + tid] = q3;
+                smem_k[r * 136 + tid] = ((smem_k[r * 136 + tid] as f32) * smem_eg2[r]) as f16;
+                smem_k[(r + 1) * 136 + tid] = ((smem_k[(r + 1) * 136 + tid] as f32) * smem_eg2[r + 1]) as f16;
+                smem_k[(r + 2) * 136 + tid] = ((smem_k[(r + 2) * 136 + tid] as f32) * smem_eg2[r + 2]) as f16;
+                smem_k[(r + 3) * 136 + tid] = ((smem_k[(r + 3) * 136 + tid] as f32) * smem_eg2[r + 3]) as f16;
+            }
+        } else {
+            for (r in 0..32 as usize) {
+                if (t0 + r < n) {
+                    smem_q[r * 136 + tid] = conv_out[(t0 + r) * conv_dim + kh * 128 + tid] as f16;
+                } else {
+                    smem_q[r * 136 + tid] = z16;
+                }
+                let k_idx = r * 136 + tid;
+                smem_k[k_idx] = ((smem_k[k_idx] as f32) * smem_eg2[r]) as f16;
+            }
+        }
+        workgroup.barrier();
+
+        // 6. Compute O = scale * (exp(G)*Q@S^T + M@Delta) AND update FP32 state S = exp(g_last)*S + Delta^T@K_scaled!
+        var qs = tile[f32, 16, 16].zero();
+        for (ki in 0..8 as usize) {
+            let tq_row = tile[f16, 16, 16].load(smem_q[..], wr * 136 + ki * 16, 136);
+            let ts_col = tile[f16, 16, 16].load_t(smem_s[..], wc * 136 + ki * 16, 136);
+            qs = subgroup.mma(tq_row, ts_col, qs);
+        }
+        var o_acc = qs.mul_rows_slice(smem_eg[..], wr);
+        for (ki in 0..2 as usize) {
+            let tm = tile[f16, 16, 16].load(smem_mat16[..], wr * 40 + ki * 16, 40);
+            let td = tile[f16, 16, 16].load(smem_del16[..], ki * 16 * 40 + wc, 40);
+            o_acc = subgroup.mma(tm, td, o_acc);
+        }
+        o_acc.scale(0.08838834764831845).store(mut smem_tmp[..], wr * 32 + wc, 32);
+
+        let decay_all = math.exp[f32](g_last);
+        s0 = s0.scale(decay_all);
+        s1 = s1.scale(decay_all);
+        s2 = s2.scale(decay_all);
+        s3 = s3.scale(decay_all);
+        for (ki in 0..2 as usize) {
+            let td_t = tile[f16, 16, 16].load_t(smem_del16[..], ki * 16 * 40 + v_half, 40);
+            let tk0 = tile[f16, 16, 16].load(smem_k[..], ki * 16 * 136 + k_half, 136);
+            let tk1 = tile[f16, 16, 16].load(smem_k[..], ki * 16 * 136 + k_half + 16, 136);
+            let tk2 = tile[f16, 16, 16].load(smem_k[..], ki * 16 * 136 + k_half + 32, 136);
+            let tk3 = tile[f16, 16, 16].load(smem_k[..], ki * 16 * 136 + k_half + 48, 136);
+            s0 = subgroup.mma(td_t, tk0, s0);
+            s1 = subgroup.mma(td_t, tk1, s1);
+            s2 = subgroup.mma(td_t, tk2, s2);
+            s3 = subgroup.mma(td_t, tk3, s3);
+        }
+        workgroup.barrier();
+
+        // 7. Store O to rec_out (no trailing barrier needed: next chunk Step 1 doesn't touch smem_tmp!).
+        for (step in 0..8 as usize) {
+            let idx = step * 128 + tid;
+            let r = idx >> 5;
+            let c = idx & 31;
+            if (t0 + r < n) {
+                rec_out[(t0 + r) * vdim + h * 128 + v_base + c] = smem_tmp[idx];
+            }
+        }
+
+        c_idx += 1;
+        t0 += 32;
+    }
+
+    s0.store(mut state, st_base, 128);
+    s1.store(mut state, st_base + 16, 128);
+    s2.store(mut state, st_base + 32, 128);
+    s3.store(mut state, st_base + 48, 128);
+}

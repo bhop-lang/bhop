@@ -1,0 +1,401 @@
+// pkg/bhopvm: Tier-1 Optimizing JIT powered by `pkg/compiler`'s shared LIR,
+// optimization passes, loop-aware linear-scan register allocator (up to 17 ARM64
+// hardware registers), and ARM64 LIR lowering backend.
+
+import "std/target";
+
+import "pkg/compiler";
+
+// Lower a verified `Program` (after small leaf inlining) into `compiler.LirModule`.
+fn lower_program_to_lir(prog: Program)(compiler.LirModule, usize) {
+    var lmod = compiler.LirModule.new(prog.entry);
+
+    var inlined_fns = List[FnProto].new();
+    var inlined_orig_pcs = List[List[usize]].new();
+    var max_frame_regs: usize = 16;
+    for (fi in 0..prog.fns.len()) {
+        let (ifp, opcs) = inline_fn_for_jit(prog, fi);
+        if (ifp.reg_types.len() > max_frame_regs) {
+            max_frame_regs = ifp.reg_types.len();
+        }
+        inlined_fns.push(move ifp);
+        inlined_orig_pcs.push(move opcs);
+    }
+
+    for (fi, fp in inlined_fns) {
+        let ncode = fp.code.len();
+        let nregs = fp.reg_types.len() as u32;
+        var lf = compiler.LirFunc.new(fp.name, fi as u32, nregs, fp.params.len() as u32, nregs);
+
+        // Identify basic-block leaders: pc 0, every jump target, and every pc after a branch/ret.
+        var is_leader = List[bool].with_capacity(ncode);
+        var jmp_targets = List[u32].with_capacity(ncode);
+        for (_ in 0..ncode) {
+            is_leader.push(false);
+            jmp_targets.push(0);
+        }
+        if (ncode > 0) { is_leader[0] = true; }
+        for (pci, inst in fp.code) {
+            if (inst.op == .Jmp || inst.op == .JmpIfFalse) {
+                let tgt = inst.imm as usize;
+                is_leader[tgt] = true;
+                jmp_targets[tgt] += 1;
+                if (pci + 1 < ncode) { is_leader[pci + 1] = true; }
+            } else if (inst.op == .Ret) {
+                if (pci + 1 < ncode) { is_leader[pci + 1] = true; }
+            }
+        }
+
+        // Map leader PC -> basic block ID
+        var pc_to_bb = List[u32].with_capacity(ncode);
+        var cur_bb: u32 = 0;
+        for (pci in 0..ncode) {
+            if (is_leader[pci]) {
+                cur_bb = lf.blocks.len() as u32;
+                lf.blocks.push(compiler.LirBlock.new(cur_bb));
+            }
+            pc_to_bb.push(cur_bb);
+        }
+
+        let read_counts = count_reg_reads(fp);
+
+        // Populate each basic block
+        var bb_idx: usize = 0;
+        var pci: usize = 0;
+        while (pci < ncode) {
+            bb_idx = pc_to_bb[pci] as usize;
+            var block_cost: u32 = 0;
+            var terminated = false;
+
+            while (pci < ncode) {
+                if (block_cost > 0 && is_leader[pci]) {
+                    break;
+                }
+                let inst = fp.code[pci];
+                block_cost += 1;
+
+                // 1. Branchless Select diamond fusion:
+                //    Cmp r_c, a, b; JmpIfFalse r_c, @pci+4; Move dst, t; Jmp @pci+5; Move dst, f
+                if ((inst.op == .EqI64 || inst.op == .LtI64 || inst.op == .LeI64) &&
+                pci + 4 < ncode && read_counts[inst.dst as usize] == 1 &&
+                jmp_targets[pci + 1] == 0 && jmp_targets[pci + 2] == 0 &&
+                jmp_targets[pci + 3] == 0 && jmp_targets[pci + 4] == 1) {
+                    let i1 = fp.code[pci + 1];
+                    let i2 = fp.code[pci + 2];
+                    let i3 = fp.code[pci + 3];
+                    let i4 = fp.code[pci + 4];
+                    if (i1.op == .JmpIfFalse && i1.a == inst.dst && (i1.imm as usize) == pci + 4 &&
+                    i2.op == .Move && i3.op == .Jmp && (i3.imm as usize) == pci + 5 &&
+                    i4.op == .Move && i2.dst == i4.dst) {
+                        var sel = compiler.LirInst.make(.Select, i2.dst as u32, inst.a as u32, inst.b as u32, 0);
+                        sel.extra_a = i2.a as u32;
+                        sel.extra_b = i4.a as u32;
+                        sel.cond = if (inst.op == .EqI64).Eq else if (inst.op == .LtI64).Slt else .Sle;
+                        lf.blocks[bb_idx].insts.push(sel);
+                        block_cost += 4;
+                        pci += 5;
+                        // If pci is a leader (start of next block), break to emit fallthrough Br
+                        if (pci < ncode && is_leader[pci]) { break; }
+                        continue;
+                    }
+                }
+
+                // 2. Compare-and-branch fusion -> BrCond terminator
+                if ((inst.op == .EqI64 || inst.op == .LtI64 || inst.op == .LeI64) &&
+                pci + 1 < ncode && jmp_targets[pci + 1] == 0 &&
+                read_counts[inst.dst as usize] == 1 &&
+                fp.code[pci + 1].op == .JmpIfFalse && fp.code[pci + 1].a == inst.dst) {
+                    let nxt = fp.code[pci + 1];
+                    let tgt = nxt.imm as usize;
+                    block_cost += 1;
+                    if (tgt <= pci + 1) {
+                        lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.FuelCheck, compiler.VREG_NONE, compiler.VREG_NONE, compiler.VREG_NONE, block_cost as i64));
+                        block_cost = 0;
+                    }
+                    let cond: compiler.LirCond = if (inst.op == .EqI64).Eq else if (inst.op == .LtI64).Slt else .Sle;
+                    let fall_bb = if (pci + 2 < ncode) pc_to_bb[pci + 2] else (bb_idx as u32);
+                    lf.blocks[bb_idx].term = .BrCond{
+                        cond = cond,
+                        a = inst.a as u32,
+                        b = inst.b as u32,
+                        true_bb = fall_bb,
+                        false_bb = pc_to_bb[tgt],
+                    };
+                    pci += 2;
+                    terminated = true;
+                    break;
+                }
+
+                // 3. Not + JmpIfFalse -> BrZero(nonzero -> tgt, zero -> fall)
+                if (inst.op == .Not && pci + 1 < ncode && jmp_targets[pci + 1] == 0 &&
+                read_counts[inst.dst as usize] == 1 &&
+                fp.code[pci + 1].op == .JmpIfFalse && fp.code[pci + 1].a == inst.dst) {
+                    let nxt = fp.code[pci + 1];
+                    let tgt = nxt.imm as usize;
+                    block_cost += 1;
+                    if (tgt <= pci + 1) {
+                        lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.FuelCheck, compiler.VREG_NONE, compiler.VREG_NONE, compiler.VREG_NONE, block_cost as i64));
+                        block_cost = 0;
+                    }
+                    let fall_bb = if (pci + 2 < ncode) pc_to_bb[pci + 2] else (bb_idx as u32);
+                    lf.blocks[bb_idx].term = .BrZero{
+                        a = inst.a as u32,
+                        zero_bb = fall_bb,
+                        nonzero_bb = pc_to_bb[tgt],
+                    };
+                    pci += 2;
+                    terminated = true;
+                    break;
+                }
+
+                let dst = inst.dst as u32;
+                let a = inst.a as u32;
+                let b = inst.b as u32;
+
+                match (inst.op) {
+                    .LoadInt => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.ConstI64, dst, compiler.VREG_NONE, compiler.VREG_NONE, inst.imm)),
+                    .LoadFloat => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.ConstI64, dst, compiler.VREG_NONE, compiler.VREG_NONE, u64_to_i64(f64_to_u64(prog.floats[inst.imm as usize])))),
+                    .LoadBool => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.ConstI64, dst, compiler.VREG_NONE, compiler.VREG_NONE, if (inst.imm != 0) 1 else 0)),
+                    .LoadStr => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.ConstI64, dst, compiler.VREG_NONE, compiler.VREG_NONE, inst.imm + 1)),
+                    .LoadVoid => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.ConstI64, dst, compiler.VREG_NONE, compiler.VREG_NONE, 0)),
+                    .MakeNull => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.ConstI64, dst, compiler.VREG_NONE, compiler.VREG_NONE, 0)),
+                    .Move => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.Copy, dst, a, compiler.VREG_NONE, 0)),
+                    .AddI64 => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.AddOvf, dst, a, b, 0)),
+                    .SubI64 => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.SubOvf, dst, a, b, 0)),
+                    .MulI64 => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.MulOvf, dst, a, b, 0)),
+                    .DivI64 => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.SDiv, dst, a, b, 0)),
+                    .ModI64 => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.SRem, dst, a, b, 0)),
+                    .NegI64 => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.NegOvf, dst, a, compiler.VREG_NONE, 0)),
+                    .AddF64 => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.FAdd, dst, a, b, 0)),
+                    .SubF64 => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.FSub, dst, a, b, 0)),
+                    .MulF64 => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.FMul, dst, a, b, 0)),
+                    .DivF64 => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.FDiv, dst, a, b, 0)),
+                    .NegF64 => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.FNeg, dst, a, compiler.VREG_NONE, 0)),
+                    .IntToFloat => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.IToF, dst, a, compiler.VREG_NONE, 0)),
+                    .EqI64 => {
+                        var li = compiler.LirInst.make(.ICmp, dst, a, b, 0);
+                        li.cond = .Eq;
+                        lf.blocks[bb_idx].insts.push(li);
+                    },
+                    .EqBool => {
+                        var li = compiler.LirInst.make(.ICmp, dst, a, b, 0);
+                        li.cond = .Eq;
+                        lf.blocks[bb_idx].insts.push(li);
+                    },
+                    .LtI64 => {
+                        var li = compiler.LirInst.make(.ICmp, dst, a, b, 0);
+                        li.cond = .Slt;
+                        lf.blocks[bb_idx].insts.push(li);
+                    },
+                    .LeI64 => {
+                        var li = compiler.LirInst.make(.ICmp, dst, a, b, 0);
+                        li.cond = .Sle;
+                        lf.blocks[bb_idx].insts.push(li);
+                    },
+                    .EqF64 => {
+                        var li = compiler.LirInst.make(.FCmp, dst, a, b, 0);
+                        li.cond = .Eq;
+                        lf.blocks[bb_idx].insts.push(li);
+                    },
+                    .LtF64 => {
+                        var li = compiler.LirInst.make(.FCmp, dst, a, b, 0);
+                        li.cond = .Slt;
+                        lf.blocks[bb_idx].insts.push(li);
+                    },
+                    .LeF64 => {
+                        var li = compiler.LirInst.make(.FCmp, dst, a, b, 0);
+                        li.cond = .Sle;
+                        lf.blocks[bb_idx].insts.push(li);
+                    },
+                    .Not => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.NotBool, dst, a, compiler.VREG_NONE, 0)),
+                    .IsNull => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.NotBool, dst, a, compiler.VREG_NONE, 0)),
+                    .ListLen => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.ListLen, dst, a, compiler.VREG_NONE, 0)),
+                    .ListGet => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.ListGet, dst, a, b, 0)),
+                    .ListSet => {
+                        var li = compiler.LirInst.make(.ListSet, compiler.VREG_NONE, dst, a, 0);
+                        li.extra_a = b;
+                        lf.blocks[bb_idx].insts.push(li);
+                    },
+                    .StrLen => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.StrLen, dst, a, compiler.VREG_NONE, 0)),
+                    .StrByteAt => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.StrByteAt, dst, a, b, 0)),
+                    .GetField => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.GetField, dst, a, compiler.VREG_NONE, b as i64)),
+                    .SetField => lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.SetField, compiler.VREG_NONE, dst, b, a as i64)),
+                    .Jmp => {
+                        let tgt = inst.imm as usize;
+                        if (tgt <= pci) {
+                            lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.FuelCheck, compiler.VREG_NONE, compiler.VREG_NONE, compiler.VREG_NONE, block_cost as i64));
+                            block_cost = 0;
+                        }
+                        lf.blocks[bb_idx].term = .Br{ target = pc_to_bb[tgt] };
+                        pci += 1;
+                        terminated = true;
+                        break;
+                    },
+                    .JmpIfFalse => {
+                        let tgt = inst.imm as usize;
+                        if (tgt <= pci) {
+                            lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.FuelCheck, compiler.VREG_NONE, compiler.VREG_NONE, compiler.VREG_NONE, block_cost as i64));
+                            block_cost = 0;
+                        }
+                        let fall_bb = if (pci + 1 < ncode) pc_to_bb[pci + 1] else (bb_idx as u32);
+                        lf.blocks[bb_idx].term = .BrZero{
+                            a = a,
+                            zero_bb = pc_to_bb[tgt],
+                            nonzero_bb = fall_bb,
+                        };
+                        pci += 1;
+                        terminated = true;
+                        break;
+                    },
+                    .Call => {
+                        lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.FuelCheck, compiler.VREG_NONE, compiler.VREG_NONE, compiler.VREG_NONE, block_cost as i64));
+                        block_cost = 0;
+                        let arg_start = lf.call_args.len() as u32;
+                        for (ai in 0..(inst.b as usize)) {
+                            lf.call_args.push((inst.a + (ai as u16)) as u32);
+                        }
+                        var li = compiler.LirInst.make(.CallDirect, dst, compiler.VREG_NONE, compiler.VREG_NONE, inst.imm);
+                        li.extra_a = arg_start;
+                        li.extra_b = inst.b as u32;
+                        lf.blocks[bb_idx].insts.push(li);
+                    },
+                    .Ret => {
+                        if (block_cost > 0) {
+                            lf.blocks[bb_idx].insts.push(compiler.LirInst.make(.FuelCheck, compiler.VREG_NONE, compiler.VREG_NONE, compiler.VREG_NONE, block_cost as i64));
+                            block_cost = 0;
+                        }
+                        lf.blocks[bb_idx].term = .Ret{ val = a };
+                        pci += 1;
+                        terminated = true;
+                        break;
+                    },
+                    _ => {
+                        let arg_start = lf.call_args.len() as u32;
+                        let op = inst.op;
+                        var helper_dst: u32 = dst;
+                        if (op == .NewList || op == .NewMap || op == .NewBuilder) {
+                            // no inputs, writes dst
+                        } else if (op == .ListPush || op == .MapRemove) {
+                            lf.call_args.push(a);
+                            lf.call_args.push(b);
+                            helper_dst = compiler.VREG_NONE;
+                        } else if (op == .BuilderPush) {
+                            lf.call_args.push(dst);
+                            lf.call_args.push(a);
+                            helper_dst = compiler.VREG_NONE;
+                        } else if (op == .MapSet) {
+                            lf.call_args.push(dst);
+                            lf.call_args.push(a);
+                            lf.call_args.push(b);
+                            helper_dst = compiler.VREG_NONE;
+                        } else if (op == .Trap) {
+                            lf.call_args.push(a);
+                            helper_dst = compiler.VREG_NONE;
+                        } else if (op == .FloatToInt || op == .ToStr || op == .StrTrim ||
+                        op == .BuilderFinish || op == .ListPop || op == .MapLen ||
+                        op == .MakeSome || op == .UnwrapOpt || op == .MakeOk || op == .MakeErr ||
+                        op == .IsErr || op == .UnwrapOk || op == .UnwrapErr ||
+                        op == .EnumTag || op == .EnumPayload) {
+                            lf.call_args.push(a);
+                        } else if (op == .MakeEnum) {
+                            lf.call_args.push(b);
+                        } else if (op == .StrReplace || op == .StrSlice) {
+                            lf.call_args.push(a);
+                            lf.call_args.push(b);
+                            lf.call_args.push(inst.imm as u32);
+                        } else if (op == .CallHost || op == .NewStruct) {
+                            for (ai in 0..(inst.b as usize)) {
+                                lf.call_args.push((inst.a + (ai as u16)) as u32);
+                            }
+                        } else {
+                            // Binary helpers: EqStr, StrContains, StrStartsWith, StrEndsWith, StrSplit, MapGet, MapHas
+                            lf.call_args.push(a);
+                            lf.call_args.push(b);
+                        }
+                        let arg_cnt = (lf.call_args.len() as u32) - arg_start;
+                        var li = compiler.LirInst.make(.CallHelper, helper_dst, fi as u32, compiler.VREG_NONE, inlined_orig_pcs[fi][pci] as i64);
+                        li.extra_a = arg_start;
+                        li.extra_b = arg_cnt;
+                        lf.blocks[bb_idx].insts.push(li);
+                    },
+                }
+                pci += 1;
+            }
+
+            if (!terminated && pci < ncode) {
+                lf.blocks[bb_idx].term = .Br{ target = pc_to_bb[pci] };
+            }
+        }
+
+        lmod.fns.push(move lf);
+    }
+
+    return (move lmod, max_frame_regs);
+}
+
+@when(target.ARCH == .Aarch64)
+fn compile_tier1_arch(prog: Program) JitModule ! VmError {
+    var (lmod, max_frame_regs) = lower_program_to_lir(prog);
+    compiler.optimize_lir(mut lmod);
+    let (asm, fn_entries) = compiler.emit_arm64_lir_jit(lmod);
+
+    let raw_bytes = asm.byte_pos();
+    let page_size: usize = 16384;
+    let alloc_size = ((raw_bytes + page_size - 1) / page_size) * page_size;
+    let mem = alloc_jit_mem(alloc_size) ?? fail .Trap{
+        kind = .OutOfMemory,
+        fn_name = "jit-tier1",
+        line = 0,
+    };
+    write_jit_words(mem, asm.words[..], alloc_size);
+
+    return JitModule{
+        code_ptr = mem,
+        code_size = alloc_size,
+        entry_offset = fn_entries[prog.entry as usize] * 4,
+        max_frame_regs = max_frame_regs,
+    };
+}
+
+@when(target.ARCH == .X86_64)
+fn compile_tier1_arch(prog: Program) JitModule ! VmError {
+    var (lmod, max_frame_regs) = lower_program_to_lir(prog);
+    compiler.optimize_lir(mut lmod);
+    let (asm, fn_entries) = compiler.emit_x86_64_lir_jit(lmod);
+
+    let raw_bytes = asm.byte_pos();
+    let page_size: usize = 4096;
+    let alloc_size = ((raw_bytes + page_size - 1) / page_size) * page_size;
+    let mem = alloc_jit_mem(alloc_size) ?? fail .Trap{
+        kind = .OutOfMemory,
+        fn_name = "jit-tier1",
+        line = 0,
+    };
+    write_jit_bytes(mem, asm.bytes[..], alloc_size);
+
+    return JitModule{
+        code_ptr = mem,
+        code_size = alloc_size,
+        entry_offset = fn_entries[prog.entry as usize],
+        max_frame_regs = max_frame_regs,
+    };
+}
+
+/// Verify and Tier-1 JIT-compile `prog` through `pkg/compiler`'s shared LIR +
+/// optimization passes + linear-scan register allocator.
+pub fn Vm.compile_jit_tier1(self, prog: Program) JitModule ! VmError {
+    verify(prog) catch (ve) fail .Verify(ve);
+    return try compile_tier1_arch(prog);
+}
+
+/// Compile, independently verify, and execute `prog` via Tier-1 optimizing JIT.
+pub fn Vm.run_jit_tier1(self, prog: Program) RunResult ! VmError {
+    let jmod = try self.compile_jit_tier1(prog);
+    return try self.exec_jit(prog, jmod);
+}
+
+/// Compile, verify, and execute BunnyHopper Script source via Tier-1 optimizing JIT.
+pub fn Vm.eval_jit_tier1(self, src: str) RunResult ! VmError {
+    let prog = self.compile(src) catch (ce) fail .Compile(ce);
+    return try self.run_jit_tier1(prog);
+}

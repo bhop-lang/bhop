@@ -1,0 +1,1531 @@
+// Batched prefill GPU kernels for Qwen4 (`qwen4exp`) 2-GPU PTX engine.
+// All `Q8_0` dense projections with `rows % 16 == 0` and `n >= 32` dispatch to
+// `inkling_q8_dense_imma` (INT8 Tensor Core MMA); these kernels handle all
+// remaining batched projections, HC, GDN, GQA, PLE, and MoE ops.
+
+import "std/math";
+import "pkg/llmserve/common" as cm;
+
+// --- Batched quantized GEMM fallbacks (grid = (rows * 32, n)) ---
+
+kernel fn qwen4_gemm_q8_0_batch(w: []cm.Q8Payload, x: []cm.PackedQ8, out: []mut f32, rows: usize, cols: usize, grid: (usize, usize)) {
+    let row = grid.0 >> 5;
+    let lane = grid.0 & 31;
+    let t = grid.1;
+    if (row >= rows) { return; }
+    let blocks = cols >> 5;
+    let sum = cm.q8_row_dot(w, x, row * blocks, t * blocks, blocks, lane);
+    if (lane == 0) { out[t * rows + row] = sum; }
+}
+
+// --- Batched MoE kernels (grid = (rows * 32, n * topk)) ---
+
+kernel fn qwen4_moe_gu_q4_k_batch(
+    w_gate: []Q4KBlock, w_up: []Q4KBlock, x: []f32, exp_ids: []u32, out: []mut f32,
+    rows: usize, cols: usize, topk: usize, grid: (usize, usize)
+) {
+    let row = grid.0 >> 5;
+    let lane = grid.0 & 31;
+    let tk = grid.1;
+    if (row >= rows) { return; }
+    let t = tk / topk;
+    let eid = exp_ids[tk] as usize;
+    let nb = cols >> 8;
+    let base = (eid * rows + row) * nb;
+    let g = q4_dot_q4_k(w_gate, base, x, t * cols, nb, lane);
+    let u = q4_dot_q4_k(w_up, base, x, t * cols, nb, lane);
+    if (lane == 0) {
+        out[tk * rows + row] = (g / (1.0 + math.exp[f32](-g))) * u;
+    }
+}
+
+kernel fn qwen4_moe_q5_k_batch(
+    w: []Q5KBlock, x: []f32, exp_ids: []u32, out: []mut f32,
+    rows: usize, cols: usize, x_stride: usize, topk: usize, grid: (usize, usize)
+) {
+    let row = grid.0 >> 5;
+    let lane = grid.0 & 31;
+    let tk = grid.1;
+    if (row >= rows) { return; }
+    let eid = exp_ids[tk] as usize;
+    let nb = cols >> 8;
+    let x_off = if (x_stride == 0) (tk / topk) * cols else tk * x_stride;
+    let sum = q4_dot_q5_k(w, (eid * rows + row) * nb, x, x_off, nb, lane);
+    if (lane == 0) { out[tk * rows + row] = sum; }
+}
+
+kernel fn qwen4_moe_q4_k_batch(
+    w: []Q4KBlock, x: []f32, exp_ids: []u32, out: []mut f32,
+    rows: usize, cols: usize, x_stride: usize, topk: usize, grid: (usize, usize)
+) {
+    let row = grid.0 >> 5;
+    let lane = grid.0 & 31;
+    let tk = grid.1;
+    if (row >= rows) { return; }
+    let eid = exp_ids[tk] as usize;
+    let nb = cols >> 8;
+    let x_off = if (x_stride == 0) (tk / topk) * cols else tk * x_stride;
+    let sum = q4_dot_q4_k(w, (eid * rows + row) * nb, x, x_off, nb, lane);
+    if (lane == 0) { out[tk * rows + row] = sum; }
+}
+
+kernel fn qwen4_moe_q6_k_batch(
+    w: []Q6KBlock, x: []f32, exp_ids: []u32, out: []mut f32,
+    rows: usize, cols: usize, x_stride: usize, topk: usize, grid: (usize, usize)
+) {
+    let row = grid.0 >> 5;
+    let lane = grid.0 & 31;
+    let tk = grid.1;
+    if (row >= rows) { return; }
+    let eid = exp_ids[tk] as usize;
+    let nb = cols >> 8;
+    let x_off = if (x_stride == 0) (tk / topk) * cols else tk * x_stride;
+    let sum = q4_dot_q6_k(w, (eid * rows + row) * nb, x, x_off, nb, lane);
+    if (lane == 0) { out[tk * rows + row] = sum; }
+}
+
+// --- Batched Hyper-Connection kernels ---
+
+// grid = (32, n * hc)
+// Grid: groups = (n * hc, 1, 1), shape = (256, 1, 1).
+@workgroup_size(256, 2)
+kernel fn qwen4_grouped_rms_norm_batch(src: []f32, w: []f32, dst: []mut f32, d: usize, hc: usize, eps: f32) {
+    let ts = workgroup.id_x();
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane() as usize;
+    let s = ts % hc;
+    let base = ts * d;
+    let w_base = s * d;
+    @workgroup var sh_ss: [8]f32;
+    @workgroup var sh_inv: [1]f32;
+    var ss: f32 = 0.0;
+    var i = tid;
+    while (i + 768 < d) {
+        let v0 = src[base + i];
+        let v1 = src[base + i + 256];
+        let v2 = src[base + i + 512];
+        let v3 = src[base + i + 768];
+        ss += v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+        i += 1024;
+    }
+    while (i < d) {
+        let v = src[base + i];
+        ss += v * v;
+        i += 256;
+    }
+    let ws = subgroup.sum(ss);
+    if (lane == 0) { sh_ss[sg] = ws; }
+    workgroup.barrier();
+    if (tid == 0) {
+        let tot = sh_ss[0] + sh_ss[1] + sh_ss[2] + sh_ss[3] +
+                  sh_ss[4] + sh_ss[5] + sh_ss[6] + sh_ss[7];
+        sh_inv[0] = 1.0 / math.sqrt[f32](tot / (d as f32) + eps);
+    }
+    workgroup.barrier();
+    let inv = sh_inv[0];
+    i = tid;
+    while (i + 768 < d) {
+        dst[base + i] = src[base + i] * inv * w[w_base + i];
+        dst[base + i + 256] = src[base + i + 256] * inv * w[w_base + i + 256];
+        dst[base + i + 512] = src[base + i + 512] * inv * w[w_base + i + 512];
+        dst[base + i + 768] = src[base + i + 768] * inv * w[w_base + i + 768];
+        i += 1024;
+    }
+    while (i < d) {
+        dst[base + i] = src[base + i] * inv * w[w_base + i];
+        i += 256;
+    }
+}
+
+// Fused grouped RMS norm + column-major Q8_0 quantization (4 warps/block = 128 threads, 100% active).
+// Eliminates the 32 MB/call Q4_W_XN re-read of inkling_quantize_q8_columns before hc_di.
+// Grid: groups = (n * hc, 1, 1), shape = (128, 1, 1). Requires (d & 31) == 0.
+// Single-pass VRAM read via 8 KB shared cache for d <= 2048 (4 warps cooperatively per row).
+@workgroup_size(128, 4)
+kernel fn qwen4_grouped_rms_norm_q8_batch(
+    src: []f32, w: []f32, dst: []mut f16, q8_out: []mut cm.PackedQ8,
+    d: usize, hc: usize, n: usize, eps: f32
+) {
+    let ts = workgroup.id_x();
+    if (ts >= n * hc) { return; }
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane() as usize;
+    let t = ts / hc;
+    let s = ts % hc;
+    let base = ts * d;
+    let w_base = s * d;
+    let d_blocks = d >> 5;
+    @workgroup var sh_x: [2048]f32;
+
+    var ss: f32 = 0.0;
+    if (d <= 2048) {
+        var i = tid;
+        while (i + 384 < d) {
+            let v0 = src[base + i];
+            let v1 = src[base + i + 128];
+            let v2 = src[base + i + 256];
+            let v3 = src[base + i + 384];
+            sh_x[i] = v0;
+            sh_x[i + 128] = v1;
+            sh_x[i + 256] = v2;
+            sh_x[i + 384] = v3;
+            ss = ss + v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+            i = i + 512;
+        }
+        while (i < d) {
+            let v = src[base + i];
+            sh_x[i] = v;
+            ss = ss + v * v;
+            i = i + 128;
+        }
+        let inv = 1.0 / math.sqrt[f32](workgroup.sum(ss) / (d as f32) + eps);
+        var bl = sg;
+        while (bl < d_blocks) {
+            let off = (bl << 5) + lane;
+            let v = sh_x[off] * inv * w[w_base + off];
+            dst[base + off] = v as f16;
+            sh_x[off] = v;
+            let peak = subgroup.max(if (v < 0.0) -v else v);
+            let total = subgroup.sum(v);
+            let q_inv: f32 = if (peak == 0.0) 0.0 else 127.0 / peak;
+            let group = (s * d_blocks + bl) * n + t;
+            subgroup.barrier();
+            if (lane < 8) {
+                let p4 = (bl << 5) + (lane << 2);
+                q8_out[group].quants[lane] = cm.pack_s8x4(
+                    sh_x[p4] * q_inv,
+                    sh_x[p4 + 1] * q_inv,
+                    sh_x[p4 + 2] * q_inv,
+                    sh_x[p4 + 3] * q_inv
+                );
+            } else if (lane == 8) {
+                q8_out[group].scale = peak * (1.0 / 127.0);
+            } else if (lane == 9) {
+                q8_out[group].sum = total;
+            }
+            bl = bl + 4;
+        }
+    } else {
+        var i = tid;
+        while (i < d) {
+            let v = src[base + i];
+            ss = ss + v * v;
+            i = i + 128;
+        }
+        let inv = 1.0 / math.sqrt[f32](workgroup.sum(ss) / (d as f32) + eps);
+        let sh_base = sg * 32;
+        var bl = sg;
+        while (bl < d_blocks) {
+            let off = (bl << 5) + lane;
+            let v = src[base + off] * inv * w[w_base + off];
+            dst[base + off] = v as f16;
+            sh_x[sh_base + lane] = v;
+            let peak = subgroup.max(if (v < 0.0) -v else v);
+            let total = subgroup.sum(v);
+            let q_inv: f32 = if (peak == 0.0) 0.0 else 127.0 / peak;
+            let group = (s * d_blocks + bl) * n + t;
+            subgroup.barrier();
+            if (lane == 0) {
+                q8_out[group].scale = if (peak == 0.0) 0.0 else 1.0 / q_inv;
+                q8_out[group].sum = total;
+            }
+            if ((lane & 3) == 0) {
+                q8_out[group].quants[lane >> 2] = cm.pack_s8x4(
+                    sh_x[sh_base + lane] * q_inv,
+                    sh_x[sh_base + lane + 1] * q_inv,
+                    sh_x[sh_base + lane + 2] * q_inv,
+                    sh_x[sh_base + lane + 3] * q_inv
+                );
+            }
+            subgroup.barrier();
+            bl = bl + 4;
+        }
+    }
+}
+
+// grid = (lr + hc, n)
+kernel fn qwen4_hc_lo_inject_batch(lo_inj: []f32, lo: []mut f32, inject: []mut f32, lr: usize, hc: usize, stride: usize, inv_hc: f32, grid: (usize, usize)) {
+    let j = grid.0;
+    let t = grid.1;
+    if (j < lr) {
+        let v = lo_inj[t * stride + j] * inv_hc;
+        lo[t * lr + j] = v / (1.0 + math.exp[f32](-v));
+    } else if (j < lr + hc) {
+        inject[t * hc + (j - lr)] = lo_inj[t * stride + j] * inv_hc;
+    }
+}
+
+// grid = (d, n)
+kernel fn qwen4_hc_gate_mix_batch(xn: []f32, gate: []f32, out: []mut f32, d: usize, hc: usize, inv_hc: f32, grid: (usize, usize)) {
+    let i = grid.0;
+    let t = grid.1;
+    if (i >= d) { return; }
+    let t_base = t * hc * d;
+    var acc: f32 = 0.0;
+    if (hc == 4) {
+        let x0 = xn[t_base + i];           let g0 = gate[t_base + i];
+        let x1 = xn[t_base + d + i];       let g1 = gate[t_base + d + i];
+        let x2 = xn[t_base + 2 * d + i];   let g2 = gate[t_base + 2 * d + i];
+        let x3 = xn[t_base + 3 * d + i];   let g3 = gate[t_base + 3 * d + i];
+        acc = x0 / (1.0 + math.exp[f32](-g0)) + x1 / (1.0 + math.exp[f32](-g1)) +
+              x2 / (1.0 + math.exp[f32](-g2)) + x3 / (1.0 + math.exp[f32](-g3));
+    } else {
+        for (s in 0..hc) {
+            let idx = t_base + s * d + i;
+            acc = acc + xn[idx] / (1.0 + math.exp[f32](-gate[idx]));
+        }
+    }
+    out[t * d + i] = acc * inv_hc;
+}
+
+// Fused HC gate mix + column-major Q8_0 quantization of `cur` (4 warps/block = 128 threads).
+// Eliminates 320 inkling_quantize_q8_columns calls on Q4_W_CUR (8.7 ms on 4k prefill).
+// Grid: groups = (d / 128, n, 1), shape = (128, 1, 1). Requires (d & 127) == 0.
+@workgroup_size(128, 4)
+kernel fn qwen4_hc_gate_mix_q8_batch(
+    xn: []f16, gate: []f16, out: []mut f32, q8_out: []mut cm.PackedQ8,
+    d: usize, hc: usize, n: usize, inv_hc: f32
+) {
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane() as usize;
+    let i = workgroup.id_x() * 128 + sg * 32 + lane;
+    let t = workgroup.id_y();
+    let t_base = t * hc * d;
+    var acc: f32 = 0.0;
+    if (hc == 4) {
+        let x0 = xn[t_base + i] as f32;           let g0 = gate[t_base + i] as f32;
+        let x1 = xn[t_base + d + i] as f32;       let g1 = gate[t_base + d + i] as f32;
+        let x2 = xn[t_base + 2 * d + i] as f32;   let g2 = gate[t_base + 2 * d + i] as f32;
+        let x3 = xn[t_base + 3 * d + i] as f32;   let g3 = gate[t_base + 3 * d + i] as f32;
+        acc = x0 / (1.0 + math.exp[f32](-g0)) + x1 / (1.0 + math.exp[f32](-g1)) +
+              x2 / (1.0 + math.exp[f32](-g2)) + x3 / (1.0 + math.exp[f32](-g3));
+    } else {
+        for (s in 0..hc) {
+            let idx = t_base + s * d + i;
+            acc = acc + (xn[idx] as f32) / (1.0 + math.exp[f32](-(gate[idx] as f32)));
+        }
+    }
+    let v = acc * inv_hc;
+    out[t * d + i] = v;
+    @workgroup var sh: [128]f32;
+    let sh_base = sg * 32;
+    sh[sh_base + lane] = v;
+    let peak = subgroup.max(if (v < 0.0) -v else v);
+    let total = subgroup.sum(v);
+    let q_inv: f32 = if (peak == 0.0) 0.0 else 127.0 / peak;
+    let group = (i >> 5) * n + t;
+    subgroup.barrier();
+    if (lane == 0) {
+        q8_out[group].scale = if (peak == 0.0) 0.0 else 1.0 / q_inv;
+        q8_out[group].sum = total;
+    }
+    if ((lane & 3) == 0) {
+        q8_out[group].quants[lane >> 2] = cm.pack_s8x4(
+            sh[sh_base + lane] * q_inv,
+            sh[sh_base + lane + 1] * q_inv,
+            sh[sh_base + lane + 2] * q_inv,
+            sh[sh_base + lane + 3] * q_inv
+        );
+    }
+}
+
+// grid = (d, n): reads block_out once and updates all hc streams with zero 64-bit division!
+kernel fn qwen4_hc_combine_batch(res_hc: []mut f32, block_out: []f32, inject: []f32, d: usize, hc: usize, grid: (usize, usize)) {
+    let i = grid.0;
+    let t = grid.1;
+    if (i >= d) { return; }
+    let bo = block_out[t * d + i];
+    let t_hc = t * hc;
+    if (hc == 4) {
+        let w0 = 2.0 / (1.0 + math.exp[f32](-inject[t_hc]));
+        let w1 = 2.0 / (1.0 + math.exp[f32](-inject[t_hc + 1]));
+        let w2 = 2.0 / (1.0 + math.exp[f32](-inject[t_hc + 2]));
+        let w3 = 2.0 / (1.0 + math.exp[f32](-inject[t_hc + 3]));
+        let b0 = t_hc * d + i;
+        let r0 = res_hc[b0];
+        let r1 = res_hc[b0 + d];
+        let r2 = res_hc[b0 + 2 * d];
+        let r3 = res_hc[b0 + 3 * d];
+        res_hc[b0] = r0 + bo * w0;
+        res_hc[b0 + d] = r1 + bo * w1;
+        res_hc[b0 + 2 * d] = r2 + bo * w2;
+        res_hc[b0 + 3 * d] = r3 + bo * w3;
+    } else {
+        for (s in 0..hc) {
+            let ts = t_hc + s;
+            let w = 2.0 / (1.0 + math.exp[f32](-inject[ts]));
+            let idx = ts * d + i;
+            res_hc[idx] = res_hc[idx] + bo * w;
+        }
+    }
+}
+
+// Replicate [n, d] token embeddings across `hc` streams into [n, hc, d] on GPU (4x smaller HtoD upload!).
+// grid = (d, n)
+kernel fn qwen4_hc_replicate_batch(emb: []f32, res_hc: []mut f32, d: usize, hc: usize, grid: (usize, usize)) {
+    let i = grid.0;
+    let t = grid.1;
+    if (i >= d) { return; }
+    let v = emb[t * d + i];
+    let base = t * hc * d + i;
+    for (s in 0..hc) {
+        res_hc[base + s * d] = v;
+    }
+}
+
+// Fast f32 <-> f16 conversion for 2x smaller inter-GPU res_mid transfer (16 MB vs 32 MB).
+kernel fn qwen4_f32_to_f16(src: []f32, dst: []mut f16, n: usize, id: usize) {
+    if (id >= n) { return; }
+    dst[id] = src[id] as f16;
+}
+
+kernel fn qwen4_f16_to_f32(src: []f16, dst: []mut f32, n: usize, id: usize) {
+    if (id >= n) { return; }
+    dst[id] = src[id] as f32;
+}
+
+// Fast MoE route grouping reading 4x smaller u32 `top_ids` (32 KiB L1-resident) with ILP=4.
+// Grid: groups = (ne / 2, 1, 1), shape = (64, 1, 1) -> 128 blocks for ne=256 (100% 4090 SM utilization!).
+@workgroup_size(64, 4)
+kernel fn qwen4_group_routes_fast(
+    top_ids: []u32, grouped: []mut usize, counts: []mut u32,
+    max_per_expert: usize, n_routes: usize
+) {
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane() as usize;
+    let eid = (workgroup.id_x() * 2 + sg) as u32;
+    let base = (eid as usize) * max_per_expert;
+    var written: usize = 0;
+    var i: usize = 0;
+    while (i + 127 < n_routes) {
+        let a = i + lane;
+        let b = a + 32;
+        let c = a + 64;
+        let d = a + 96;
+        let ha = top_ids[a] == eid;
+        let hb = top_ids[b] == eid;
+        let hc = top_ids[c] == eid;
+        let hd = top_ids[d] == eid;
+        let ca = subgroup.count(ha) as usize;
+        if (ca > 0) {
+            let oa = subgroup.prefix_count(ha) as usize;
+            if (ha) { grouped[base + written + oa] = a; }
+            written = written + ca;
+        }
+        let cb = subgroup.count(hb) as usize;
+        if (cb > 0) {
+            let ob = subgroup.prefix_count(hb) as usize;
+            if (hb) { grouped[base + written + ob] = b; }
+            written = written + cb;
+        }
+        let cc = subgroup.count(hc) as usize;
+        if (cc > 0) {
+            let oc = subgroup.prefix_count(hc) as usize;
+            if (hc) { grouped[base + written + oc] = c; }
+            written = written + cc;
+        }
+        let cd = subgroup.count(hd) as usize;
+        if (cd > 0) {
+            let od = subgroup.prefix_count(hd) as usize;
+            if (hd) { grouped[base + written + od] = d; }
+            written = written + cd;
+        }
+        i = i + 128;
+    }
+    while (i < n_routes) {
+        let r = i + lane;
+        let hit = r < n_routes && top_ids[r] == eid;
+        let cnt = subgroup.count(hit) as usize;
+        if (cnt > 0) {
+            let off = subgroup.prefix_count(hit) as usize;
+            if (hit) { grouped[base + written + off] = r; }
+            written = written + cnt;
+        }
+        i = i + 32;
+    }
+    if (lane == 0) { counts[eid as usize] = written as u32; }
+}
+
+// --- Batched Gated DeltaNet kernels ---
+
+// 2D launch of (conv_dim, (n + 7) / 8) threads: parallel across both channels and 8-token chunks (read-only hist).
+kernel fn qwen4_gdn_conv_silu_batch(
+    qkvz: []f32, conv_w: []f32, hist: []f32, out: []mut f32,
+    conv_dim: usize, qkvz_stride: usize, kern: usize, n: usize, grid: (usize, usize)
+) {
+    let id = grid.0;
+    let t0 = grid.1 * 8;
+    if (id >= conv_dim || t0 >= n) { return; }
+    let t_end = if (t0 + 8 < n) t0 + 8 else n;
+    let w0 = conv_w[id * kern];
+    let w1 = conv_w[id * kern + 1];
+    let w2 = conv_w[id * kern + 2];
+    let w3 = conv_w[id * kern + 3];
+    var h0 = if (t0 >= 3) qkvz[(t0 - 3) * qkvz_stride + id] else hist[t0 * conv_dim + id];
+    var h1 = if (t0 >= 2) qkvz[(t0 - 2) * qkvz_stride + id] else hist[(t0 + 1) * conv_dim + id];
+    var h2 = if (t0 >= 1) qkvz[(t0 - 1) * qkvz_stride + id] else hist[(t0 + 2) * conv_dim + id];
+    for (t in t0..t_end) {
+        let cur = qkvz[t * qkvz_stride + id];
+        let acc = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
+        out[t * conv_dim + id] = acc / (1.0 + math.exp[f32](-acc));
+        h0 = h1;
+        h1 = h2;
+        h2 = cur;
+    }
+}
+
+kernel fn qwen4_gdn_conv_silu_f16_batch(
+    qkvz: []f16, conv_w: []f32, hist: []f32, out: []mut f32,
+    conv_dim: usize, qkvz_stride: usize, kern: usize, n: usize, grid: (usize, usize)
+) {
+    let id = grid.0;
+    let t0 = grid.1 * 8;
+    if (id >= conv_dim || t0 >= n) { return; }
+    let t_end = if (t0 + 8 < n) t0 + 8 else n;
+    let w0 = conv_w[id * kern];
+    let w1 = conv_w[id * kern + 1];
+    let w2 = conv_w[id * kern + 2];
+    let w3 = conv_w[id * kern + 3];
+    var h0 = if (t0 >= 3) (qkvz[(t0 - 3) * qkvz_stride + id] as f32) else hist[t0 * conv_dim + id];
+    var h1 = if (t0 >= 2) (qkvz[(t0 - 2) * qkvz_stride + id] as f32) else hist[(t0 + 1) * conv_dim + id];
+    var h2 = if (t0 >= 1) (qkvz[(t0 - 1) * qkvz_stride + id] as f32) else hist[(t0 + 2) * conv_dim + id];
+    for (t in t0..t_end) {
+        let cur = qkvz[t * qkvz_stride + id] as f32;
+        let acc = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
+        out[t * conv_dim + id] = acc / (1.0 + math.exp[f32](-acc));
+        h0 = h1;
+        h1 = h2;
+        h2 = cur;
+    }
+}
+
+kernel fn qwen4_gdn_conv_hist_update_f16(
+    qkvz: []f16, hist: []mut f32, conv_dim: usize, qkvz_stride: usize, n: usize, id: usize
+) {
+    if (id >= conv_dim || n == 0) { return; }
+    if (n >= 3) {
+        hist[id] = qkvz[(n - 3) * qkvz_stride + id] as f32;
+        hist[conv_dim + id] = qkvz[(n - 2) * qkvz_stride + id] as f32;
+        hist[2 * conv_dim + id] = qkvz[(n - 1) * qkvz_stride + id] as f32;
+    } else if (n == 2) {
+        hist[id] = hist[2 * conv_dim + id];
+        hist[conv_dim + id] = qkvz[id] as f32;
+        hist[2 * conv_dim + id] = qkvz[qkvz_stride + id] as f32;
+    } else {
+        hist[id] = hist[conv_dim + id];
+        hist[conv_dim + id] = hist[2 * conv_dim + id];
+        hist[2 * conv_dim + id] = qkvz[id] as f32;
+    }
+}
+
+kernel fn qwen4_gdn_conv_hist_update(
+    qkvz: []f32, hist: []mut f32, conv_dim: usize, qkvz_stride: usize, n: usize, id: usize
+) {
+    if (id >= conv_dim || n == 0) { return; }
+    if (n >= 3) {
+        hist[id] = qkvz[(n - 3) * qkvz_stride + id];
+        hist[conv_dim + id] = qkvz[(n - 2) * qkvz_stride + id];
+        hist[2 * conv_dim + id] = qkvz[(n - 1) * qkvz_stride + id];
+    } else if (n == 2) {
+        hist[id] = hist[2 * conv_dim + id];
+        hist[conv_dim + id] = qkvz[id];
+        hist[2 * conv_dim + id] = qkvz[qkvz_stride + id];
+    } else {
+        hist[id] = hist[conv_dim + id];
+        hist[conv_dim + id] = hist[2 * conv_dim + id];
+        hist[2 * conv_dim + id] = qkvz[id];
+    }
+}
+
+// Updates GDN conv history for `n` tokens AND records per-step rollback snapshots for t = 0..n-2.
+// 1D launch of `conv_dim` threads.
+kernel fn qwen4_gdn_conv_hist_snap(
+    qkvz: []f32, hist: []mut f32, hist_snap: []mut f32,
+    conv_dim: usize, qkvz_stride: usize, n: usize, id: usize
+) {
+    if (id >= conv_dim || n == 0) { return; }
+    var h0 = hist[id];
+    var h1 = hist[conv_dim + id];
+    var h2 = hist[2 * conv_dim + id];
+    let snap_stride = 3 * conv_dim;
+    for (t in 0..n) {
+        h0 = h1;
+        h1 = h2;
+        h2 = qkvz[t * qkvz_stride + id];
+        if (t + 1 < n) {
+            let sb = t * snap_stride;
+            hist_snap[sb + id] = h0;
+            hist_snap[sb + conv_dim + id] = h1;
+            hist_snap[sb + 2 * conv_dim + id] = h2;
+        }
+    }
+    hist[id] = h0;
+    hist[conv_dim + id] = h1;
+    hist[2 * conv_dim + id] = h2;
+}
+
+// Fused GDN depthwise conv1d + SiLU + history update + speculative snapshot for `2 <= n <= 5`.
+// 1D launch of `conv_dim` threads: loads `hist[0..2]` and `cw[0..3]` ONCE into registers.
+kernel fn qwen4_gdn_conv_silu_snap(
+    qkvz: []f32, cw: []f32, hist: []mut f32, hist_snap: []mut f32, out: []mut f32,
+    conv_dim: usize, qkvz_stride: usize, n: usize, id: usize
+) {
+    if (id >= conv_dim || n == 0) { return; }
+    let w0 = cw[id * 4];
+    let w1 = cw[id * 4 + 1];
+    let w2 = cw[id * 4 + 2];
+    let w3 = cw[id * 4 + 3];
+    var h0 = hist[id];
+    var h1 = hist[conv_dim + id];
+    var h2 = hist[2 * conv_dim + id];
+    let snap_stride = 3 * conv_dim;
+    for (t in 0..n) {
+        let v = qkvz[t * qkvz_stride + id];
+        let acc = h0 * w0 + h1 * w1 + h2 * w2 + v * w3;
+        out[t * conv_dim + id] = acc / (1.0 + math.exp[f32](-acc));
+        h0 = h1;
+        h1 = h2;
+        h2 = v;
+        if (t + 1 < n) {
+            let sb = t * snap_stride;
+            hist_snap[sb + id] = h0;
+            hist_snap[sb + conv_dim + id] = h1;
+            hist_snap[sb + 2 * conv_dim + id] = h2;
+        }
+    }
+    hist[id] = h0;
+    hist[conv_dim + id] = h1;
+    hist[2 * conv_dim + id] = h2;
+}
+
+// grid = (32, n * 2 * nk)
+kernel fn qwen4_gdn_l2_norm_batch(x: []mut f32, conv_dim: usize, hd: usize, n_qk: usize, eps: f32, grid: (usize, usize)) {
+    let lane = grid.0 & 31;
+    let th = grid.0 >> 5;
+    let t = th / n_qk;
+    let h = th % n_qk;
+    let base = t * conv_dim + h * hd;
+    var ss: f32 = 0.0;
+    var i = lane;
+    while (i < hd) {
+        let v = x[base + i];
+        ss = ss + v * v;
+        i = i + 32;
+    }
+    let inv = 1.0 / math.sqrt[f32](subgroup.sum(ss) + eps);
+    i = lane;
+    while (i < hd) {
+        x[base + i] = x[base + i] * inv;
+        i = i + 32;
+    }
+}
+
+// grid = (nv, n): precomputes beta = sigmoid(ba[0..nv]) and decay = exp(ssm_a * softplus(ba[nv..2*nv] + dt_bias)) in-place.
+kernel fn qwen4_gdn_ba_prep_batch(ba: []mut f32, dt_bias: []f32, ssm_a: []f32, nv: usize, grid: (usize, usize)) {
+    let h = grid.0;
+    let t = grid.1;
+    if (h >= nv) { return; }
+    let base = t * 2 * nv;
+    ba[base + h] = 1.0 / (1.0 + math.exp[f32](-ba[base + h]));
+    let a_in = ba[base + nv + h] + dt_bias[h];
+    let sp = if (a_in > 20.0) a_in else if (a_in < -20.0) math.exp[f32](a_in) else math.log[f32](1.0 + math.exp[f32](a_in));
+    ba[base + nv + h] = math.exp[f32](ssm_a[h] * sp);
+}
+
+// grid = ((hd / 4) * 32, nv): 4 state rows per warp sharing k0..k3, q0..q3, beta, decay (4x fewer loads + 4x ILP!).
+kernel fn qwen4_gdn_step_batch(
+    conv_out: []f32, ba: []f32, dt_bias: []f32, ssm_a: []f32,
+    state: []mut f32, rec_out: []mut f32,
+    hd: usize, nk: usize, nv: usize, n: usize, grid: (usize, usize)
+) {
+    let j0 = (grid.0 >> 5) << 2;
+    let lane = grid.0 & 31;
+    let h = grid.1;
+    if (j0 >= hd || h >= nv) { return; }
+    let kh = h & (nk - 1);
+    let kdim = nk * hd;
+    let vdim = nv * hd;
+    let conv_dim = 2 * kdim + vdim;
+    let r0 = (h * hd + j0) * hd;
+    let r1 = r0 + hd;
+    let r2 = r1 + hd;
+    let r3 = r2 + hd;
+
+    var s00 = state[r0 + lane]; var s01 = state[r0 + 32 + lane]; var s02 = state[r0 + 64 + lane]; var s03 = state[r0 + 96 + lane];
+    var s10 = state[r1 + lane]; var s11 = state[r1 + 32 + lane]; var s12 = state[r1 + 64 + lane]; var s13 = state[r1 + 96 + lane];
+    var s20 = state[r2 + lane]; var s21 = state[r2 + 32 + lane]; var s22 = state[r2 + 64 + lane]; var s23 = state[r2 + 96 + lane];
+    var s30 = state[r3 + lane]; var s31 = state[r3 + 32 + lane]; var s32 = state[r3 + 64 + lane]; var s33 = state[r3 + 96 + lane];
+
+    for (t in 0..n) {
+        let c_base = t * conv_dim;
+        let q_off = c_base + kh * hd;
+        let k_off = c_base + kdim + kh * hd;
+        let v_off = c_base + 2 * kdim + h * hd + j0;
+
+        let ba_base = t * 2 * nv;
+        let beta = ba[ba_base + h];
+        let decay = ba[ba_base + nv + h];
+
+        let k0 = conv_out[k_off + lane];      let k1 = conv_out[k_off + 32 + lane];
+        let k2 = conv_out[k_off + 64 + lane]; let k3 = conv_out[k_off + 96 + lane];
+        let q0 = conv_out[q_off + lane];      let q1 = conv_out[q_off + 32 + lane];
+        let q2 = conv_out[q_off + 64 + lane]; let q3 = conv_out[q_off + 96 + lane];
+
+        s00 *= decay; s01 *= decay; s02 *= decay; s03 *= decay;
+        s10 *= decay; s11 *= decay; s12 *= decay; s13 *= decay;
+        s20 *= decay; s21 *= decay; s22 *= decay; s23 *= decay;
+        s30 *= decay; s31 *= decay; s32 *= decay; s33 *= decay;
+
+        let d0 = (conv_out[v_off] - subgroup.sum(s00 * k0 + s01 * k1 + s02 * k2 + s03 * k3)) * beta;
+        let d1 = (conv_out[v_off + 1] - subgroup.sum(s10 * k0 + s11 * k1 + s12 * k2 + s13 * k3)) * beta;
+        let d2 = (conv_out[v_off + 2] - subgroup.sum(s20 * k0 + s21 * k1 + s22 * k2 + s23 * k3)) * beta;
+        let d3 = (conv_out[v_off + 3] - subgroup.sum(s30 * k0 + s31 * k1 + s32 * k2 + s33 * k3)) * beta;
+
+        s00 += d0 * k0; s01 += d0 * k1; s02 += d0 * k2; s03 += d0 * k3;
+        s10 += d1 * k0; s11 += d1 * k1; s12 += d1 * k2; s13 += d1 * k3;
+        s20 += d2 * k0; s21 += d2 * k1; s22 += d2 * k2; s23 += d2 * k3;
+        s30 += d3 * k0; s31 += d3 * k1; s32 += d3 * k2; s33 += d3 * k3;
+
+        let o0 = subgroup.sum(s00 * q0 + s01 * q1 + s02 * q2 + s03 * q3);
+        let o1 = subgroup.sum(s10 * q0 + s11 * q1 + s12 * q2 + s13 * q3);
+        let o2 = subgroup.sum(s20 * q0 + s21 * q1 + s22 * q2 + s23 * q3);
+        let o3 = subgroup.sum(s30 * q0 + s31 * q1 + s32 * q2 + s33 * q3);
+        if (lane == 0) {
+            let ob = t * vdim + h * hd + j0;
+            rec_out[ob] = o0 * 0.08838834764831845;
+            rec_out[ob + 1] = o1 * 0.08838834764831845;
+            rec_out[ob + 2] = o2 * 0.08838834764831845;
+            rec_out[ob + 3] = o3 * 0.08838834764831845;
+        }
+    }
+
+    state[r0 + lane] = s00; state[r0 + 32 + lane] = s01; state[r0 + 64 + lane] = s02; state[r0 + 96 + lane] = s03;
+    state[r1 + lane] = s10; state[r1 + 32 + lane] = s11; state[r1 + 64 + lane] = s12; state[r1 + 96 + lane] = s13;
+    state[r2 + lane] = s20; state[r2 + 32 + lane] = s21; state[r2 + 64 + lane] = s22; state[r2 + 96 + lane] = s23;
+    state[r3 + lane] = s30; state[r3 + 32 + lane] = s31; state[r3 + 64 + lane] = s32; state[r3 + 96 + lane] = s33;
+}
+
+// Like `qwen4_gdn_step_batch`, plus writes per-step rollback snapshots directly from registers
+// for t = 0..n-2 into `state_snap` (eliminating extra GDN step launches and VRAM state copies).
+// grid = ((hd / 4) * 32, nv)
+kernel fn qwen4_gdn_step_snap(
+    conv_out: []f32, ba: []f32, dt_bias: []f32, ssm_a: []f32,
+    state: []mut f32, state_snap: []mut f32, rec_out: []mut f32,
+    hd: usize, nk: usize, nv: usize, n: usize, eps: f32, grid: (usize, usize)
+) {
+    let j0 = (grid.0 >> 5) << 2;
+    let lane = grid.0 & 31;
+    let h = grid.1;
+    if (j0 >= hd || h >= nv) { return; }
+    let kh = h & (nk - 1);
+    let kdim = nk * hd;
+    let vdim = nv * hd;
+    let conv_dim = 2 * kdim + vdim;
+    let st_stride = nv * hd * hd;
+    let dt_h = dt_bias[h];
+    let sa_h = ssm_a[h];
+    let r0 = (h * hd + j0) * hd;
+    let r1 = r0 + hd;
+    let r2 = r1 + hd;
+    let r3 = r2 + hd;
+
+    var s00 = state[r0 + lane]; var s01 = state[r0 + 32 + lane]; var s02 = state[r0 + 64 + lane]; var s03 = state[r0 + 96 + lane];
+    var s10 = state[r1 + lane]; var s11 = state[r1 + 32 + lane]; var s12 = state[r1 + 64 + lane]; var s13 = state[r1 + 96 + lane];
+    var s20 = state[r2 + lane]; var s21 = state[r2 + 32 + lane]; var s22 = state[r2 + 64 + lane]; var s23 = state[r2 + 96 + lane];
+    var s30 = state[r3 + lane]; var s31 = state[r3 + 32 + lane]; var s32 = state[r3 + 64 + lane]; var s33 = state[r3 + 96 + lane];
+
+    for (t in 0..n) {
+        let c_base = t * conv_dim;
+        let q_off = c_base + kh * hd;
+        let k_off = c_base + kdim + kh * hd;
+        let v_off = c_base + 2 * kdim + h * hd + j0;
+
+        let ba_base = t * 2 * nv;
+        let beta = 1.0 / (1.0 + math.exp[f32](-ba[ba_base + h]));
+        let a_in = ba[ba_base + nv + h] + dt_h;
+        let sp = if (a_in > 20.0) a_in else if (a_in < -20.0) math.exp[f32](a_in) else math.log[f32](1.0 + math.exp[f32](a_in));
+        let decay = math.exp[f32](sa_h * sp);
+
+        let kr0 = conv_out[k_off + lane];      let kr1 = conv_out[k_off + 32 + lane];
+        let kr2 = conv_out[k_off + 64 + lane]; let kr3 = conv_out[k_off + 96 + lane];
+        let k_inv = 1.0 / math.sqrt[f32](subgroup.sum(kr0 * kr0 + kr1 * kr1 + kr2 * kr2 + kr3 * kr3) + eps);
+        let k0 = kr0 * k_inv; let k1 = kr1 * k_inv; let k2 = kr2 * k_inv; let k3 = kr3 * k_inv;
+        let qr0 = conv_out[q_off + lane];      let qr1 = conv_out[q_off + 32 + lane];
+        let qr2 = conv_out[q_off + 64 + lane]; let qr3 = conv_out[q_off + 96 + lane];
+        let q_inv = 1.0 / math.sqrt[f32](subgroup.sum(qr0 * qr0 + qr1 * qr1 + qr2 * qr2 + qr3 * qr3) + eps);
+        let q0 = qr0 * q_inv; let q1 = qr1 * q_inv; let q2 = qr2 * q_inv; let q3 = qr3 * q_inv;
+
+        s00 *= decay; s01 *= decay; s02 *= decay; s03 *= decay;
+        s10 *= decay; s11 *= decay; s12 *= decay; s13 *= decay;
+        s20 *= decay; s21 *= decay; s22 *= decay; s23 *= decay;
+        s30 *= decay; s31 *= decay; s32 *= decay; s33 *= decay;
+
+        let d0 = (conv_out[v_off] - subgroup.sum(s00 * k0 + s01 * k1 + s02 * k2 + s03 * k3)) * beta;
+        let d1 = (conv_out[v_off + 1] - subgroup.sum(s10 * k0 + s11 * k1 + s12 * k2 + s13 * k3)) * beta;
+        let d2 = (conv_out[v_off + 2] - subgroup.sum(s20 * k0 + s21 * k1 + s22 * k2 + s23 * k3)) * beta;
+        let d3 = (conv_out[v_off + 3] - subgroup.sum(s30 * k0 + s31 * k1 + s32 * k2 + s33 * k3)) * beta;
+
+        s00 += d0 * k0; s01 += d0 * k1; s02 += d0 * k2; s03 += d0 * k3;
+        s10 += d1 * k0; s11 += d1 * k1; s12 += d1 * k2; s13 += d1 * k3;
+        s20 += d2 * k0; s21 += d2 * k1; s22 += d2 * k2; s23 += d2 * k3;
+        s30 += d3 * k0; s31 += d3 * k1; s32 += d3 * k2; s33 += d3 * k3;
+
+        let o0 = subgroup.sum(s00 * q0 + s01 * q1 + s02 * q2 + s03 * q3);
+        let o1 = subgroup.sum(s10 * q0 + s11 * q1 + s12 * q2 + s13 * q3);
+        let o2 = subgroup.sum(s20 * q0 + s21 * q1 + s22 * q2 + s23 * q3);
+        let o3 = subgroup.sum(s30 * q0 + s31 * q1 + s32 * q2 + s33 * q3);
+        if (lane == 0) {
+            let ob = t * vdim + h * hd + j0;
+            rec_out[ob] = o0 * 0.08838834764831845;
+            rec_out[ob + 1] = o1 * 0.08838834764831845;
+            rec_out[ob + 2] = o2 * 0.08838834764831845;
+            rec_out[ob + 3] = o3 * 0.08838834764831845;
+        }
+        if (t + 1 < n) {
+            let sb = t * st_stride;
+            state_snap[sb + r0 + lane] = s00; state_snap[sb + r0 + 32 + lane] = s01; state_snap[sb + r0 + 64 + lane] = s02; state_snap[sb + r0 + 96 + lane] = s03;
+            state_snap[sb + r1 + lane] = s10; state_snap[sb + r1 + 32 + lane] = s11; state_snap[sb + r1 + 64 + lane] = s12; state_snap[sb + r1 + 96 + lane] = s13;
+            state_snap[sb + r2 + lane] = s20; state_snap[sb + r2 + 32 + lane] = s21; state_snap[sb + r2 + 64 + lane] = s22; state_snap[sb + r2 + 96 + lane] = s23;
+            state_snap[sb + r3 + lane] = s30; state_snap[sb + r3 + 32 + lane] = s31; state_snap[sb + r3 + 64 + lane] = s32; state_snap[sb + r3 + 96 + lane] = s33;
+        }
+    }
+
+    state[r0 + lane] = s00; state[r0 + 32 + lane] = s01; state[r0 + 64 + lane] = s02; state[r0 + 96 + lane] = s03;
+    state[r1 + lane] = s10; state[r1 + 32 + lane] = s11; state[r1 + 64 + lane] = s12; state[r1 + 96 + lane] = s13;
+    state[r2 + lane] = s20; state[r2 + 32 + lane] = s21; state[r2 + 64 + lane] = s22; state[r2 + 96 + lane] = s23;
+    state[r3 + lane] = s30; state[r3 + 32 + lane] = s31; state[r3 + 64 + lane] = s32; state[r3 + 96 + lane] = s33;
+}
+
+// grid = (32, n * nv)
+kernel fn qwen4_gdn_gated_norm_batch(
+    rec_out: []f32, ssm_norm: []f32, qkvz: []f32, out: []mut f32,
+    conv_dim: usize, qkvz_stride: usize, nv: usize, hd: usize, eps: f32, grid: (usize, usize)
+) {
+    let lane = grid.0 & 31;
+    let th = grid.1;
+    let t = th / nv;
+    let h = th % nv;
+    let base = th * hd;
+    let z_base = t * qkvz_stride + conv_dim + h * hd;
+    var ss: f32 = 0.0;
+    var i = lane;
+    while (i < hd) {
+        let v = rec_out[base + i];
+        ss = ss + v * v;
+        i = i + 32;
+    }
+    let inv = 1.0 / math.sqrt[f32](subgroup.sum(ss) / (hd as f32) + eps);
+    i = lane;
+    while (i < hd) {
+        let gv = 1.0 / (1.0 + math.exp[f32](-qkvz[z_base + i]));
+        out[base + i] = rec_out[base + i] * inv * ssm_norm[i] * gv;
+        i = i + 32;
+    }
+}
+
+// Fused GDN gated RMS norm + column-major Q8_0 quantization directly into Q8 buffer (4 warps/block = 128 threads).
+// Eliminates writing/reading Q4_W_GATED_OUT (3.84 GB) and fixes 75% idle threads of gdn_gated_norm_batch.
+// Grid: groups = ((n * nv + 3) / 4, 1, 1), shape = (128, 1, 1). Requires (hd & 31) == 0.
+@workgroup_size(128, 4)
+kernel fn qwen4_gdn_gated_norm_q8_batch(
+    rec_out: []f32, ssm_norm: []f32, qkvz: []f16, q8_out: []mut cm.PackedQ8,
+    conv_dim: usize, qkvz_stride: usize, nv: usize, hd: usize, n: usize, eps: f32
+) {
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane() as usize;
+    let th = workgroup.id_x() * 4 + sg;
+    if (th >= n * nv) { return; }
+    let t = th / nv;
+    let h = th % nv;
+    let base = th * hd;
+    let z_base = t * qkvz_stride + conv_dim + h * hd;
+    let hd_blocks = hd >> 5;
+    @workgroup var sh: [128]f32;
+    let sh_base = sg * 32;
+
+    var ss: f32 = 0.0;
+    var i = lane;
+    while (i < hd) {
+        let v = rec_out[base + i];
+        ss = ss + v * v;
+        i = i + 32;
+    }
+    let inv = 1.0 / math.sqrt[f32](subgroup.sum(ss) / (hd as f32) + eps);
+
+    for (bl in 0..hd_blocks) {
+        let off = (bl << 5) + lane;
+        let gv = 1.0 / (1.0 + math.exp[f32](-(qkvz[z_base + off] as f32)));
+        let v = rec_out[base + off] * inv * ssm_norm[off] * gv;
+        sh[sh_base + lane] = v;
+        let peak = subgroup.max(if (v < 0.0) -v else v);
+        let total = subgroup.sum(v);
+        let q_inv: f32 = if (peak == 0.0) 0.0 else 127.0 / peak;
+        let group = (h * hd_blocks + bl) * n + t;
+        subgroup.barrier();
+        if (lane < 8) {
+            let p4 = sh_base + (lane << 2);
+            q8_out[group].quants[lane] = cm.pack_s8x4(
+                sh[p4] * q_inv,
+                sh[p4 + 1] * q_inv,
+                sh[p4 + 2] * q_inv,
+                sh[p4 + 3] * q_inv
+            );
+        } else if (lane == 8) {
+            q8_out[group].scale = peak * (1.0 / 127.0);
+        } else if (lane == 9) {
+            q8_out[group].sum = total;
+        }
+        subgroup.barrier();
+    }
+}
+
+// --- Batched Full Attention kernels ---
+
+// grid = (32, n * nh)
+kernel fn qwen4_q_norm_rope_batch(
+    q_full: []f32, q_nw: []f32, q_out: []mut f32, gate_out: []mut f32,
+    nh: usize, hd: usize, rope_dim: usize, pos0: usize, log_freq_base: f32, eps: f32, grid: (usize, usize)
+) {
+    let lane = grid.0 & 31;
+    let th = grid.1;
+    let t = th / nh;
+    let pos = pos0 + t;
+    let src_q = th * hd * 2;
+    let src_g = src_q + hd;
+    let dst = th * hd;
+    var ss: f32 = 0.0;
+    var i = lane;
+    while (i < hd) {
+        let v = q_full[src_q + i];
+        ss = ss + v * v;
+        gate_out[dst + i] = q_full[src_g + i];
+        i = i + 32;
+    }
+    let inv = 1.0 / math.sqrt[f32](subgroup.sum(ss) / (hd as f32) + eps);
+    let half = rope_dim >> 1;
+    let p = pos as f32;
+    i = lane;
+    while (i < half) {
+        let x0 = q_full[src_q + i] * inv * q_nw[i];
+        let x1 = q_full[src_q + i + half] * inv * q_nw[i + half];
+        let theta = p * math.exp[f32]((-((2 * i) as f32) / (rope_dim as f32)) * log_freq_base);
+        let c = math.cos[f32](theta);
+        let s = math.sin[f32](theta);
+        q_out[dst + i] = x0 * c - x1 * s;
+        q_out[dst + i + half] = x0 * s + x1 * c;
+        i = i + 32;
+    }
+    i = rope_dim + lane;
+    while (i < hd) {
+        q_out[dst + i] = q_full[src_q + i] * inv * q_nw[i];
+        i = i + 32;
+    }
+}
+
+// grid = (32, n * nkv)
+kernel fn qwen4_k_norm_rope_store_batch(
+    k_cur: []f32, v_cur: []f32, k_nw: []f32,
+    k_cache: []mut f16x2, v_cache: []mut f16x2,
+    nkv: usize, hd: usize, rope_dim: usize, pos0: usize, log_freq_base: f32, eps: f32, grid: (usize, usize)
+) {
+    let lane = grid.0 & 31;
+    let th = grid.1;
+    let t = th / nkv;
+    let h = th % nkv;
+    let pos = pos0 + t;
+    let src = th * hd;
+    let dst_p = (pos * nkv * hd + h * hd) >> 1;
+    let hd_p = hd >> 1;
+    var ss: f32 = 0.0;
+    var p_i = lane;
+    while (p_i < hd_p) {
+        let i = p_i << 1;
+        let v0 = k_cur[src + i];
+        let v1 = k_cur[src + i + 1];
+        ss = ss + v0 * v0 + v1 * v1;
+        v_cache[dst_p + p_i] = f16x2{ v_cur[src + i] as f16, v_cur[src + i + 1] as f16 };
+        p_i = p_i + 32;
+    }
+    let inv = 1.0 / math.sqrt[f32](subgroup.sum(ss) / (hd as f32) + eps);
+    let half_p = rope_dim >> 2;
+    let half = rope_dim >> 1;
+    let pf = pos as f32;
+    p_i = lane;
+    while (p_i < half_p) {
+        let i0 = p_i << 1;
+        let i1 = i0 + 1;
+        let x00 = k_cur[src + i0] * inv * k_nw[i0];
+        let x10 = k_cur[src + i0 + half] * inv * k_nw[i0 + half];
+        let th0 = pf * math.exp[f32]((-((2 * i0) as f32) / (rope_dim as f32)) * log_freq_base);
+        let c0 = math.cos[f32](th0); let s0 = math.sin[f32](th0);
+        let x01 = k_cur[src + i1] * inv * k_nw[i1];
+        let x11 = k_cur[src + i1 + half] * inv * k_nw[i1 + half];
+        let th1 = pf * math.exp[f32]((-((2 * i1) as f32) / (rope_dim as f32)) * log_freq_base);
+        let c1 = math.cos[f32](th1); let s1 = math.sin[f32](th1);
+        k_cache[dst_p + p_i] = f16x2{ (x00 * c0 - x10 * s0) as f16, (x01 * c1 - x11 * s1) as f16 };
+        k_cache[dst_p + half_p + p_i] = f16x2{ (x00 * s0 + x10 * c0) as f16, (x01 * s1 + x11 * c1) as f16 };
+        p_i = p_i + 32;
+    }
+    p_i = (rope_dim >> 1) + lane;
+    while (p_i < hd_p) {
+        let i = p_i << 1;
+        k_cache[dst_p + p_i] = f16x2{ (k_cur[src + i] * inv * k_nw[i]) as f16, (k_cur[src + i + 1] * inv * k_nw[i + 1]) as f16 };
+        p_i = p_i + 32;
+    }
+}
+
+// grid = (32, n * (nh / 4)): 4 query heads per warp sharing each packed f16x2 K/V load
+kernel fn qwen4_gqa_prefill(
+    q: []f32, gate: []f32, k_cache: []f16x2, v_cache: []f16x2, out: []mut f32,
+    nh: usize, nkv: usize, gqa_shift: usize, hd: usize, pos0: usize, grid: (usize, usize)
+) {
+    let lane = grid.0 & 31;
+    let nh4 = nh >> 2;
+    let tg = grid.1;
+    let t_q = tg / nh4;
+    let h0 = (tg % nh4) << 2;
+    let kvh = h0 >> gqa_shift;
+    let kv_p = (nkv * hd) >> 1;
+    let hd_p = hd >> 1;
+    let seq_len = pos0 + t_q + 1;
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+
+    let l2 = lane << 1;
+    let q_off0 = (t_q * nh + h0) * hd;
+    let q_off1 = q_off0 + hd;
+    let q_off2 = q_off1 + hd;
+    let q_off3 = q_off2 + hd;
+
+    let q00 = q[q_off0 + l2];       let q01 = q[q_off0 + l2 + 1];
+    let q02 = q[q_off0 + 64 + l2];  let q03 = q[q_off0 + 64 + l2 + 1];
+    let q04 = q[q_off0 + 128 + l2]; let q05 = q[q_off0 + 128 + l2 + 1];
+    let q06 = q[q_off0 + 192 + l2]; let q07 = q[q_off0 + 192 + l2 + 1];
+
+    let q10 = q[q_off1 + l2];       let q11 = q[q_off1 + l2 + 1];
+    let q12 = q[q_off1 + 64 + l2];  let q13 = q[q_off1 + 64 + l2 + 1];
+    let q14 = q[q_off1 + 128 + l2]; let q15 = q[q_off1 + 128 + l2 + 1];
+    let q16 = q[q_off1 + 192 + l2]; let q17 = q[q_off1 + 192 + l2 + 1];
+
+    let q20 = q[q_off2 + l2];       let q21 = q[q_off2 + l2 + 1];
+    let q22 = q[q_off2 + 64 + l2];  let q23 = q[q_off2 + 64 + l2 + 1];
+    let q24 = q[q_off2 + 128 + l2]; let q25 = q[q_off2 + 128 + l2 + 1];
+    let q26 = q[q_off2 + 192 + l2]; let q27 = q[q_off2 + 192 + l2 + 1];
+
+    let q30 = q[q_off3 + l2];       let q31 = q[q_off3 + l2 + 1];
+    let q32 = q[q_off3 + 64 + l2];  let q33 = q[q_off3 + 64 + l2 + 1];
+    let q34 = q[q_off3 + 128 + l2]; let q35 = q[q_off3 + 128 + l2 + 1];
+    let q36 = q[q_off3 + 192 + l2]; let q37 = q[q_off3 + 192 + l2 + 1];
+
+    var o00: f32 = 0.0; var o01: f32 = 0.0; var o02: f32 = 0.0; var o03: f32 = 0.0;
+    var o04: f32 = 0.0; var o05: f32 = 0.0; var o06: f32 = 0.0; var o07: f32 = 0.0;
+    var o10: f32 = 0.0; var o11: f32 = 0.0; var o12: f32 = 0.0; var o13: f32 = 0.0;
+    var o14: f32 = 0.0; var o15: f32 = 0.0; var o16: f32 = 0.0; var o17: f32 = 0.0;
+    var o20: f32 = 0.0; var o21: f32 = 0.0; var o22: f32 = 0.0; var o23: f32 = 0.0;
+    var o24: f32 = 0.0; var o25: f32 = 0.0; var o26: f32 = 0.0; var o27: f32 = 0.0;
+    var o30: f32 = 0.0; var o31: f32 = 0.0; var o32: f32 = 0.0; var o33: f32 = 0.0;
+    var o34: f32 = 0.0; var o35: f32 = 0.0; var o36: f32 = 0.0; var o37: f32 = 0.0;
+
+    var m0: f32 = -1.0e30; var l0: f32 = 0.0;
+    var m1: f32 = -1.0e30; var l1: f32 = 0.0;
+    var m2: f32 = -1.0e30; var l2s: f32 = 0.0;
+    var m3: f32 = -1.0e30; var l3: f32 = 0.0;
+
+    for (t in 0..seq_len) {
+        let base = t * kv_p + kvh * hd_p;
+        let kp0 = k_cache[base + lane];      let kp1 = k_cache[base + 32 + lane];
+        let kp2 = k_cache[base + 64 + lane]; let kp3 = k_cache[base + 96 + lane];
+        let k0 = kp0.x as f32; let k1 = kp0.y as f32; let k2 = kp1.x as f32; let k3 = kp1.y as f32;
+        let k4 = kp2.x as f32; let k5 = kp2.y as f32; let k6 = kp3.x as f32; let k7 = kp3.y as f32;
+        let vp0 = v_cache[base + lane];      let vp1 = v_cache[base + 32 + lane];
+        let vp2 = v_cache[base + 64 + lane]; let vp3 = v_cache[base + 96 + lane];
+        let v0 = vp0.x as f32; let v1 = vp0.y as f32; let v2 = vp1.x as f32; let v3 = vp1.y as f32;
+        let v4 = vp2.x as f32; let v5 = vp2.y as f32; let v6 = vp3.x as f32; let v7 = vp3.y as f32;
+
+        let s0 = subgroup.sum(q00*k0 + q01*k1 + q02*k2 + q03*k3 + q04*k4 + q05*k5 + q06*k6 + q07*k7) * scale;
+        let mn0 = if (s0 > m0) s0 else m0; let a0 = math.exp[f32](m0 - mn0); let p0 = math.exp[f32](s0 - mn0);
+        l0 = l0 * a0 + p0; m0 = mn0;
+        o00 = o00*a0 + p0*v0; o01 = o01*a0 + p0*v1; o02 = o02*a0 + p0*v2; o03 = o03*a0 + p0*v3;
+        o04 = o04*a0 + p0*v4; o05 = o05*a0 + p0*v5; o06 = o06*a0 + p0*v6; o07 = o07*a0 + p0*v7;
+
+        let s1 = subgroup.sum(q10*k0 + q11*k1 + q12*k2 + q13*k3 + q14*k4 + q15*k5 + q16*k6 + q17*k7) * scale;
+        let mn1 = if (s1 > m1) s1 else m1; let a1 = math.exp[f32](m1 - mn1); let p1 = math.exp[f32](s1 - mn1);
+        l1 = l1 * a1 + p1; m1 = mn1;
+        o10 = o10*a1 + p1*v0; o11 = o11*a1 + p1*v1; o12 = o12*a1 + p1*v2; o13 = o13*a1 + p1*v3;
+        o14 = o14*a1 + p1*v4; o15 = o15*a1 + p1*v5; o16 = o16*a1 + p1*v6; o17 = o17*a1 + p1*v7;
+
+        let s2 = subgroup.sum(q20*k0 + q21*k1 + q22*k2 + q23*k3 + q24*k4 + q25*k5 + q26*k6 + q27*k7) * scale;
+        let mn2 = if (s2 > m2) s2 else m2; let a2 = math.exp[f32](m2 - mn2); let p2 = math.exp[f32](s2 - mn2);
+        l2s = l2s * a2 + p2; m2 = mn2;
+        o20 = o20*a2 + p2*v0; o21 = o21*a2 + p2*v1; o22 = o22*a2 + p2*v2; o23 = o23*a2 + p2*v3;
+        o24 = o24*a2 + p2*v4; o25 = o25*a2 + p2*v5; o26 = o26*a2 + p2*v6; o27 = o27*a2 + p2*v7;
+
+        let s3 = subgroup.sum(q30*k0 + q31*k1 + q32*k2 + q33*k3 + q34*k4 + q35*k5 + q36*k6 + q37*k7) * scale;
+        let mn3 = if (s3 > m3) s3 else m3; let a3 = math.exp[f32](m3 - mn3); let p3 = math.exp[f32](s3 - mn3);
+        l3 = l3 * a3 + p3; m3 = mn3;
+        o30 = o30*a3 + p3*v0; o31 = o31*a3 + p3*v1; o32 = o32*a3 + p3*v2; o33 = o33*a3 + p3*v3;
+        o34 = o34*a3 + p3*v4; o35 = o35*a3 + p3*v5; o36 = o36*a3 + p3*v6; o37 = o37*a3 + p3*v7;
+    }
+
+    let il0 = 1.0 / l0;
+    out[q_off0 + l2]           = o00 * il0 / (1.0 + math.exp[f32](-gate[q_off0 + l2]));
+    out[q_off0 + l2 + 1]       = o01 * il0 / (1.0 + math.exp[f32](-gate[q_off0 + l2 + 1]));
+    out[q_off0 + 64 + l2]      = o02 * il0 / (1.0 + math.exp[f32](-gate[q_off0 + 64 + l2]));
+    out[q_off0 + 64 + l2 + 1]  = o03 * il0 / (1.0 + math.exp[f32](-gate[q_off0 + 64 + l2 + 1]));
+    out[q_off0 + 128 + l2]     = o04 * il0 / (1.0 + math.exp[f32](-gate[q_off0 + 128 + l2]));
+    out[q_off0 + 128 + l2 + 1] = o05 * il0 / (1.0 + math.exp[f32](-gate[q_off0 + 128 + l2 + 1]));
+    out[q_off0 + 192 + l2]     = o06 * il0 / (1.0 + math.exp[f32](-gate[q_off0 + 192 + l2]));
+    out[q_off0 + 192 + l2 + 1] = o07 * il0 / (1.0 + math.exp[f32](-gate[q_off0 + 192 + l2 + 1]));
+
+    let il1 = 1.0 / l1;
+    out[q_off1 + l2]           = o10 * il1 / (1.0 + math.exp[f32](-gate[q_off1 + l2]));
+    out[q_off1 + l2 + 1]       = o11 * il1 / (1.0 + math.exp[f32](-gate[q_off1 + l2 + 1]));
+    out[q_off1 + 64 + l2]      = o12 * il1 / (1.0 + math.exp[f32](-gate[q_off1 + 64 + l2]));
+    out[q_off1 + 64 + l2 + 1]  = o13 * il1 / (1.0 + math.exp[f32](-gate[q_off1 + 64 + l2 + 1]));
+    out[q_off1 + 128 + l2]     = o14 * il1 / (1.0 + math.exp[f32](-gate[q_off1 + 128 + l2]));
+    out[q_off1 + 128 + l2 + 1] = o15 * il1 / (1.0 + math.exp[f32](-gate[q_off1 + 128 + l2 + 1]));
+    out[q_off1 + 192 + l2]     = o16 * il1 / (1.0 + math.exp[f32](-gate[q_off1 + 192 + l2]));
+    out[q_off1 + 192 + l2 + 1] = o17 * il1 / (1.0 + math.exp[f32](-gate[q_off1 + 192 + l2 + 1]));
+
+    let il2 = 1.0 / l2s;
+    out[q_off2 + l2]           = o20 * il2 / (1.0 + math.exp[f32](-gate[q_off2 + l2]));
+    out[q_off2 + l2 + 1]       = o21 * il2 / (1.0 + math.exp[f32](-gate[q_off2 + l2 + 1]));
+    out[q_off2 + 64 + l2]      = o22 * il2 / (1.0 + math.exp[f32](-gate[q_off2 + 64 + l2]));
+    out[q_off2 + 64 + l2 + 1]  = o23 * il2 / (1.0 + math.exp[f32](-gate[q_off2 + 64 + l2 + 1]));
+    out[q_off2 + 128 + l2]     = o24 * il2 / (1.0 + math.exp[f32](-gate[q_off2 + 128 + l2]));
+    out[q_off2 + 128 + l2 + 1] = o25 * il2 / (1.0 + math.exp[f32](-gate[q_off2 + 128 + l2 + 1]));
+    out[q_off2 + 192 + l2]     = o26 * il2 / (1.0 + math.exp[f32](-gate[q_off2 + 192 + l2]));
+    out[q_off2 + 192 + l2 + 1] = o27 * il2 / (1.0 + math.exp[f32](-gate[q_off2 + 192 + l2 + 1]));
+
+    let il3 = 1.0 / l3;
+    out[q_off3 + l2]           = o30 * il3 / (1.0 + math.exp[f32](-gate[q_off3 + l2]));
+    out[q_off3 + l2 + 1]       = o31 * il3 / (1.0 + math.exp[f32](-gate[q_off3 + l2 + 1]));
+    out[q_off3 + 64 + l2]      = o32 * il3 / (1.0 + math.exp[f32](-gate[q_off3 + 64 + l2]));
+    out[q_off3 + 64 + l2 + 1]  = o33 * il3 / (1.0 + math.exp[f32](-gate[q_off3 + 64 + l2 + 1]));
+    out[q_off3 + 128 + l2]     = o34 * il3 / (1.0 + math.exp[f32](-gate[q_off3 + 128 + l2]));
+    out[q_off3 + 128 + l2 + 1] = o35 * il3 / (1.0 + math.exp[f32](-gate[q_off3 + 128 + l2 + 1]));
+    out[q_off3 + 192 + l2]     = o36 * il3 / (1.0 + math.exp[f32](-gate[q_off3 + 192 + l2]));
+    out[q_off3 + 192 + l2 + 1] = o37 * il3 / (1.0 + math.exp[f32](-gate[q_off3 + 192 + l2 + 1]));
+}
+
+// --- Batched MoE Router + Combine + PLE ---
+
+// 8-warp launch (256 threads) per token: warp 0 does top-k-before-exp over 256 experts;
+// warps 4..7 simultaneously compute `w_sh_gate · cur[t] -> sh_dot[t]` when `d_sh_dot > 0`,
+// completely eliminating 40 launches of ffn_gate_inp_shexp!
+// Grid: groups = (n, 1, 1), shape = (256, 1, 1).
+@workgroup_size(256, 1)
+kernel fn qwen4_moe_router_batch(
+    logits: []f32, top_ids: []mut u32, top_w: []mut f32,
+    w_sh_gate: []f32, cur: []f32, sh_dot: []mut f32,
+    ne: usize, topk: usize, d_sh_dot: usize, scale: f32
+) {
+    let t = workgroup.id_x();
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane() as usize;
+    @workgroup var sh_part: [4]f32;
+    if (sg == 0) {
+        let base = t * ne;
+        var p0 = logits[base + lane];       var p1 = logits[base + 32 + lane];
+        var p2 = logits[base + 64 + lane];  var p3 = logits[base + 96 + lane];
+        var p4 = logits[base + 128 + lane]; var p5 = logits[base + 160 + lane];
+        var p6 = logits[base + 192 + lane]; var p7 = logits[base + 224 + lane];
+        let out_base = t * topk;
+        for (k in 0..topk) {
+            var bp: f32 = p0; var bi: u32 = lane as u32;
+            if (p1 > bp) { bp = p1; bi = (32 + lane) as u32; }
+            if (p2 > bp) { bp = p2; bi = (64 + lane) as u32; }
+            if (p3 > bp) { bp = p3; bi = (96 + lane) as u32; }
+            if (p4 > bp) { bp = p4; bi = (128 + lane) as u32; }
+            if (p5 > bp) { bp = p5; bi = (160 + lane) as u32; }
+            if (p6 > bp) { bp = p6; bi = (192 + lane) as u32; }
+            if (p7 > bp) { bp = p7; bi = (224 + lane) as u32; }
+            let gmax = subgroup.max(bp);
+            let winner = subgroup.min(if (bp == gmax) bi else 0xffffffff as u32);
+            if (lane == 0) {
+                top_ids[out_base + k] = winner;
+                top_w[out_base + k] = gmax;
+            }
+            if ((lane as u32) == winner) { p0 = -1.0e30; }
+            if (((32 + lane) as u32) == winner) { p1 = -1.0e30; }
+            if (((64 + lane) as u32) == winner) { p2 = -1.0e30; }
+            if (((96 + lane) as u32) == winner) { p3 = -1.0e30; }
+            if (((128 + lane) as u32) == winner) { p4 = -1.0e30; }
+            if (((160 + lane) as u32) == winner) { p5 = -1.0e30; }
+            if (((192 + lane) as u32) == winner) { p6 = -1.0e30; }
+            if (((224 + lane) as u32) == winner) { p7 = -1.0e30; }
+        }
+        if (lane == 0) {
+            let max_l = top_w[out_base];
+            var w_sum: f32 = 0.0;
+            for (k in 0..topk) {
+                let ev = math.exp[f32](top_w[out_base + k] - max_l);
+                top_w[out_base + k] = ev;
+                w_sum += ev;
+            }
+            let norm = scale / w_sum;
+            for (k in 0..topk) { top_w[out_base + k] = top_w[out_base + k] * norm; }
+        }
+    } else if (sg >= 4 && d_sh_dot > 0) {
+        let c_base = t * d_sh_dot;
+        var acc: f32 = 0.0;
+        var i = tid - 128;
+        while (i + 384 < d_sh_dot) {
+            acc += w_sh_gate[i] * cur[c_base + i] +
+                   w_sh_gate[i + 128] * cur[c_base + i + 128] +
+                   w_sh_gate[i + 256] * cur[c_base + i + 256] +
+                   w_sh_gate[i + 384] * cur[c_base + i + 384];
+            i += 512;
+        }
+        while (i < d_sh_dot) {
+            acc += w_sh_gate[i] * cur[c_base + i];
+            i += 128;
+        }
+        let ws = subgroup.sum(acc);
+        if (lane == 0) { sh_part[sg - 4] = ws; }
+    }
+    workgroup.barrier();
+    if (tid == 0 && d_sh_dot > 0) {
+        sh_dot[t] = sh_part[0] + sh_part[1] + sh_part[2] + sh_part[3];
+    }
+}
+
+// Fused MoE combine (f16 exp_down) + HC residual update: eliminates Q4_W_BLOCK_OUT round-trip
+// and halves Q4_W_EXP_DOWN VRAM traffic (67.1 MB -> 33.5 MB per layer).
+// grid = (d, n)
+kernel fn qwen4_moe_combine_hc_f16_batch(
+    exp_down: []f16, top_w: []f32, shexp_down: []f32, sh_dot: []f32,
+    inject: []f32, res_hc: []mut f32, d: usize, hc: usize, topk: usize, grid: (usize, usize)
+) {
+    let i = grid.0;
+    let t = grid.1;
+    if (i >= d) { return; }
+    let w_base = t * topk;
+    let e_base = w_base * d + i;
+    var acc: f32 = 0.0;
+    if (topk == 8) {
+        let a0 = top_w[w_base]     * (exp_down[e_base]         as f32);
+        let a1 = top_w[w_base + 1] * (exp_down[e_base + d]     as f32);
+        let a2 = top_w[w_base + 2] * (exp_down[e_base + 2 * d] as f32);
+        let a3 = top_w[w_base + 3] * (exp_down[e_base + 3 * d] as f32);
+        let a4 = top_w[w_base + 4] * (exp_down[e_base + 4 * d] as f32);
+        let a5 = top_w[w_base + 5] * (exp_down[e_base + 5 * d] as f32);
+        let a6 = top_w[w_base + 6] * (exp_down[e_base + 6 * d] as f32);
+        let a7 = top_w[w_base + 7] * (exp_down[e_base + 7 * d] as f32);
+        acc = (a0 + a1) + (a2 + a3) + (a4 + a5) + (a6 + a7);
+    } else {
+        for (k in 0..topk) {
+            acc = acc + top_w[w_base + k] * (exp_down[e_base + k * d] as f32);
+        }
+    }
+    let sh_g = 1.0 / (1.0 + math.exp[f32](-sh_dot[t]));
+    let bo = acc + sh_g * shexp_down[t * d + i];
+    let t_hc = t * hc;
+    if (hc == 4) {
+        let w0 = 2.0 / (1.0 + math.exp[f32](-inject[t_hc]));
+        let w1 = 2.0 / (1.0 + math.exp[f32](-inject[t_hc + 1]));
+        let w2 = 2.0 / (1.0 + math.exp[f32](-inject[t_hc + 2]));
+        let w3 = 2.0 / (1.0 + math.exp[f32](-inject[t_hc + 3]));
+        let b0 = t_hc * d + i;
+        let r0 = res_hc[b0];
+        let r1 = res_hc[b0 + d];
+        let r2 = res_hc[b0 + 2 * d];
+        let r3 = res_hc[b0 + 3 * d];
+        res_hc[b0]         = r0 + bo * w0;
+        res_hc[b0 + d]     = r1 + bo * w1;
+        res_hc[b0 + 2 * d] = r2 + bo * w2;
+        res_hc[b0 + 3 * d] = r3 + bo * w3;
+    } else {
+        for (s in 0..hc) {
+            let ts = t_hc + s;
+            let w = 2.0 / (1.0 + math.exp[f32](-inject[ts]));
+            let idx = ts * d + i;
+            res_hc[idx] = res_hc[idx] + bo * w;
+        }
+    }
+}
+
+// grid = (d, n)
+kernel fn qwen4_moe_combine_batch(
+    exp_down: []f32, top_w: []f32, shexp_down: []f32, sh_dot: []f32,
+    out: []mut f32, d: usize, topk: usize, grid: (usize, usize)
+) {
+    let i = grid.0;
+    let t = grid.1;
+    if (i >= d) { return; }
+    let w_base = t * topk;
+    let e_base = w_base * d;
+    var acc: f32 = 0.0;
+    for (k in 0..topk) {
+        acc = acc + top_w[w_base + k] * exp_down[e_base + k * d + i];
+    }
+    let sh_g = 1.0 / (1.0 + math.exp[f32](-sh_dot[t]));
+    out[t * d + i] = acc + sh_g * shexp_down[t * d + i];
+}
+
+// grid = (32, n * hc)
+kernel fn qwen4_ple_gate_batch(
+    key_n: []f32, qry_n: []f32, val: []f32, gated: []mut f32,
+    d: usize, hc: usize, grid: (usize, usize)
+) {
+    let lane = grid.0 & 31;
+    let ts = grid.1;
+    let t = ts / hc;
+    let base = ts * d;
+    let v_base = t * d;
+    var dp: f32 = 0.0;
+    var i = lane;
+    while (i < d) {
+        dp = dp + key_n[base + i] * qry_n[base + i];
+        i = i + 32;
+    }
+    let sv = subgroup.sum(dp) / math.sqrt[f32](d as f32);
+    let abs_sv = if (sv < 0.0) -sv else sv;
+    let clamped = if (abs_sv < 1.0e-6) 1.0e-6 else abs_sv;
+    let mag = math.sqrt[f32](clamped);
+    let sgn: f32 = if (sv > 0.0) 1.0 else if (sv < 0.0) -1.0 else 0.0;
+    let g = 1.0 / (1.0 + math.exp[f32](-(sgn * mag)));
+    i = lane;
+    while (i < d) {
+        gated[base + i] = val[v_base + i] * g;
+        i = i + 32;
+    }
+}
+
+// 1D launch of `hc_dim` threads: processes all `n` tokens sequentially per channel, updating `hist` in-place
+kernel fn qwen4_ple_conv_add_batch(
+    normed: []f32, gated: []f32, conv_w: []f32, hist: []mut f32, res_hc: []mut f32,
+    hc_dim: usize, kern: usize, dil: usize, n: usize, id: usize
+) {
+    if (id >= hc_dim) { return; }
+    let hlen = (kern - 1) * dil;
+    for (t in 0..n) {
+        let idx = t * hc_dim + id;
+        let cur = normed[idx];
+        var acc: f32 = conv_w[id * kern + (kern - 1)] * cur;
+        for (k in 0..kern - 1) {
+            let age = (kern - 1 - k) * dil;
+            let slot = hlen - age;
+            acc = acc + conv_w[id * kern + k] * hist[slot * hc_dim + id];
+        }
+        let co = acc / (1.0 + math.exp[f32](-acc));
+        for (f_i in 0..hlen - 1) {
+            hist[f_i * hc_dim + id] = hist[(f_i + 1) * hc_dim + id];
+        }
+        hist[(hlen - 1) * hc_dim + id] = cur;
+        res_hc[idx] = res_hc[idx] + gated[idx] + co;
+    }
+}
+
+// --- Expert-Grouped 4-Token Tiled MoE Prefill Kernels ---
+
+// Packs `top_ids[0..n_routes]` into 4-token expert tiles `[eid, cnt, tk0, tk1, tk2, tk3]` in ONE O(n_routes) pass!
+// 1-thread launch (id == 0): 1024 routes -> ~2 us (256x faster than O(ne * n_routes)!).
+kernel fn qwen4_moe_pack_tiles(
+    top_ids: []u32, tiles: []mut u32, n_tiles_out: []mut u32,
+    n_routes: usize, ne: usize, max_tiles: usize, id: usize
+) {
+    if (id != 0) { return; }
+    // Track active open tile index (+1, 0 = none) per expert (ne <= 256)
+    var open_tile = [256]u32{};
+    var n_tiles: usize = 0;
+    for (tk in 0..n_routes) {
+        let e = top_ids[tk] as usize;
+        let cur = open_tile[e] as usize;
+        if (cur == 0) {
+            if (n_tiles < max_tiles) {
+                let base = n_tiles * 6;
+                tiles[base] = e as u32;
+                tiles[base + 1] = 1;
+                tiles[base + 2] = tk as u32;
+                tiles[base + 3] = tk as u32;
+                tiles[base + 4] = tk as u32;
+                tiles[base + 5] = tk as u32;
+                n_tiles = n_tiles + 1;
+                open_tile[e] = n_tiles as u32;
+            }
+        } else {
+            let ti = cur - 1;
+            let base = ti * 6;
+            let c = tiles[base + 1] as usize;
+            tiles[base + 2 + c] = tk as u32;
+            let nc = c + 1;
+            tiles[base + 1] = nc as u32;
+            if (nc == 4) { open_tile[e] = 0; }
+        }
+    }
+    n_tiles_out[0] = n_tiles as u32;
+}
+
+@inline kernel fn q4_dot_q4_k_x4(
+    w: []Q4KBlock, base: usize, x: []f32,
+    xo0: usize, xo1: usize, xo2: usize, xo3: usize, cnt: usize, nb: usize, lane: usize
+) f32x4 {
+    let g = lane >> 3;
+    let k = lane & 7;
+    let is0 = g << 1;
+    let is1 = is0 + 1;
+    let q_idx = (g << 3) + k;
+    let x_lane = (g << 6) + (k << 2);
+    var a0: f32 = 0.0; var a1: f32 = 0.0; var a2: f32 = 0.0; var a3: f32 = 0.0;
+    for (bi in 0..nb) {
+        let idx = base + bi;
+        let d = w[idx].d as f32;
+        let dmin = w[idx].dmin as f32;
+        let sc0 = if (is0 < 4) ((w[idx].scales[is0] as u32) & 63) else (((w[idx].scales[is0 + 4] as u32) & 15) | (((w[idx].scales[is0 - 4] as u32) >> 6) << 4));
+        let mm0 = if (is0 < 4) ((w[idx].scales[is0 + 4] as u32) & 63) else (((w[idx].scales[is0 + 4] as u32) >> 4) | (((w[idx].scales[is0] as u32) >> 6) << 4));
+        let sc1 = if (is1 < 4) ((w[idx].scales[is1] as u32) & 63) else (((w[idx].scales[is1 + 4] as u32) & 15) | (((w[idx].scales[is1 - 4] as u32) >> 6) << 4));
+        let mm1 = if (is1 < 4) ((w[idx].scales[is1 + 4] as u32) & 63) else (((w[idx].scales[is1 + 4] as u32) >> 4) | (((w[idx].scales[is1] as u32) >> 6) << 4));
+        let d0 = d * (sc0 as f32); let m0 = dmin * (mm0 as f32);
+        let d1 = d * (sc1 as f32); let m1 = dmin * (mm1 as f32);
+        let q = w[idx].qs[q_idx];
+        let b0 = q & 255; let b1 = (q >> 8) & 255; let b2 = (q >> 16) & 255; let b3 = q >> 24;
+        let w00 = d0 * ((b0 & 15) as f32) - m0; let w01 = d0 * ((b1 & 15) as f32) - m0;
+        let w02 = d0 * ((b2 & 15) as f32) - m0; let w03 = d0 * ((b3 & 15) as f32) - m0;
+        let w10 = d1 * ((b0 >> 4) as f32) - m1; let w11 = d1 * ((b1 >> 4) as f32) - m1;
+        let w12 = d1 * ((b2 >> 4) as f32) - m1; let w13 = d1 * ((b3 >> 4) as f32) - m1;
+
+        let blk_x = (bi << 8) + x_lane;
+        let y0a = xo0 + blk_x; let y0b = y0a + 32;
+        a0 = a0 + w00 * x[y0a] + w01 * x[y0a + 1] + w02 * x[y0a + 2] + w03 * x[y0a + 3] +
+                  w10 * x[y0b] + w11 * x[y0b + 1] + w12 * x[y0b + 2] + w13 * x[y0b + 3];
+        if (cnt > 1) {
+            let y1a = xo1 + blk_x; let y1b = y1a + 32;
+            a1 = a1 + w00 * x[y1a] + w01 * x[y1a + 1] + w02 * x[y1a + 2] + w03 * x[y1a + 3] +
+                      w10 * x[y1b] + w11 * x[y1b + 1] + w12 * x[y1b + 2] + w13 * x[y1b + 3];
+        }
+        if (cnt > 2) {
+            let y2a = xo2 + blk_x; let y2b = y2a + 32;
+            a2 = a2 + w00 * x[y2a] + w01 * x[y2a + 1] + w02 * x[y2a + 2] + w03 * x[y2a + 3] +
+                      w10 * x[y2b] + w11 * x[y2b + 1] + w12 * x[y2b + 2] + w13 * x[y2b + 3];
+        }
+        if (cnt > 3) {
+            let y3a = xo3 + blk_x; let y3b = y3a + 32;
+            a3 = a3 + w00 * x[y3a] + w01 * x[y3a + 1] + w02 * x[y3a + 2] + w03 * x[y3a + 3] +
+                      w10 * x[y3b] + w11 * x[y3b + 1] + w12 * x[y3b + 2] + w13 * x[y3b + 3];
+        }
+    }
+    return f32x4{ subgroup.sum(a0), subgroup.sum(a1), subgroup.sum(a2), subgroup.sum(a3) };
+}
+
+@inline kernel fn q4_dot_q5_k_x4(
+    w: []Q5KBlock, base: usize, x: []f32,
+    xo0: usize, xo1: usize, xo2: usize, xo3: usize, cnt: usize, nb: usize, lane: usize
+) f32x4 {
+    let g = lane >> 3;
+    let k = lane & 7;
+    let is0 = g << 1;
+    let is1 = is0 + 1;
+    let q_idx = (g << 3) + k;
+    let x_lane = (g << 6) + (k << 2);
+    let u1: u32 = (1 as u32) << ((g as u32) << 1);
+    let u2: u32 = (2 as u32) << ((g as u32) << 1);
+    var a0: f32 = 0.0; var a1: f32 = 0.0; var a2: f32 = 0.0; var a3: f32 = 0.0;
+    for (bi in 0..nb) {
+        let idx = base + bi;
+        let d = w[idx].d as f32;
+        let dmin = w[idx].dmin as f32;
+        let sc0 = if (is0 < 4) ((w[idx].scales[is0] as u32) & 63) else (((w[idx].scales[is0 + 4] as u32) & 15) | (((w[idx].scales[is0 - 4] as u32) >> 6) << 4));
+        let mm0 = if (is0 < 4) ((w[idx].scales[is0 + 4] as u32) & 63) else (((w[idx].scales[is0 + 4] as u32) >> 4) | (((w[idx].scales[is0] as u32) >> 6) << 4));
+        let sc1 = if (is1 < 4) ((w[idx].scales[is1] as u32) & 63) else (((w[idx].scales[is1 + 4] as u32) & 15) | (((w[idx].scales[is1 - 4] as u32) >> 6) << 4));
+        let mm1 = if (is1 < 4) ((w[idx].scales[is1 + 4] as u32) & 63) else (((w[idx].scales[is1 + 4] as u32) >> 4) | (((w[idx].scales[is1] as u32) >> 6) << 4));
+        let d0 = d * (sc0 as f32); let m0 = dmin * (mm0 as f32);
+        let d1 = d * (sc1 as f32); let m1 = dmin * (mm1 as f32);
+        let ql = w[idx].qs[q_idx];
+        let qh = w[idx].qh[k];
+        let b0 = ql & 255;       let h0 = qh & 255;
+        let b1 = (ql >> 8) & 255;  let h1 = (qh >> 8) & 255;
+        let b2 = (ql >> 16) & 255; let h2 = (qh >> 16) & 255;
+        let b3 = ql >> 24;       let h3 = qh >> 24;
+        let w00 = d0 * (((b0 & 15) + (if ((h0 & u1) != 0) 16 as u32 else 0 as u32)) as f32) - m0;
+        let w01 = d0 * (((b1 & 15) + (if ((h1 & u1) != 0) 16 as u32 else 0 as u32)) as f32) - m0;
+        let w02 = d0 * (((b2 & 15) + (if ((h2 & u1) != 0) 16 as u32 else 0 as u32)) as f32) - m0;
+        let w03 = d0 * (((b3 & 15) + (if ((h3 & u1) != 0) 16 as u32 else 0 as u32)) as f32) - m0;
+        let w10 = d1 * (((b0 >> 4) + (if ((h0 & u2) != 0) 16 as u32 else 0 as u32)) as f32) - m1;
+        let w11 = d1 * (((b1 >> 4) + (if ((h1 & u2) != 0) 16 as u32 else 0 as u32)) as f32) - m1;
+        let w12 = d1 * (((b2 >> 4) + (if ((h2 & u2) != 0) 16 as u32 else 0 as u32)) as f32) - m1;
+        let w13 = d1 * (((b3 >> 4) + (if ((h3 & u2) != 0) 16 as u32 else 0 as u32)) as f32) - m1;
+
+        let blk_x = (bi << 8) + x_lane;
+        let y0a = xo0 + blk_x; let y0b = y0a + 32;
+        a0 = a0 + w00 * x[y0a] + w01 * x[y0a + 1] + w02 * x[y0a + 2] + w03 * x[y0a + 3] +
+                  w10 * x[y0b] + w11 * x[y0b + 1] + w12 * x[y0b + 2] + w13 * x[y0b + 3];
+        if (cnt > 1) {
+            let y1a = xo1 + blk_x; let y1b = y1a + 32;
+            a1 = a1 + w00 * x[y1a] + w01 * x[y1a + 1] + w02 * x[y1a + 2] + w03 * x[y1a + 3] +
+                      w10 * x[y1b] + w11 * x[y1b + 1] + w12 * x[y1b + 2] + w13 * x[y1b + 3];
+        }
+        if (cnt > 2) {
+            let y2a = xo2 + blk_x; let y2b = y2a + 32;
+            a2 = a2 + w00 * x[y2a] + w01 * x[y2a + 1] + w02 * x[y2a + 2] + w03 * x[y2a + 3] +
+                      w10 * x[y2b] + w11 * x[y2b + 1] + w12 * x[y2b + 2] + w13 * x[y2b + 3];
+        }
+        if (cnt > 3) {
+            let y3a = xo3 + blk_x; let y3b = y3a + 32;
+            a3 = a3 + w00 * x[y3a] + w01 * x[y3a + 1] + w02 * x[y3a + 2] + w03 * x[y3a + 3] +
+                      w10 * x[y3b] + w11 * x[y3b + 1] + w12 * x[y3b + 2] + w13 * x[y3b + 3];
+        }
+    }
+    return f32x4{ subgroup.sum(a0), subgroup.sum(a1), subgroup.sum(a2), subgroup.sum(a3) };
+}
+
+// grid = (rows * 32, max_tiles)
+kernel fn qwen4_moe_gu_q4_k_tiled(
+    w_gate: []Q4KBlock, w_up: []Q4KBlock, x: []f32, tiles: []u32, n_tiles_buf: []u32, out: []mut f32,
+    rows: usize, cols: usize, topk: usize, grid: (usize, usize)
+) {
+    let row = grid.0 >> 5;
+    let lane = grid.0 & 31;
+    let ti = grid.1;
+    if (row >= rows || ti >= (n_tiles_buf[0] as usize)) { return; }
+    let tb = ti * 6;
+    let eid = tiles[tb] as usize;
+    let cnt = tiles[tb + 1] as usize;
+    let tk0 = tiles[tb + 2] as usize;
+    let tk1 = tiles[tb + 3] as usize;
+    let tk2 = tiles[tb + 4] as usize;
+    let tk3 = tiles[tb + 5] as usize;
+    let xo0 = (tk0 / topk) * cols;
+    let xo1 = (tk1 / topk) * cols;
+    let xo2 = (tk2 / topk) * cols;
+    let xo3 = (tk3 / topk) * cols;
+    let nb = cols >> 8;
+    let base = (eid * rows + row) * nb;
+    let gv = q4_dot_q4_k_x4(w_gate, base, x, xo0, xo1, xo2, xo3, cnt, nb, lane);
+    let uv = q4_dot_q4_k_x4(w_up, base, x, xo0, xo1, xo2, xo3, cnt, nb, lane);
+    if (lane == 0) {
+        out[tk0 * rows + row] = (gv.x / (1.0 + math.exp[f32](-gv.x))) * uv.x;
+        if (cnt > 1) { out[tk1 * rows + row] = (gv.y / (1.0 + math.exp[f32](-gv.y))) * uv.y; }
+        if (cnt > 2) { out[tk2 * rows + row] = (gv.z / (1.0 + math.exp[f32](-gv.z))) * uv.z; }
+        if (cnt > 3) { out[tk3 * rows + row] = (gv.w / (1.0 + math.exp[f32](-gv.w))) * uv.w; }
+    }
+}
+
+// grid = (rows * 32, max_tiles)
+kernel fn qwen4_moe_down_q5_k_tiled(
+    w_down: []Q5KBlock, x: []f32, tiles: []u32, n_tiles_buf: []u32, out: []mut f32,
+    rows: usize, cols: usize, grid: (usize, usize)
+) {
+    let row = grid.0 >> 5;
+    let lane = grid.0 & 31;
+    let ti = grid.1;
+    if (row >= rows || ti >= (n_tiles_buf[0] as usize)) { return; }
+    let tb = ti * 6;
+    let eid = tiles[tb] as usize;
+    let cnt = tiles[tb + 1] as usize;
+    let tk0 = tiles[tb + 2] as usize;
+    let tk1 = tiles[tb + 3] as usize;
+    let tk2 = tiles[tb + 4] as usize;
+    let tk3 = tiles[tb + 5] as usize;
+    let nb = cols >> 8;
+    let base = (eid * rows + row) * nb;
+    let dv = q4_dot_q5_k_x4(w_down, base, x, tk0 * cols, tk1 * cols, tk2 * cols, tk3 * cols, cnt, nb, lane);
+    if (lane == 0) {
+        out[tk0 * rows + row] = dv.x;
+        if (cnt > 1) { out[tk1 * rows + row] = dv.y; }
+        if (cnt > 2) { out[tk2 * rows + row] = dv.z; }
+        if (cnt > 3) { out[tk3 * rows + row] = dv.w; }
+    }
+}

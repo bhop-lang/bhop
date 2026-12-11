@@ -1,0 +1,233 @@
+// std/sync: select operation carrier and bounded wait-free SPSC ring buffer.
+//
+// `Sender[T]` and `Receiver[T]` are uniquely owned, non-cloneable, `Send`
+// endpoints of a bounded single-producer / single-consumer ring buffer.
+// Fast-path `try_send` / `try_recv` are lock-free C11 acquire/release;
+// `send` / `recv` / `recv_op` park only when full or empty and respect task
+// cancellation. Because each endpoint has a single owner (`mut self`), safe
+// BunnyHopper preserves its no-interior-mutability invariant.
+
+import "std/runtime";
+
+/// An operation that has not started, which `select` may complete; its
+/// result is a `T` (spec 11.5). It exists only as the operand of an arm
+/// (`op-outside-select`), which bhopc checks; it reads the fields and
+/// passes them to the task runtime.
+pub struct Op[T] {
+    kind: u32; // 3 join, 4 timer, 5 spsc recv; other kinds reserved to the runtime
+    niche: u32; // reserved ABI field
+    arg: i64; // timer duration in nanoseconds
+    obj: usize; // the task or SPSC control block
+    slot: usize; // buffer base address for SPSC recv
+    val: usize; // the result pointer or slot index, once completed
+    status: u32; // runtime operation status (0 value, 1 done, 2 closed)
+    pad: u32;
+}
+
+extern fn bhop_spsc_new(cap: usize) usize;
+extern fn bhop_spsc_begin_send(raw: usize) i64;
+extern fn bhop_spsc_commit_send(raw: usize);
+extern fn bhop_spsc_wait_send(raw: usize) i64;
+extern fn bhop_spsc_begin_recv(raw: usize) i64;
+extern fn bhop_spsc_commit_recv(raw: usize);
+extern fn bhop_spsc_wait_recv(raw: usize) i64;
+extern fn bhop_spsc_close(raw: usize);
+extern fn bhop_spsc_release(raw: usize) bool;
+extern fn bhop_spsc_head(raw: usize) usize;
+extern fn bhop_spsc_tail(raw: usize) usize;
+extern fn bhop_spsc_free(raw: usize);
+
+/// Outcome of a non-blocking `Sender.try_send`. On `Full` or `Closed`, the
+/// unsent value is returned to the caller so owned values are not lost.
+pub enum TrySend[T] {
+    Ok;
+    Full(T);
+    Closed(T);
+}
+
+/// Failure of a blocking `Sender.send`. The unsent value is returned to the
+/// caller.
+pub enum SendError[T] {
+    Closed(T);
+    Cancelled(T);
+}
+
+/// Outcome of a non-blocking `Receiver.try_recv`.
+pub enum TryRecv[T] {
+    Value(T);
+    Empty;
+    Closed;
+}
+
+/// The uniquely owned producer endpoint of a bounded SPSC ring buffer.
+pub struct Sender[T: Send] {
+    raw: usize;
+    buf: builtin.Buf[T];
+    mask: usize;
+}
+
+/// The uniquely owned consumer endpoint of a bounded SPSC ring buffer.
+pub struct Receiver[T: Send] {
+    raw: usize;
+    buf: builtin.Buf[T];
+    mask: usize;
+}
+
+fn next_pow2(n: usize) usize {
+    var cap: usize = 1;
+    while (cap < n) {
+        cap = cap * 2;
+    }
+    return cap;
+}
+
+/// Creates a bounded SPSC ring buffer with capacity at least `cap` (rounded
+/// up to a power of two, minimum 1), returning its uniquely owned `(Sender,
+/// Receiver)` endpoints.
+pub fn spsc[T: Send](cap: usize)(Sender[T], Receiver[T]) {
+    let real_cap = if (cap == 0) 1 as usize else next_pow2(cap);
+    let empty: builtin.Buf[T] = builtin.buf_null();
+    let buf = builtin.buf_realloc(empty, 0, real_cap);
+    let raw = unsafe { bhop_spsc_new(real_cap) };
+    let mask = real_cap - 1;
+    return (
+        Sender[T]{ raw = raw, buf = buf, mask = mask },
+        Receiver[T]{ raw = raw, buf = buf, mask = mask }
+    );
+}
+
+/// Non-blocking, wait-free send. Returns `TrySend.Ok` if enqueued,
+/// `TrySend.Full(v)` if the ring is full, or `TrySend.Closed(v)` if the
+/// receiver has closed or been dropped.
+pub fn Sender[T].try_send(mut self, v: move T) TrySend[T] {
+    let r = unsafe { bhop_spsc_begin_send(self.raw) };
+    if (r >= 0) {
+        builtin.buf_write(self.buf, r as usize, move v);
+        unsafe { bhop_spsc_commit_send(self.raw); }
+        return .Ok;
+    }
+    if (r == -1) {
+        return .Full(move v);
+    }
+    return .Closed(move v);
+}
+
+/// Blocking, cancellable send. Uses the wait-free fast path when space is
+/// available, and parks until space opens, the receiver closes, or the
+/// current task is cancelled.
+pub fn Sender[T].send(mut self, v: move T) void ! SendError[T] {
+    let r = unsafe { bhop_spsc_wait_send(self.raw) };
+    if (r >= 0) {
+        builtin.buf_write(self.buf, r as usize, move v);
+        unsafe { bhop_spsc_commit_send(self.raw); }
+        return;
+    }
+    if (r == -2) {
+        fail .Closed(move v);
+    }
+    fail .Cancelled(move v);
+}
+
+/// Closes the pipe from the sender side. Already-queued items remain
+/// receivable until drained.
+pub fn Sender[T].close(mut self) {
+    if (self.raw != 0) {
+        unsafe { bhop_spsc_close(self.raw); }
+    }
+}
+
+pub fn Sender[T].drop(mut self) {
+    if (self.raw == 0) {
+        return;
+    }
+    let last = unsafe { bhop_spsc_release(self.raw) };
+    if (last) {
+        if (builtin.buf_needs_drop(self.buf)) {
+            let head = unsafe { bhop_spsc_head(self.raw) };
+            let tail = unsafe { bhop_spsc_tail(self.raw) };
+            var i = head;
+            while (i != tail) {
+                builtin.buf_drop(self.buf, i & self.mask);
+                i = i +% 1;
+            }
+        }
+        _ = builtin.buf_realloc(self.buf, self.mask + 1, 0);
+        unsafe { bhop_spsc_free(self.raw); }
+    }
+    self.raw = 0;
+}
+
+/// Non-blocking, wait-free receive. Returns `TryRecv.Value(v)` if an item
+/// was available, `TryRecv.Empty` if the ring is empty and open, or
+/// `TryRecv.Closed` if the sender has closed and all items have been drained.
+pub fn Receiver[T].try_recv(mut self) TryRecv[T] {
+    let r = unsafe { bhop_spsc_begin_recv(self.raw) };
+    if (r >= 0) {
+        let v = builtin.buf_read(self.buf, r as usize);
+        unsafe { bhop_spsc_commit_recv(self.raw); }
+        return .Value(move v);
+    }
+    if (r == -1) {
+        return .Empty;
+    }
+    return .Closed;
+}
+
+/// Blocking, cancellable receive. Returns `T` when an item arrives, `null`
+/// when the sender has closed and all queued items are drained, or fails
+/// with `runtime.Cancelled` if the task is cancelled while waiting.
+pub fn Receiver[T].recv(mut self) ?T ! runtime.Cancelled {
+    let r = unsafe { bhop_spsc_wait_recv(self.raw) };
+    if (r >= 0) {
+        let v = builtin.buf_read(self.buf, r as usize);
+        unsafe { bhop_spsc_commit_recv(self.raw); }
+        return move v;
+    }
+    if (r == -2) {
+        return null;
+    }
+    fail . {};
+}
+
+/// Returns a `select` operation that completes with `T` when an item is
+/// available or `null` when the sender has closed and drained the ring.
+pub fn Receiver[T].recv_op(mut self) Op[?T] {
+    return Op[?T]{
+        kind = 5,
+        niche = 0,
+        arg = 0,
+        obj = self.raw,
+        slot = builtin.buf_addr(self.buf),
+        val = 0,
+        status = 0,
+        pad = 0,
+    };
+}
+
+/// Closes the pipe from the receiver side.
+pub fn Receiver[T].close(mut self) {
+    if (self.raw != 0) {
+        unsafe { bhop_spsc_close(self.raw); }
+    }
+}
+
+pub fn Receiver[T].drop(mut self) {
+    if (self.raw == 0) {
+        return;
+    }
+    let last = unsafe { bhop_spsc_release(self.raw) };
+    if (last) {
+        if (builtin.buf_needs_drop(self.buf)) {
+            let head = unsafe { bhop_spsc_head(self.raw) };
+            let tail = unsafe { bhop_spsc_tail(self.raw) };
+            var i = head;
+            while (i != tail) {
+                builtin.buf_drop(self.buf, i & self.mask);
+                i = i +% 1;
+            }
+        }
+        _ = builtin.buf_realloc(self.buf, self.mask + 1, 0);
+        unsafe { bhop_spsc_free(self.raw); }
+    }
+    self.raw = 0;
+}

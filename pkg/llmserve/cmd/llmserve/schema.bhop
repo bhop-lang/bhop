@@ -1,0 +1,499 @@
+// Tool-call schema enforcement (constrained decoding) for Qwen4 / ChatML XML tool calls.
+//
+// Zero overhead outside `<tool_call>`: `is_active()` returns false during thinking
+// and normal prose so MTP / DFlash2 speculative decoding runs at full speed.
+// Inside `<tool_call>...</tool_call>`, constrains:
+//   - `<function=NAME>\n` to declared `tools[*].name`
+//   - `<parameter=KEY>\n` to declared `properties` of that tool (no hallucinated/duplicate keys)
+//   - `</function>\n` is only allowed once all `required` parameters have been emitted
+//   - `boolean`, `integer`, `number`, and `enum` parameter values to valid literals
+//   - `</tool_call>` immediately after `</function>\n`
+
+import "std/encoding";
+import "std/fmt";
+
+import "pkg/gguf";
+import "pkg/json";
+
+/// Pre-decoded single-token strings for fast vocab prefix masking.
+pub struct VocabTable {
+    pub pieces: List[str];
+    pub vocab_size: usize;
+}
+
+pub fn VocabTable.build(tok: gguf.BpeTokenizer, vocab_size: usize) VocabTable {
+    var pieces = List[str].with_capacity(vocab_size);
+    for (id in 0..vocab_size) {
+        pieces.push(tok.decode([1]u32{ id as u32 } [..]));
+    }
+    return VocabTable{ pieces = move pieces, vocab_size = vocab_size };
+}
+
+pub enum ParamKind: Plain {
+    Str;
+    Int;
+    Num;
+    Bool;
+    Json;
+}
+
+pub struct ParamSchema {
+    pub name: str;
+    pub kind: ParamKind;
+    pub required: bool;
+    pub enum_vals: List[str];
+}
+
+pub struct ToolSchema {
+    pub name: str;
+    pub params: List[ParamSchema];
+}
+
+fn parse_tool_schema(td: ToolDef) ToolSchema {
+    var params = List[ParamSchema].new();
+    var req_names = List[str].new();
+    if (td.parameters_json.len() > 0) {
+        if let (ok(val) = json.decode_value(td.parameters_json, json.Options{})) {
+            if let (Object(root) = val) {
+                root.with("required") do(rv) {
+                    if let (Array(arr) = rv) {
+                        for (item in arr) {
+                            if let (String(s) = item) { req_names.push(s); }
+                        }
+                    }
+                };
+                root.with("properties") do(pv) {
+                    if let (Object(props) = pv) {
+                        props.each() do(pname, pval) {
+                            var kind = ParamKind.Str;
+                            var evals = List[str].new();
+                            if let (Object(pobj) = pval) {
+                                pobj.with("type") do(tv) {
+                                    if let (String(ts) = tv) {
+                                        if (ts == "integer") { kind = .Int; }
+                                        else if (ts == "number") { kind = .Num; }
+                                        else if (ts == "boolean") { kind = .Bool; }
+                                        else if (ts == "object" || ts == "array") { kind = .Json; }
+                                    }
+                                };
+                                pobj.with("enum") do(ev) {
+                                    if let (Array(earr) = ev) {
+                                        for (ei in earr) {
+                                            match (ei) {
+                                                String(s) => evals.push(s),
+                                                _ => evals.push(json.encode_value(ei, json.Options{}) catch ""),
+                                            }
+                                        }
+                                    }
+                                };
+                            }
+                            var is_req = false;
+                            for (rn in req_names) {
+                                if (rn == pname) { is_req = true; break; }
+                            }
+                            params.push(ParamSchema{
+                                name = pname,
+                                kind = kind,
+                                required = is_req,
+                                enum_vals = move evals,
+                            });
+                        };
+                    }
+                };
+            }
+        }
+    }
+    return ToolSchema{ name = td.name, params = move params };
+}
+
+enum ConstraintPhase: Plain {
+    Outside;
+    ExpectFuncPrefix;
+    ExpectFuncName;
+    ExpectParamOrEnd;
+    InParamValue;
+    ExpectCloseToolCall;
+}
+
+/// Per-request incremental tool-call schema constraint.
+pub struct ToolSchemaConstraint {
+    enabled: bool;
+    spec: SpecialTokens;
+    tools: List[ToolSchema];
+    phase: ConstraintPhase = .Outside;
+    in_thinking: bool = false;
+    buf: StringBuilder = StringBuilder.new();
+    buf_str: str = "";
+    active_tool: usize = 0;
+    active_param: usize = 0;
+    emitted: List[bool] = List[bool].new();
+}
+
+pub fn ToolSchemaConstraint.new(spec: SpecialTokens, tools: []ToolDef) ToolSchemaConstraint {
+    var schemas = List[ToolSchema].new();
+    for (td in tools) {
+        schemas.push(parse_tool_schema(td));
+    }
+    let en = spec.chatml && spec.tool_call_start != 0xffffffff && spec.tool_call_end != 0xffffffff && schemas.len() > 0;
+    let init_think = spec.chatml && spec.think_start != 0xffffffff;
+    return ToolSchemaConstraint{
+        enabled = en,
+        spec = spec,
+        tools = move schemas,
+        phase = .Outside,
+        in_thinking = init_think,
+    };
+}
+
+/// Returns true only while actively inside `<tool_call>...</tool_call>`.
+pub fn ToolSchemaConstraint.is_active(self) bool {
+    return self.enabled && self.phase != .Outside;
+}
+
+/// Returns true when strict single-token logit masking is required (structural XML
+/// tags, function/parameter names, and typed/enum values). Returns false during
+/// free-text `Str`/`Json` parameter bodies so MTP speculative decoding stays fast.
+pub fn ToolSchemaConstraint.needs_single_step(self) bool {
+    if (!self.is_active()) { return false; }
+    if (self.phase == .InParamValue) {
+        let n_ev = self.tools[self.active_tool].params[self.active_param].enum_vals.len();
+        let pkind = self.tools[self.active_tool].params[self.active_param].kind;
+        if (n_ev == 0 && (pkind == .Str || pkind == .Json)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn ToolSchemaConstraint.reset_buf(mut self) {
+    self.buf = StringBuilder.new();
+    self.buf_str = "";
+}
+
+fn ToolSchemaConstraint.append_buf(mut self, s: str) {
+    self.buf.push(s);
+    self.buf_str = fmt.str("{}{}", self.buf_str, s);
+}
+
+fn ToolSchemaConstraint.all_required_emitted(self) bool {
+    let n_params = self.tools[self.active_tool].params.len();
+    for (i in 0..n_params) {
+        if (self.tools[self.active_tool].params[i].required && !self.emitted[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Pre-filters `targets` that begin with `cur` into their remaining suffixes.
+/// Runs ONCE per constrained token (outside the 150k vocab loop) so the vocab scan
+/// does ZERO heap allocations!
+fn remaining_targets(cur: str, targets: []str) List[str] {
+    var out = List[str].new();
+    for (t in targets) {
+        if (t.starts_with(cur)) {
+            out.push(t[cur.len()..t.len()]);
+        }
+    }
+    return move out;
+}
+
+/// Checks if `piece` is a valid non-empty prefix of at least one suffix in `rem_targets`.
+fn matches_any_rem(piece: str, rem_targets: []str) bool {
+    if (piece.len() == 0) { return false; }
+    for (rem in rem_targets) {
+        if (rem.starts_with(piece)) { return true; }
+    }
+    return false;
+}
+
+/// Checks if `cur + piece` is a valid prefix of a numeric literal followed by `\n</parameter>\n`.
+fn matches_numeric_piece(cur: str, piece: str, allow_dot: bool) bool {
+    if (piece.len() == 0) { return false; }
+    let full = fmt.str("{}{}", cur, piece);
+    let close_tag = "\n</parameter>\n";
+    // Scan numeric prefix (ASCII digits / '-' / '.')
+    var i: usize = 0;
+    var has_digit = false;
+    var has_dot = false;
+    if (i < full.len() && full[i] == b'-') { i += 1; }
+    while (i < full.len()) {
+        let b = full[i];
+        if (b >= b'0' && b <= b'9') {
+            has_digit = true;
+            i += 1;
+        } else if (allow_dot && !has_dot && has_digit && b == b'.') {
+            has_dot = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if (i == full.len()) { return true; }
+    if (!has_digit) { return false; }
+    // `i` is guaranteed to be at an ASCII char boundary.
+    return close_tag.starts_with(full[i..full.len()]);
+}
+
+fn ToolSchemaConstraint.collect_targets(self) List[str] {
+    var targets = List[str].new();
+    match (self.phase) {
+        .ExpectFuncPrefix => {
+            // Include full `<function=NAME>\n` targets so BPE tokens spanning `=`
+            // (e.g. `=read`, `=open`) are never broken!
+            for (t in self.tools) {
+                targets.push(fmt.str("\n<function={}>\n", t.name));
+                targets.push(fmt.str("<function={}>\n", t.name));
+            }
+        },
+        .ExpectFuncName => {
+            for (t in self.tools) {
+                targets.push(fmt.str("{}>\n", t.name));
+            }
+        },
+        .ExpectParamOrEnd => {
+            let n_params = self.tools[self.active_tool].params.len();
+            for (i in 0..n_params) {
+                if (!self.emitted[i]) {
+                    let pname = self.tools[self.active_tool].params[i].name;
+                    targets.push(fmt.str("<parameter={}>\n", pname));
+                    targets.push(fmt.str("\n<parameter={}>\n", pname));
+                }
+            }
+            if (self.all_required_emitted()) {
+                targets.push("</function>\n");
+                targets.push("\n</function>\n");
+            }
+        },
+        .InParamValue => {
+            let n_ev = self.tools[self.active_tool].params[self.active_param].enum_vals.len();
+            let pkind = self.tools[self.active_tool].params[self.active_param].kind;
+            if (n_ev > 0) {
+                for (ei in 0..n_ev) {
+                    targets.push(fmt.str("{}\n</parameter>\n", self.tools[self.active_tool].params[self.active_param].enum_vals[ei]));
+                }
+            } else if (pkind == .Bool) {
+                targets.push("true\n</parameter>\n");
+                targets.push("false\n</parameter>\n");
+            }
+        },
+        _ => {},
+    }
+    return move targets;
+}
+
+/// Applies schema logit masking in-place before sampling.
+/// No-op (O(1)) when outside `<tool_call>`.
+pub fn ToolSchemaConstraint.apply_mask(self, vocab: VocabTable, logits: []mut f32) {
+    if (!self.is_active()) { return; }
+    let n = if (logits.len() < vocab.vocab_size) logits.len() else vocab.vocab_size;
+    let neg_inf: f32 = -1.0e30;
+
+    if (self.phase == .ExpectCloseToolCall) {
+        let keep = self.spec.tool_call_end as usize;
+        if (keep < n) {
+            let saved = logits[keep];
+            for (i in 0..n) { logits[i] = neg_inf; }
+            logits[keep] = saved;
+        }
+        return;
+    }
+
+    if (self.phase == .InParamValue) {
+        let n_ev = self.tools[self.active_tool].params[self.active_param].enum_vals.len();
+        let pkind = self.tools[self.active_tool].params[self.active_param].kind;
+        if (n_ev == 0 && (pkind == .Str || pkind == .Json)) {
+            // Fast O(1) mask: allow free text/code/JSON, forbid structural escape tokens.
+            let forbid = [6]u32{
+                self.spec.im_end,
+                self.spec.eos,
+                self.spec.tool_call_start,
+                self.spec.tool_call_end,
+                self.spec.think_start,
+                self.spec.think_end,
+            };
+            for (fid in forbid) {
+                let idx = fid as usize;
+                if (idx < n) { logits[idx] = neg_inf; }
+            }
+            return;
+        }
+        if (n_ev == 0 && (pkind == .Int || pkind == .Num)) {
+            let allow_dot = pkind == .Num;
+            var kept: usize = 0;
+            var best_id: usize = 0;
+            var best_val: f32 = -1.0e30;
+            for (i in 0..n) {
+                if (logits[i] > best_val) { best_val = logits[i]; best_id = i; }
+            }
+            for (i in 0..n) {
+                if (!matches_numeric_piece(self.buf_str, vocab.pieces[i], allow_dot)) {
+                    logits[i] = neg_inf;
+                } else {
+                    kept += 1;
+                }
+            }
+            if (kept == 0 && best_id < n) { logits[best_id] = best_val; }
+            return;
+        }
+    }
+
+    // Target-set prefix mask (ExpectFuncPrefix, ExpectFuncName, ExpectParamOrEnd, Bool/Enum InParamValue).
+    let targets = self.collect_targets();
+    if (targets.len() == 0) { return; }
+    let rem_targets = remaining_targets(self.buf_str, targets[..]);
+    if (rem_targets.len() == 0) { return; }
+
+    var kept: usize = 0;
+    var best_id: usize = 0;
+    var best_val: f32 = -1.0e30;
+    for (i in 0..n) {
+        if (logits[i] > best_val) { best_val = logits[i]; best_id = i; }
+    }
+    for (i in 0..n) {
+        if (!matches_any_rem(vocab.pieces[i], rem_targets[..])) {
+            logits[i] = neg_inf;
+        } else {
+            kept += 1;
+        }
+    }
+    // Fail-safe: never leave all logits masked.
+    if (kept == 0 && best_id < n) {
+        logits[best_id] = best_val;
+    }
+}
+
+/// Advances the schema constraint state machine after token `id` is sampled.
+pub fn ToolSchemaConstraint.on_token(mut self, vocab: VocabTable, id: u32) {
+    if (!self.enabled) { return; }
+    if (id == self.spec.think_start) {
+        self.in_thinking = true;
+        return;
+    }
+    if (id == self.spec.think_end) {
+        self.in_thinking = false;
+        return;
+    }
+    if (id == self.spec.im_end || id == self.spec.eos) {
+        self.phase = .Outside;
+        self.reset_buf();
+        return;
+    }
+    if (self.phase == .Outside) {
+        if (id == self.spec.tool_call_start) {
+            self.in_thinking = false;
+            self.phase = .ExpectFuncPrefix;
+            self.reset_buf();
+        }
+        return;
+    }
+    if (id == self.spec.tool_call_end) {
+        self.phase = .Outside;
+        self.reset_buf();
+        return;
+    }
+
+    let piece = if ((id as usize) < vocab.vocab_size) vocab.pieces[id as usize] else "";
+    self.append_buf(piece);
+
+    // Loop so any remainder `rem` carried across a phase boundary is immediately
+    // processed by the new phase (prevents losing merged BPE tokens or empty rem_targets).
+    for (_ in 0..8) {
+        var transitioned = false;
+        match (self.phase) {
+            .ExpectFuncPrefix => {
+                if let (idx = self.buf_str.find("<function=")) {
+                    let rem = self.buf_str[idx + 10..self.buf_str.len()];
+                    self.phase = .ExpectFuncName;
+                    self.reset_buf();
+                    if (rem.len() > 0) { self.append_buf(rem); }
+                    transitioned = true;
+                }
+            },
+            .ExpectFuncName => {
+                for (ti in 0..self.tools.len()) {
+                    let target = fmt.str("{}>", self.tools[ti].name);
+                    if let (idx = self.buf_str.find(target)) {
+                        var rem_start = idx + target.len();
+                        if (rem_start < self.buf_str.len() && self.buf_str[rem_start] == b'\n') {
+                            rem_start += 1;
+                        }
+                        let rem = self.buf_str[rem_start..self.buf_str.len()];
+                        self.active_tool = ti;
+                        self.emitted.clear();
+                        for (_ in 0..self.tools[ti].params.len()) { self.emitted.push(false); }
+                        self.phase = .ExpectParamOrEnd;
+                        self.reset_buf();
+                        if (rem.len() > 0) { self.append_buf(rem); }
+                        transitioned = true;
+                        break;
+                    }
+                }
+                if (!transitioned && self.buf_str.len() > 64) {
+                    self.phase = .Outside;
+                    self.reset_buf();
+                }
+            },
+            .ExpectParamOrEnd => {
+                if (self.buf_str.contains("</function>")) {
+                    self.phase = .ExpectCloseToolCall;
+                    self.reset_buf();
+                    transitioned = true;
+                } else {
+                    let n_params = self.tools[self.active_tool].params.len();
+                    for (pi in 0..n_params) {
+                        if (!self.emitted[pi]) {
+                            let tag = fmt.str("<parameter={}>", self.tools[self.active_tool].params[pi].name);
+                            if let (idx = self.buf_str.find(tag)) {
+                                var rem_start = idx + tag.len();
+                                if (rem_start < self.buf_str.len() && self.buf_str[rem_start] == b'\n') {
+                                    rem_start += 1;
+                                }
+                                let rem = self.buf_str[rem_start..self.buf_str.len()];
+                                self.active_param = pi;
+                                self.phase = .InParamValue;
+                                self.reset_buf();
+                                if (rem.len() > 0) { self.append_buf(rem); }
+                                transitioned = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!transitioned && self.buf_str.len() > 96) {
+                        self.phase = .Outside;
+                        self.reset_buf();
+                    }
+                }
+            },
+            .InParamValue => {
+                if let (idx = self.buf_str.find("</parameter>")) {
+                    var rem_start = idx + 12;
+                    if (rem_start < self.buf_str.len() && self.buf_str[rem_start] == b'\n') {
+                        rem_start += 1;
+                    }
+                    let rem = self.buf_str[rem_start..self.buf_str.len()];
+                    self.emitted[self.active_param] = true;
+                    self.phase = .ExpectParamOrEnd;
+                    self.reset_buf();
+                    if (rem.len() > 0) { self.append_buf(rem); }
+                    transitioned = true;
+                } else {
+                    let n_ev = self.tools[self.active_tool].params[self.active_param].enum_vals.len();
+                    let pkind = self.tools[self.active_tool].params[self.active_param].kind;
+                    if (n_ev == 0 && (pkind == .Str || pkind == .Json) && self.buf_str.len() > 96) {
+                        var cut = self.buf_str.len() - 48;
+                        while (cut < self.buf_str.len() && (self.buf_str[cut]& 0xC0) == 0x80) {
+                            cut += 1;
+                        }
+                        self.buf_str = self.buf_str[cut..self.buf_str.len()];
+                    }
+                }
+            },
+            .ExpectCloseToolCall => {},
+            .Outside => {},
+        }
+        if (!transitioned || self.buf_str.len() == 0) {
+            break;
+        }
+    }
+}

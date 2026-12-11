@@ -1,0 +1,1013 @@
+// pkg/json: `Decoder`, the `encoding.Decoder` of JSON text (docs/std.md
+// 9.2, 9.3). It reads the input as it goes, keeping a frame for each open
+// container: its kind, the name or index of the member being read (for
+// the JSON Pointer of an error) and the names it has seen (for duplicates).
+
+import "std/encoding";
+import "std/fmt";
+
+enum FrameKind: Eq {
+    Seq; // an array
+    Map; // an object read as a map
+    Record; // an object read as a record
+    Variant; // {"Name": payload}, an enum's external form
+    Tagged; // {"tag": "Name", ...}, an enum with @tag; may hold a record
+    Unit; // "Name", a unit variant: no bracket, no depth
+}
+
+pure fn FrameKind.eq(self, other: FrameKind) bool { return self == other; }
+
+struct Frame {
+    kind: FrameKind;
+    start: usize; // the first byte of the container
+    count: usize; // elements or members begun
+    name_start: usize; // the current member's name token, quotes included
+    name_end: usize;
+    name_plain: bool;
+    names: Set[str]; // a map's names, and a record's unknown ones
+    schema: ?encoding.Record;
+    seen_bits: u64;
+    seen_more: List[bool];
+    tag: str; // Tagged: the tag member's name
+    tag_at: usize; // Tagged: where the tag member's name starts
+    closed: bool; // Tagged: its record reached the `}`
+    ordered: bool; // keep predicting fields only while names match
+}
+
+// Keep common record schemas allocation-free. Large schemas use the
+// first 64 bits too, with a side list only for fields past that limit.
+fn Frame.mark_seen(mut self, i: usize) bool {
+    if (i < 64) {
+        let bit = (1 as u64) << i;
+        if ((self.seen_bits & bit) != 0) { return false; }
+        self.seen_bits |= bit;
+        return true;
+    }
+    let j = i - 64;
+    if (self.seen_more[j]) { return false; }
+    self.seen_more[j] = true;
+    return true;
+}
+
+fn Frame.set_schema(mut self, schema: encoding.Record) {
+    let count = (*schema).fields.len();
+    if (count > 64) {
+        self.seen_more = List[bool].with_capacity(count - 64);
+        for (_ in 64..count) { self.seen_more.push(false); }
+    }
+    self.schema = schema;
+}
+
+fn new_frame(kind: FrameKind, start: usize) Frame {
+    return Frame{ kind = kind, start = start, count = 0, name_start = 0, name_end = 0,
+    name_plain = true, names = Set[str].new(), schema = null, seen_bits = 0, seen_more = List[bool].new(),
+    tag = "", tag_at = 0, closed = false, ordered = true };
+}
+
+/// A JSON decoder that owns its input.
+pub struct Decoder: encoding.Decoder {
+    text: str;
+    end: usize; // length of the validated input
+    pos: usize; // the first byte not read
+    options: Options;
+    max_depth: usize;
+    depth: usize; // the containers open
+    frames: List[Frame];
+    last: usize; // the start of the value most recently read
+    has_last: bool;
+    last_depth: usize; // the frames open when it was read, and the top
+    last_count: usize; // one's place then: its count and member name
+    last_name: (usize, usize, bool);
+    key: bool; // a map key is pending: the top frame's current name
+    member_name: str; // decoded member name, sharing plain source text
+}
+
+/// A decoder of `text` with the default options.
+pub fn Decoder.new(text: str) Decoder {
+    return Decoder.with_options(text, . {});
+}
+
+/// A decoder of `text`, which it shares, without a copy.
+pub fn Decoder.with_options(text: str, o: Options) Decoder {
+    return Decoder{ text = text, end = text.len(), pos = 0, options = o,
+    max_depth = depth_limit(o), depth = 0, frames = List[Frame].new(), last = 0,
+    has_last = false, last_depth = 0, last_count = 0, last_name = (0, 0, true), key = false, member_name = "" };
+}
+
+/// Consumes and validates bytes before JSON parsing. Valid input is adopted
+/// without a payload copy; invalid input fails with its UTF-8 byte offset.
+pub fn Decoder.from_bytes(b: move List[u8], o: Options) Decoder ! Utf8Error {
+    return Decoder.with_options(try str.from_utf8_owned(move b), o);
+}
+
+/// Checks that nothing but whitespace follows the value read.
+pub fn Decoder.finish(mut self) void ! encoding.DecodeError {
+    self.pos = skip_space(self.text.bytes(), self.pos, self.end);
+    if (!self.has_last || self.frames.len() > 0 || self.key) {
+        fail self.syntax(self.pos);
+    }
+    if (self.pos < self.end) { fail self.syntax(self.pos); }
+}
+
+// ---- Errors ------------------------------------------------------------------
+
+// The JSON Pointer of the value being read.
+fn Decoder.pointer(self) str {
+    var out = StringBuilder.new();
+    for (f in self.frames) {
+        if (f.kind == .Seq) {
+            if (f.count > 0) { pointer_index(mut out, f.count - 1); }
+        } else if (f.kind != .Unit && f.count > 0) {
+            pointer_name(mut out, string_text(self.text, f.name_start, f.name_end, f.name_plain));
+        }
+    }
+    return out.finish();
+}
+
+// Notes the value at `at` as the one most recently read, with its place.
+fn Decoder.mark(mut self, at: usize) {
+    self.last = at;
+    self.has_last = true;
+    let n = self.frames.len();
+    self.last_depth = n;
+    if (n > 0) {
+        self.last_count = self.frames[n - 1].count;
+        self.last_name = (self.frames[n - 1].name_start, self.frames[n - 1].name_end, self.frames[n - 1].name_plain);
+    }
+}
+
+// The JSON Pointer of the value most recently read.
+fn Decoder.last_pointer(self) str {
+    var out = StringBuilder.new();
+    let n = if (self.last_depth < self.frames.len()) self.last_depth else self.frames.len();
+    for (i in 0..n) {
+        let kind = self.frames[i].kind;
+        let top = i + 1 == self.last_depth;
+        let count = if (top) self.last_count else self.frames[i].count;
+        if (kind == .Seq) {
+            if (count > 0) { pointer_index(mut out, count - 1); }
+        } else if (kind != .Unit && count > 0) {
+            if (top) {
+                pointer_name(mut out, string_text(self.text, self.last_name.0, self.last_name.1, self.last_name.2));
+            } else {
+                pointer_name(mut out, string_text(self.text, self.frames[i].name_start,
+                self.frames[i].name_end, self.frames[i].name_plain));
+            }
+        }
+    }
+    return out.finish();
+}
+
+fn Decoder.fail_at(self, at: usize, kind: encoding.DecodeKind, detail: ?str) encoding.DecodeError {
+    return error_at(self.text.bytes(), at, self.pointer(), kind, detail);
+}
+
+fn Decoder.syntax(self, at: usize) encoding.DecodeError {
+    return self.fail_at(at, .Syntax, null);
+}
+
+fn Decoder.scan_error(self, e: ScanError) encoding.DecodeError {
+    let pointer = fmt.str("{}{}", self.pointer(), e.path);
+    return error_at(self.text.bytes(), e.at, pointer, e.kind, e.detail);
+}
+
+// The error for a value at `pos` of another kind than the one wanted:
+// `Syntax` when no value starts there.
+fn Decoder.mismatch(self, c: u8) encoding.DecodeError {
+    if (kind_of(c) == null) { return self.syntax(self.pos); }
+    return self.fail_at(self.pos, .UnexpectedKind, null);
+}
+
+// ---- Reading -----------------------------------------------------------------
+
+// Moves to the next value and gives its first byte.
+fn Decoder.start_value(mut self) u8 ! encoding.DecodeError {
+    let n = self.frames.len();
+    if (n > 0 && self.frames[n - 1].kind == .Tagged && self.frames[n - 1].schema == null) {
+        // A tagged enum's value variant holds a record, merged with the tag.
+        fail self.fail_at(self.frames[n - 1].start, .UnexpectedKind, null);
+    }
+    self.pos = skip_space(self.text.bytes(), self.pos, self.end);
+    if (self.pos >= self.end) { fail self.syntax(self.pos); }
+    self.mark(self.pos);
+    return self.text.bytes()[self.pos];
+}
+
+// Takes the pending map key: the offsets of its text, between the quotes.
+fn Decoder.take_key(mut self)(usize, usize) {
+    self.key = false;
+    let f = self.frames.len() - 1;
+    self.mark(self.frames[f].name_start);
+    return (self.frames[f].name_start + 1, self.frames[f].name_end - 1);
+}
+
+// The pending key as a new `str`.
+fn Decoder.key_text(mut self) str {
+    self.key = false;
+    let f = self.frames.len() - 1;
+    self.mark(self.frames[f].name_start);
+    return self.member_name;
+}
+
+fn Decoder.key_mismatch(mut self) encoding.DecodeError {
+    let f = self.frames.len() - 1;
+    self.key = false;
+    return self.fail_at(self.frames[f].name_start, .UnexpectedKind, null);
+}
+
+// Opens a container whose bracket is at `pos`.
+fn Decoder.open(mut self, kind: FrameKind) void ! encoding.DecodeError {
+    if (self.depth >= self.max_depth) { fail self.fail_at(self.pos, .TooDeep, null); }
+    self.depth += 1;
+    self.frames.push(new_frame(kind, self.pos));
+    self.pos += 1;
+}
+
+// Closes the top frame; its bracket, if it has one, is at `pos`.
+fn Decoder.close(mut self) {
+    let f = self.frames.pop()!;
+    if (f.kind != .Unit) {
+        self.depth -= 1;
+        self.pos += 1;
+    }
+    self.mark(f.start);
+}
+
+// Reads up to the next member of the top object, its name and the `:`
+// after it, and gives true; or gives false at the `}`, which it leaves.
+fn Decoder.next_member(mut self) bool ! encoding.DecodeError {
+    let t = self.frames.len() - 1;
+    self.pos = skip_space(self.text.bytes(), self.pos, self.end);
+    if (self.pos >= self.end) { fail self.syntax(self.pos); }
+    var c = self.text.bytes()[self.pos];
+    if (c == b'}') { return false; }
+    if (self.frames[t].count > 0) {
+        if (c != b',') { fail self.syntax(self.pos); }
+        self.pos = skip_space(self.text.bytes(), self.pos + 1, self.end);
+        if (self.pos >= self.end) { fail self.syntax(self.pos); }
+        c = self.text.bytes()[self.pos];
+    }
+    if (c != b'"') { fail self.syntax(self.pos); }
+    let start = self.pos;
+    let s = string_end(self.text, start, self.end) catch (e) fail self.syntax(e.at);
+    self.frames[t].count += 1;
+    self.frames[t].name_start = start;
+    self.frames[t].name_end = s.0;
+    self.frames[t].name_plain = s.1;
+    self.pos = skip_space(self.text.bytes(), s.0, self.end);
+    if (self.pos >= self.end || self.text.bytes()[self.pos] != b':') { fail self.syntax(self.pos); }
+    self.pos += 1;
+    self.member_name = string_text(self.text, start, s.0, s.1);
+    return true;
+}
+
+// Skips the value at `pos`.
+fn Decoder.skip_here(mut self) void ! encoding.DecodeError {
+    self.pos = skip_value(self.text, self.pos, self.end, self.depth, self.max_depth)
+    catch (e) fail self.scan_error(e);
+}
+
+// Try the next canonical field of an ordered record without materializing
+// its name. A miss leaves the cursor and frame unchanged for next_member.
+fn Decoder.match_ordered_field(mut self, t: usize, name: str) bool {
+    var start = skip_space(self.text.bytes(), self.pos, self.end);
+    if (self.frames[t].count > 0) {
+        if (start == self.end || self.text.bytes()[start] != b',') { return false; }
+        start = skip_space(self.text.bytes(), start + 1, self.end);
+    }
+    if (self.end - start < 2 || name.len() > self.end - start - 2) { return false; }
+    let quote = start + 1 + name.len();
+    if (self.text.bytes()[start] != b'"' || self.text.bytes()[quote] != b'"' || !bytes_eq(self.text.bytes()[start + 1..quote], name.bytes())) {
+        return false;
+    }
+    let colon = skip_space(self.text.bytes(), quote + 1, self.end);
+    if (colon == self.end || self.text.bytes()[colon] != b':') { return false; }
+    self.frames[t].count += 1;
+    self.frames[t].name_start = start;
+    self.frames[t].name_end = quote + 1;
+    self.frames[t].name_plain = true;
+    self.pos = colon + 1;
+    return true;
+}
+
+// The next field of the top record or tagged object, skipping unknown
+// members and the tag member.
+fn Decoder.next_known(mut self) ?usize ! encoding.DecodeError {
+    let t = self.frames.len() - 1;
+    // Tagged records must still recognize and skip their tag wherever it
+    // appears. Only ordinary records can assume a matched field is new.
+    if (self.frames[t].kind == .Record && self.frames[t].ordered) {
+        if let (schema = self.frames[t].schema) {
+            let i = self.frames[t].count;
+            if (i < (*schema).fields.len() && (*schema).plain_name(i)
+            && self.match_ordered_field(t, (*schema).fields[i].name)) {
+                // All earlier members matched their own indices while
+                // ordered, so this index cannot already be marked.
+                _ = self.frames[t].mark_seen(i);
+                return i;
+            }
+        }
+    }
+    while (true) {
+        if (!(try self.next_member())) {
+            if (self.frames[t].kind == .Tagged) {
+                self.frames[t].closed = true;
+                // The object itself, not its last member.
+                self.mark(self.frames[t].start);
+                self.last_depth = t;
+            } else {
+                self.close();
+            }
+            return null;
+        }
+        let at = self.frames[t].name_start;
+        if (self.frames[t].kind == .Tagged && bytes_eq(self.member_name.bytes(), self.frames[t].tag.bytes())) {
+            if (at != self.frames[t].tag_at) {
+                fail self.fail_at(at, .DuplicateField, self.frames[t].tag);
+            }
+            try self.skip_here();
+            continue;
+        }
+        if let (schema = self.frames[t].schema) {
+            // Predict schema order until the first miss, then use the full
+            // alias/name table for this object. Both paths check seen below.
+            var index: ?usize = null;
+            if (self.frames[t].ordered) {
+                let hint = self.frames[t].count - 1;
+                if (hint < (*schema).fields.len()
+                && bytes_eq((*schema).fields[hint].name.bytes(), self.member_name.bytes())) {
+                    index = hint;
+                } else {
+                    self.frames[t].ordered = false;
+                }
+            }
+            if (index == null) { index = (*schema).field_index(self.member_name.bytes()); }
+            if let (i = index) {
+                if (!self.frames[t].mark_seen(i)) {
+                    fail self.fail_at(at, .DuplicateField, (*schema).fields[i].name);
+                }
+                return i;
+            }
+        }
+        let name = self.member_name;
+        if (self.options.unknown == .Reject) { fail self.fail_at(at, .UnknownField, name); }
+        if (!self.frames[t].names.insert(name)) {
+            fail self.fail_at(at, .DuplicateField, self.member_name);
+        }
+        try self.skip_here();
+    }
+}
+
+pure fn bytes_eq(a: []u8, b: []u8) bool {
+    if (a.len() != b.len()) { return false; }
+    for (i in 0..a.len()) {
+        if (a[i] != b[i]) { return false; }
+    }
+    return true;
+}
+
+// The offsets of the number at the next value, or of a pending key's text,
+// and whether it has a fraction or an exponent.
+fn Decoder.number_span(mut self)(usize, usize, bool) ! encoding.DecodeError {
+    if (self.key) {
+        let f = self.frames.len() - 1;
+        let k = self.take_key();
+        if (!self.frames[f].name_plain || k.0 == k.1) {
+            fail self.fail_at(self.frames[f].name_start, .UnexpectedKind, null);
+        }
+        let r = number_end(self.text.bytes(), k.0, k.1)
+        catch fail self.fail_at(self.frames[f].name_start, .UnexpectedKind, null);
+        if (r.0 != k.1) { fail self.fail_at(self.frames[f].name_start, .UnexpectedKind, null); }
+        return (k.0, k.1, r.1);
+    }
+    let c = try self.start_value();
+    if (c != b'-' && !is_digit(c)) { fail self.mismatch(c); }
+    let start = self.pos;
+    let r = number_end(self.text.bytes(), start, self.end) catch (e) fail self.syntax(e.at);
+    self.pos = r.0;
+    return (start, r.0, r.1);
+}
+
+// The span of an integer: a fraction or an exponent is `UnexpectedKind`.
+fn Decoder.integer_span(mut self)(usize, usize) ! encoding.DecodeError {
+    let s = try self.number_span();
+    if (s.2) { fail self.fail_at(self.last, .UnexpectedKind, null); }
+    return (s.0, s.1);
+}
+
+// Whether the integer text [a, b) is `-0`, which is 0 for an unsigned type.
+fn Decoder.negative(self, a: usize, b: usize) ?bool {
+    if (self.text.bytes()[a] != b'-') { return false; }
+    if (b - a == 2 && self.text.bytes()[a + 1] == b'0') { return null; }
+    return true;
+}
+
+fn finite[T: Float](b: []u8) ?T {
+    let x = parse_float[T](b) catch return null;
+    if (!(x - x == x - x)) { return null; } // an infinity
+    return x;
+}
+
+// The text of the base64 string value, decoded.
+fn Decoder.base64(mut self, out: mut List[u8]) void ! encoding.DecodeError {
+    let text = try self.string();
+    if (!base64_decode(text.bytes(), mut out)) { fail self.fail_at(self.last, .Invalid, null); }
+}
+
+// ---- encoding.Decoder ----------------------------------------------------------
+
+pub fn Decoder.peek(mut self) encoding.Kind ! encoding.DecodeError {
+    if (self.key) { return .String; }
+    let n = self.frames.len();
+    if (n > 0 && self.frames[n - 1].kind == .Tagged && self.frames[n - 1].schema == null) {
+        return .Map;
+    }
+    self.pos = skip_space(self.text.bytes(), self.pos, self.end);
+    if (self.pos >= self.end) { fail self.syntax(self.pos); }
+    return kind_of(self.text.bytes()[self.pos]) ?? fail self.syntax(self.pos);
+}
+
+pub fn Decoder.none(mut self) void ! encoding.DecodeError {
+    if (self.key) { fail self.key_mismatch(); }
+    let c = try self.start_value();
+    if (c != b'n') { fail self.mismatch(c); }
+    self.pos = word_end(self.text.bytes(), self.pos, self.end, "null") catch (e) fail self.syntax(e.at);
+}
+
+pub fn Decoder.try_none(mut self) bool ! encoding.DecodeError {
+    if (self.key) { return false; }
+    self.pos = skip_space(self.text.bytes(), self.pos, self.end);
+    if (self.pos >= self.end || self.text.bytes()[self.pos] != b'n') { return false; }
+    try self.none();
+    return true;
+}
+
+pub fn Decoder.bool(mut self) bool ! encoding.DecodeError {
+    if (self.key) { fail self.key_mismatch(); }
+    let c = try self.start_value();
+    if (c == b't') {
+        self.pos = word_end(self.text.bytes(), self.pos, self.end, "true") catch (e) fail self.syntax(e.at);
+        return true;
+    }
+    if (c == b'f') {
+        self.pos = word_end(self.text.bytes(), self.pos, self.end, "false") catch (e) fail self.syntax(e.at);
+        return false;
+    }
+    fail self.mismatch(c);
+}
+
+pub fn Decoder.int(mut self) i64 ! encoding.DecodeError {
+    if (self.key) {
+        let s = try self.integer_span();
+        return validated_i64(self.text.bytes()[s.0..s.1]) ?? fail self.fail_at(self.last, .OutOfRange, null);
+    }
+    let c = try self.start_value();
+    if (c != b'-' && !is_digit(c)) { fail self.mismatch(c); }
+    let r = scan_i64(self.text.bytes(), self.pos, self.end) catch (e) fail self.syntax(e.at);
+    self.pos = r.0;
+    if (r.1) { fail self.fail_at(self.last, .UnexpectedKind, null); }
+    return r.2 ?? fail self.fail_at(self.last, .OutOfRange, null);
+}
+
+pub fn Decoder.uint(mut self) u64 ! encoding.DecodeError {
+    let s = try self.integer_span();
+    let neg = self.negative(s.0, s.1) ?? return 0;
+    if (neg) { fail self.fail_at(self.last, .OutOfRange, null); }
+    return parse_int[u64](self.text.bytes()[s.0..s.1], 10) catch fail self.fail_at(self.last, .OutOfRange, null);
+}
+
+pub fn Decoder.int128(mut self) i128 ! encoding.DecodeError {
+    let s = try self.integer_span();
+    return parse_int[i128](self.text.bytes()[s.0..s.1], 10) catch fail self.fail_at(self.last, .OutOfRange, null);
+}
+
+pub fn Decoder.uint128(mut self) u128 ! encoding.DecodeError {
+    let s = try self.integer_span();
+    let neg = self.negative(s.0, s.1) ?? return 0;
+    if (neg) { fail self.fail_at(self.last, .OutOfRange, null); }
+    return parse_int[u128](self.text.bytes()[s.0..s.1], 10) catch fail self.fail_at(self.last, .OutOfRange, null);
+}
+
+pub fn Decoder.float(mut self) f64 ! encoding.DecodeError {
+    let s = try self.number_span();
+    return finite[f64](self.text.bytes()[s.0..s.1]) ?? fail self.fail_at(self.last, .OutOfRange, null);
+}
+
+pub fn Decoder.float32(mut self) f32 ! encoding.DecodeError {
+    let s = try self.number_span();
+    return finite[f32](self.text.bytes()[s.0..s.1]) ?? fail self.fail_at(self.last, .OutOfRange, null);
+}
+
+pub fn Decoder.float16(mut self) f16 ! encoding.DecodeError {
+    let s = try self.number_span();
+    return finite[f16](self.text.bytes()[s.0..s.1]) ?? fail self.fail_at(self.last, .OutOfRange, null);
+}
+
+pub fn Decoder.bfloat16(mut self) bf16 ! encoding.DecodeError {
+    let s = try self.number_span();
+    return finite[bf16](self.text.bytes()[s.0..s.1]) ?? fail self.fail_at(self.last, .OutOfRange, null);
+}
+
+/// `Int` for an `i64` in canonical form, else `Text` of the number as
+/// written.
+pub fn Decoder.number(mut self) encoding.Number ! encoding.DecodeError {
+    let span = try self.number_span();
+    return self.model_number(span);
+}
+
+fn Decoder.model_number(self, s: (usize, usize, bool)) encoding.Number {
+    if (!s.2 && !(s.1 - s.0 == 2 && self.text.bytes()[s.0] == b'-' && self.text.bytes()[s.0 + 1] == b'0')) {
+        if let (v = validated_i64(self.text.bytes()[s.0..s.1])) { return .Int(v); }
+    }
+    return .Text(self.text[s.0..s.1]);
+}
+
+pub fn Decoder.string(mut self) str ! encoding.DecodeError {
+    if (self.key) { return self.key_text(); }
+    let c = try self.start_value();
+    if (c != b'"') { fail self.mismatch(c); }
+    let start = self.pos;
+    let s = read_string(self.text, start, self.end) catch (e) fail self.syntax(e.at);
+    self.pos = s.0;
+    return s.1;
+}
+
+/// A base64 string with padding (RFC 4648 section 4); anything else in it
+/// is `Invalid`.
+pub fn Decoder.bytes(mut self, out: mut List[u8]) void ! encoding.DecodeError {
+    try self.base64(mut out);
+}
+
+pub fn Decoder.begin_seq(mut self) void ! encoding.DecodeError {
+    if (self.key) { fail self.key_mismatch(); }
+    let c = try self.start_value();
+    if (c != b'[') { fail self.mismatch(c); }
+    try self.open(.Seq);
+}
+
+/// Reads an array of signed 64-bit integers at the current value.
+pub fn Decoder.int_seq(mut self) List[i64] ! encoding.DecodeError {
+    try self.begin_seq();
+    let frame = self.frames.len() - 1;
+    let end = self.end;
+    var out = List[i64].new();
+    var next = self.pos;
+    var last = next;
+    while (true) {
+        let at = skip_space(self.text.bytes(), next, end);
+        if (at >= end) { break; }
+        let c = self.text.bytes()[at];
+        if (c == b']') {
+            self.pos = at;
+            self.close();
+            return move out;
+        }
+        var start = at;
+        if (out.len() > 0) {
+            if (c != b',') { break; }
+            start = skip_space(self.text.bytes(), at + 1, end);
+            if (start >= end) { break; }
+        }
+        let parsed = scan_i64(self.text.bytes(), start, end) catch break;
+        let value = parsed.2 ?? break;
+        out.push(value);
+        next = parsed.0;
+        last = start;
+    }
+
+    // Resume before the first unconsumed separator or value. The event
+    // decoder owns its diagnostics and the position left after an error.
+    self.pos = next;
+    self.frames[frame].count = out.len();
+    if (out.len() > 0) { self.mark(last); }
+    while (try self.next_array_item()) {
+        let value = try self.int();
+        out.push(value);
+    }
+    return move out;
+}
+
+pub fn Decoder.next_element(mut self) bool ! encoding.DecodeError {
+    let n = self.frames.len();
+    if (n == 0 || self.frames[n - 1].kind != .Seq) {
+        fail self.fail_at(self.pos, .Invalid, "next_element outside a sequence");
+    }
+    return try self.next_array_item();
+}
+
+fn Decoder.next_array_item(mut self) bool ! encoding.DecodeError {
+    let n = self.frames.len();
+    self.pos = skip_space(self.text.bytes(), self.pos, self.end);
+    if (self.pos >= self.end) { fail self.syntax(self.pos); }
+    let c = self.text.bytes()[self.pos];
+    if (c == b']') {
+        self.close();
+        return false;
+    }
+    if (self.frames[n - 1].count > 0) {
+        if (c != b',') { fail self.syntax(self.pos); }
+        self.pos += 1;
+    }
+    self.frames[n - 1].count += 1;
+    return true;
+}
+
+pub fn Decoder.begin_map(mut self) void ! encoding.DecodeError {
+    if (self.key) { fail self.key_mismatch(); }
+    let c = try self.start_value();
+    if (c != b'{') { fail self.mismatch(c); }
+    try self.open(.Map);
+}
+
+pub fn Decoder.next_entry(mut self) bool ! encoding.DecodeError {
+    let n = self.frames.len();
+    if (n == 0 || self.frames[n - 1].kind != .Map) {
+        fail self.fail_at(self.pos, .Invalid, "next_entry outside a map");
+    }
+    if (self.key) {
+        // The key was not read: the value is still to come.
+        self.key = false;
+    }
+    if (!(try self.next_member())) {
+        self.close();
+        return false;
+    }
+    if (!self.frames[n - 1].names.insert(self.member_name)) {
+        fail self.fail_at(self.frames[n - 1].name_start, .DuplicateField, self.member_name);
+    }
+    self.key = true;
+    return true;
+}
+
+pub fn Decoder.begin_record(mut self, schema: encoding.Record) void ! encoding.DecodeError {
+    if (self.key) { fail self.key_mismatch(); }
+    let n = self.frames.len();
+    if (n > 0 && self.frames[n - 1].kind == .Tagged && self.frames[n - 1].schema == null
+    && !self.frames[n - 1].closed) {
+        // The payload of a tagged variant: the fields share the object.
+        self.frames[n - 1].set_schema(schema);
+        return;
+    }
+    let c = try self.start_value();
+    if (c != b'{') { fail self.mismatch(c); }
+    try self.open(.Record);
+    self.frames[n].set_schema(schema);
+}
+
+pub fn Decoder.next_field(mut self) ?usize ! encoding.DecodeError {
+    let n = self.frames.len();
+    if (n == 0 || !(self.frames[n - 1].kind == .Record
+    || (self.frames[n - 1].kind == .Tagged && self.frames[n - 1].schema != null))) {
+        fail self.fail_at(self.pos, .Invalid, "next_field outside a record");
+    }
+    if (self.frames[n - 1].closed) { return null; }
+    return self.next_known();
+}
+
+pub fn Decoder.variant(mut self, schema: encoding.Variants) usize ! encoding.DecodeError {
+    if (self.key) { fail self.key_mismatch(); }
+    let c = try self.start_value();
+    if let (tag = (*schema).tag) {
+        if (c != b'{') { fail self.mismatch(c); }
+        return self.tagged_variant(schema, tag);
+    }
+    if (c == b'"') {
+        let start = self.pos;
+        let name = try self.string();
+        let i = (*schema).variant_index(name.bytes()) ?? fail self.fail_at(start, .UnknownVariant, name);
+        if ((*schema).variants[i].payload != null || (*schema).variants[i].value) {
+            fail self.fail_at(start, .UnexpectedKind, null);
+        }
+        self.frames.push(new_frame(.Unit, start));
+        return i;
+    }
+    if (c != b'{') { fail self.mismatch(c); }
+    let start = self.pos;
+    try self.open(.Variant);
+    let t = self.frames.len() - 1;
+    if (!(try self.next_member())) { fail self.fail_at(start, .UnexpectedKind, null); }
+    let at = self.frames[t].name_start;
+    let i = (*schema).variant_index(self.member_name.bytes()) ?? fail self.fail_at(at, .UnknownVariant, self.member_name);
+    if ((*schema).variants[i].payload == null && !(*schema).variants[i].value) {
+        fail self.fail_at(start, .UnexpectedKind, null);
+    }
+    return i;
+}
+
+// A variant of an enum with @tag: an object with the tag member, which is
+// looked for when it is not first, and then read again from the start.
+fn Decoder.tagged_variant(mut self, schema: encoding.Variants, tag: str) usize ! encoding.DecodeError {
+    let start = self.pos;
+    try self.open(.Tagged);
+    let t = self.frames.len() - 1;
+    self.frames[t].tag = tag;
+    let body = self.pos;
+    var first = true;
+    while (true) {
+        if (!(try self.next_member())) {
+            fail self.fail_at(start, .MissingField, tag);
+        }
+        if (bytes_eq(self.member_name.bytes(), tag.bytes())) { break; }
+        first = false;
+        try self.skip_here();
+    }
+    self.frames[t].tag_at = self.frames[t].name_start;
+    let vstart = skip_space(self.text.bytes(), self.pos, self.end);
+    self.pos = vstart;
+    if (vstart >= self.end) { fail self.syntax(vstart); }
+    if (self.text.bytes()[vstart] != b'"') {
+        // A value of another kind, when it is well-formed.
+        self.pos = skip_value(self.text, vstart, self.end, self.depth, self.max_depth)
+        catch (e) fail self.scan_error(e);
+        fail self.fail_at(vstart, .UnexpectedKind, null);
+    }
+    let s = string_end(self.text, vstart, self.end) catch (e) fail self.syntax(e.at);
+    self.pos = s.0;
+    let name = string_text(self.text, vstart, s.0, s.1);
+    let i = (*schema).variant_index(name.bytes()) ?? fail self.fail_at(vstart, .UnknownVariant, name);
+    if (!first) {
+        // Read the members again from the first, skipping the tag.
+        self.pos = body;
+        self.frames[t].count = 0;
+    }
+    return i;
+}
+
+pub fn Decoder.end_variant(mut self) void ! encoding.DecodeError {
+    let n = self.frames.len();
+    if (n == 0) { fail self.fail_at(self.pos, .Invalid, "end_variant outside a variant"); }
+    let kind = self.frames[n - 1].kind;
+    match (kind) {
+        .Unit => { self.close(); },
+        .Variant => {
+            self.pos = skip_space(self.text.bytes(), self.pos, self.end);
+            if (self.pos >= self.end) { fail self.syntax(self.pos); }
+            let c = self.text.bytes()[self.pos];
+            if (c == b',') { fail self.fail_at(self.frames[n - 1].start, .UnexpectedKind, null); }
+            if (c != b'}') { fail self.syntax(self.pos); }
+            self.close();
+        },
+        .Tagged => {
+            // The members left, as unknown ones.
+            while (!self.frames[n - 1].closed) {
+                let i = try self.next_known();
+                if (i != null) { try self.skip_here(); }
+            }
+            self.close();
+        },
+        _ => fail self.fail_at(self.pos, .Invalid, "end_variant outside a variant"),
+    }
+}
+
+pub fn Decoder.skip(mut self) void ! encoding.DecodeError {
+    if (self.key) {
+        _ = self.take_key();
+        return;
+    }
+    _ = try self.start_value();
+    try self.skip_here();
+}
+
+/// Accepts only FORMAT_ID and appends the source text of the next value to `out`.
+/// Other identifiers leave input, out and event context unchanged.
+pub fn Decoder.encoded_value(mut self, format_id: str, out: mut List[u8]) bool ! encoding.DecodeError {
+    if (format_id != FORMAT_ID) { return false; }
+    if (self.key) {
+        let f = self.frames.len() - 1;
+        _ = self.take_key();
+        append_bytes(mut out, self.text.bytes()[self.frames[f].name_start..self.frames[f].name_end]);
+        return true;
+    }
+    _ = try self.start_value();
+    let start = self.pos;
+    try self.skip_here();
+    append_bytes(mut out, self.text.bytes()[start..self.pos]);
+    return true;
+}
+
+/// An error at the value most recently read, or, before any, at the next.
+pub fn Decoder.error(mut self, kind: encoding.DecodeKind, detail: ?str) encoding.DecodeError {
+    if (self.has_last) {
+        return error_at(self.text.bytes(), self.last, self.last_pointer(), kind, detail);
+    }
+    return self.fail_at(skip_space(self.text.bytes(), self.pos, self.end), kind, detail);
+}
+
+// The decoder owns the grammar and traversal. The builder only constructs
+// values; the explicit stack keeps native call depth independent of JSON depth.
+// The active element or member of a native model container.
+struct ContainerPlace {
+    count: usize;
+    name_start: usize;
+    name_end: usize;
+    name_plain: bool;
+}
+
+fn ContainerPlace.new() ContainerPlace {
+    return . { count = 0, name_start = 0, name_end = 0, name_plain = true };
+}
+
+fn ContainerPlace.append_pointer(self, text: str, array: bool, out: mut StringBuilder) {
+    if (self.count == 0) { return; }
+    if (array) { pointer_index(mut out, self.count - 1); }
+    else { pointer_name(mut out, string_text(text, self.name_start, self.name_end, self.name_plain)); }
+}
+
+// Scans a member and its colon, leaving the closing brace unread. Record
+// the name before checking the colon so a colon error points to the member.
+@inline fn ContainerPlace.next_member(mut self, text: str, end: usize, pos: mut usize) bool ! BadByte {
+    pos = skip_space(text.bytes(), pos, end);
+    if (pos >= end) { fail BadByte{ at = pos }; }
+    var c = text.bytes()[pos];
+    if (c == b'}') { return false; }
+    if (self.count > 0) {
+        if (c != b',') { fail BadByte{ at = pos }; }
+        pos = skip_space(text.bytes(), pos + 1, end);
+        if (pos >= end) { fail BadByte{ at = pos }; }
+        c = text.bytes()[pos];
+    }
+    if (c != b'"') { fail BadByte{ at = pos }; }
+    let start = pos;
+    let s = try string_end(text, start, end);
+    self.count += 1;
+    self.name_start = start;
+    self.name_end = s.0;
+    self.name_plain = s.1;
+    pos = skip_space(text.bytes(), s.0, end);
+    if (pos >= end || text.bytes()[pos] != b':') { fail BadByte{ at = pos }; }
+    pos += 1;
+    return true;
+}
+
+// Scans the separator before an item, leaving the closing bracket unread.
+@inline fn ContainerPlace.next_item(mut self, bytes: []u8, end: usize, pos: mut usize) bool ! BadByte {
+    pos = skip_space(bytes, pos, end);
+    if (pos >= end) { fail BadByte{ at = pos }; }
+    let c = bytes[pos];
+    if (c == b']') { return false; }
+    if (self.count > 0) {
+        if (c != b',') { fail BadByte{ at = pos }; }
+        pos += 1;
+    }
+    self.count += 1;
+    return true;
+}
+
+// A native container owns both its current input position and the values
+// built so far. Event frames remain open only for the enclosing typed read.
+enum ModelItems[V] {
+    Array(List[V]);
+    Object(encoding.ObjectBuilder[V]);
+}
+
+struct ModelFrame[V] {
+    place: ContainerPlace;
+    items: ModelItems[V];
+}
+
+@inline fn finish_model[V: encoding.ModelBuilder](items: move ModelItems[V]) V {
+    return match (move items) {
+        Array(values) => V.model_from_seq(move values),
+        Object(members) => V.model_from_map(members.finish()),
+    };
+}
+
+fn Decoder.model_error[V](self, stack: []ModelFrame[V], at: usize, kind: encoding.DecodeKind, detail: ?str) encoding.DecodeError {
+    var path = StringBuilder.new();
+    if (self.frames.len() > 0) { path.push(self.pointer()); }
+    for (frame in stack) { frame.place.append_pointer(self.text, frame.items is .Array, mut path); }
+    return error_at(self.text.bytes(), at, path.finish(), kind, detail);
+}
+
+@inline fn Decoder.next_model_item[V](mut self, stack: mut List[ModelFrame[V]]) bool ! encoding.DecodeError {
+    let top = stack.len() - 1;
+    if (stack[top].items is .Array) {
+        return stack[top].place.next_item(self.text.bytes(), self.end, mut self.pos)
+        catch (e) fail self.model_error[V](stack[..], e.at, .Syntax, null);
+    }
+    if (!(stack[top].place.next_member(self.text, self.end, mut self.pos)
+    catch (e) fail self.model_error[V](stack[..], e.at, .Syntax, null))) { return false; }
+    let place = stack[top].place;
+    let name = string_text(self.text, place.name_start, place.name_end, place.name_plain);
+    // Reject duplicates before reading the repeated member's value.
+    if let (Object(members) = mut stack[top].items) {
+        if (members.reserve(move name)) { return true; }
+    }
+    let dup = string_text(self.text, place.name_start, place.name_end, place.name_plain);
+    fail self.model_error[V](stack[..], place.name_start, .DuplicateField, dup);
+}
+
+/// Reads an owned model directly from JSON, without the decoder event loop.
+pub fn Decoder.value[V: encoding.ModelBuilder](mut self) V ! encoding.DecodeError {
+    if (self.key) { return V.model_from_string(self.key_text()); }
+    _ = try self.start_value();
+    let start = self.pos;
+    let value = self.read_model[V]() catch (e) {
+        // The local frames are gone. Leave the failed subtree unread so a
+        // caller catching this error cannot finish a truncated document.
+        self.pos = start;
+        fail e;
+    };
+    return move value;
+}
+
+fn Decoder.read_model_number(mut self, start: usize) encoding.Number ! BadByte {
+    let (after, _, integer) = try scan_i64(self.text.bytes(), start, self.end);
+    self.pos = after;
+    if let (i = integer) {
+        // Preserve negative zero: formatting its i64 value would lose the sign.
+        if (i != 0 || self.text.bytes()[start] != b'-') { return .Int(i); }
+    }
+    return .Text(self.text[start..after]);
+}
+
+// The first plain integer is already in the current array. Consume any
+// following plain integers with one cursor, leaving the next item to the
+// general reader, including numbers that must retain their source text.
+fn Decoder.read_more_model_ints[V: encoding.ModelBuilder](mut self, place: mut ContainerPlace, values: mut List[V]) {
+    let end = self.end;
+    var next = self.pos;
+    var count = place.count;
+    while (true) {
+        let at = skip_space(self.text.bytes(), next, end);
+        if (at >= end || self.text.bytes()[at] != b',') { break; }
+        let start = skip_space(self.text.bytes(), at + 1, end);
+        if (start >= end) { break; }
+        let first = self.text.bytes()[start];
+        if (first != b'-' && !is_digit(first)) { break; }
+        let parsed = scan_i64(self.text.bytes(), start, end) catch break;
+        let value = parsed.2 ?? break;
+        if (value == 0 && first == b'-') { break; }
+        values.push(V.model_from_number(.Int(value)));
+        next = parsed.0;
+        count += 1;
+    }
+    self.pos = next;
+    place.count = count;
+}
+
+@inline fn attach_model[V: encoding.ModelBuilder](frame: mut ModelFrame[V], value: move V, plain_integer: bool, decoder: mut Decoder) {
+    match (mut frame.items) {
+        Object(members) => { members.fill(move value); },
+        Array(values) => {
+            values.push(move value);
+            if (plain_integer) { decoder.read_more_model_ints[V](mut frame.place, mut values); }
+        },
+    }
+}
+
+fn Decoder.read_model[V: encoding.ModelBuilder](mut self) V ! encoding.DecodeError {
+    var stack = List[ModelFrame[V]].new();
+    let remaining = self.max_depth - self.depth;
+    while (true) {
+        self.pos = skip_space(self.text.bytes(), self.pos, self.end);
+        let start = self.pos;
+        if (start >= self.end) { fail self.model_error[V](stack[..], start, .Syntax, null); }
+        let c = self.text.bytes()[start];
+        let kind = kind_of(c) ?? fail self.model_error[V](stack[..], start, .Syntax, null);
+        var value: V;
+        var plain_integer = false;
+        if (kind == .Seq || kind == .Map) {
+            if (stack.len() >= remaining) { fail self.model_error[V](stack[..], start, .TooDeep, null); }
+            self.pos += 1;
+            let items: ModelItems[V] = if (kind == .Map).Object(encoding.ObjectBuilder[V].new(self.options.preserve_order))
+            else .Array(List[V].new());
+            stack.push(ModelFrame[V]{ place = ContainerPlace.new(), items = move items });
+            if (try self.next_model_item[V](mut stack)) { continue; }
+            let frame = stack.pop()!;
+            self.pos += 1;
+            value = finish_model[V](move frame.items);
+        } else if (kind == .Number) {
+            let number = self.read_model_number(start)
+            catch (e) fail self.model_error[V](stack[..], e.at, .Syntax, null);
+            plain_integer = number is .Int;
+            value = V.model_from_number(number);
+        } else if (kind == .String) {
+            let r = read_string(self.text, start, self.end)
+            catch (e) fail self.model_error[V](stack[..], e.at, .Syntax, null);
+            self.pos = r.0;
+            value = V.model_from_string(r.1);
+        } else if (kind == .Null) {
+            self.pos = word_end(self.text.bytes(), start, self.end, "null")
+            catch (e) fail self.model_error[V](stack[..], e.at, .Syntax, null);
+            value = V.model_null();
+        } else {
+            let yes = c == b't';
+            self.pos = word_end(self.text.bytes(), start, self.end, if (yes) "true" else "false")
+            catch (e) fail self.model_error[V](stack[..], e.at, .Syntax, null);
+            value = V.model_from_bool(yes);
+        }
+
+        // Attach a completed value, then advance or finish its container.
+        while (true) {
+            let n = stack.len();
+            if (n == 0) { return move value; }
+            attach_model[V](mut stack[n - 1], move value, plain_integer, mut self);
+            plain_integer = false;
+            if (try self.next_model_item[V](mut stack)) { break; }
+            let frame = stack.pop()!;
+            self.pos += 1;
+            value = finish_model[V](move frame.items);
+        }
+    }
+}

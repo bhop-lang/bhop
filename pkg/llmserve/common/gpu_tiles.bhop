@@ -1,0 +1,1643 @@
+import "std/math";
+
+// The GGUF Q8_0 row is a sequence of 34-byte blocks.
+pub struct Q8Block: Plain { pub scale: f16; pub quants: [32]i8; }
+
+// Stage eight coalesced stripes per lane while keeping the scalar addition order.
+@inline pub kernel fn warp_dot_f32[T: Float + Plain](a: []T, b: []f32, row: usize, input: usize, cols: usize, lane: usize) f32 {
+    var sum: f32 = 0.0;
+    var j = lane;
+    while (j + 7 * 32 < cols) {
+        let a0 = (a[row + j] as f32); let b0 = b[input + j];
+        let a1 = (a[row + j + 32] as f32); let b1 = b[input + j + 32];
+        let a2 = (a[row + j + 64] as f32); let b2 = b[input + j + 64];
+        let a3 = (a[row + j + 96] as f32); let b3 = b[input + j + 96];
+        let a4 = (a[row + j + 128] as f32); let b4 = b[input + j + 128];
+        let a5 = (a[row + j + 160] as f32); let b5 = b[input + j + 160];
+        let a6 = (a[row + j + 192] as f32); let b6 = b[input + j + 192];
+        let a7 = (a[row + j + 224] as f32); let b7 = b[input + j + 224];
+        sum += a0 * b0; sum += a1 * b1;
+        sum += a2 * b2; sum += a3 * b3;
+        sum += a4 * b4; sum += a5 * b5;
+        sum += a6 * b6; sum += a7 * b7;
+        j += 8 * 32;
+    }
+    while (j < cols) { sum += (a[row + j] as f32) * b[input + j]; j += 32; }
+    return subgroup.sum(sum);
+}
+
+kernel fn inkling_f32(w: []f32, x: []f32, out: []mut f32, cols: usize, rows: usize, grid: (usize, usize)) {
+    let (id, t) = grid;
+    let row = id >> 5;
+    let lane = id & 31;
+    let dot = warp_dot_f32(w, x, row * cols, t * cols, cols, lane);
+    if (lane == 0) { out[t * rows + row] = dot; }
+}
+
+// Keep four independent input rows in flight for each weight load.
+kernel fn inkling_f32_block_batch(w: []f32, x: []f32, out: []mut f32, cols: usize, rows: usize, n: usize,
+grid: (usize, usize, usize)) {
+    let (lane, row, tile) = grid;
+    let a = row * cols;
+    let t = tile * 4;
+    let t1 = if (t + 1 < n) t + 1 else t;
+    let t2 = if (t + 2 < n) t + 2 else t;
+    let t3 = if (t + 3 < n) t + 3 else t;
+    var s0: f32 = 0.0; var s1: f32 = 0.0; var s2: f32 = 0.0; var s3: f32 = 0.0;
+    var i = lane;
+    while (i < cols) {
+        let weight = w[a + i];
+        let at = t * cols + i;
+        s0 += weight * x[at]; s1 += weight * x[t1 * cols + i];
+        s2 += weight * x[t2 * cols + i]; s3 += weight * x[t3 * cols + i];
+        i += BLOCK_WIDTH;
+    }
+    let d0 = workgroup.sum(s0); let d1 = workgroup.sum(s1);
+    let d2 = workgroup.sum(s2); let d3 = workgroup.sum(s3);
+    if (lane == 0) {
+        let at = t * rows + row;
+        out[at] = d0;
+        if (t + 1 < n) { out[at + rows] = d1; }
+        if (t + 2 < n) { out[at + 2 * rows] = d2; }
+        if (t + 3 < n) { out[at + 3 * rows] = d3; }
+    }
+}
+
+@workgroup_size(128, 4)
+kernel fn inkling_bf16(w: []bf16, x: []f32, out: []mut f32, cols: usize, rows: usize, grid: (usize, usize)) {
+    let (id, t) = grid;
+    let row = id >> 5;
+    let lane = id & 31;
+    let dot = warp_dot_f32(w, x, row * cols, t * cols, cols, lane);
+    if (lane == 0) { out[t * rows + row] = dot; }
+}
+
+// Each warp reduces one contiguous span. The second pass follows the winning
+// indices from the first pass, preserving the lowest token ID on tied logits.
+kernel fn inkling_argmax(src: []f32, candidates: []u32, out: []mut u32, length: u32, span: u32, id: u32) {
+    let group = id >> 5;
+    let lane = id & 31;
+    let first = group * span;
+    let count = if (length - first < span) length - first else span;
+    var high = src[0];
+    var best: u32 = 0;
+    var off = lane;
+    while (off < count) {
+        let i = first + off;
+        let token = if (candidates.len() == 0) i else candidates[i as usize];
+        let value = src[token as usize];
+        if (value > high || (value == high && token < best)) { high = value; best = token; }
+        if (count - off <= 32) { break; }
+        off += 32;
+    }
+    let peak = subgroup.max(high);
+    let winner = subgroup.min(if (high == peak) best else 0xffffffff as u32);
+    if (lane == 0) { out[group as usize] = if (winner == 0xffffffff) 0 as u32 else winner; }
+}
+
+// A token selects an expert at most once, so each expert owns n route slots.
+kernel fn inkling_group_routes(routes: []usize, grouped: []mut usize, counts: []mut u32,
+n: usize, total: usize, id: usize) {
+    let expert = id >> 5;
+    let lane = id & 31;
+    var count: u32 = 0;
+    var base: usize = 0;
+    while (base < total) {
+        let r = base + lane;
+        let selected = r < total && routes[r * 2 + 1] == expert;
+        let offset = subgroup.prefix_count(selected) as usize;
+        let matches = subgroup.count(selected);
+        if (selected) { grouped[expert * n + (count as usize) + offset] = r; }
+        count += matches;
+        base += 32;
+    }
+    if (lane == 0) { counts[expert] = count; }
+}
+
+@inline kernel fn route_tile_count(count: u32, cols: usize) u32 {
+    return if (cols == 64) (count + 63) >> 6 else if (cols == 32) (count + 31) >> 5 else if (cols == 16) (count + 15) >> 4 else if (cols == 8) (count + 7) >> 3 else (count + 3) >> 2;
+}
+
+// Each descriptor holds an expert, a count, and padded output route indices.
+// The last expert publishes the actual grid height for the projection kernels.
+kernel fn inkling_route_tiles(grouped: []usize, counts: []u32, tiles: []mut usize, n: usize, cols: usize, id: usize) {
+    let expert = id >> 5;
+    let lane = id & 31;
+    var subtotal: u32 = 0;
+    var e = lane;
+    while (e < expert) { subtotal += route_tile_count(counts[e], cols); e += 32; }
+    let first = subgroup.sum(subtotal) as usize;
+    let count = counts[expert] as usize;
+    let groups = route_tile_count(counts[expert], cols) as usize;
+    if (lane == 0 && expert + 1 == counts.len()) { tiles[0] = first + groups; }
+    let col = if (cols == 64) lane else lane & (cols - 1);
+    var g = if (cols >= 32) 0 as usize else if (cols == 16) lane >> 4 else if (cols == 8) lane >> 3 else lane >> 2;
+    let step: usize = if (cols >= 32) 1 else if (cols == 16) 2 else if (cols == 8) 4 else 8;
+    while (g < groups) {
+        let base = 1 + (first + g) * (2 + cols);
+        let remaining = count - g * cols;
+        if (col == 0) {
+            tiles[base] = expert;
+            tiles[base + 1] = if (remaining < cols) remaining else cols;
+        }
+        let item = if (col < remaining) col else 0 as usize;
+        tiles[base + 2 + col] = grouped[expert * n + g * cols + item];
+        if (cols == 64) {
+            let col2 = col + 32;
+            let item2 = if (col2 < remaining) col2 else 0 as usize;
+            tiles[base + 2 + col2] = grouped[expert * n + g * cols + item2];
+        }
+        g += step;
+    }
+}
+
+kernel fn inkling_q8_tile(w: []Q8Block, x: []f32, out: []mut f32, routes: []usize, tiles: []usize, blocks: usize, rows: usize, n: usize, grid: (usize, usize)) {
+    let (id, tile) = grid;
+    let lane = id & 31;
+    let row = id >> 5;
+    let grouped = tiles.len() != 0;
+    if (grouped && tile >= tiles[0]) { return; }
+    let base = 1 + tile * 6;
+    let expert = if (grouped) tiles[base] else 0 as usize;
+    let left = n - (if (grouped) 0 as usize else tile * 4);
+    let used = if (grouped) tiles[base + 1] else if (left < 4) left else 4 as usize;
+    let start = (expert * rows + row) * blocks;
+    let r0 = if (grouped) tiles[base + 2] else tile * 4;
+    let x0 = (if (grouped) routes[r0 * 2] else r0) * blocks * 32;
+    let r1 = if (grouped) tiles[base + 3] else tile * 4 + (if (used > 1) 1 as usize else 0 as usize);
+    let x1 = (if (grouped) routes[r1 * 2] else r1) * blocks * 32;
+    let r2 = if (grouped) tiles[base + 4] else tile * 4 + (if (used > 2) 2 as usize else 0 as usize);
+    let x2 = (if (grouped) routes[r2 * 2] else r2) * blocks * 32;
+    let r3 = if (grouped) tiles[base + 5] else tile * 4 + (if (used > 3) 3 as usize else 0 as usize);
+    let x3 = (if (grouped) routes[r3 * 2] else r3) * blocks * 32;
+    var sum0: f32 = 0.0;
+    var sum1: f32 = 0.0;
+    var sum2: f32 = 0.0;
+    var sum3: f32 = 0.0;
+    var b: usize = 0;
+    while (b < blocks) {
+        let p = start + b;
+        let v = (w[p].quants[lane] as f32) * (w[p].scale as f32);
+        let j = b * 32 + lane;
+        sum0 += v * x[x0 + j];
+        sum1 += v * x[x1 + j];
+        sum2 += v * x[x2 + j];
+        sum3 += v * x[x3 + j];
+        b += 1;
+    }
+    let dot0 = subgroup.sum(sum0);
+    let dot1 = subgroup.sum(sum1);
+    let dot2 = subgroup.sum(sum2);
+    let dot3 = subgroup.sum(sum3);
+    if (lane == 0) {
+        out[r0 * rows + row] = dot0;
+        if (used > 1) { out[r1 * rows + row] = dot1; }
+        if (used > 2) { out[r2 * rows + row] = dot2; }
+        if (used > 3) { out[r3 * rows + row] = dot3; }
+    }
+}
+
+kernel fn inkling_nvfp4_tile(w: []u8, x: []f32, out: []mut f32, routes: []usize, tiles: []usize,
+values: []f32, scales: []f32, blocks: usize, rows: usize, n: usize, grid: (usize, usize)) {
+    let (id, tile) = grid;
+    let lane = id & 31;
+    let row = id >> 5;
+    let grouped = tiles.len() != 0;
+    if (grouped && tile >= tiles[0]) { return; }
+    let base = 1 + tile * 6;
+    let expert = if (grouped) tiles[base] else 0 as usize;
+    let left = n - (if (grouped) 0 as usize else tile * 4);
+    let used = if (grouped) tiles[base + 1] else if (left < 4) left else 4 as usize;
+    let start = (expert * rows + row) * blocks;
+    let r0 = if (grouped) tiles[base + 2] else tile * 4;
+    let x0 = (if (grouped) routes[r0 * 2] else r0) * blocks * 64;
+    let r1 = if (grouped) tiles[base + 3] else tile * 4 + (if (used > 1) 1 as usize else 0 as usize);
+    let x1 = (if (grouped) routes[r1 * 2] else r1) * blocks * 64;
+    let r2 = if (grouped) tiles[base + 4] else tile * 4 + (if (used > 2) 2 as usize else 0 as usize);
+    let x2 = (if (grouped) routes[r2 * 2] else r2) * blocks * 64;
+    let r3 = if (grouped) tiles[base + 5] else tile * 4 + (if (used > 3) 3 as usize else 0 as usize);
+    let x3 = (if (grouped) routes[r3 * 2] else r3) * blocks * 64;
+    var sum0: f32 = 0.0;
+    var sum1: f32 = 0.0;
+    var sum2: f32 = 0.0;
+    var sum3: f32 = 0.0;
+    var b: usize = 0;
+    while (b < blocks) {
+        let sub = lane >> 3;
+        let p = (start + b) * 36;
+        let packed = w[p + 4 + lane] as u32;
+        let scale = scales[w[p + sub] as usize];
+        let lo = values[(packed & 15) as usize] * scale;
+        let hi = values[(packed >> 4) as usize] * scale;
+        let j = b * 64 + sub * 16 + (lane & 7);
+        sum0 += lo * x[x0 + j] + hi * x[x0 + j + 8];
+        sum1 += lo * x[x1 + j] + hi * x[x1 + j + 8];
+        sum2 += lo * x[x2 + j] + hi * x[x2 + j + 8];
+        sum3 += lo * x[x3 + j] + hi * x[x3 + j + 8];
+        b += 1;
+    }
+    let dot0 = subgroup.sum(sum0);
+    let dot1 = subgroup.sum(sum1);
+    let dot2 = subgroup.sum(sum2);
+    let dot3 = subgroup.sum(sum3);
+    if (lane == 0) {
+        out[r0 * rows + row] = dot0;
+        if (used > 1) { out[r1 * rows + row] = dot1; }
+        if (used > 2) { out[r2 * rows + row] = dot2; }
+        if (used > 3) { out[r3 * rows + row] = dot3; }
+    }
+}
+
+// Keep each adjacent input pair in the register order of the MMA B fragment.
+kernel fn inkling_pack_mma(x: []f32, out: []mut f16x2, pair: usize) {
+    let a = x[2 * pair];
+    let b = x[2 * pair + 1];
+    let ha = a as f16;
+    let hb = b as f16;
+    out[2 * pair] = f16x2{ ha, hb };
+    out[2 * pair + 1] = f16x2{ (a - (ha as f32)) as f16, (b - (hb as f32)) as f16 };
+}
+
+// Each MMA covers sixteen rows and four routed inputs. A wider expert tile
+// feeds two MMAs with the same weights. Paired columns carry the high and
+// residual binary16 components; each pair is recombined after a GGUF block.
+kernel fn inkling_nvfp4_mma(w: []u8, x: []f16x2, out: []mut f32, routes: []usize, tiles: []usize,
+decoded: []f16, blocks: usize, rows: usize, n: usize, split: usize, tile_cols: usize, grid: (usize, usize, usize)) {
+    let (id, tile, shard) = grid;
+    let grouped = tiles.len() != 0;
+    if (grouped && tile >= tiles[0]) { return; }
+    let lane = id & 31;
+    let group = lane >> 2;
+    let pair = lane & 3;
+    let row = (id >> 5) * 16 + group;
+    let desc = 1 + tile * (2 + tile_cols);
+    let expert = if (grouped) tiles[desc] else routes[tile * 2 + 1];
+    let input = if (grouped) routes[tiles[desc + 2 + (group >> 1)] * 2] else routes[tile * 2];
+    let used = if (grouped) tiles[desc + 1] else 1 as usize;
+    let wide = used > 4;
+    let input2 = if (wide) routes[tiles[desc + 6 + (group >> 1)] * 2] else input;
+    let block0 = (expert * rows + row) * blocks;
+    let input0 = input * blocks * 64;
+    var top: f32 = 0.0;
+    var bottom: f32 = 0.0;
+    var top2: f32 = 0.0;
+    var bottom2: f32 = 0.0;
+    let first = if (split != 0) shard * split else 0 as usize;
+    let end = if (split != 0 && first + split < blocks) first + split else blocks;
+    var b = first;
+    while (b < end) {
+        var c = f32x4(0.0);
+        var c2 = f32x4(0.0);
+        let upper = (block0 + b) * 36;
+        let lower = upper + 8 * blocks * 36;
+        var sub: usize = 0;
+        while (sub < 4) {
+            let up_scale = (w[upper + sub] as usize) << 4;
+            let down_scale = (w[lower + sub] as usize) << 4;
+            let offset = 4 + sub * 8 + pair * 2;
+            let u0 = w[upper + offset] as usize;
+            let u1 = w[upper + offset + 1] as usize;
+            let l0 = w[lower + offset] as usize;
+            let l1 = w[lower + offset + 1] as usize;
+            let pos = input0 + b * 64 + sub * 16 + pair * 2 + (group & 1);
+            let upper_lo = f16x2{ decoded[up_scale | (u0 & 15)], decoded[up_scale | (u1 & 15)] };
+            let lower_lo = f16x2{ decoded[down_scale | (l0 & 15)], decoded[down_scale | (l1 & 15)] };
+            let upper_hi = f16x2{ decoded[up_scale | (u0 >> 4)], decoded[up_scale | (u1 >> 4)] };
+            let lower_hi = f16x2{ decoded[down_scale | (l0 >> 4)], decoded[down_scale | (l1 >> 4)] };
+            c = warp_mma_f16x2(upper_lo, lower_lo, x[pos], c);
+            c = warp_mma_f16x2(upper_hi, lower_hi, x[pos + 8], c);
+            if (wide) {
+                let pos2 = (input2 * blocks + b) * 64 + sub * 16 + pair * 2 + (group & 1);
+                c2 = warp_mma_f16x2(upper_lo, lower_lo, x[pos2], c2);
+                c2 = warp_mma_f16x2(upper_hi, lower_hi, x[pos2 + 8], c2);
+            }
+            sub += 1;
+        }
+        let v0 = c.x + c.y;
+        let v1 = c.z + c.w;
+        if (wide) { top2 += c2.x + c2.y; bottom2 += c2.z + c2.w; }
+        if (split != 0) {
+            if (pair < used) {
+                let slot = if (grouped) tiles[desc + 2 + pair] else tile;
+                let dst = (slot * blocks + b) * rows + row;
+                out[dst] = v0; out[dst + 8] = v1;
+            }
+        } else { top += v0; bottom += v1; }
+        b += 1;
+    }
+    if (split != 0) { return; }
+    if (pair + 4 < used) {
+        let dst = tiles[desc + 6 + pair] * rows + row;
+        out[dst] = top2; out[dst + 8] = bottom2;
+    }
+    if (pair < used) {
+        let dst = (if (grouped) tiles[desc + 2 + pair] else tile) * rows + row;
+        out[dst] = top; out[dst + 8] = bottom;
+    }
+}
+
+// Four warps share the K dimension of A and own disjoint groups of four routed inputs.
+kernel fn inkling_nvfp4_block_mma(w: []u8, x: []f16x2, out: []mut f32, routes: []usize, tiles: []usize,
+decoded: []f16, blocks: usize, rows: usize, n: usize, split: usize,
+tile_cols: usize, grid: (usize, usize, usize)) {
+    let (id, tile, shard) = grid;
+    if (tile >= tiles[0]) { return; }
+    let lane = id & 31;
+    let warp = (id >> 5) & 3;
+    let group = lane >> 2;
+    let pair = lane & 3;
+    let row = (id >> 7) * 16 + group;
+    let desc = 1 + tile * (tile_cols + 2);
+    let used = tiles[desc + 1];
+    let input = routes[tiles[desc + 2 + warp * 4 + (group >> 1)] * 2];
+    let row_block = (tiles[desc] * rows + row) * blocks;
+    let input_base = input * blocks * 64 + pair * 2 + (group & 1);
+    var top: f32 = 0.0;
+    var bottom: f32 = 0.0;
+    var b: usize = 0;
+    while (b < blocks) {
+        let upper = (row_block + b) * 36;
+        let lower = upper + 8 * blocks * 36;
+        var c = f32x4(0.0);
+        var half: usize = 0;
+        while (half < 2) {
+            let sub = half * 2 + (warp >> 1);
+            let u = (w[upper + sub] as usize) << 4;
+            let l = (w[lower + sub] as usize) << 4;
+            let off = 4 + sub * 8 + pair * 2;
+            let u0 = w[upper + off] as usize; let u1 = w[upper + off + 1] as usize;
+            let l0 = w[lower + off] as usize; let l1 = w[lower + off + 1] as usize;
+            let low = (warp & 1) == 0;
+            let up = f16x2{ decoded[u | (if (low) u0 & 15 else u0 >> 4)], decoded[u | (if (low) u1 & 15 else u1 >> 4)] };
+            let down = f16x2{ decoded[l | (if (low) l0 & 15 else l0 >> 4)], decoded[l | (if (low) l1 & 15 else l1 >> 4)] };
+            let pos = input_base + b * 64 + half * 32;
+            c = block_mma_f16x2(up, down, x[pos], x[pos + 8], x[pos + 16], x[pos + 24], c);
+            half += 1;
+        }
+        top += c.x + c.y;
+        bottom += c.z + c.w;
+        b += 1;
+    }
+    let col = warp * 4 + pair;
+    if (col < used) {
+        let dst = tiles[desc + 2 + col] * rows + row;
+        out[dst] = top; out[dst + 8] = bottom;
+    }
+}
+
+// Q8_0's signed weights are exactly representable in binary16. Scale each
+// row's 32-element partial product once in f32 after the four MMA steps.
+kernel fn inkling_q8_mma(w: []Q8Block, x: []f16x2, out: []mut f32, routes: []usize, tiles: []usize,
+blocks: usize, rows: usize, n: usize, split: usize, tile_cols: usize, grid: (usize, usize, usize)) {
+    let (id, tile, shard) = grid;
+    let grouped = tiles.len() != 0;
+    let direct = routes.len() != 0 && !grouped;
+    if (grouped && tile >= tiles[0]) { return; }
+    let lane = id & 31;
+    let group = lane >> 2;
+    let pair = lane & 3;
+    let row = (id >> 5) * 16 + group;
+    let desc = 1 + tile * (2 + tile_cols);
+    let expert = if (grouped) tiles[desc] else if (direct) routes[2 * tile + 1] else 0 as usize;
+    let wide = tile_cols == 8 && (!grouped || tiles[desc + 1] > 4);
+    let base = tile * tile_cols;
+    let left = n - (if (grouped || direct) 0 as usize else base);
+    let used = if (grouped) tiles[desc + 1] else if (direct) 1 as usize else if (left < 4) left else 4 as usize;
+    let col = group >> 1;
+    let input = if (grouped) routes[tiles[desc + 2 + col] * 2] else if (direct) routes[tile * 2] else base + (if (col < used) col else 0 as usize);
+    let input2 = if (wide && grouped) routes[tiles[desc + 6 + col] * 2] else if (wide && col + 4 < left) base + col + 4 else input;
+    let block0 = (expert * rows + row) * blocks;
+    var top: f32 = 0.0;
+    var bottom: f32 = 0.0;
+    var top2: f32 = 0.0;
+    var bottom2: f32 = 0.0;
+    let first = if (split != 0) shard * split else 0 as usize;
+    let end = if (split != 0 && first + split < blocks) first + split else blocks;
+    var b = first;
+    while (b < end) {
+        let at = block0 + b;
+        var c = f32x4(0.0);
+        var c2 = f32x4(0.0);
+        var k: usize = pair * 2;
+        while (k < 32) {
+            let a0 = w[at].quants[k] as f32;
+            let a1 = w[at].quants[k + 1] as f32;
+            let a2 = w[at + 8 * blocks].quants[k] as f32;
+            let a3 = w[at + 8 * blocks].quants[k + 1] as f32;
+            let pos = (input * blocks + b) * 32 + k + (group & 1);
+            let upper = f16x2{ a0 as f16, a1 as f16 };
+            let lower = f16x2{ a2 as f16, a3 as f16 };
+            c = warp_mma_f16x2(upper, lower, x[pos], c);
+            if (wide) {
+                let pos2 = (input2 * blocks + b) * 32 + k + (group & 1);
+                c2 = warp_mma_f16x2(upper, lower, x[pos2], c2);
+            }
+            k += 8;
+        }
+        let v0 = (c.x + c.y) * (w[at].scale as f32);
+        let v1 = (c.z + c.w) * (w[at + 8 * blocks].scale as f32);
+        if (wide) {
+            top2 += (c2.x + c2.y) * (w[at].scale as f32);
+            bottom2 += (c2.z + c2.w) * (w[at + 8 * blocks].scale as f32);
+        }
+        if (split != 0) {
+            if (pair < used) {
+                let slot = if (grouped) tiles[desc + 2 + pair] else if (direct) tile else base + pair;
+                let dst = (slot * blocks + b) * rows + row;
+                out[dst] = v0; out[dst + 8] = v1;
+            }
+        } else { top += v0; bottom += v1; }
+        b += 1;
+    }
+    if (wide && pair + 4 < (if (grouped) used else left)) {
+        let slot = if (grouped) tiles[desc + 6 + pair] else base + pair + 4;
+        let dst = slot * rows + row;
+        out[dst] = top2; out[dst + 8] = bottom2;
+    }
+    if (split == 0 && pair < used) {
+        let slot = if (grouped) tiles[desc + 2 + pair] else if (direct) tile else base + pair;
+        out[slot * rows + row] = top; out[slot * rows + row + 8] = bottom;
+    }
+}
+
+// A Q8_0 block spans the full inner dimension of one cooperative matrix product.
+kernel fn inkling_q8_block_mma(w: []Q8Block, x: []f16x2, out: []mut f32, routes: []usize, tiles: []usize,
+blocks: usize, rows: usize, n: usize, split: usize, tile_cols: usize,
+grid: (usize, usize, usize)) {
+    let (id, tile, shard) = grid;
+    let grouped = tiles.len() != 0;
+    if (grouped && tile >= tiles[0]) { return; }
+    let lane = id & 31;
+    let warp = (id >> 5) & 3;
+    let group = lane >> 2;
+    let pair = lane & 3;
+    let row = (id >> 7) * 16 + group;
+    let desc = 1 + tile * (tile_cols + 2);
+    let base = tile * tile_cols;
+    let used = if (grouped) tiles[desc + 1] else n - base;
+    let expert = if (grouped) tiles[desc] else 0 as usize;
+    let col = warp * 4 + (group >> 1);
+    let input = if (grouped) routes[tiles[desc + 2 + col] * 2] else base + (if (col < used) col else 0 as usize);
+    let row_block = (expert * rows + row) * blocks;
+    let input_base = input * blocks * 32 + pair * 2 + (group & 1);
+    let k = warp * 8 + pair * 2;
+    var top: f32 = 0.0;
+    var bottom: f32 = 0.0;
+    var b: usize = 0;
+    while (b < blocks) {
+        let at = row_block + b;
+        let lo = at + 8 * blocks;
+        let a = f16x2{ ((w[at].quants[k] as f32) as f16), ((w[at].quants[k + 1] as f32) as f16) };
+        let d = f16x2{ ((w[lo].quants[k] as f32) as f16), ((w[lo].quants[k + 1] as f32) as f16) };
+        let pos = input_base + b * 32;
+        let c = block_mma_f16x2(a, d, x[pos], x[pos + 8], x[pos + 16], x[pos + 24], f32x4(0.0));
+        top += (c.x + c.y) * (w[at].scale as f32);
+        bottom += (c.z + c.w) * (w[lo].scale as f32);
+        b += 1;
+    }
+    let dst_col = warp * 4 + pair;
+    if (dst_col < used) {
+        let slot = if (grouped) tiles[desc + 2 + dst_col] else base + dst_col;
+        out[slot * rows + row] = top; out[slot * rows + row + 8] = bottom;
+    }
+}
+
+kernel fn inkling_sum_blocks(parts: []f32, out: []mut f32, blocks: usize, rows: usize, grid: (usize, usize)) {
+    let (row, slot) = grid;
+    var sum: f32 = 0.0;
+    var b: usize = 0;
+    while (b < blocks) { sum += parts[(slot * blocks + b) * rows + row]; b += 1; }
+    out[slot * rows + row] = sum;
+}
+
+// Four scale bytes and eight aligned quant words in a GGUF NVFP4 block.
+pub struct Nvfp4Words: Plain { pub scales: [4]u8; pub quants: [8]u32; }
+// Same GGUF block viewed by the matrix kernel, which consumes all four scale bytes.
+pub struct Nvfp4PackedScales: Plain { pub codes: u32; pub quants: [8]u32; }
+pub struct PackedQ8: Plain { pub scale: f32; pub sum: f32; pub quants: [8]u32; }
+pub struct PackedQ8Bytes: Plain { pub scale: f32; pub sum: f32; pub quants: [32]i8; }
+
+@inline pub kernel fn quantize_q8_block(x: []f32, out: []mut PackedQ8, id: usize, group: usize) {
+    let v = x[id];
+    let peak = subgroup.max(if (v < 0.0) - v else v);
+    let total = subgroup.sum(v);
+    let inv: f32 = if (peak == 0.0) 0.0 else 127.0 / peak;
+    let lane = id & 31;
+    if (lane == 0) {
+        out[group].scale = if (peak == 0.0) 0.0 else 1.0 / inv;
+        out[group].sum = total;
+    }
+    if ((lane & 3) == 0) {
+        out[group].quants[lane >> 2] = pack_s8x4(v * inv, x[id + 1] * inv, x[id + 2] * inv, x[id + 3] * inv);
+    }
+}
+
+@inline pub kernel fn quantize_q8_val(v: f32, out: []mut PackedQ8, group: usize, lane: usize) {
+    let peak = subgroup.max(if (v < 0.0) -v else v);
+    let total = subgroup.sum(v);
+    let inv: f32 = if (peak == 0.0) 0.0 else 127.0 / peak;
+    let q = v * inv;
+    let q1 = subgroup.broadcast(q, (lane | 1) as u32);
+    let q2 = subgroup.broadcast(q, (lane | 2) as u32);
+    let q3 = subgroup.broadcast(q, (lane | 3) as u32);
+    if (lane == 0) {
+        out[group].scale = if (peak == 0.0) 0.0 else 1.0 / inv;
+        out[group].sum = total;
+    }
+    if ((lane & 3) == 0) {
+        out[group].quants[lane >> 2] = pack_s8x4(q, q1, q2, q3);
+    }
+}
+
+@workgroup_size(128, 4)
+kernel fn inkling_quantize_q8(x: []f32, out: []mut PackedQ8, id: usize) {
+    quantize_q8_block(x, mut out, id, id >> 5);
+}
+
+// Store the same quantized blocks in [K block, token] order for dense matrix tiles.
+kernel fn inkling_quantize_q8_columns(x: []f32, out: []mut PackedQ8, blocks: usize, n: usize, grid: (usize, usize)) {
+    let (col, t) = grid;
+    quantize_q8_block(x, mut out, t * blocks * 32 + col, (col >> 5) * n + t);
+}
+
+// Each output row is a quantization block across sixteen routed inputs.
+kernel fn inkling_pack_q8_routes(x: []PackedQ8, out: []mut PackedQ8, routes: []usize, tiles: []usize,
+blocks: usize, grid: (usize, usize, usize)) {
+    let (id, slot, tile) = grid;
+    if (tile >= tiles[0]) { return; }
+    let b = id >> 3;
+    let word = id & 7;
+    let src = routes[tiles[3 + tile * 18 + slot] * 2] * blocks + b;
+    let dst = (tile * blocks + b) * 16 + slot;
+    if (word == 0) {
+        out[dst].scale = x[src].scale;
+        out[dst].sum = x[src].sum;
+    }
+    out[dst].quants[word] = x[src].quants[word];
+}
+
+// Each output row is a quantization block across thirty-two routed inputs.
+@workgroup_size(128, 4)
+kernel fn inkling_pack_q8_routes_32(x: []PackedQ8, out: []mut PackedQ8, routes: []usize, tiles: []usize,
+blocks: usize, grid: (usize, usize, usize)) {
+    let (id, slot, tile) = grid;
+    if (tile >= tiles[0]) { return; }
+    let b = id >> 3;
+    let word = id & 7;
+    let src = routes[tiles[3 + tile * 34 + slot] * 2] * blocks + b;
+    let dst = (tile * blocks + b) * 32 + slot;
+    if (word == 0) {
+        out[dst].scale = x[src].scale;
+        out[dst].sum = x[src].sum;
+    }
+    out[dst].quants[word] = x[src].quants[word];
+}
+
+// Reduce 4 Split-K partial buffers into out (with optional sigmoid).
+@workgroup_size(128, 4)
+kernel fn gpu_sum_splitk4(parts: []f32, out: []mut f32, stride: usize, sigmoid: usize, idx: usize) {
+    if (idx >= stride) { return; }
+    let v = parts[idx] + parts[stride + idx] + parts[2 * stride + idx] + parts[3 * stride + idx];
+    out[idx] = if (sigmoid != 0) 1.0 / (1.0 + math.exp2[f32](-v * 1.4426950408889634)) else v;
+}
+
+@inline kernel fn nvfp4_i8(word: u32, pair: usize) u32 {
+    let x = if (pair < 2) word else word >> 4;
+    let b0 = x & 0x01010101;
+    let b1 = (x >> 1) & 0x01010101;
+    let b2 = (x >> 2) & 0x01010101;
+    let sign = ((x >> 3) & 0x01010101) * 255;
+    let mag = (x & 0x07070707) + (b2 & b0) + ((b2 & b1) << 1) + ((b2 & b1 & b0) << 1);
+    let neg = (0x80808080 as u32 - mag) ^ 0x80808080;
+    return mag ^ ((mag ^ neg) & sign);
+}
+
+// A warp reduces one routed output row when there are too few inputs for a matrix tile.
+kernel fn inkling_nvfp4_dot(w: []Nvfp4Words, x: []PackedQ8, out: []mut f32,
+routes: []usize, scales: []f32, blocks: usize, rows: usize, grid: (usize, usize)) {
+    let (id, slot) = grid;
+    let lane = id & 31;
+    let row = id >> 5;
+    let base = (routes[2 * slot + 1] * rows + row) * blocks;
+    let input = routes[2 * slot] * blocks * 2;
+    var sum: f32 = 0.0;
+    var sub = lane;
+    while (sub < 4 * blocks) {
+        let at = base + (sub >> 2);
+        let half = sub & 3;
+        let p = input + (sub >> 1);
+        let k = (sub & 1) * 4;
+        let a = w[at].quants[2 * half];
+        let b = w[at].quants[2 * half + 1];
+        let dot = dot_i8x4(nvfp4_i8(a, 0), x[p].quants[k]) +
+        dot_i8x4(nvfp4_i8(b, 0), x[p].quants[k + 1]) +
+        dot_i8x4(nvfp4_i8(a, 2), x[p].quants[k + 2]) +
+        dot_i8x4(nvfp4_i8(b, 2), x[p].quants[k + 3]);
+        sum += (dot as f32) * (scales[w[at].scales[half] as usize] * x[p].scale);
+        sub += 32;
+    }
+    let value = subgroup.sum(sum);
+    if (lane == 0) { out[slot * rows + row] = value; }
+}
+
+// Accumulate an eight-column panel for one NVFP4 scale group.
+@inline kernel fn nvfp4_panel(x: []PackedQ8, a0: u32, a1: u32, su: f32, sd: f32,
+ix: usize, rx: usize, ry: usize, at: usize, k: usize, c: f32x4) f32x4 {
+    let v = warp_mma_i8(a0, a1, x[ix + at].quants[k], i32x4(0));
+    let sx = x[rx + at].scale; let sy = x[ry + at].scale;
+    return f32x4{ c.x + (v.x as f32) * (su * sx), c.y + (v.y as f32) * (su * sy),
+    c.z + (v.z as f32) * (sd * sx), c.w + (v.w as f32) * (sd * sy) };
+}
+
+// Cooperative INT8 tile GEMM for routed NVFP4 expert tiles (1 NVFP4 block = K=64 per barrier pair).
+// Each warp computes a 16-row x 16-route tile using portable `tile[i8, 16, 16]`
+// + `subgroup.mma` (INT8 Tensor Cores on PTX, AMX simdgroup_matrix on Metal).
+@workgroup_size(128, 4)
+kernel fn inkling_nvfp4_imma(w: []Nvfp4PackedScales, x: []PackedQ8, out: []mut f32,
+tiles: []usize, scales: []f32, blocks: usize, rows: usize) {
+    let tile_idx = workgroup.id_x();
+    if (tile_idx >= tiles[0]) { return; }
+    let sg = subgroup.index() as usize;
+    let row_tile = 4 * (workgroup.id_y() + workgroup.id_z() * 65535) + sg;
+    let active = row_tile < (rows >> 4);
+    @workgroup var sa: [1024]u32;   // 4 warps x 4 subs x 64 u32 = 4 KiB
+    @workgroup var sb: [256]u32;    // 2 half-blocks x 128 u32 = 1 KiB
+    @workgroup var sc: [1024]f32;   // 4 warps x 256 f32 = 4 KiB
+    @workgroup var rs: [256]f32;    // 4 warps x 4 subs x 16 rows = 1 KiB
+    @workgroup var cs: [32]f32;     // 2 half-blocks x 16 routes = 128 B
+    let tid = workgroup.local_index();
+    let lane = subgroup.lane() as usize;
+    let desc = 1 + tile_idx * 18;
+    let r_off = desc + 2;
+    let expert = tiles[desc];
+    let safe_row_tile = if (active) row_tile else 0 as usize;
+    let row_base = safe_row_tile * 16;
+    let input = tile_idx * blocks * 32;
+    let sa_base = sg * 256;
+    let sc_base = sg * 256;
+    let rs_base = sg * 64;
+    var acc = tile[f32, 16, 16].zero();
+    var b: usize = 0;
+    let r = lane >> 1;
+    let half = lane & 1;
+    // All 128 threads cooperatively load x[16 routes, 8 u32 words] into shared sb (1 word/thread per half-block).
+    let x_col = tid & 15;
+    let x_word = tid >> 4;
+    let sb_dst = if (x_word < 4) x_col * 4 + x_word else 64 + x_col * 4 + (x_word - 4);
+    let base_at = (expert * rows + row_base + r) * blocks;
+    let a_lane = sa_base + r * 4 + half;
+    while (b < blocks) {
+        let at = base_at + b;
+        let codes = w[at].codes;
+        let w0 = w[at].quants[half];
+        let w1 = w[at].quants[2 + half];
+        let w2 = w[at].quants[4 + half];
+        let w3 = w[at].quants[6 + half];
+        sa[a_lane]       = nvfp4_i8(w0, 0);
+        sa[a_lane + 2]   = nvfp4_i8(w0, 2);
+        sa[a_lane + 64]  = nvfp4_i8(w1, 0);
+        sa[a_lane + 66]  = nvfp4_i8(w1, 2);
+        sa[a_lane + 128] = nvfp4_i8(w2, 0);
+        sa[a_lane + 130] = nvfp4_i8(w2, 2);
+        sa[a_lane + 192] = nvfp4_i8(w3, 0);
+        sa[a_lane + 194] = nvfp4_i8(w3, 2);
+        if (half == 0) {
+            rs[rs_base + r]      = scales[(codes & 255) as usize];
+            rs[rs_base + 16 + r] = scales[((codes >> 8) & 255) as usize];
+            rs[rs_base + 32 + r] = scales[((codes >> 16) & 255) as usize];
+            rs[rs_base + 48 + r] = scales[((codes >> 24) & 255) as usize];
+        }
+        let xp0 = input + b * 32 + x_col;
+        let xp1 = xp0 + 16;
+        sb[sb_dst]       = x[xp0].quants[x_word];
+        sb[128 + sb_dst] = x[xp1].quants[x_word];
+        if (x_word == 0) {
+            cs[x_col]      = x[xp0].scale;
+            cs[16 + x_col] = x[xp1].scale;
+        }
+        workgroup.barrier();
+        let ta0 = tile[i8, 16, 16].load_packed(sa[..], sa_base, 4);
+        let tb0 = tile[i8, 16, 16].load_t_packed(sb[..], 0, 4);
+        let v0 = subgroup.mma(ta0, tb0, tile[i32, 16, 16].zero());
+        let ta1 = tile[i8, 16, 16].load_packed(sa[..], sa_base + 64, 4);
+        let tb1 = tile[i8, 16, 16].load_t_packed(sb[..], 64, 4);
+        let v1 = subgroup.mma(ta1, tb1, tile[i32, 16, 16].zero());
+        let s01 = v0.cast_f32().mul_rows_slice(rs[..], rs_base).add(v1.cast_f32().mul_rows_slice(rs[..], rs_base + 16));
+        acc = acc.add(s01.mul_cols_slice(cs[..], 0));
+
+        let ta2 = tile[i8, 16, 16].load_packed(sa[..], sa_base + 128, 4);
+        let tb2 = tile[i8, 16, 16].load_t_packed(sb[..], 128, 4);
+        let v2 = subgroup.mma(ta2, tb2, tile[i32, 16, 16].zero());
+        let ta3 = tile[i8, 16, 16].load_packed(sa[..], sa_base + 192, 4);
+        let tb3 = tile[i8, 16, 16].load_t_packed(sb[..], 192, 4);
+        let v3 = subgroup.mma(ta3, tb3, tile[i32, 16, 16].zero());
+        let s23 = v2.cast_f32().mul_rows_slice(rs[..], rs_base + 32).add(v3.cast_f32().mul_rows_slice(rs[..], rs_base + 48));
+        acc = acc.add(s23.mul_cols_slice(cs[..], 16));
+        workgroup.barrier();
+        b += 1;
+    }
+    if (!active) { return; }
+    acc.store(mut sc[..], sc_base, 16);
+    let used = tiles[desc + 1];
+    let c0 = (lane & 1) * 8;
+    for (dc in 0..8 as usize) {
+        let c = c0 + dc;
+        if (c < used) {
+            out[tiles[r_off + c] * rows + row_base + r] = sc[sc_base + r * 16 + c];
+        }
+    }
+}
+
+// Cooperative INT8 tile GEMM for 32-route NVFP4 expert tiles (64 rows x 32 routes per block,
+// K=64 per barrier pair). Loads NVFP4 weights ONCE and reuses across both 16-route halves (2x less weight BW).
+@workgroup_size(128, 4)
+kernel fn inkling_nvfp4_imma_32(w: []Nvfp4PackedScales, x: []PackedQ8, out: []mut f32,
+tiles: []usize, scales: []f32, blocks: usize, rows: usize) {
+    let tile_idx = workgroup.id_x();
+    if (tile_idx >= tiles[0]) { return; }
+    let sg = subgroup.index() as usize;
+    let row_tile = 4 * (workgroup.id_y() + workgroup.id_z() * 65535) + sg;
+    let active = row_tile < (rows >> 4);
+    @workgroup var sa: [1024]u32;   // 4 warps x 4 subs x 64 u32 = 4 KiB
+    @workgroup var sb: [512]u32;    // 2 half-blocks x 2 route-halves x 128 u32 = 2 KiB
+    @workgroup var sc: [1024]f32;   // 4 warps x 256 f32 = 4 KiB
+    @workgroup var rs: [256]f32;    // 4 warps x 4 subs x 16 rows = 1 KiB
+    @workgroup var cs: [64]f32;     // 2 half-blocks x 32 routes = 256 B
+    let tid = workgroup.local_index();
+    let lane = subgroup.lane() as usize;
+    let desc = 1 + tile_idx * 34;
+    let r_off = desc + 2;
+    let expert = tiles[desc];
+    let safe_row_tile = if (active) row_tile else 0 as usize;
+    let row_base = safe_row_tile * 16;
+    let input = tile_idx * blocks * 64;
+    let sa_base = sg * 256;
+    let sc_base = sg * 256;
+    let rs_base = sg * 64;
+    var acc0 = tile[f32, 16, 16].zero();
+    var acc1 = tile[f32, 16, 16].zero();
+    var b: usize = 0;
+    let r = lane >> 1;
+    let half = lane & 1;
+    let x_col = tid & 15;
+    let x_word = tid >> 4;
+    let sb_dst = if (x_word < 4) x_col * 4 + x_word else 64 + x_col * 4 + (x_word - 4);
+    let base_at = (expert * rows + row_base + r) * blocks;
+    let a_lane = sa_base + r * 4 + half;
+    while (b < blocks) {
+        let at = base_at + b;
+        let codes = w[at].codes;
+        let w0 = w[at].quants[half];
+        let w1 = w[at].quants[2 + half];
+        let w2 = w[at].quants[4 + half];
+        let w3 = w[at].quants[6 + half];
+        sa[a_lane]       = nvfp4_i8(w0, 0);
+        sa[a_lane + 2]   = nvfp4_i8(w0, 2);
+        sa[a_lane + 64]  = nvfp4_i8(w1, 0);
+        sa[a_lane + 66]  = nvfp4_i8(w1, 2);
+        sa[a_lane + 128] = nvfp4_i8(w2, 0);
+        sa[a_lane + 130] = nvfp4_i8(w2, 2);
+        sa[a_lane + 192] = nvfp4_i8(w3, 0);
+        sa[a_lane + 194] = nvfp4_i8(w3, 2);
+        if (half == 0) {
+            rs[rs_base + r]      = scales[(codes & 255) as usize];
+            rs[rs_base + 16 + r] = scales[((codes >> 8) & 255) as usize];
+            rs[rs_base + 32 + r] = scales[((codes >> 16) & 255) as usize];
+            rs[rs_base + 48 + r] = scales[((codes >> 24) & 255) as usize];
+        }
+        let xp0_lo = input + b * 64 + x_col;
+        let xp0_hi = xp0_lo + 16;
+        let xp1_lo = xp0_lo + 32;
+        let xp1_hi = xp0_lo + 48;
+        sb[sb_dst]       = x[xp0_lo].quants[x_word];
+        sb[128 + sb_dst] = x[xp0_hi].quants[x_word];
+        sb[256 + sb_dst] = x[xp1_lo].quants[x_word];
+        sb[384 + sb_dst] = x[xp1_hi].quants[x_word];
+        if (x_word == 0) {
+            cs[x_col]      = x[xp0_lo].scale;
+            cs[16 + x_col] = x[xp0_hi].scale;
+            cs[32 + x_col] = x[xp1_lo].scale;
+            cs[48 + x_col] = x[xp1_hi].scale;
+        }
+        workgroup.barrier();
+
+        let ta0 = tile[i8, 16, 16].load_packed(sa[..], sa_base, 4);
+        let ta1 = tile[i8, 16, 16].load_packed(sa[..], sa_base + 64, 4);
+        let v0_lo = subgroup.mma(ta0, tile[i8, 16, 16].load_t_packed(sb[..], 0, 4), tile[i32, 16, 16].zero());
+        let v1_lo = subgroup.mma(ta1, tile[i8, 16, 16].load_t_packed(sb[..], 64, 4), tile[i32, 16, 16].zero());
+        acc0 = acc0.add(v0_lo.cast_f32().mul_rows_slice(rs[..], rs_base).add(v1_lo.cast_f32().mul_rows_slice(rs[..], rs_base + 16)).mul_cols_slice(cs[..], 0));
+        let v0_hi = subgroup.mma(ta0, tile[i8, 16, 16].load_t_packed(sb[..], 128, 4), tile[i32, 16, 16].zero());
+        let v1_hi = subgroup.mma(ta1, tile[i8, 16, 16].load_t_packed(sb[..], 192, 4), tile[i32, 16, 16].zero());
+        acc1 = acc1.add(v0_hi.cast_f32().mul_rows_slice(rs[..], rs_base).add(v1_hi.cast_f32().mul_rows_slice(rs[..], rs_base + 16)).mul_cols_slice(cs[..], 16));
+
+        let ta2 = tile[i8, 16, 16].load_packed(sa[..], sa_base + 128, 4);
+        let ta3 = tile[i8, 16, 16].load_packed(sa[..], sa_base + 192, 4);
+        let v2_lo = subgroup.mma(ta2, tile[i8, 16, 16].load_t_packed(sb[..], 256, 4), tile[i32, 16, 16].zero());
+        let v3_lo = subgroup.mma(ta3, tile[i8, 16, 16].load_t_packed(sb[..], 320, 4), tile[i32, 16, 16].zero());
+        acc0 = acc0.add(v2_lo.cast_f32().mul_rows_slice(rs[..], rs_base + 32).add(v3_lo.cast_f32().mul_rows_slice(rs[..], rs_base + 48)).mul_cols_slice(cs[..], 32));
+        let v2_hi = subgroup.mma(ta2, tile[i8, 16, 16].load_t_packed(sb[..], 384, 4), tile[i32, 16, 16].zero());
+        let v3_hi = subgroup.mma(ta3, tile[i8, 16, 16].load_t_packed(sb[..], 448, 4), tile[i32, 16, 16].zero());
+        acc1 = acc1.add(v2_hi.cast_f32().mul_rows_slice(rs[..], rs_base + 32).add(v3_hi.cast_f32().mul_rows_slice(rs[..], rs_base + 48)).mul_cols_slice(cs[..], 48));
+        workgroup.barrier();
+        b += 1;
+    }
+    if (!active) { return; }
+    let used = tiles[desc + 1];
+    let c0 = (lane & 1) * 8;
+    acc0.store(mut sc[..], sc_base, 16);
+    for (dc in 0..8 as usize) {
+        let c = c0 + dc;
+        if (c < used) {
+            out[tiles[r_off + c] * rows + row_base + r] = sc[sc_base + r * 16 + c];
+        }
+    }
+    acc1.store(mut sc[..], sc_base, 16);
+    for (dc in 0..8 as usize) {
+        let c = 16 + c0 + dc;
+        if (c < used) {
+            out[tiles[r_off + c] * rows + row_base + r] = sc[sc_base + r * 16 + c0 + dc];
+        }
+    }
+}
+
+// Cooperative INT8 tile GEMM for 64-route NVFP4 expert tiles (64 rows x 64 routes per block,
+// K=64 per barrier pair). Directly gathers PackedQ8 x from R_MMA_INPUT (no pack_q8_routes_64 pass)
+// and reuses NVFP4 weights across all 4 16-route quarters.
+@workgroup_size(128, 4)
+kernel fn inkling_nvfp4_imma_64(w: []Nvfp4PackedScales, x: []PackedQ8, out: []mut f32,
+routes: []usize, tiles: []usize, scales: []f32, blocks: usize, rows: usize) {
+    let tile_idx = workgroup.id_x();
+    if (tile_idx >= tiles[0]) { return; }
+    let sg = subgroup.index() as usize;
+    let row_tile = 4 * (workgroup.id_y() + workgroup.id_z() * 65535) + sg;
+    let active = row_tile < (rows >> 4);
+    @workgroup var sa: [1024]u32;   // 4 warps x 4 subs x 64 u32 = 4 KiB
+    @workgroup var sb: [1024]u32;   // 2 half-blocks x 4 route-quarters x 128 u32 = 4 KiB
+    @workgroup var sc: [1024]f32;   // 4 warps x 256 f32 = 4 KiB
+    @workgroup var rs: [256]f32;    // 4 warps x 4 subs x 16 rows = 1 KiB
+    @workgroup var cs: [128]f32;    // 2 half-blocks x 64 routes = 512 B (total = 13.5 KiB)
+    let tid = workgroup.local_index();
+    let lane = subgroup.lane() as usize;
+    let desc = 1 + tile_idx * 66;
+    let r_off = desc + 2;
+    let expert = tiles[desc];
+    let safe_row_tile = if (active) row_tile else 0 as usize;
+    let row_base = safe_row_tile * 16;
+    let sa_base = sg * 256;
+    let sc_base = sg * 256;
+    let rs_base = sg * 64;
+    var acc0 = tile[f32, 16, 16].zero();
+    var acc1 = tile[f32, 16, 16].zero();
+    var acc2 = tile[f32, 16, 16].zero();
+    var acc3 = tile[f32, 16, 16].zero();
+    var b: usize = 0;
+    let r = lane >> 1;
+    let half = lane & 1;
+    let x_col = tid & 15;
+    let x_word = tid >> 4;
+    let sb_dst = if (x_word < 4) x_col * 4 + x_word else 64 + x_col * 4 + (x_word - 4);
+    let q8_blocks = blocks * 2;
+    let tb0 = routes[tiles[r_off + x_col] * 2] * q8_blocks;
+    let tb1 = routes[tiles[r_off + 16 + x_col] * 2] * q8_blocks;
+    let tb2 = routes[tiles[r_off + 32 + x_col] * 2] * q8_blocks;
+    let tb3 = routes[tiles[r_off + 48 + x_col] * 2] * q8_blocks;
+    let base_at = (expert * rows + row_base + r) * blocks;
+    let a_lane = sa_base + r * 4 + half;
+    while (b < blocks) {
+        let at = base_at + b;
+        let codes = w[at].codes;
+        let w0 = w[at].quants[half];
+        let w1 = w[at].quants[2 + half];
+        let w2 = w[at].quants[4 + half];
+        let w3 = w[at].quants[6 + half];
+        sa[a_lane]       = nvfp4_i8(w0, 0);
+        sa[a_lane + 2]   = nvfp4_i8(w0, 2);
+        sa[a_lane + 64]  = nvfp4_i8(w1, 0);
+        sa[a_lane + 66]  = nvfp4_i8(w1, 2);
+        sa[a_lane + 128] = nvfp4_i8(w2, 0);
+        sa[a_lane + 130] = nvfp4_i8(w2, 2);
+        sa[a_lane + 192] = nvfp4_i8(w3, 0);
+        sa[a_lane + 194] = nvfp4_i8(w3, 2);
+        if (half == 0) {
+            rs[rs_base + r]      = scales[(codes & 255) as usize];
+            rs[rs_base + 16 + r] = scales[((codes >> 8) & 255) as usize];
+            rs[rs_base + 32 + r] = scales[((codes >> 16) & 255) as usize];
+            rs[rs_base + 48 + r] = scales[((codes >> 24) & 255) as usize];
+        }
+        let b2 = b * 2;
+        let p0 = tb0 + b2; let p1 = tb1 + b2; let p2 = tb2 + b2; let p3 = tb3 + b2;
+        sb[sb_dst]       = x[p0].quants[x_word];
+        sb[128 + sb_dst] = x[p1].quants[x_word];
+        sb[256 + sb_dst] = x[p2].quants[x_word];
+        sb[384 + sb_dst] = x[p3].quants[x_word];
+        sb[512 + sb_dst] = x[p0 + 1].quants[x_word];
+        sb[640 + sb_dst] = x[p1 + 1].quants[x_word];
+        sb[768 + sb_dst] = x[p2 + 1].quants[x_word];
+        sb[896 + sb_dst] = x[p3 + 1].quants[x_word];
+        if (x_word == 0) {
+            cs[x_col]       = x[p0].scale;
+            cs[16 + x_col]  = x[p1].scale;
+            cs[32 + x_col]  = x[p2].scale;
+            cs[48 + x_col]  = x[p3].scale;
+            cs[64 + x_col]  = x[p0 + 1].scale;
+            cs[80 + x_col]  = x[p1 + 1].scale;
+            cs[96 + x_col]  = x[p2 + 1].scale;
+            cs[112 + x_col] = x[p3 + 1].scale;
+        }
+        workgroup.barrier();
+
+        let ta0 = tile[i8, 16, 16].load_packed(sa[..], sa_base, 4);
+        let ta1 = tile[i8, 16, 16].load_packed(sa[..], sa_base + 64, 4);
+        let v00 = subgroup.mma(ta0, tile[i8, 16, 16].load_t_packed(sb[..], 0, 4), tile[i32, 16, 16].zero());
+        let v10 = subgroup.mma(ta1, tile[i8, 16, 16].load_t_packed(sb[..], 64, 4), tile[i32, 16, 16].zero());
+        acc0 = acc0.add(v00.cast_f32().mul_rows_slice(rs[..], rs_base).add(v10.cast_f32().mul_rows_slice(rs[..], rs_base + 16)).mul_cols_slice(cs[..], 0));
+        let v01 = subgroup.mma(ta0, tile[i8, 16, 16].load_t_packed(sb[..], 128, 4), tile[i32, 16, 16].zero());
+        let v11 = subgroup.mma(ta1, tile[i8, 16, 16].load_t_packed(sb[..], 192, 4), tile[i32, 16, 16].zero());
+        acc1 = acc1.add(v01.cast_f32().mul_rows_slice(rs[..], rs_base).add(v11.cast_f32().mul_rows_slice(rs[..], rs_base + 16)).mul_cols_slice(cs[..], 16));
+        let v02 = subgroup.mma(ta0, tile[i8, 16, 16].load_t_packed(sb[..], 256, 4), tile[i32, 16, 16].zero());
+        let v12 = subgroup.mma(ta1, tile[i8, 16, 16].load_t_packed(sb[..], 320, 4), tile[i32, 16, 16].zero());
+        acc2 = acc2.add(v02.cast_f32().mul_rows_slice(rs[..], rs_base).add(v12.cast_f32().mul_rows_slice(rs[..], rs_base + 16)).mul_cols_slice(cs[..], 32));
+        let v03 = subgroup.mma(ta0, tile[i8, 16, 16].load_t_packed(sb[..], 384, 4), tile[i32, 16, 16].zero());
+        let v13 = subgroup.mma(ta1, tile[i8, 16, 16].load_t_packed(sb[..], 448, 4), tile[i32, 16, 16].zero());
+        acc3 = acc3.add(v03.cast_f32().mul_rows_slice(rs[..], rs_base).add(v13.cast_f32().mul_rows_slice(rs[..], rs_base + 16)).mul_cols_slice(cs[..], 48));
+
+        let ta2 = tile[i8, 16, 16].load_packed(sa[..], sa_base + 128, 4);
+        let ta3 = tile[i8, 16, 16].load_packed(sa[..], sa_base + 192, 4);
+        let v20 = subgroup.mma(ta2, tile[i8, 16, 16].load_t_packed(sb[..], 512, 4), tile[i32, 16, 16].zero());
+        let v30 = subgroup.mma(ta3, tile[i8, 16, 16].load_t_packed(sb[..], 576, 4), tile[i32, 16, 16].zero());
+        acc0 = acc0.add(v20.cast_f32().mul_rows_slice(rs[..], rs_base + 32).add(v30.cast_f32().mul_rows_slice(rs[..], rs_base + 48)).mul_cols_slice(cs[..], 64));
+        let v21 = subgroup.mma(ta2, tile[i8, 16, 16].load_t_packed(sb[..], 640, 4), tile[i32, 16, 16].zero());
+        let v31 = subgroup.mma(ta3, tile[i8, 16, 16].load_t_packed(sb[..], 704, 4), tile[i32, 16, 16].zero());
+        acc1 = acc1.add(v21.cast_f32().mul_rows_slice(rs[..], rs_base + 32).add(v31.cast_f32().mul_rows_slice(rs[..], rs_base + 48)).mul_cols_slice(cs[..], 80));
+        let v22 = subgroup.mma(ta2, tile[i8, 16, 16].load_t_packed(sb[..], 768, 4), tile[i32, 16, 16].zero());
+        let v32 = subgroup.mma(ta3, tile[i8, 16, 16].load_t_packed(sb[..], 832, 4), tile[i32, 16, 16].zero());
+        acc2 = acc2.add(v22.cast_f32().mul_rows_slice(rs[..], rs_base + 32).add(v32.cast_f32().mul_rows_slice(rs[..], rs_base + 48)).mul_cols_slice(cs[..], 96));
+        let v23 = subgroup.mma(ta2, tile[i8, 16, 16].load_t_packed(sb[..], 896, 4), tile[i32, 16, 16].zero());
+        let v33 = subgroup.mma(ta3, tile[i8, 16, 16].load_t_packed(sb[..], 960, 4), tile[i32, 16, 16].zero());
+        acc3 = acc3.add(v23.cast_f32().mul_rows_slice(rs[..], rs_base + 32).add(v33.cast_f32().mul_rows_slice(rs[..], rs_base + 48)).mul_cols_slice(cs[..], 112));
+        workgroup.barrier();
+        b += 1;
+    }
+    if (!active) { return; }
+    let used = tiles[desc + 1];
+    let c0 = (lane & 1) * 8;
+    acc0.store(mut sc[..], sc_base, 16);
+    for (dc in 0..8 as usize) {
+        let c = c0 + dc;
+        if (c < used) { out[tiles[r_off + c] * rows + row_base + r] = sc[sc_base + r * 16 + c0 + dc]; }
+    }
+    acc1.store(mut sc[..], sc_base, 16);
+    for (dc in 0..8 as usize) {
+        let c = 16 + c0 + dc;
+        if (c < used) { out[tiles[r_off + c] * rows + row_base + r] = sc[sc_base + r * 16 + c0 + dc]; }
+    }
+    acc2.store(mut sc[..], sc_base, 16);
+    for (dc in 0..8 as usize) {
+        let c = 32 + c0 + dc;
+        if (c < used) { out[tiles[r_off + c] * rows + row_base + r] = sc[sc_base + r * 16 + c0 + dc]; }
+    }
+    acc3.store(mut sc[..], sc_base, 16);
+    for (dc in 0..8 as usize) {
+        let c = 48 + c0 + dc;
+        if (c < used) { out[tiles[r_off + c] * rows + row_base + r] = sc[sc_base + r * 16 + c0 + dc]; }
+    }
+}
+
+// GGUF keeps each 32-byte payload immediately after its two-byte scale.
+pub struct Q8Payload: Plain { pub scale: f16; pub pairs: [16]u16; }
+
+@inline pub kernel fn q8_word(w: []Q8Payload, at: usize, k: usize) u32 {
+    let pair = k >> 1;
+    return (w[at].pairs[pair] as u32) | ((w[at].pairs[pair + 1] as u32) << 16);
+}
+
+@inline kernel fn q8_dot_term(w: []Q8Payload, x: []PackedQ8, weight: usize, input: usize, k: usize) f32 {
+    let v = dot_i8x4(q8_word(w, weight, k * 4), x[input].quants[k]);
+    return (v as f32) * ((w[weight].scale as f32) * x[input].scale);
+}
+
+// 4-lanes-per-block Q8_0 dot: each lane computes 2 dp4a (8 bytes) per scale load (2x fewer scale loads & casts).
+@inline kernel fn q8_dot_pair(w: []Q8Payload, x: []PackedQ8, weight: usize, input: usize, k: usize) f32 {
+    let p = k << 2;
+    let w0 = (w[weight].pairs[p] as u32) | ((w[weight].pairs[p + 1] as u32) << 16);
+    let w1 = (w[weight].pairs[p + 2] as u32) | ((w[weight].pairs[p + 3] as u32) << 16);
+    let q0 = k << 1;
+    let v = dot_i8x4(w0, x[input].quants[q0]) + dot_i8x4(w1, x[input].quants[q0 + 1]);
+    return (v as f32) * ((w[weight].scale as f32) * x[input].scale);
+}
+
+// 2-lanes-per-block Q8_0 dot: each lane computes 4 dp4a (16 bytes) per scale load (4x fewer scale loads & casts).
+@inline pub kernel fn q8_dot_quad(w: []Q8Payload, x: []PackedQ8, weight: usize, input: usize, k: usize) f32 {
+    let p = k << 3;
+    let w0 = (w[weight].pairs[p] as u32) | ((w[weight].pairs[p + 1] as u32) << 16);
+    let w1 = (w[weight].pairs[p + 2] as u32) | ((w[weight].pairs[p + 3] as u32) << 16);
+    let w2 = (w[weight].pairs[p + 4] as u32) | ((w[weight].pairs[p + 5] as u32) << 16);
+    let w3 = (w[weight].pairs[p + 6] as u32) | ((w[weight].pairs[p + 7] as u32) << 16);
+    let q0 = k << 2;
+    let v = dot_i8x4(w0, x[input].quants[q0]) +
+            dot_i8x4(w1, x[input].quants[q0 + 1]) +
+            dot_i8x4(w2, x[input].quants[q0 + 2]) +
+            dot_i8x4(w3, x[input].quants[q0 + 3]);
+    return (v as f32) * ((w[weight].scale as f32) * x[input].scale);
+}
+
+@inline pub kernel fn q8_row_dot(w: []Q8Payload, x: []PackedQ8, base: usize, input: usize, blocks: usize, lane: usize) f32 {
+    var sum: f32 = 0.0;
+    if (blocks >= 16) {
+        let k = lane & 1;
+        var b = lane >> 1;
+        while (b + 48 < blocks) {
+            let v0 = q8_dot_quad(w, x, base + b, input + b, k);
+            let v1 = q8_dot_quad(w, x, base + b + 16, input + b + 16, k);
+            let v2 = q8_dot_quad(w, x, base + b + 32, input + b + 32, k);
+            let v3 = q8_dot_quad(w, x, base + b + 48, input + b + 48, k);
+            sum += v0 + v1 + v2 + v3;
+            b += 64;
+        }
+        while (b < blocks) {
+            sum += q8_dot_quad(w, x, base + b, input + b, k);
+            b += 16;
+        }
+    } else {
+        let k = lane & 3;
+        var b = lane >> 2;
+        while (b < blocks) {
+            sum += q8_dot_pair(w, x, base + b, input + b, k);
+            b += 8;
+        }
+    }
+    return subgroup.sum(sum);
+}
+
+kernel fn inkling_q8_dot(w: []Q8Payload, x: []PackedQ8, out: []mut f32, routes: []usize,
+blocks: usize, rows: usize, grid: (usize, usize)) {
+    let (id, slot) = grid;
+    let lane = id & 31;
+    let row = id >> 5;
+    let routed = routes.len() != 0;
+    let input = (if (routed) routes[slot * 2] else slot) * blocks;
+    let base = ((if (routed) routes[slot * 2 + 1] else 0 as usize) * rows + row) * blocks;
+    let dot = q8_row_dot(w, x, base, input, blocks, lane);
+    if (lane == 0) { out[slot * rows + row] = dot; }
+}
+
+// The two matrices share a packed input and have independent output row ranges.
+kernel fn inkling_q8_projection_pair(left: []Q8Payload, right: []Q8Payload, x: []PackedQ8,
+a: []mut f32, b: []mut f32, blocks: usize, left_rows: usize,
+right_rows: usize, grid: (usize, usize)) {
+    let (id, token) = grid;
+    let row = id >> 5;
+    let lane = id & 31;
+    if (row < left_rows) {
+        let dot = q8_row_dot(left, x, row * blocks, token * blocks, blocks, lane);
+        if (lane == 0) { a[token * left_rows + row] = dot; }
+    } else {
+        let r = row - left_rows;
+        let dot = q8_row_dot(right, x, r * blocks, token * blocks, blocks, lane);
+        if (lane == 0) { b[token * right_rows + r] = dot; }
+    }
+}
+
+@inline kernel fn q8_panel(x: []PackedQ8, u0: u32, d0: u32, u1: u32, d1: u32, su: f32, sd: f32,
+ix: usize, rx: usize, ry: usize, pair: usize, c: f32x4) f32x4 {
+    let v = warp_mma_i8_k32(u0, d0, u1, d1, x[ix].quants[pair], x[ix].quants[pair + 4], i32x4(0));
+    let sx = x[rx].scale; let sy = x[ry].scale;
+    return f32x4{ c.x + (v.x as f32) * (su * sx), c.y + (v.y as f32) * (su * sy),
+    c.z + (v.z as f32) * (sd * sx), c.w + (v.w as f32) * (sd * sy) };
+}
+
+// Cooperative INT8 tile GEMM for routed Q8_0 projections (64 rows x 16 routes per block,
+// coalesced K=128 weight loads, shared sb across all 4 warps, stride-36 bank-conflict-free smem).
+@workgroup_size(128, 4)
+kernel fn inkling_q8_imma(w: []Q8Payload, x: []PackedQ8, out: []mut f32, routes: []usize, tiles: []usize,
+blocks: usize, rows: usize, n: usize) {
+    let tile_idx = workgroup.id_x();
+    let routed = tiles.len() != 0;
+    if (routed && tile_idx >= tiles[0]) { return; }
+    let sg = subgroup.index() as usize;
+    let group = workgroup.id_y() + 65535 * workgroup.id_z();
+    let row_tile = group * 4 + sg;
+    let active = row_tile < (rows >> 4);
+    @workgroup var sa: [2304]u32;   // 64 rows x 36 u32 (4 K-blocks x 8 + 4 pad) = 9 KiB
+    @workgroup var sb: [576]u32;    // 16 routes x 36 u32 (4 K-blocks x 8 + 4 pad) = 2.25 KiB
+    @workgroup var sc: [1024]f32;   // 4 warps x 256 f32 = 4 KiB
+    @workgroup var rs: [256]f32;    // 4 K-blocks x 64 rows = 1 KiB
+    @workgroup var cs: [64]f32;     // 4 K-blocks x 16 routes = 256 B
+    let tid = workgroup.local_index();
+    let lane = subgroup.lane() as usize;
+    let row_blk = group * 64;
+    let safe_row_tile = if (active) row_tile else 0 as usize;
+    let row_base = safe_row_tile * 16;
+    let desc = 1 + tile_idx * 18;
+    let r_off = desc + 2;
+    let first = tile_idx * 16;
+    let used = if (routed) tiles[desc + 1] else n - first;
+    let expert = if (routed) tiles[desc] else 0 as usize;
+    let sc_base = sg * 256;
+    var acc = tile[f32, 16, 16].zero();
+
+    // Coalesced K=128 weight loader (same layout as inkling_q8_dense_imma):
+    let w_half = tid & 1;
+    let w_kb = (tid >> 1) & 3;
+    let w_r0 = tid >> 3;            // 0..15 (4 passes -> 64 rows)
+    // Cooperative K=128 x loader: 128 threads = 16 routes x 4 K-blocks x 2 halves (4 u32/thread!)
+    let x_half = tid & 1;
+    let x_kb = (tid >> 1) & 3;
+    let x_col = tid >> 3;           // 0..15
+    let x_base = (if (routed) routes[tiles[r_off + x_col] * 2] else if (first + x_col < n) first + x_col else 0 as usize) * blocks;
+    let x_qbase = x_half << 2;
+    let exp_rows = expert * rows;
+    var b: usize = 0;
+    while (b + 3 < blocks) {
+        let k0 = w_half << 4;
+        let w_off = w_half << 2;
+        @unroll
+        for (p in 0..4 as usize) {
+            let rr = p * 16 + w_r0;
+            let wr = row_blk + rr;
+            let w_at = (exp_rows + (if (wr < rows) wr else 0 as usize)) * blocks + b + w_kb;
+            let dst = rr * 36 + w_kb * 8 + w_off;
+            sa[dst]     = q8_word(w, w_at, k0);
+            sa[dst + 1] = q8_word(w, w_at, k0 + 4);
+            sa[dst + 2] = q8_word(w, w_at, k0 + 8);
+            sa[dst + 3] = q8_word(w, w_at, k0 + 12);
+            if (w_half == 0) { rs[w_kb * 64 + rr] = w[w_at].scale as f32; }
+        }
+        let x_at = x_base + b + x_kb;
+        let b_dst = x_col * 36 + x_kb * 8 + x_qbase;
+        sb[b_dst]     = x[x_at].quants[x_qbase];
+        sb[b_dst + 1] = x[x_at].quants[x_qbase + 1];
+        sb[b_dst + 2] = x[x_at].quants[x_qbase + 2];
+        sb[b_dst + 3] = x[x_at].quants[x_qbase + 3];
+        if (x_half == 0) { cs[x_kb * 16 + x_col] = x[x_at].scale; }
+        workgroup.barrier();
+
+        @unroll
+        for (kb in 0..4 as usize) {
+            let sa_off = sg * 576 + kb * 8;
+            let sb_off = kb * 8;
+            let ta = tile[i8, 16, 32].load_packed(sa[..], sa_off, 36);
+            let tb = tile[i8, 32, 16].load_t_packed(sb[..], sb_off, 36);
+            let v = subgroup.mma(ta, tb, tile[i32, 16, 16].zero());
+            acc = acc.add(v.cast_f32().mul_rows_slice(rs[..], kb * 64 + sg * 16).mul_cols_slice(cs[..], kb * 16));
+        }
+        workgroup.barrier();
+        b += 4;
+    }
+    let r = lane >> 1;
+    let half_idx = lane & 1;
+    while (b < blocks) {
+        let w_at = (exp_rows + row_base + r) * blocks + b;
+        let a_dst = sg * 576 + r * 36 + (half_idx << 2);
+        let k0 = half_idx << 4;
+        sa[a_dst]     = q8_word(w, w_at, k0);
+        sa[a_dst + 1] = q8_word(w, w_at, k0 + 4);
+        sa[a_dst + 2] = q8_word(w, w_at, k0 + 8);
+        sa[a_dst + 3] = q8_word(w, w_at, k0 + 12);
+        if (half_idx == 0) { rs[sg * 16 + r] = w[w_at].scale as f32; }
+        if (x_kb == 0) {
+            let x_at = x_base + b;
+            let b_dst = x_col * 36 + x_qbase;
+            sb[b_dst]     = x[x_at].quants[x_qbase];
+            sb[b_dst + 1] = x[x_at].quants[x_qbase + 1];
+            sb[b_dst + 2] = x[x_at].quants[x_qbase + 2];
+            sb[b_dst + 3] = x[x_at].quants[x_qbase + 3];
+            if (x_half == 0) { cs[x_col] = x[x_at].scale; }
+        }
+        workgroup.barrier();
+
+        let ta = tile[i8, 16, 32].load_packed(sa[..], sg * 576, 36);
+        let tb = tile[i8, 32, 16].load_t_packed(sb[..], 0, 36);
+        let v = subgroup.mma(ta, tb, tile[i32, 16, 16].zero());
+        acc = acc.add(v.cast_f32().mul_rows_slice(rs[..], sg * 16).mul_cols_slice(cs[..], 0));
+        workgroup.barrier();
+        b += 1;
+    }
+    if (!active) { return; }
+    acc.store(mut sc[..], sc_base, 16);
+    let c0 = half_idx * 8;
+    for (dc in 0..8 as usize) {
+        let c = c0 + dc;
+        if (c < used) {
+            let dest = (if (routed) tiles[r_off + c] else first + c) * rows + row_base + r;
+            out[dest] = sc[sc_base + r * 16 + c];
+        }
+    }
+}
+
+// Cooperative INT8 tile GEMM for 32-route Q8_0 expert tiles (64 rows x 32 routes per block,
+// coalesced K=128 weight loads, shared sb across all 4 warps, 2x less weight BW).
+@workgroup_size(128, 4)
+kernel fn inkling_q8_imma_32(w: []Q8Payload, x: []PackedQ8, out: []mut f32, routes: []usize, tiles: []usize,
+blocks: usize, rows: usize, n: usize) {
+    let tile_idx = workgroup.id_x();
+    if (tile_idx >= tiles[0]) { return; }
+    let sg = subgroup.index() as usize;
+    let group = workgroup.id_y() + 65535 * workgroup.id_z();
+    let row_tile = group * 4 + sg;
+    let active = row_tile < (rows >> 4);
+    @workgroup var sa: [2304]u32;   // 64 rows x 36 u32 = 9 KiB
+    @workgroup var sb: [1152]u32;   // 32 routes x 36 u32 = 4.5 KiB
+    @workgroup var sc: [1024]f32;   // 4 warps x 256 f32 = 4 KiB
+    @workgroup var rs: [256]f32;    // 4 K-blocks x 64 rows = 1 KiB
+    @workgroup var cs: [128]f32;    // 4 K-blocks x 32 routes = 512 B (total = 19 KiB)
+    let tid = workgroup.local_index();
+    let lane = subgroup.lane() as usize;
+    let row_blk = group * 64;
+    let safe_row_tile = if (active) row_tile else 0 as usize;
+    let row_base = safe_row_tile * 16;
+    let desc = 1 + tile_idx * 34;
+    let r_off = desc + 2;
+    let used = tiles[desc + 1];
+    let expert = tiles[desc];
+    let sc_base = sg * 256;
+    var acc0 = tile[f32, 16, 16].zero();
+    var acc1 = tile[f32, 16, 16].zero();
+
+    let w_half = tid & 1;
+    let w_kb = (tid >> 1) & 3;
+    let w_r0 = tid >> 3;
+    let x_half = tid & 1;
+    let x_kb = (tid >> 1) & 3;
+    let x_col = tid >> 3;           // 0..15 (2 passes -> 32 routes)
+    let x_base0 = routes[tiles[r_off + x_col] * 2] * blocks;
+    let x_base1 = routes[tiles[r_off + 16 + x_col] * 2] * blocks;
+    let x_qbase = x_half << 2;
+    let exp_rows = expert * rows;
+    var b: usize = 0;
+    while (b + 3 < blocks) {
+        let k0 = w_half << 4;
+        let w_off = w_half << 2;
+        @unroll
+        for (p in 0..4 as usize) {
+            let rr = p * 16 + w_r0;
+            let wr = row_blk + rr;
+            let w_at = (exp_rows + (if (wr < rows) wr else 0 as usize)) * blocks + b + w_kb;
+            let dst = rr * 36 + w_kb * 8 + w_off;
+            sa[dst]     = q8_word(w, w_at, k0);
+            sa[dst + 1] = q8_word(w, w_at, k0 + 4);
+            sa[dst + 2] = q8_word(w, w_at, k0 + 8);
+            sa[dst + 3] = q8_word(w, w_at, k0 + 12);
+            if (w_half == 0) { rs[w_kb * 64 + rr] = w[w_at].scale as f32; }
+        }
+        let xa0 = x_base0 + b + x_kb;
+        let bd0 = x_col * 36 + x_kb * 8 + x_qbase;
+        sb[bd0]     = x[xa0].quants[x_qbase];
+        sb[bd0 + 1] = x[xa0].quants[x_qbase + 1];
+        sb[bd0 + 2] = x[xa0].quants[x_qbase + 2];
+        sb[bd0 + 3] = x[xa0].quants[x_qbase + 3];
+        if (x_half == 0) { cs[x_kb * 32 + x_col] = x[xa0].scale; }
+
+        let xa1 = x_base1 + b + x_kb;
+        let bd1 = (16 + x_col) * 36 + x_kb * 8 + x_qbase;
+        sb[bd1]     = x[xa1].quants[x_qbase];
+        sb[bd1 + 1] = x[xa1].quants[x_qbase + 1];
+        sb[bd1 + 2] = x[xa1].quants[x_qbase + 2];
+        sb[bd1 + 3] = x[xa1].quants[x_qbase + 3];
+        if (x_half == 0) { cs[x_kb * 32 + 16 + x_col] = x[xa1].scale; }
+        workgroup.barrier();
+
+        @unroll
+        for (kb in 0..4 as usize) {
+            let sa_off = sg * 576 + kb * 8;
+            let sb_off = kb * 8;
+            let rs_off = kb * 64 + sg * 16;
+            let cs_off = kb * 32;
+            let ta = tile[i8, 16, 32].load_packed(sa[..], sa_off, 36);
+            let tb0 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off, 36);
+            acc0 = acc0.add(subgroup.mma(ta, tb0, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cs_off));
+            let tb1 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 576, 36);
+            acc1 = acc1.add(subgroup.mma(ta, tb1, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cs_off + 16));
+        }
+        workgroup.barrier();
+        b += 4;
+    }
+    let r = lane >> 1;
+    let half_idx = lane & 1;
+    while (b < blocks) {
+        let w_at = (exp_rows + row_base + r) * blocks + b;
+        let a_dst = sg * 576 + r * 36 + (half_idx << 2);
+        let k0 = half_idx << 4;
+        sa[a_dst]     = q8_word(w, w_at, k0);
+        sa[a_dst + 1] = q8_word(w, w_at, k0 + 4);
+        sa[a_dst + 2] = q8_word(w, w_at, k0 + 8);
+        sa[a_dst + 3] = q8_word(w, w_at, k0 + 12);
+        if (half_idx == 0) { rs[sg * 16 + r] = w[w_at].scale as f32; }
+        if (x_kb == 0) {
+            let xa0 = x_base0 + b;
+            let bd0 = x_col * 36 + x_qbase;
+            sb[bd0]     = x[xa0].quants[x_qbase];
+            sb[bd0 + 1] = x[xa0].quants[x_qbase + 1];
+            sb[bd0 + 2] = x[xa0].quants[x_qbase + 2];
+            sb[bd0 + 3] = x[xa0].quants[x_qbase + 3];
+            if (x_half == 0) { cs[x_col] = x[xa0].scale; }
+
+            let xa1 = x_base1 + b;
+            let bd1 = (16 + x_col) * 36 + x_qbase;
+            sb[bd1]     = x[xa1].quants[x_qbase];
+            sb[bd1 + 1] = x[xa1].quants[x_qbase + 1];
+            sb[bd1 + 2] = x[xa1].quants[x_qbase + 2];
+            sb[bd1 + 3] = x[xa1].quants[x_qbase + 3];
+            if (x_half == 0) { cs[16 + x_col] = x[xa1].scale; }
+        }
+        workgroup.barrier();
+
+        let ta = tile[i8, 16, 32].load_packed(sa[..], sg * 576, 36);
+        let tb0 = tile[i8, 32, 16].load_t_packed(sb[..], 0, 36);
+        acc0 = acc0.add(subgroup.mma(ta, tb0, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], sg * 16).mul_cols_slice(cs[..], 0));
+        let tb1 = tile[i8, 32, 16].load_t_packed(sb[..], 576, 36);
+        acc1 = acc1.add(subgroup.mma(ta, tb1, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], sg * 16).mul_cols_slice(cs[..], 16));
+        workgroup.barrier();
+        b += 1;
+    }
+    if (!active) { return; }
+    let c0 = half_idx * 8;
+    acc0.store(mut sc[..], sc_base, 16);
+    for (dc in 0..8 as usize) {
+        let c = c0 + dc;
+        if (c < used) { out[tiles[r_off + c] * rows + row_base + r] = sc[sc_base + r * 16 + c]; }
+    }
+    acc1.store(mut sc[..], sc_base, 16);
+    for (dc in 0..8 as usize) {
+        let c = 16 + c0 + dc;
+        if (c < used) { out[tiles[r_off + c] * rows + row_base + r] = sc[sc_base + r * 16 + c0 + dc]; }
+    }
+}
+
+// Cooperative INT8 tile GEMM for 64-route Q8_0 expert tiles (64 rows x 64 routes per block,
+// coalesced K=128 weight loads, shared sb across all 4 warps, 4x less weight BW vs 16).
+@workgroup_size(128, 4)
+kernel fn inkling_q8_imma_64(w: []Q8Payload, x: []PackedQ8, out: []mut f32, routes: []usize, tiles: []usize,
+blocks: usize, rows: usize, n: usize) {
+    let tile_idx = workgroup.id_x();
+    if (tile_idx >= tiles[0]) { return; }
+    let sg = subgroup.index() as usize;
+    let group = workgroup.id_y() + 65535 * workgroup.id_z();
+    let row_tile = group * 4 + sg;
+    let active = row_tile < (rows >> 4);
+    @workgroup var sa: [2304]u32;   // 64 rows x 36 u32 = 9 KiB
+    @workgroup var sb: [2304]u32;   // 64 routes x 36 u32 = 9 KiB
+    @workgroup var sc: [1024]f32;   // 4 warps x 256 f32 = 4 KiB
+    @workgroup var rs: [256]f32;    // 4 K-blocks x 64 rows = 1 KiB
+    @workgroup var cs: [256]f32;    // 4 K-blocks x 64 routes = 1 KiB (total = 24 KiB)
+    let tid = workgroup.local_index();
+    let lane = subgroup.lane() as usize;
+    let row_blk = group * 64;
+    let safe_row_tile = if (active) row_tile else 0 as usize;
+    let row_base = safe_row_tile * 16;
+    let desc = 1 + tile_idx * 66;
+    let r_off = desc + 2;
+    let used = tiles[desc + 1];
+    let expert = tiles[desc];
+    let sc_base = sg * 256;
+    var acc0 = tile[f32, 16, 16].zero();
+    var acc1 = tile[f32, 16, 16].zero();
+    var acc2 = tile[f32, 16, 16].zero();
+    var acc3 = tile[f32, 16, 16].zero();
+
+    let w_half = tid & 1;
+    let w_kb = (tid >> 1) & 3;
+    let w_r0 = tid >> 3;
+    let x_half = tid & 1;
+    let x_kb = (tid >> 1) & 3;
+    let x_col = tid >> 3;           // 0..15 (4 passes -> 64 routes)
+    let x_qbase = x_half << 2;
+    let exp_rows = expert * rows;
+    var b: usize = 0;
+    while (b + 3 < blocks) {
+        let k0 = w_half << 4;
+        let w_off = w_half << 2;
+        for (p in 0..4 as usize) {
+            let rr = p * 16 + w_r0;
+            let wr = row_blk + rr;
+            let w_at = (exp_rows + (if (wr < rows) wr else 0 as usize)) * blocks + b + w_kb;
+            let dst = rr * 36 + w_kb * 8 + w_off;
+            sa[dst]     = q8_word(w, w_at, k0);
+            sa[dst + 1] = q8_word(w, w_at, k0 + 4);
+            sa[dst + 2] = q8_word(w, w_at, k0 + 8);
+            sa[dst + 3] = q8_word(w, w_at, k0 + 12);
+            if (w_half == 0) { rs[w_kb * 64 + rr] = w[w_at].scale as f32; }
+        }
+        for (q in 0..4 as usize) {
+            let rc = q * 16 + x_col;
+            let xa = routes[tiles[r_off + rc] * 2] * blocks + b + x_kb;
+            let bd = rc * 36 + x_kb * 8 + x_qbase;
+            sb[bd]     = x[xa].quants[x_qbase];
+            sb[bd + 1] = x[xa].quants[x_qbase + 1];
+            sb[bd + 2] = x[xa].quants[x_qbase + 2];
+            sb[bd + 3] = x[xa].quants[x_qbase + 3];
+            if (x_half == 0) { cs[x_kb * 64 + rc] = x[xa].scale; }
+        }
+        workgroup.barrier();
+
+        for (kb in 0..4 as usize) {
+            let sa_off = sg * 576 + kb * 8;
+            let sb_off = kb * 8;
+            let rs_off = kb * 64 + sg * 16;
+            let cs_off = kb * 64;
+            let ta = tile[i8, 16, 32].load_packed(sa[..], sa_off, 36);
+            acc0 = acc0.add(subgroup.mma(ta, tile[i8, 32, 16].load_t_packed(sb[..], sb_off, 36), tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cs_off));
+            acc1 = acc1.add(subgroup.mma(ta, tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 576, 36), tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cs_off + 16));
+            acc2 = acc2.add(subgroup.mma(ta, tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 1152, 36), tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cs_off + 32));
+            acc3 = acc3.add(subgroup.mma(ta, tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 1728, 36), tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cs_off + 48));
+        }
+        workgroup.barrier();
+        b += 4;
+    }
+    let r = lane >> 1;
+    let half_idx = lane & 1;
+    while (b < blocks) {
+        let w_at = (exp_rows + row_base + r) * blocks + b;
+        let a_dst = sg * 576 + r * 36 + (half_idx << 2);
+        let k0 = half_idx << 4;
+        sa[a_dst]     = q8_word(w, w_at, k0);
+        sa[a_dst + 1] = q8_word(w, w_at, k0 + 4);
+        sa[a_dst + 2] = q8_word(w, w_at, k0 + 8);
+        sa[a_dst + 3] = q8_word(w, w_at, k0 + 12);
+        if (half_idx == 0) { rs[sg * 16 + r] = w[w_at].scale as f32; }
+        if (x_kb == 0) {
+            for (q in 0..4 as usize) {
+                let rc = q * 16 + x_col;
+                let xa = routes[tiles[r_off + rc] * 2] * blocks + b;
+                let bd = rc * 36 + x_qbase;
+                sb[bd]     = x[xa].quants[x_qbase];
+                sb[bd + 1] = x[xa].quants[x_qbase + 1];
+                sb[bd + 2] = x[xa].quants[x_qbase + 2];
+                sb[bd + 3] = x[xa].quants[x_qbase + 3];
+                if (x_half == 0) { cs[rc] = x[xa].scale; }
+            }
+        }
+        workgroup.barrier();
+
+        let ta = tile[i8, 16, 32].load_packed(sa[..], sg * 576, 36);
+        acc0 = acc0.add(subgroup.mma(ta, tile[i8, 32, 16].load_t_packed(sb[..], 0, 36), tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], sg * 16).mul_cols_slice(cs[..], 0));
+        acc1 = acc1.add(subgroup.mma(ta, tile[i8, 32, 16].load_t_packed(sb[..], 576, 36), tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], sg * 16).mul_cols_slice(cs[..], 16));
+        acc2 = acc2.add(subgroup.mma(ta, tile[i8, 32, 16].load_t_packed(sb[..], 1152, 36), tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], sg * 16).mul_cols_slice(cs[..], 32));
+        acc3 = acc3.add(subgroup.mma(ta, tile[i8, 32, 16].load_t_packed(sb[..], 1728, 36), tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], sg * 16).mul_cols_slice(cs[..], 48));
+        workgroup.barrier();
+        b += 1;
+    }
+    if (!active) { return; }
+    let c0 = half_idx * 8;
+    acc0.store(mut sc[..], sc_base, 16);
+    for (dc in 0..8 as usize) {
+        let c = c0 + dc;
+        if (c < used) { out[tiles[r_off + c] * rows + row_base + r] = sc[sc_base + r * 16 + c0 + dc]; }
+    }
+    acc1.store(mut sc[..], sc_base, 16);
+    for (dc in 0..8 as usize) {
+        let c = 16 + c0 + dc;
+        if (c < used) { out[tiles[r_off + c] * rows + row_base + r] = sc[sc_base + r * 16 + c0 + dc]; }
+    }
+    acc2.store(mut sc[..], sc_base, 16);
+    for (dc in 0..8 as usize) {
+        let c = 32 + c0 + dc;
+        if (c < used) { out[tiles[r_off + c] * rows + row_base + r] = sc[sc_base + r * 16 + c0 + dc]; }
+    }
+    acc3.store(mut sc[..], sc_base, 16);
+    for (dc in 0..8 as usize) {
+        let c = 48 + c0 + dc;
+        if (c < used) { out[tiles[r_off + c] * rows + row_base + r] = sc[sc_base + r * 16 + c0 + dc]; }
+    }
+}
+
+@inline pub kernel fn padded_token(t: usize, n: usize) usize { return if (t < n) t else 0 as usize; }
+
+@inline kernel fn store_q8_columns(out: []mut f32, t: usize, n: usize, rows: usize, row: usize, c: f32x4) {
+    if (t < n) { let at = t * rows + row; out[at] = c.x; out[at + 8] = c.z; }
+    if (t + 1 < n) { let at = (t + 1) * rows + row; out[at] = c.y; out[at + 8] = c.w; }
+}
+
+// Cooperative INT8 tile GEMM for dense Q8_0 projections (64 rows x 64 tokens per block,
+// 4 warps with coalesced K=128 weight loads, stride-36 bank-conflict-free smem, and 0.5 barrier/K-block).
+@workgroup_size(128, 4)
+kernel fn inkling_q8_dense_imma(w: []Q8Payload, x: []PackedQ8, out: []mut f32,
+blocks: usize, rows: usize, n: usize) {
+    let tile_idx = workgroup.id_x();
+    let sg = subgroup.index() as usize;
+    let group = workgroup.id_y() + 65535 * workgroup.id_z();
+    let row_tile = group * 4 + sg;
+    let active = row_tile < (rows >> 4);
+    @workgroup var sa: [2304]u32;   // 64 rows x 36 u32 (4 K-blocks x 8 + 4 pad) = 9 KiB
+    @workgroup var sb: [2304]u32;   // 64 toks x 36 u32 (4 K-blocks x 8 + 4 pad) = 9 KiB
+    @workgroup var sc: [1024]f32;   // 4 warps x 256 f32 = 4 KiB
+    @workgroup var rs: [256]f32;    // 4 K-blocks x 64 rows = 1 KiB
+    @workgroup var cs: [256]f32;    // 4 K-blocks x 64 toks = 1 KiB (total = 24 KiB)
+    let tid = workgroup.local_index();
+    let lane = subgroup.lane() as usize;
+    let row_blk = group * 64;
+    let safe_row_tile = if (active) row_tile else 0 as usize;
+    let row_base = safe_row_tile * 16;
+    let first = tile_idx * 64;
+    let sc_base = sg * 256;
+    var c0 = tile[f32, 16, 16].zero();
+    var c1 = tile[f32, 16, 16].zero();
+    var c2 = tile[f32, 16, 16].zero();
+    var c3 = tile[f32, 16, 16].zero();
+    let w_half = tid & 1;
+    let w_kb = (tid >> 1) & 3;
+    let w_r0 = tid >> 3;            // 0..15 (4 passes -> 64 rows)
+    let x_col = tid & 63;
+    let x_kh = tid >> 6;
+    let x_tok = padded_token(first + x_col, n);
+    let qbase = x_kh << 2;
+    var b: usize = 0;
+    while (b + 3 < blocks) {
+        let k0 = w_half << 4;
+        let w_off = w_half << 2;
+        for (p in 0..4 as usize) {
+            let rr = p * 16 + w_r0;
+            let wr = row_blk + rr;
+            let w_at = (if (wr < rows) wr else 0 as usize) * blocks + b + w_kb;
+            let dst = rr * 36 + w_kb * 8 + w_off;
+            sa[dst]     = q8_word(w, w_at, k0);
+            sa[dst + 1] = q8_word(w, w_at, k0 + 4);
+            sa[dst + 2] = q8_word(w, w_at, k0 + 8);
+            sa[dst + 3] = q8_word(w, w_at, k0 + 12);
+            if (w_half == 0) { rs[w_kb * 64 + rr] = w[w_at].scale as f32; }
+        }
+        for (kb in 0..4 as usize) {
+            let x_at = x_tok + (b + kb) * n;
+            let dst = x_col * 36 + kb * 8 + qbase;
+            sb[dst]     = x[x_at].quants[qbase];
+            sb[dst + 1] = x[x_at].quants[qbase + 1];
+            sb[dst + 2] = x[x_at].quants[qbase + 2];
+            sb[dst + 3] = x[x_at].quants[qbase + 3];
+            if (x_kh == 0) { cs[kb * 64 + x_col] = x[x_at].scale; }
+        }
+        workgroup.barrier();
+
+        for (kb in 0..4 as usize) {
+            let sa_off = sg * 576 + kb * 8;
+            let sb_off = kb * 8;
+            let rs_off = kb * 64 + sg * 16;
+            let cs_off = kb * 64;
+            let ta = tile[i8, 16, 32].load_packed(sa[..], sa_off, 36);
+            let tb0 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off, 36);
+            c0 = c0.add(subgroup.mma(ta, tb0, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cs_off));
+            let tb1 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 576, 36);
+            c1 = c1.add(subgroup.mma(ta, tb1, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cs_off + 16));
+            let tb2 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 1152, 36);
+            c2 = c2.add(subgroup.mma(ta, tb2, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cs_off + 32));
+            let tb3 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 1728, 36);
+            c3 = c3.add(subgroup.mma(ta, tb3, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cs_off + 48));
+        }
+        workgroup.barrier();
+        b += 4;
+    }
+    let r = lane >> 1;
+    let half_idx = lane & 1;
+    while (b < blocks) {
+        let w_at = (row_base + r) * blocks + b;
+        let a_dst = sg * 576 + r * 36 + (half_idx << 2);
+        let k0 = half_idx << 4;
+        sa[a_dst]     = q8_word(w, w_at, k0);
+        sa[a_dst + 1] = q8_word(w, w_at, k0 + 4);
+        sa[a_dst + 2] = q8_word(w, w_at, k0 + 8);
+        sa[a_dst + 3] = q8_word(w, w_at, k0 + 12);
+        if (half_idx == 0) { rs[sg * 16 + r] = w[w_at].scale as f32; }
+
+        let x_at = x_tok + b * n;
+        let b_dst = x_col * 36 + qbase;
+        sb[b_dst]     = x[x_at].quants[qbase];
+        sb[b_dst + 1] = x[x_at].quants[qbase + 1];
+        sb[b_dst + 2] = x[x_at].quants[qbase + 2];
+        sb[b_dst + 3] = x[x_at].quants[qbase + 3];
+        if (x_kh == 0) { cs[x_col] = x[x_at].scale; }
+        workgroup.barrier();
+
+        let ta = tile[i8, 16, 32].load_packed(sa[..], sg * 576, 36);
+        let tb0 = tile[i8, 32, 16].load_t_packed(sb[..], 0, 36);
+        c0 = c0.add(subgroup.mma(ta, tb0, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], sg * 16).mul_cols_slice(cs[..], 0));
+        let tb1 = tile[i8, 32, 16].load_t_packed(sb[..], 576, 36);
+        c1 = c1.add(subgroup.mma(ta, tb1, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], sg * 16).mul_cols_slice(cs[..], 16));
+        let tb2 = tile[i8, 32, 16].load_t_packed(sb[..], 1152, 36);
+        c2 = c2.add(subgroup.mma(ta, tb2, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], sg * 16).mul_cols_slice(cs[..], 32));
+        let tb3 = tile[i8, 32, 16].load_t_packed(sb[..], 1728, 36);
+        c3 = c3.add(subgroup.mma(ta, tb3, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], sg * 16).mul_cols_slice(cs[..], 48));
+        workgroup.barrier();
+        b += 1;
+    }
+    if (!active) { return; }
+    let c_off = (lane & 1) * 8;
+    c0.store(mut sc[..], sc_base, 16);
+    for (dc in 0..8 as usize) {
+        let tok = first + c_off + dc;
+        if (tok < n) { out[tok * rows + row_base + r] = sc[sc_base + r * 16 + c_off + dc]; }
+    }
+    c1.store(mut sc[..], sc_base, 16);
+    for (dc in 0..8 as usize) {
+        let tok = first + 16 + c_off + dc;
+        if (tok < n) { out[tok * rows + row_base + r] = sc[sc_base + r * 16 + c_off + dc]; }
+    }
+    c2.store(mut sc[..], sc_base, 16);
+    for (dc in 0..8 as usize) {
+        let tok = first + 32 + c_off + dc;
+        if (tok < n) { out[tok * rows + row_base + r] = sc[sc_base + r * 16 + c_off + dc]; }
+    }
+    c3.store(mut sc[..], sc_base, 16);
+    for (dc in 0..8 as usize) {
+        let tok = first + 48 + c_off + dc;
+        if (tok < n) { out[tok * rows + row_base + r] = sc[sc_base + r * 16 + c_off + dc]; }
+    }
+}

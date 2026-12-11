@@ -1,0 +1,763 @@
+import "std/fmt";
+import "std/io";
+import "std/sync";
+import "std/time";
+
+import "pkg/gguf";
+import "pkg/llmserve" as inkling2;
+
+pub struct ServerConfig: Send {
+    pub model_path: str;
+    pub model_name: str;
+    pub backend: str = "auto";
+    pub host: str = "127.0.0.1";
+    pub port: u16 = 8080;
+    pub gpu0: u32 = 0;
+    pub gpu1: u32 = 0;
+    pub gpu_count: usize = 0; // 0 = auto (use all GPUs)
+    pub split_layer: usize = 0; // 0 = auto balanced split
+    pub draft_model_path: str = ""; // optional DFlash2 safetensors dir
+    pub mtp_mode: str = "auto"; // "auto" | "adaptive" | "off" | "1".."4"
+    pub max_concurrency: usize = 2;
+    pub max_context: usize = 32768;
+    pub prefill_chunk: usize = 512;
+    pub ram_cache_gb: usize = 0;
+    pub vram_cache_slots: usize = 1;
+    pub state_dir: str = "";
+    pub keep_checkpoints: usize = 4;
+    pub mixed_kv_cache: bool = true;
+    pub kv_fp4_after: usize = 0;
+    pub kv_compact_limit: usize = 0;
+    pub kv_pin_prefix: usize = 512;
+}
+
+pub struct GenerateReq: Send {
+    pub input: PromptInput;
+    pub previous_response_id: ?str = null;
+    pub max_output_tokens: usize = 1024;
+    pub temperature: ?f32 = null;
+    pub top_p: ?f32 = null;
+    pub top_k: ?usize = null;
+    pub store: bool = true;
+    pub ev_tx: sync.Sender[StreamEvent];
+}
+
+pub struct HealthSnapshot: Plain, Send {
+    pub active_requests: usize;
+    pub queued_requests: usize;
+    pub max_concurrency: usize;
+    pub max_context: usize;
+    pub cache: CacheStats;
+}
+
+pub enum ServerCmd: Send {
+    Generate(GenerateReq);
+    GetResponse{ id: str; reply: sync.Sender[?str]; }
+    Health{ reply: sync.Sender[HealthSnapshot]; }
+}
+
+pub enum StreamEvent: Send {
+    Started{
+        response_id: str;
+        created_at: i64;
+        model: str;
+        input_tokens: usize;
+        cached_tokens: usize;
+    }
+    ReasoningDelta(str);
+    TextDelta(str);
+    ToolCall{ call_id: str; name: str; arguments: str; }
+    Completed{
+        output_tokens: usize;
+        finish_reason: str;
+        response_json: str;
+    }
+    Failed{ code: u16; message: str; }
+}
+
+enum ReqPhase: Plain {
+    Prefill;
+    Decode;
+}
+
+struct ActiveReq {
+    req_num: u64;
+    response_id: str;
+    parent_response_id: str;
+    created_at: i64;
+    messages: List[PromptMessage];
+    tools: List[ToolDef];
+    reasoning_effort: str;
+    store: bool;
+    max_output_tokens: usize;
+    sampler: inkling2.Sampler;
+    greedy: bool;
+    prompt_tokens: List[u32];
+    all_tokens: List[u32];
+    input_tokens_total: usize;
+    cached_tokens: usize;
+    prefill_pos: usize;
+    phase: ReqPhase;
+    next_token: u32 = 0;
+    output_tokens: usize = 0;
+    parser: OutputParser;
+    reasoning_sb: StringBuilder;
+    text_sb: StringBuilder;
+    tool_calls: List[ToolCallItem];
+    constraint: ToolSchemaConstraint;
+    state: ?inkling2.ServedState;
+    ev_tx: sync.Sender[StreamEvent];
+}
+
+struct PendingReq {
+    req_num: u64;
+    response_id: str;
+    parent_response_id: str;
+    messages: List[PromptMessage];
+    tools: List[ToolDef];
+    reasoning_effort: str;
+    store: bool;
+    max_output_tokens: usize;
+    temperature: ?f32;
+    top_p: ?f32;
+    top_k: ?usize;
+    prompt_tokens: List[u32];
+    delta_tokens: List[u32];
+    ev_tx: sync.Sender[StreamEvent];
+}
+
+pub fn build_response_json(response_id: str, created_at: i64, model_name: str, status: str,
+reasoning: str, text: str, tool_calls: []ToolCallItem,
+input_tokens: usize, cached_tokens: usize, output_tokens: usize) str {
+    var sb = StringBuilder.new();
+    sb.push("{\"id\":");
+    sb.push(json_escape_str(response_id));
+    sb.push(",\"object\":\"response\",\"created_at\":");
+    sb.push(fmt.str("{}", created_at));
+    sb.push(",\"status\":");
+    sb.push(json_escape_str(status));
+    sb.push(",\"model\":");
+    sb.push(json_escape_str(model_name));
+    sb.push(",\"output\":[");
+    var first_item = true;
+    if (reasoning.len() > 0) {
+        sb.push("{\"id\":");
+        sb.push(json_escape_str(fmt.str("rs_{}", response_id)));
+        sb.push(",\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[{\"type\":\"summary_text\",\"text\":");
+        sb.push(json_escape_str(reasoning));
+        sb.push("}]}");
+        first_item = false;
+    }
+    if (text.len() > 0 || tool_calls.len() == 0) {
+        if (!first_item) { sb.push(","); }
+        sb.push("{\"id\":");
+        sb.push(json_escape_str(fmt.str("msg_{}", response_id)));
+        sb.push(",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":");
+        sb.push(json_escape_str(text));
+        sb.push(",\"annotations\":[]}]}");
+        first_item = false;
+    }
+    for (i in 0..tool_calls.len()) {
+        if (!first_item) { sb.push(","); }
+        sb.push("{\"id\":");
+        sb.push(json_escape_str(fmt.str("fc_{}_{}", response_id, i + 1)));
+        sb.push(",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":");
+        sb.push(json_escape_str(tool_calls[i].call_id));
+        sb.push(",\"name\":");
+        sb.push(json_escape_str(tool_calls[i].name));
+        sb.push(",\"arguments\":");
+        sb.push(json_escape_str(tool_calls[i].arguments_json));
+        sb.push("}");
+        first_item = false;
+    }
+    sb.push("],\"output_text\":");
+    sb.push(json_escape_str(text));
+    sb.push(",\"usage\":{\"input_tokens\":");
+    sb.push(fmt.str("{}", input_tokens));
+    sb.push(",\"input_tokens_details\":{\"cached_tokens\":");
+    sb.push(fmt.str("{}", cached_tokens));
+    sb.push("},\"output_tokens\":");
+    sb.push(fmt.str("{}", output_tokens));
+    sb.push(",\"total_tokens\":");
+    sb.push(fmt.str("{}", input_tokens + output_tokens));
+    sb.push("}}");
+    return sb.finish();
+}
+
+fn send_ev(tx: mut sync.Sender[StreamEvent], ev: move StreamEvent) bool {
+    tx.send(move ev) catch { return false; };
+    return true;
+}
+
+fn sample_next(req: mut ActiveReq, vocab_table: VocabTable, logits: []mut f32, vocab: usize) u32 {
+    req.constraint.apply_mask(vocab_table, mut logits);
+    if (req.greedy) {
+        return inkling2.argmax_logits(logits, vocab);
+    }
+    return req.sampler.sample(logits, vocab);
+}
+
+// Processes one generated token for `req`. Returns true when the request is finished.
+fn handle_generated_token(req: mut ActiveReq, tok: gguf.BpeTokenizer, vocab_table: VocabTable, id: u32)(bool, str) {
+    req.output_tokens += 1;
+    req.constraint.on_token(vocab_table, id);
+    let delta = req.parser.push(tok, id);
+    match (delta) {
+        .Stop => return (true, "completed"),
+        .Reasoning(s) => {
+            req.reasoning_sb.push(s);
+            if (!send_ev(mut req.ev_tx, StreamEvent.ReasoningDelta(s))) { return (true, "cancelled"); }
+        },
+        .Text(s) => {
+            req.text_sb.push(s);
+            if (!send_ev(mut req.ev_tx, StreamEvent.TextDelta(s))) { return (true, "cancelled"); }
+        },
+        .ToolCall(tc) => {
+            req.tool_calls.push(ToolCallItem{ call_id = tc.call_id, name = tc.name, arguments_json = tc.arguments });
+            if (!send_ev(mut req.ev_tx, StreamEvent.ToolCall{ call_id = tc.call_id, name = tc.name, arguments = tc.arguments })) {
+                return (true, "cancelled");
+            }
+        },
+        .None => {},
+    }
+    if (req.output_tokens >= req.max_output_tokens) {
+        return (true, "max_output_tokens");
+    }
+    return (false, "");
+}
+
+fn finish_active_req(req: move ActiveReq, model: inkling2.ServedModel, model_name: str,
+cache: mut PrefixCache, free_slots: mut List[inkling2.ServedState],
+finish_reason: str) {
+    var r = move req;
+    let reasoning_str = fmt.str("{}", r.reasoning_sb);
+    let text_str = fmt.str("{}", r.text_sb);
+    let status = if (finish_reason == "max_output_tokens") "incomplete" else "completed";
+    let is_incomplete = finish_reason == "max_output_tokens";
+    let resp_json = build_response_json(
+        r.response_id, r.created_at, model_name, status,
+        reasoning_str, text_str, r.tool_calls[..],
+        r.input_tokens_total, r.cached_tokens, r.output_tokens
+    );
+    if (finish_reason != "cancelled" && finish_reason != "error" && r.store) {
+        var hist_msgs = clone_messages(r.messages[..]);
+        hist_msgs.push(PromptMessage{
+            role = "assistant",
+            content = text_str,
+            reasoning = reasoning_str,
+            tool_calls = move r.tool_calls,
+        });
+        cache.store_response(StoredResponse{
+            id = r.response_id,
+            parent_id = r.parent_response_id,
+            incomplete = is_incomplete,
+            messages = move hist_msgs,
+            tools = move r.tools,
+            reasoning_effort = r.reasoning_effort,
+            response_json = resp_json,
+        });
+    }
+    if let (st = take(mut r.state)) {
+        // Save the live conversation state tagged by response_id across VRAM/RAM/disk!
+        if (finish_reason != "error" && st.pos_len() > 0) {
+            let save_id = if (r.store && finish_reason != "cancelled") r.response_id else "";
+            cache.save_response_state(model, save_id, r.parent_response_id, st, r.all_tokens[..]);
+        }
+        var recycled = move st;
+        recycled.reset() catch { return; };
+        free_slots.push(move recycled);
+    }
+    if (finish_reason == "cancelled" || finish_reason == "error") {
+        r.ev_tx.close();
+        return;
+    }
+    _ = send_ev(mut r.ev_tx, StreamEvent.Completed{
+        output_tokens = r.output_tokens,
+        finish_reason = finish_reason,
+        response_json = resp_json,
+    });
+    r.ev_tx.close();
+}
+
+/// Dedicated GPU continuous-batching scheduler task. Owns the model, active
+/// VRAM slots, and two-tier VRAM+RAM prefix cache.
+pub fn run_scheduler(cfg: ServerConfig, model: move inkling2.ServedModel, tok: move gguf.BpeTokenizer,
+conn_rx: move sync.Receiver[sync.Receiver[ServerCmd]]) {
+    let spec = SpecialTokens.from_tokenizer(tok);
+    let ram_bytes = cfg.ram_cache_gb * 1024 * 1024 * 1024;
+    var cache = PrefixCache.new(cfg.vram_cache_slots, ram_bytes, cfg.max_context);
+    var max_persisted_num: u64 = 0;
+    if (cfg.state_dir.len() > 0) {
+        max_persisted_num = cache.enable_persistence(cfg.state_dir, model.state_fingerprint(), cfg.keep_checkpoints);
+        io.print("Persistent memory enabled: state_dir={} loaded_responses={} keep_checkpoints={}\n",
+        cfg.state_dir, cache.responses.len(), cfg.keep_checkpoints);
+    }
+    var clients = List[sync.Receiver[ServerCmd]].new();
+    var queue = List[PendingReq].new();
+    var active = List[ActiveReq].new();
+    var free_slots = List[inkling2.ServedState].new();
+    var next_req_num: u64 = max_persisted_num + 1;
+    let vocab = model.vocab_size();
+    let vocab_table = VocabTable.build(tok, vocab);
+    let default_samp = model.default_sampling();
+    let use_mtp = (model.has_dflash2() || model.has_mtp()) && cfg.mtp_mode != "off";
+    let mtp_adaptive = cfg.mtp_mode == "auto" || cfg.mtp_mode == "adaptive";
+    let mtp_k: usize = if (cfg.mtp_mode == "1") 1 else if (cfg.mtp_mode == "2") 2 else if (cfg.mtp_mode == "3") 3 else if (cfg.mtp_mode == "4") 4 else 2;
+
+    var single_logits = List[f32].with_capacity(vocab);
+    for (_ in 0..vocab) { single_logits.push(0.0); }
+    var batch_logits = List[f32].with_capacity(cfg.max_concurrency * vocab);
+    for (_ in 0..cfg.max_concurrency * vocab) { batch_logits.push(0.0); }
+
+    io.print("llmserve ready: model={} mtp={} default_sampling=(temp={:.2} top_p={:.2} top_k={}) max_concurrency={} max_context={} vram_cache_slots={} ram_cache={}GB cache_dir={}\n",
+    cfg.model_name, if (use_mtp) cfg.mtp_mode else "off", default_samp.temp, default_samp.top_p, default_samp.top_k,
+    cfg.max_concurrency, cfg.max_context, cfg.vram_cache_slots, cfg.ram_cache_gb,
+    if (cfg.state_dir.len() > 0) cfg.state_dir else "off");
+
+    var shutting_down = false;
+    while (!shutting_down || active.len() > 0 || queue.len() > 0) {
+        // 1. Accept any newly registered HTTP connection channels.
+        while (true) {
+            match (conn_rx.try_recv()) {
+                .Value(rx) => clients.push(move rx),
+                .Empty => break,
+                .Closed => { shutting_down = true; break; },
+            }
+        }
+
+        // 2. Drain commands from all connected HTTP tasks.
+        var ci: usize = 0;
+        while (ci < clients.len()) {
+            var closed = false;
+            while (true) {
+                match (clients[ci].try_recv()) {
+                    .Value(cmd) => {
+                        match (move cmd) {
+                            .Health(h) => {
+                                var r = move h.reply;
+                                _ = r.send(HealthSnapshot{
+                                    active_requests = active.len(),
+                                    queued_requests = queue.len(),
+                                    max_concurrency = cfg.max_concurrency,
+                                    max_context = cfg.max_context,
+                                    cache = cache.stats(),
+                                }) catch {};
+                            },
+                            .GetResponse(gr) => {
+                                var r = move gr.reply;
+                                _ = r.send(cache.find_response_json(gr.id)) catch {};
+                            },
+                            .Generate(greq) => {
+                                var gr = move greq;
+                                var msgs = List[PromptMessage].new();
+                                var tools = move gr.input.tools;
+                                var effort = gr.input.reasoning_effort;
+                                var parent_id = "";
+                                var prev_incomplete = false;
+                                var prev_ok = true;
+                                if let (pid = gr.previous_response_id) {
+                                    if let ((pmsgs, ptools, peffort, pincomplete) = cache.load_prev_conversation(pid)) {
+                                        msgs = move pmsgs;
+                                        parent_id = pid;
+                                        prev_incomplete = pincomplete;
+                                        if (tools.len() == 0) { tools = move ptools; }
+                                        if (effort.len() == 0) { effort = peffort; }
+                                    } else {
+                                        prev_ok = false;
+                                        _ = send_ev(mut gr.ev_tx, StreamEvent.Failed{
+                                            code = 404,
+                                            message = fmt.str("previous_response_id not found: {}", pid),
+                                        });
+                                        gr.ev_tx.close();
+                                    }
+                                }
+                                if (prev_ok) {
+                                    var delta_toks = List[u32].new();
+                                    if (parent_id.len() > 0) {
+                                        delta_toks = render_delta_messages(tok, msgs[..], gr.input.messages[..], prev_incomplete);
+                                    }
+                                    for (m in move gr.input.messages) { msgs.push(move m); }
+                                    let rendered = render_prompt(tok, PromptInput{
+                                        messages = clone_messages(msgs[..]),
+                                        tools = clone_tools(tools[..]),
+                                        reasoning_effort = effort,
+                                    });
+                                    if (rendered.len() == 0 || (cfg.kv_compact_limit == 0 && rendered.len() + 1 >= cfg.max_context)) {
+                                        _ = send_ev(mut gr.ev_tx, StreamEvent.Failed{
+                                            code = 400,
+                                            message = fmt.str("prompt length {} exceeds max_context {}", rendered.len(), cfg.max_context),
+                                        });
+                                        gr.ev_tx.close();
+                                    } else {
+                                        let rnum = next_req_num;
+                                        next_req_num += 1;
+                                        queue.push(PendingReq{
+                                            req_num = rnum,
+                                            response_id = fmt.str("resp_{}", rnum),
+                                            parent_response_id = parent_id,
+                                            messages = move msgs,
+                                            tools = move tools,
+                                            reasoning_effort = effort,
+                                            store = gr.store,
+                                            max_output_tokens = gr.max_output_tokens,
+                                            temperature = gr.temperature,
+                                            top_p = gr.top_p,
+                                            top_k = gr.top_k,
+                                            prompt_tokens = move rendered,
+                                            delta_tokens = move delta_toks,
+                                            ev_tx = move gr.ev_tx,
+                                        });
+                                    }
+                                }
+                            },
+                        }
+                    },
+                    .Empty => break,
+                    .Closed => { closed = true; break; },
+                }
+            }
+            if (closed) {
+                _ = clients.remove(ci);
+            } else {
+                ci += 1;
+            }
+        }
+
+        // 3. Admit queued requests into available concurrency slots.
+        while (active.len() < cfg.max_concurrency && queue.len() > 0) {
+            var p = queue.remove(0);
+            var st_opt: ?inkling2.ServedState = null;
+            if (free_slots.len() > 0) {
+                st_opt = free_slots.pop();
+            } else {
+                if let (ok(s) = model.resident_state(cfg.max_context)) {
+                    st_opt = move s;
+                }
+            }
+            if let (st_val = take(mut st_opt)) {
+                var st = move st_val;
+                var cached: usize = 0;
+                var prefill_start: usize = 0;
+                var input_total: usize = p.prompt_tokens.len();
+                var prefill_toks = List[u32].new();
+                var all_toks = List[u32].new();
+                var used_direct = false;
+
+                if (p.parent_response_id.len() > 0 && p.delta_tokens.len() > 0) {
+                    let direct_res = cache.restore_by_response_id(model, mut st, p.parent_response_id) catch (_) {
+                        _ = send_ev(mut p.ev_tx, StreamEvent.Failed{ code = 500, message = "failed to restore response state" });
+                        p.ev_tx.close();
+                        free_slots.push(move st);
+                        continue;
+                    };
+                    if let (restored_pos = direct_res) {
+                        cached = restored_pos;
+                        prefill_start = 0;
+                        input_total = restored_pos + p.delta_tokens.len();
+                        prefill_toks = move p.delta_tokens;
+                        used_direct = true;
+                    }
+                }
+                if (!used_direct) {
+                    cached = cache.restore_best(model, mut st, p.prompt_tokens[..]) catch (_) {
+                        _ = send_ev(mut p.ev_tx, StreamEvent.Failed{ code = 500, message = "failed to restore prefix cache" });
+                        p.ev_tx.close();
+                        free_slots.push(move st);
+                        continue;
+                    };
+                    prefill_start = cached;
+                    input_total = p.prompt_tokens.len();
+                    all_toks = List[u32].with_capacity(p.prompt_tokens.len() + p.max_output_tokens);
+                    for (i in 0..cached) { all_toks.push(p.prompt_tokens[i]); }
+                    prefill_toks = move p.prompt_tokens;
+                }
+
+                let now_sec = (time.wall().nanos() / 1_000_000_000) as i64;
+                let ok_send = send_ev(mut p.ev_tx, StreamEvent.Started{
+                    response_id = p.response_id,
+                    created_at = now_sec,
+                    model = cfg.model_name,
+                    input_tokens = input_total,
+                    cached_tokens = cached,
+                });
+                if (!ok_send) {
+                    p.ev_tx.close();
+                    free_slots.push(move st);
+                    continue;
+                }
+                let eff_temp = p.temperature ?? default_samp.temp;
+                let eff_top_p = p.top_p ?? default_samp.top_p;
+                let eff_top_k = p.top_k ?? default_samp.top_k;
+                let greedy = eff_temp <= 0.0001 || eff_top_k <= 1;
+                let scfg = inkling2.SamplerConfig{
+                    temp = if (greedy) 0.0 else eff_temp,
+                    top_p = eff_top_p,
+                    top_k = eff_top_k,
+                    seed = p.req_num + 42,
+                };
+                var schema_constraint = ToolSchemaConstraint.new(spec, p.tools[..]);
+                active.push(ActiveReq{
+                    req_num = p.req_num,
+                    response_id = p.response_id,
+                    parent_response_id = p.parent_response_id,
+                    created_at = now_sec,
+                    messages = move p.messages,
+                    tools = move p.tools,
+                    reasoning_effort = p.reasoning_effort,
+                    store = p.store,
+                    max_output_tokens = p.max_output_tokens,
+                    sampler = inkling2.Sampler.new(scfg),
+                    greedy = greedy,
+                    prompt_tokens = move prefill_toks,
+                    all_tokens = move all_toks,
+                    input_tokens_total = input_total,
+                    cached_tokens = cached,
+                    prefill_pos = prefill_start,
+                    phase = .Prefill,
+                    parser = OutputParser.new(spec, p.req_num),
+                    reasoning_sb = StringBuilder.new(),
+                    text_sb = StringBuilder.new(),
+                    tool_calls = List[ToolCallItem].new(),
+                    constraint = move schema_constraint,
+                    state = move st,
+                    ev_tx = move p.ev_tx,
+                });
+            } else {
+                _ = send_ev(mut p.ev_tx, StreamEvent.Failed{ code = 503, message = "out of GPU memory for new slot" });
+                p.ev_tx.close();
+            }
+        }
+
+        // 4. If idle, sleep briefly to avoid busy-spinning.
+        if (active.len() == 0) {
+            time.sleep(time.Duration.millis(2)) catch { shutting_down = true; };
+            continue;
+        }
+
+        // 5. Chunked prefill: advance one prefilling request by <= prefill_chunk tokens.
+        var prefill_idx: ?usize = null;
+        for (i in 0..active.len()) {
+            if (active[i].phase == .Prefill) { prefill_idx = i; break; }
+        }
+        if let (pi = prefill_idx) {
+            let rem = active[pi].prompt_tokens.len() - active[pi].prefill_pos;
+            let chunk = if (rem < cfg.prefill_chunk) rem else cfg.prefill_chunk;
+            let is_last = chunk == rem;
+            let start = active[pi].prefill_pos;
+            var prefill_err = false;
+            if let (st_val = take(mut active[pi].state)) {
+                var st = move st_val;
+                model.prefill_chunk(mut st, active[pi].prompt_tokens[start..start + chunk],
+                cfg.prefill_chunk, is_last, mut single_logits[..]) catch (_) {
+                    prefill_err = true;
+                };
+                if (!prefill_err) {
+                    for (k in start..start + chunk) { active[pi].all_tokens.push(active[pi].prompt_tokens[k]); }
+                    active[pi].prefill_pos += chunk;
+                    if (is_last && active[pi].prompt_tokens.len() >= 128 && active[pi].all_tokens.len() == st.pos_len()) {
+                        cache.save_prefix(model, st, active[pi].all_tokens[..]);
+                    }
+                }
+                active[pi].state = move st;
+            }
+            if (prefill_err) {
+                var bad = active.remove(pi);
+                _ = send_ev(mut bad.ev_tx, StreamEvent.Failed{ code = 500, message = "prefill execution failed" });
+                finish_active_req(move bad, model, cfg.model_name, mut cache, mut free_slots, "error");
+            } else if (is_last) {
+                let first_tok = sample_next(mut active[pi], vocab_table, mut single_logits[..], vocab);
+                let (done, reason) = handle_generated_token(mut active[pi], tok, vocab_table, first_tok);
+                if (done) {
+                    var fin = active.remove(pi);
+                    finish_active_req(move fin, model, cfg.model_name, mut cache, mut free_slots, reason);
+                } else {
+                    active[pi].next_token = first_tok;
+                    active[pi].phase = .Decode;
+                }
+            }
+        }
+
+        // 6. Decode step: use MTP speculative decoding for greedy requests when available,
+        //    and batched decode for all remaining active decoding requests.
+        var finished_indices = List[usize].new();
+        var finished_reasons = List[str].new();
+        var dec_indices = List[usize].new();
+        var dec_states = List[inkling2.ServedState].new();
+        var dec_ids = List[u32].new();
+        for (i in 0..active.len()) {
+            if (active[i].phase == .Decode) {
+                if (use_mtp && !active[i].constraint.needs_single_step() && active[i].output_tokens + 4 < active[i].max_output_tokens) {
+                    var spec_out = List[u32].with_capacity(8);
+                    var spec_err = false;
+                    let cur_t = active[i].next_token;
+                    if let (st_val = take(mut active[i].state)) {
+                        var st = move st_val;
+                        match (model.spec_step(mut st, cur_t, mtp_k, mtp_adaptive, mut active[i].sampler, mut spec_out)) {
+                            ok(_) => {},
+                            err(e) => {
+                                match (e) {
+                                    .Ptx(pe) => io.print("spec_step PTX error: {}\n", pe),
+                                    .ContextFull => io.print("spec_step ContextFull\n"),
+                                    .InvalidModel => io.print("spec_step InvalidModel\n"),
+                                    _ => io.print("spec_step other error\n"),
+                                }
+                                spec_err = true;
+                            },
+                        }
+                        active[i].state = move st;
+                    }
+                    if (spec_err || spec_out.len() == 0) {
+                        _ = send_ev(mut active[i].ev_tx, StreamEvent.Failed{ code = 500, message = "speculative decode step failed" });
+                        finished_indices.push(i);
+                        finished_reasons.push("error");
+                    } else {
+                        active[i].all_tokens.push(cur_t);
+                        var req_done = false;
+                        for (ti in 0..spec_out.len()) {
+                            let nt = spec_out[ti];
+                            if (ti + 1 < spec_out.len()) { active[i].all_tokens.push(nt); }
+                            let (done, reason) = handle_generated_token(mut active[i], tok, vocab_table, nt);
+                            if (done) {
+                                finished_indices.push(i);
+                                finished_reasons.push(reason);
+                                req_done = true;
+                                break;
+                            }
+                            if (cfg.kv_compact_limit == 0 && active[i].all_tokens.len() + 1 >= cfg.max_context) {
+                                finished_indices.push(i);
+                                finished_reasons.push("max_output_tokens");
+                                req_done = true;
+                                break;
+                            }
+                        }
+                        if (!req_done) {
+                            active[i].next_token = spec_out[spec_out.len() - 1];
+                        }
+                    }
+                } else if let (st_val = take(mut active[i].state)) {
+                    dec_indices.push(i);
+                    dec_states.push(move st_val);
+                    dec_ids.push(active[i].next_token);
+                }
+            }
+        }
+        let b_n = dec_states.len();
+        if (b_n == 1 && !active[dec_indices[0]].constraint.is_active()) {
+            let ai = dec_indices[0];
+            var next_tok: u32 = 0;
+            var dec_err = false;
+            if (active[ai].greedy) {
+                let one = [1]u32{ dec_ids[0] };
+                match (model.predict(mut dec_states[0], one[..], 1)) {
+                    ok(t) => { next_tok = t; },
+                    err(e) => {
+                        match (e) {
+                            .Ptx(pe) => io.print("predict_resident PTX error: {}\n", pe),
+                            .ContextFull => io.print("predict_resident ContextFull\n"),
+                            .InvalidModel => io.print("predict_resident InvalidModel\n"),
+                            _ => io.print("predict_resident other error\n"),
+                        }
+                        dec_err = true;
+                    },
+                }
+            } else {
+                match (model.predict_sampled(mut dec_states[0], dec_ids[0], mut active[ai].sampler)) {
+                    ok(t) => { next_tok = t; },
+                    err(e) => {
+                        match (e) {
+                            .Ptx(pe) => io.print("predict_sampled PTX error: {}\n", pe),
+                            .ContextFull => io.print("predict_sampled ContextFull\n"),
+                            .InvalidModel => io.print("predict_sampled InvalidModel\n"),
+                            _ => io.print("predict_sampled other error\n"),
+                        }
+                        dec_err = true;
+                    },
+                }
+            }
+            if let (st_val = dec_states.pop()) {
+                active[ai].state = move st_val;
+            }
+            if (dec_err) {
+                _ = send_ev(mut active[ai].ev_tx, StreamEvent.Failed{ code = 500, message = "decode step failed" });
+                finished_indices.push(ai);
+                finished_reasons.push("error");
+            } else {
+                active[ai].all_tokens.push(dec_ids[0]);
+                let (done, reason) = handle_generated_token(mut active[ai], tok, vocab_table, next_tok);
+                if (done) {
+                    finished_indices.push(ai);
+                    finished_reasons.push(reason);
+                } else if (cfg.kv_compact_limit == 0 && active[ai].all_tokens.len() + 1 >= cfg.max_context) {
+                    finished_indices.push(ai);
+                    finished_reasons.push("max_output_tokens");
+                } else {
+                    active[ai].next_token = next_tok;
+                }
+            }
+        } else if (b_n > 0) {
+            var batch_err = false;
+            model.decode_batch(mut dec_states[..], dec_ids[..], mut batch_logits[0..b_n * vocab]) catch (err) {
+                match (err) {
+                    .Ptx(pe) => io.print("decode_batch PTX error (B={}): {}\n", b_n, pe),
+                    .ContextFull => io.print("decode_batch ContextFull (B={})\n", b_n),
+                    .InvalidModel => io.print("decode_batch InvalidModel (B={})\n", b_n),
+                    _ => io.print("decode_batch other error (B={})\n", b_n),
+                }
+                batch_err = true;
+            };
+            // Return states back to their active slots in reverse pop order.
+            var bi = b_n;
+            while (bi > 0) {
+                bi -= 1;
+                let ai = dec_indices[bi];
+                if let (st_val = dec_states.pop()) {
+                    active[ai].state = move st_val;
+                }
+            }
+            for (k in 0..b_n) {
+                let ai = dec_indices[k];
+                if (batch_err) {
+                    _ = send_ev(mut active[ai].ev_tx, StreamEvent.Failed{ code = 500, message = "decode step failed" });
+                    finished_indices.push(ai);
+                    finished_reasons.push("error");
+                } else {
+                    active[ai].all_tokens.push(dec_ids[k]);
+                    let next_tok = sample_next(mut active[ai], vocab_table, mut batch_logits[k * vocab..(k + 1) * vocab], vocab);
+                    let (done, reason) = handle_generated_token(mut active[ai], tok, vocab_table, next_tok);
+                    if (done) {
+                        finished_indices.push(ai);
+                        finished_reasons.push(reason);
+                    } else if (cfg.kv_compact_limit == 0 && active[ai].all_tokens.len() + 1 >= cfg.max_context) {
+                        finished_indices.push(ai);
+                        finished_reasons.push("max_output_tokens");
+                    } else {
+                        active[ai].next_token = next_tok;
+                    }
+                }
+            }
+        }
+        if (finished_indices.len() > 0) {
+            // Sort ascending by active index so removing from back to front stays valid.
+            for (a in 0..finished_indices.len()) {
+                for (b in a + 1..finished_indices.len()) {
+                    if (finished_indices[b] < finished_indices[a]) {
+                        let ti = finished_indices[a];
+                        finished_indices[a] = finished_indices[b];
+                        finished_indices[b] = ti;
+                        let tr = finished_reasons[a];
+                        finished_reasons[a] = finished_reasons[b];
+                        finished_reasons[b] = tr;
+                    }
+                }
+            }
+            var fi = finished_indices.len();
+            while (fi > 0) {
+                fi -= 1;
+                let ai = finished_indices[fi];
+                let reason = finished_reasons[fi];
+                var fin = active.remove(ai);
+                finish_active_req(move fin, model, cfg.model_name, mut cache, mut free_slots, reason);
+            }
+        }
+    }
+}

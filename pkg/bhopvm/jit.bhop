@@ -1,0 +1,1056 @@
+// pkg/bhopvm: Shared JIT runtime, executable memory management, helper
+// trampoline, and target-independent bytecode analysis/inlining passes.
+//
+// Dispatches to:
+//   - `compile_arm64`  (pkg/bhopvm/jit_arm64.bhop)  on AArch64
+//   - `compile_x86_64` (pkg/bhopvm/jit_x86_64.bhop) on x86-64
+
+import "std/fmt";
+import "std/target";
+
+// ---- OS executable-memory primitives ---------------------------------------
+
+extern fn mmap(addr: ?*c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) ?*c_void;
+extern fn munmap(addr: *c_void, len: usize) c_int;
+
+@when(target.OS == .Macos)
+extern fn pthread_jit_write_protect_np(enabled: c_int);
+
+@when(target.OS == .Macos)
+extern fn sys_icache_invalidate(start: *c_void, len: usize);
+
+@when(target.OS == .Linux)
+extern fn mprotect(addr: *c_void, len: usize, prot: c_int) c_int;
+
+@when(target.OS == .Macos)
+fn alloc_jit_mem(size: usize) ?*c_void {
+    // PROT_READ|PROT_WRITE|PROT_EXEC = 7, MAP_PRIVATE|MAP_ANON|MAP_JIT = 0x1802
+    let p = unsafe { mmap(null, size, 7, 0x1802, -1, 0) };
+    if let (ptr = p) {
+        if (unsafe { bitcast[isize](ptr) } == -1) { return null; }
+        return ptr;
+    }
+    return null;
+}
+
+@when(target.OS == .Macos)
+fn write_jit_words(mem: *c_void, words: []u32, size: usize) {
+    unsafe {
+        pthread_jit_write_protect_np(0);
+        let dst = bitcast[*u32](mem);
+        for (i, w in words) {
+            *(dst + i) = w;
+        }
+        pthread_jit_write_protect_np(1);
+        sys_icache_invalidate(mem, size);
+    }
+}
+
+@when(target.OS == .Macos)
+fn write_jit_bytes(mem: *c_void, bytes: []u8, size: usize) {
+    unsafe {
+        pthread_jit_write_protect_np(0);
+        let dst = bitcast[*u8](mem);
+        for (i, b in bytes) {
+            *(dst + i) = b;
+        }
+        pthread_jit_write_protect_np(1);
+        sys_icache_invalidate(mem, size);
+    }
+}
+
+@when(target.OS == .Linux)
+fn alloc_jit_mem(size: usize) ?*c_void {
+    // PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANONYMOUS = 0x22
+    let p = unsafe { mmap(null, size, 3, 0x22, -1, 0) };
+    if let (ptr = p) {
+        if (unsafe { bitcast[isize](ptr) } == -1) { return null; }
+        return ptr;
+    }
+    return null;
+}
+
+@when(target.OS == .Linux)
+fn write_jit_words(mem: *c_void, words: []u32, size: usize) {
+    unsafe {
+        let dst = bitcast[*u32](mem);
+        for (i, w in words) {
+            *(dst + i) = w;
+        }
+        _ = mprotect(mem, size, 5); // PROT_READ | PROT_EXEC
+    }
+}
+
+@when(target.OS == .Linux)
+fn write_jit_bytes(mem: *c_void, bytes: []u8, size: usize) {
+    unsafe {
+        let dst = bitcast[*u8](mem);
+        for (i, b in bytes) {
+            *(dst + i) = b;
+        }
+        _ = mprotect(mem, size, 5); // PROT_READ | PROT_EXEC
+    }
+}
+
+// ---- Shared JIT context (fixed C-compatible field offsets!) ----------------
+
+// Offset  0: fuel_left: u64
+// Offset  8: ret_word: u64
+// Offset 16: depth: u64
+// Offset 24: max_depth: u64
+// Offset 32: trap_line: u64
+// Offset 40: trap_fn: u64
+// Offset 48: list_meta_ptr: *JitListMeta  (each entry = 16 bytes: ptr, len)
+// Offset 56: helper_fn: extern fn(*c_void, u32, u32, *u64) i64
+// Offset 64: rt_ptr: *c_void              (pointer to JitRuntimeState on BunnyHopper stack)
+// Offset 72: stack_limit: *u64            (end of pre-allocated flat u64 register stack)
+// Offset 80: str_meta_ptr: *JitStrMeta    (each entry = 16 bytes: ptr, len)
+// Offset 88: struct_meta_ptr: **u64       (each entry = 8 bytes: fields ptr; field idx statically verified)
+struct JitListMeta {
+    ptr: ?*u64;
+    len: usize;
+}
+
+struct JitStrMeta {
+    ptr: ?*const u8;
+    len: usize;
+}
+
+struct JitCtx {
+    fuel_left: u64;
+    ret_word: u64;
+    depth: u64;
+    max_depth: u64;
+    trap_line: u64;
+    trap_fn: u64;
+    list_meta_ptr: ?*JitListMeta;
+    helper_fn: ?extern fn(*c_void, u32, u32, *u64) i64;
+    rt_ptr: ?*c_void;
+    stack_limit: ?*u64;
+    str_meta_ptr: ?*JitStrMeta;
+    struct_meta_ptr: ?*?*u64;
+}
+
+// Runtime state referenced through `ctx.rt_ptr` by `bhopvm_jit_helper`.
+struct JitRuntimeState {
+    vm_ptr: *const Vm;
+    prog_ptr: *const Program;
+    host_map: List[usize];
+    heap: VmHeap;
+    list_meta: List[JitListMeta];
+    str_meta: List[JitStrMeta];
+    struct_meta: List[?*u64];
+    mem_used: usize;
+    mem_limit: usize;
+    trap_kind: ?TrapKind;
+}
+
+fn sync_struct_meta(rt: mut JitRuntimeState, ctx: *JitCtx) {
+    while (rt.struct_meta.len() < rt.heap.structs.len()) {
+        let sh = rt.struct_meta.len();
+        var p: ?*u64 = null;
+        if (rt.heap.structs[sh].len() > 0) {
+            p = unsafe { ptr_of(mut rt.heap.structs[sh][0]) };
+        }
+        rt.struct_meta.push(p);
+    }
+    if (rt.struct_meta.len() > 0) {
+        unsafe { (*ctx).struct_meta_ptr = ptr_of(mut rt.struct_meta[0]); }
+    }
+}
+
+fn sync_str_meta(rt: mut JitRuntimeState, ctx: *JitCtx) {
+    while (rt.str_meta.len() < rt.heap.strings.len()) {
+        let s = rt.heap.strings[rt.str_meta.len()];
+        let ln = s.len();
+        var p: ?*const u8 = null;
+        if (ln > 0) {
+            p = unsafe { ptr_of(s[0]) };
+        }
+        rt.str_meta.push(JitStrMeta{ ptr = p, len = ln });
+    }
+    if (rt.str_meta.len() > 0) {
+        unsafe { (*ctx).str_meta_ptr = ptr_of(mut rt.str_meta[0]); }
+    }
+}
+
+fn sync_list_meta(rt: mut JitRuntimeState, ctx: *JitCtx, lh: usize) {
+    while (rt.list_meta.len() <= lh) {
+        rt.list_meta.push(JitListMeta{ ptr = null, len = 0 });
+    }
+    let ln = rt.heap.lists[lh].len();
+    var p: ?*u64 = null;
+    if (ln > 0) {
+        p = unsafe { ptr_of(mut rt.heap.lists[lh][0]) };
+    }
+    rt.list_meta[lh] = JitListMeta{ ptr = p, len = ln };
+    if (rt.list_meta.len() > 0) {
+        unsafe { (*ctx).list_meta_ptr = ptr_of(mut rt.list_meta[0]); }
+    }
+}
+
+// Trap codes returned by JITted functions (0 = ok).
+const JTRAP_OK: i64 = 0;
+const JTRAP_OOF: i64 = 1;
+const JTRAP_OVF: i64 = 2;
+const JTRAP_DIV0: i64 = 3;
+const JTRAP_STACK: i64 = 4;
+const JTRAP_OOB: i64 = 5;
+const JTRAP_NULL: i64 = 6;
+const JTRAP_HELPER: i64 = 7;
+
+// Helper called from JITted code for heap/string/map/struct/enum/host ops.
+@export("bhopvm_jit_helper")
+fn jit_helper_trampoline(ctx_raw: *c_void, fn_idx: u32, pc: u32, regs: *u64) i64 {
+    let rc = jit_helper_impl(ctx_raw, fn_idx, pc, regs);
+    let ctx = unsafe { bitcast[*JitCtx](ctx_raw) };
+    let rt_raw = unsafe { (*ctx).rt_ptr! };
+    let rt = unsafe { bitcast[*JitRuntimeState](rt_raw) };
+    if (unsafe { (*rt).str_meta.len() < (*rt).heap.strings.len() }) {
+        unsafe { sync_str_meta(mut *rt, ctx); }
+    }
+    if (unsafe { (*rt).struct_meta.len() < (*rt).heap.structs.len() }) {
+        unsafe { sync_struct_meta(mut *rt, ctx); }
+    }
+    return rc;
+}
+
+fn jit_helper_impl(ctx_raw: *c_void, fn_idx: u32, pc: u32, regs: *u64) i64 {
+    let ctx = unsafe { bitcast[*JitCtx](ctx_raw) };
+    let rt_raw = unsafe { (*ctx).rt_ptr! };
+    let rt = unsafe { bitcast[*JitRuntimeState](rt_raw) };
+    let prog = unsafe { (*rt).prog_ptr };
+    let vm = unsafe { (*rt).vm_ptr };
+    let inst = unsafe { (*prog).fns[fn_idx as usize].code[pc as usize] };
+
+    let dst = inst.dst as usize;
+    let a = inst.a as usize;
+    let b = inst.b as usize;
+
+    unsafe {
+        (*ctx).trap_fn = fn_idx as u64;
+        (*ctx).trap_line = inst.line as u64;
+    }
+
+    match (inst.op) {
+        .FloatToInt => {
+            let fv = u64_to_f64(unsafe { *(regs + a) });
+            if (fv != fv || fv < -9223372036854775808.0 || fv >= 9223372036854775808.0) {
+                return JTRAP_OVF;
+            }
+            unsafe { *(regs + dst) = i64_to_u64(fv as i64); }
+            return JTRAP_OK;
+        },
+        .ToStr => {
+            let w = unsafe { *(regs + a) };
+            let v = unsafe { box_word((*rt).heap, *prog, w, (*prog).fns[fn_idx as usize].reg_types[a]) };
+            let s = fmt.str("{}", v);
+            let bytes = s.len() + 24;
+            if (unsafe { bytes > (*rt).mem_limit || (*rt).mem_used > (*rt).mem_limit - bytes }) {
+                unsafe { (*rt).trap_kind = .OutOfMemory; }
+                return JTRAP_HELPER;
+            }
+            unsafe {
+                (*rt).mem_used += bytes;
+                let h = (*rt).heap.strings.len() as u64;
+                (*rt).heap.strings.push(s);
+                *(regs + dst) = h;
+            }
+            return JTRAP_OK;
+        },
+        .EqStr => {
+            let sa = unsafe { (*rt).heap.strings[*(regs + a) as usize] };
+            let sb = unsafe { (*rt).heap.strings[*(regs + b) as usize] };
+            unsafe { *(regs + dst) = if (sa == sb) 1 else 0; }
+            return JTRAP_OK;
+        },
+        .StrLen => {
+            let sa = unsafe { (*rt).heap.strings[*(regs + a) as usize] };
+            unsafe { *(regs + dst) = sa.len() as u64; }
+            return JTRAP_OK;
+        },
+        .StrContains => {
+            let sa = unsafe { (*rt).heap.strings[*(regs + a) as usize] };
+            let sb = unsafe { (*rt).heap.strings[*(regs + b) as usize] };
+            unsafe { *(regs + dst) = if (sa.contains(sb)) 1 else 0; }
+            return JTRAP_OK;
+        },
+        .StrStartsWith => {
+            let sa = unsafe { (*rt).heap.strings[*(regs + a) as usize] };
+            let sb = unsafe { (*rt).heap.strings[*(regs + b) as usize] };
+            unsafe { *(regs + dst) = if (sa.starts_with(sb)) 1 else 0; }
+            return JTRAP_OK;
+        },
+        .StrEndsWith => {
+            let sa = unsafe { (*rt).heap.strings[*(regs + a) as usize] };
+            let sb = unsafe { (*rt).heap.strings[*(regs + b) as usize] };
+            unsafe { *(regs + dst) = if (sa.ends_with(sb)) 1 else 0; }
+            return JTRAP_OK;
+        },
+        .StrTrim => {
+            let sa = unsafe { (*rt).heap.strings[*(regs + a) as usize] };
+            unsafe {
+                let h = (*rt).heap.strings.len() as u64;
+                (*rt).heap.strings.push(sa.trim());
+                *(regs + dst) = h;
+            }
+            return JTRAP_OK;
+        },
+        .StrReplace => {
+            let sa = unsafe { (*rt).heap.strings[*(regs + a) as usize] };
+            let pat = unsafe { (*rt).heap.strings[*(regs + b) as usize] };
+            let rep = unsafe { (*rt).heap.strings[*(regs + (inst.imm as usize)) as usize] };
+            let out = sa.replace(pat, rep);
+            let bytes = out.len() + 24;
+            if (unsafe { bytes > (*rt).mem_limit || (*rt).mem_used > (*rt).mem_limit - bytes }) {
+                unsafe { (*rt).trap_kind = .OutOfMemory; }
+                return JTRAP_HELPER;
+            }
+            unsafe {
+                (*rt).mem_used += bytes;
+                let h = (*rt).heap.strings.len() as u64;
+                (*rt).heap.strings.push(out);
+                *(regs + dst) = h;
+            }
+            return JTRAP_OK;
+        },
+        .StrSplit => {
+            let sa = unsafe { (*rt).heap.strings[*(regs + a) as usize] };
+            let sep = unsafe { (*rt).heap.strings[*(regs + b) as usize] };
+            var parts = List[u64].new();
+            sa.split(sep) do(part) {
+                unsafe {
+                    let sh = (*rt).heap.strings.len() as u64;
+                    (*rt).heap.strings.push(part);
+                    parts.push(sh);
+                }
+            };
+            let bytes = parts.len() * 8 + 32;
+            if (unsafe { bytes > (*rt).mem_limit || (*rt).mem_used > (*rt).mem_limit - bytes }) {
+                unsafe { (*rt).trap_kind = .OutOfMemory; }
+                return JTRAP_HELPER;
+            }
+            unsafe {
+                (*rt).mem_used += bytes;
+                let lh = (*rt).heap.lists.len();
+                (*rt).heap.lists.push(move parts);
+                sync_list_meta(mut *rt, ctx, lh);
+                *(regs + dst) = lh as u64;
+            }
+            return JTRAP_OK;
+        },
+        .StrByteAt => {
+            let sa = unsafe { (*rt).heap.strings[*(regs + a) as usize] };
+            let idx = u64_to_i64(unsafe { *(regs + b) });
+            if (idx < 0 || (idx as usize) >= sa.len()) {
+                return JTRAP_OOB;
+            }
+            unsafe { *(regs + dst) = sa[idx as usize] as u64; }
+            return JTRAP_OK;
+        },
+        .StrSlice => {
+            let sa = unsafe { (*rt).heap.strings[*(regs + a) as usize] };
+            let s0 = u64_to_i64(unsafe { *(regs + b) });
+            let s1 = u64_to_i64(unsafe { *(regs + (inst.imm as usize)) });
+            if (s0 < 0 || s1 < s0 || (s1 as usize) > sa.len()) {
+                return JTRAP_OOB;
+            }
+            let u0 = s0 as usize;
+            let u1 = s1 as usize;
+            if ((u0 < sa.len() && (sa[u0]& 0xC0) == 0x80) || (u1 < sa.len() && (sa[u1]& 0xC0) == 0x80)) {
+                return JTRAP_OOB;
+            }
+            let sub = sa[u0..u1];
+            let bytes = sub.len() + 16;
+            if (unsafe { bytes > (*rt).mem_limit || (*rt).mem_used > (*rt).mem_limit - bytes }) {
+                unsafe { (*rt).trap_kind = .OutOfMemory; }
+                return JTRAP_HELPER;
+            }
+            unsafe {
+                (*rt).mem_used += bytes;
+                let h = (*rt).heap.strings.len() as u64;
+                (*rt).heap.strings.push(sub);
+                *(regs + dst) = h;
+            }
+            return JTRAP_OK;
+        },
+        .NewBuilder => {
+            if (unsafe { 32 > (*rt).mem_limit || (*rt).mem_used > (*rt).mem_limit - 32 }) {
+                unsafe { (*rt).trap_kind = .OutOfMemory; }
+                return JTRAP_HELPER;
+            }
+            unsafe {
+                (*rt).mem_used += 32;
+                let h = (*rt).heap.builders.len() as u64;
+                (*rt).heap.builders.push(List[str].new());
+                *(regs + dst) = h;
+            }
+            return JTRAP_OK;
+        },
+        .BuilderPush => {
+            let bh = unsafe { *(regs + dst) as usize };
+            let s = unsafe { (*rt).heap.strings[*(regs + a) as usize] };
+            let bytes = s.len() + 16;
+            if (unsafe { bytes > (*rt).mem_limit || (*rt).mem_used > (*rt).mem_limit - bytes }) {
+                unsafe { (*rt).trap_kind = .OutOfMemory; }
+                return JTRAP_HELPER;
+            }
+            unsafe {
+                (*rt).mem_used += bytes;
+                (*rt).heap.builders[bh].push(s);
+            }
+            return JTRAP_OK;
+        },
+        .BuilderFinish => {
+            let bh = unsafe { *(regs + a) as usize };
+            var sb = StringBuilder.new();
+            unsafe {
+                for (p in (*rt).heap.builders[bh]) { sb.push(p); }
+            }
+            let out = sb.finish();
+            let bytes = out.len() + 24;
+            if (unsafe { bytes > (*rt).mem_limit || (*rt).mem_used > (*rt).mem_limit - bytes }) {
+                unsafe { (*rt).trap_kind = .OutOfMemory; }
+                return JTRAP_HELPER;
+            }
+            unsafe {
+                (*rt).mem_used += bytes;
+                let sh = (*rt).heap.strings.len() as u64;
+                (*rt).heap.strings.push(out);
+                *(regs + dst) = sh;
+            }
+            return JTRAP_OK;
+        },
+        .NewList => {
+            if (unsafe { 32 > (*rt).mem_limit || (*rt).mem_used > (*rt).mem_limit - 32 }) {
+                unsafe { (*rt).trap_kind = .OutOfMemory; }
+                return JTRAP_HELPER;
+            }
+            unsafe {
+                (*rt).mem_used += 32;
+                let lh = (*rt).heap.lists.len();
+                (*rt).heap.lists.push(List[u64].new());
+                sync_list_meta(mut *rt, ctx, lh);
+                *(regs + dst) = lh as u64;
+            }
+            return JTRAP_OK;
+        },
+        .ListPush => {
+            if (unsafe { 8 > (*rt).mem_limit || (*rt).mem_used > (*rt).mem_limit - 8 }) {
+                unsafe { (*rt).trap_kind = .OutOfMemory; }
+                return JTRAP_HELPER;
+            }
+            unsafe {
+                (*rt).mem_used += 8;
+                let lh = *(regs + a) as usize;
+                (*rt).heap.lists[lh].push(*(regs + b));
+                sync_list_meta(mut *rt, ctx, lh);
+            }
+            return JTRAP_OK;
+        },
+        .ListPop => {
+            unsafe {
+                let lh = *(regs + a) as usize;
+                if let (w = (*rt).heap.lists[lh].pop()) {
+                    sync_list_meta(mut *rt, ctx, lh);
+                    (*rt).heap.opts.push(w);
+                    *(regs + dst) = (*rt).heap.opts.len() as u64;
+                } else {
+                    *(regs + dst) = 0;
+                }
+            }
+            return JTRAP_OK;
+        },
+        .NewMap => {
+            if (unsafe { 64 > (*rt).mem_limit || (*rt).mem_used > (*rt).mem_limit - 64 }) {
+                unsafe { (*rt).trap_kind = .OutOfMemory; }
+                return JTRAP_HELPER;
+            }
+            unsafe {
+                (*rt).mem_used += 64;
+                let h = (*rt).heap.maps.len() as u64;
+                (*rt).heap.maps.push(Map[str, u64].new());
+                *(regs + dst) = h;
+            }
+            return JTRAP_OK;
+        },
+        .MapSet => {
+            let mh = unsafe { *(regs + dst) as usize };
+            let k = unsafe { (*rt).heap.strings[*(regs + a) as usize] };
+            let bytes = k.len() + 32;
+            if (unsafe { bytes > (*rt).mem_limit || (*rt).mem_used > (*rt).mem_limit - bytes }) {
+                unsafe { (*rt).trap_kind = .OutOfMemory; }
+                return JTRAP_HELPER;
+            }
+            unsafe {
+                (*rt).mem_used += bytes;
+                _ = (*rt).heap.maps[mh].insert(k, *(regs + b));
+            }
+            return JTRAP_OK;
+        },
+        .MapGet => {
+            let mh = unsafe { *(regs + a) as usize };
+            let k = unsafe { (*rt).heap.strings[*(regs + b) as usize] };
+            var found: ?u64 = null;
+            unsafe {
+                (*rt).heap.maps[mh].with(k) do(w) { found = w; };
+                if let (w = found) {
+                    (*rt).heap.opts.push(w);
+                    *(regs + dst) = (*rt).heap.opts.len() as u64;
+                } else {
+                    *(regs + dst) = 0;
+                }
+            }
+            return JTRAP_OK;
+        },
+        .MapHas => {
+            let mh = unsafe { *(regs + a) as usize };
+            let k = unsafe { (*rt).heap.strings[*(regs + b) as usize] };
+            unsafe { *(regs + dst) = if ((*rt).heap.maps[mh].contains(k)) 1 else 0; }
+            return JTRAP_OK;
+        },
+        .MapLen => {
+            let mh = unsafe { *(regs + a) as usize };
+            unsafe { *(regs + dst) = (*rt).heap.maps[mh].len() as u64; }
+            return JTRAP_OK;
+        },
+        .MapRemove => {
+            let mh = unsafe { *(regs + a) as usize };
+            let k = unsafe { (*rt).heap.strings[*(regs + b) as usize] };
+            unsafe { _ = (*rt).heap.maps[mh].remove(k); }
+            return JTRAP_OK;
+        },
+        .MakeSome => {
+            unsafe {
+                (*rt).heap.opts.push(*(regs + a));
+                *(regs + dst) = (*rt).heap.opts.len() as u64;
+            }
+            return JTRAP_OK;
+        },
+        .UnwrapOpt => {
+            let oh = unsafe { *(regs + a) };
+            if (oh == 0) { return JTRAP_NULL; }
+            unsafe { *(regs + dst) = (*rt).heap.opts[(oh - 1) as usize]; }
+            return JTRAP_OK;
+        },
+        .MakeOk => {
+            unsafe {
+                let h = (*rt).heap.results.len() as u64;
+                (*rt).heap.results.push(HeapRes{ is_err = false, val = *(regs + a) });
+                *(regs + dst) = h;
+            }
+            return JTRAP_OK;
+        },
+        .MakeErr => {
+            unsafe {
+                let h = (*rt).heap.results.len() as u64;
+                (*rt).heap.results.push(HeapRes{ is_err = true, val = *(regs + a) });
+                *(regs + dst) = h;
+            }
+            return JTRAP_OK;
+        },
+        .IsErr => {
+            let rh = unsafe { *(regs + a) as usize };
+            unsafe { *(regs + dst) = if ((*rt).heap.results[rh].is_err) 1 else 0; }
+            return JTRAP_OK;
+        },
+        .UnwrapOk => {
+            let rh = unsafe { *(regs + a) as usize };
+            if (unsafe { (*rt).heap.results[rh].is_err }) {
+                unsafe { (*rt).trap_kind = .BadResultUnwrap; }
+                return JTRAP_HELPER;
+            }
+            unsafe { *(regs + dst) = (*rt).heap.results[rh].val; }
+            return JTRAP_OK;
+        },
+        .UnwrapErr => {
+            let rh = unsafe { *(regs + a) as usize };
+            if (unsafe { !(*rt).heap.results[rh].is_err }) {
+                unsafe { (*rt).trap_kind = .BadResultUnwrap; }
+                return JTRAP_HELPER;
+            }
+            unsafe { *(regs + dst) = (*rt).heap.results[rh].val; }
+            return JTRAP_OK;
+        },
+        .NewStruct => {
+            let nf = b;
+            let bytes = nf * 8 + 24;
+            if (unsafe { bytes > (*rt).mem_limit || (*rt).mem_used > (*rt).mem_limit - bytes }) {
+                unsafe { (*rt).trap_kind = .OutOfMemory; }
+                return JTRAP_HELPER;
+            }
+            var flds = List[u64].with_capacity(nf);
+            for (fi in 0..nf) {
+                flds.push(unsafe { *(regs + a + fi) });
+            }
+            unsafe {
+                (*rt).mem_used += bytes;
+                let h = (*rt).heap.structs.len() as u64;
+                (*rt).heap.structs.push(move flds);
+                *(regs + dst) = h;
+            }
+            return JTRAP_OK;
+        },
+        .GetField => {
+            let sh = unsafe { *(regs + a) as usize };
+            unsafe { *(regs + dst) = (*rt).heap.structs[sh][b]; }
+            return JTRAP_OK;
+        },
+        .SetField => {
+            let sh = unsafe { *(regs + dst) as usize };
+            unsafe { (*rt).heap.structs[sh][a] = *(regs + b); }
+            return JTRAP_OK;
+        },
+        .MakeEnum => {
+            unsafe {
+                let h = (*rt).heap.enums.len() as u64;
+                (*rt).heap.enums.push(HeapEnum{ type_id = inst.imm as u32, tag = inst.a, payload = *(regs + b) });
+                *(regs + dst) = h;
+            }
+            return JTRAP_OK;
+        },
+        .EnumTag => {
+            let eh = unsafe { *(regs + a) as usize };
+            unsafe { *(regs + dst) = (*rt).heap.enums[eh].tag as u64; }
+            return JTRAP_OK;
+        },
+        .EnumPayload => {
+            let eh = unsafe { *(regs + a) as usize };
+            if (unsafe { (*rt).heap.enums[eh].tag != inst.b }) {
+                unsafe { (*rt).trap_kind = .BadEnumTag; }
+                return JTRAP_HELPER;
+            }
+            unsafe { *(regs + dst) = (*rt).heap.enums[eh].payload; }
+            return JTRAP_OK;
+        },
+        .CallHost => {
+            let hi = unsafe { (*rt).host_map[inst.imm as usize] };
+            var hargs = List[Value].new();
+            for (ai in 0..b) {
+                let w = unsafe { *(regs + a + ai) };
+                hargs.push(unsafe { box_word((*rt).heap, *prog, w, (*vm).hosts[hi].sig.params[ai]) });
+            }
+            let hres = unsafe { (*vm).hosts[hi].handler(move hargs) } catch (msg) {
+                unsafe { (*rt).trap_kind = .HostError(msg); }
+                return JTRAP_HELPER;
+            };
+            if (unsafe { !value_matches_type(hres, (*vm).hosts[hi].sig.ret_type) }) {
+                unsafe { (*rt).trap_kind = .HostError(fmt.str("host '{}' returned wrong type", (*vm).hosts[hi].sig.name)); }
+                return JTRAP_HELPER;
+            }
+            unsafe {
+                *(regs + dst) = unbox_value(mut (*rt).heap, *prog, hres, (*vm).hosts[hi].sig.ret_type);
+            }
+            return JTRAP_OK;
+        },
+        .Trap => {
+            let msg = unsafe { (*rt).heap.strings[*(regs + a) as usize] };
+            unsafe { (*rt).trap_kind = .ExplicitTrap(msg); }
+            return JTRAP_HELPER;
+        },
+        _ => {
+            unsafe { (*rt).trap_kind = .ExplicitTrap("unhandled JIT helper opcode"); }
+            return JTRAP_HELPER;
+        },
+    }
+}
+
+// ---- Target-independent JIT analysis & leaf inlining -----------------------
+
+// Select up to `max_pins` hottest VM registers (loop-depth weighted) for pinning.
+fn select_hot_vregs(fp: FnProto, max_pins: usize) List[u16] {
+    let nregs = fp.reg_types.len();
+    let ncode = fp.code.len();
+    var counts = List[u32].new();
+    var taken = List[bool].new();
+    for (_ in 0..nregs) {
+        counts.push(0);
+        taken.push(false);
+    }
+    var depth = List[u32].new();
+    for (_ in 0..ncode) { depth.push(0); }
+    for (pci, inst in fp.code) {
+        if (inst.op == .Jmp || inst.op == .JmpIfFalse) {
+            let tgt = inst.imm as usize;
+            if (tgt <= pci) {
+                for (k in tgt..(pci + 1)) {
+                    if (depth[k] < 4) { depth[k] += 1; }
+                }
+            }
+        }
+    }
+    for (pci, inst in fp.code) {
+        let w: u32 = (1 as u32) << (depth[pci] * 2);
+        let op = inst.op;
+        if (op == .AddI64 || op == .SubI64 || op == .MulI64 || op == .DivI64 || op == .ModI64 ||
+        op == .EqI64 || op == .LtI64 || op == .LeI64 || op == .ListGet || op == .ListSet ||
+        op == .StrByteAt) {
+            counts[inst.dst as usize] += w * 2;
+            counts[inst.a as usize] += w * 2;
+            counts[inst.b as usize] += w * 2;
+        } else if (op == .Move || op == .NegI64 || op == .Not || op == .ListLen || op == .StrLen || op == .GetField) {
+            counts[inst.dst as usize] += w;
+            counts[inst.a as usize] += w;
+        } else if (op == .LoadInt || op == .LoadBool) {
+            counts[inst.dst as usize] += w;
+        } else if (op == .JmpIfFalse) {
+            counts[inst.a as usize] += w;
+        }
+    }
+    var pinned = List[u16].new();
+    for (_ in 0..max_pins) {
+        var best_r: usize = 0;
+        var best_c: u32 = 0;
+        for (r in 0..nregs) {
+            if (!taken[r] && counts[r] > best_c) {
+                best_c = counts[r];
+                best_r = r;
+            }
+        }
+        if (best_c < 2) { break; }
+        taken[best_r] = true;
+        pinned.push(best_r as u16);
+    }
+    return move pinned;
+}
+
+fn is_pure_inline_op(op: Op) bool {
+    return op == .LoadInt || op == .LoadFloat || op == .LoadBool || op == .LoadVoid ||
+    op == .Move || op == .AddI64 || op == .SubI64 || op == .MulI64 || op == .DivI64 ||
+    op == .ModI64 || op == .NegI64 || op == .AddF64 || op == .SubF64 || op == .MulF64 ||
+    op == .DivF64 || op == .NegF64 || op == .IntToFloat || op == .EqI64 || op == .LtI64 ||
+    op == .LeI64 || op == .EqF64 || op == .LtF64 || op == .LeF64 || op == .EqBool ||
+    op == .Not || op == .MakeNull || op == .IsNull || op == .ListLen || op == .ListGet ||
+    op == .ListSet || op == .Jmp || op == .JmpIfFalse || op == .Ret;
+}
+
+fn is_inlineable_leaf(callee: FnProto) bool {
+    if (callee.code.len() == 0 || callee.code.len() > 20 || callee.reg_types.len() > 24) {
+        return false;
+    }
+    for (pci, inst in callee.code) {
+        if (!is_pure_inline_op(inst.op)) { return false; }
+        if ((inst.op == .Jmp || inst.op == .JmpIfFalse) && (inst.imm as usize) <= pci) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn callee_mutates_params(callee: FnProto) bool {
+    let np = callee.params.len() as u16;
+    for (inst in callee.code) {
+        let op = inst.op;
+        if (op == .Jmp || op == .JmpIfFalse || op == .Ret || op == .ListSet) {
+            continue;
+        }
+        if (inst.dst < np) { return true; }
+    }
+    return false;
+}
+
+// Inline small acyclic pure leaf calls into a copy of `prog.fns[fi]` for JIT codegen.
+fn inline_fn_for_jit(prog: Program, fi: usize)(FnProto, List[usize]) {
+    var new_regs = List[ValType].new();
+    for (rt in prog.fns[fi].reg_types) { new_regs.push(rt.clone()); }
+    var new_code = List[Inst].new();
+    var orig_pcs = List[usize].new();
+    var old_to_new = List[usize].new();
+
+    for (pci, inst in prog.fns[fi].code) {
+        old_to_new.push(new_code.len());
+        if (inst.op == .Call) {
+            let cidx = inst.imm as usize;
+            if (cidx != fi && is_inlineable_leaf(prog.fns[cidx]) &&
+            new_regs.len() + prog.fns[cidx].reg_types.len() <= 512 && new_code.len() < 3000) {
+                let np = prog.fns[cidx].params.len();
+                let direct_params = !callee_mutates_params(prog.fns[cidx]);
+                var rmap = List[u16].new();
+                for (r in 0..prog.fns[cidx].reg_types.len()) {
+                    if (direct_params && r < np) {
+                        rmap.push(inst.a + (r as u16));
+                    } else {
+                        let nr = new_regs.len() as u16;
+                        new_regs.push(prog.fns[cidx].reg_types[r].clone());
+                        rmap.push(nr);
+                    }
+                }
+                if (!direct_params) {
+                    for (ai in 0..np) {
+                        new_code.push(Inst{
+                            op = .Move,
+                            dst = rmap[ai],
+                            a = inst.a + (ai as u16),
+                            b = 0,
+                            imm = 0,
+                            line = inst.line,
+                        });
+                        orig_pcs.push(pci);
+                    }
+                }
+                let emit_base = new_code.len();
+                var ret_jmps = List[usize].new();
+                var c_old_to_new = List[usize].new();
+                for (cpci, cinst in prog.fns[cidx].code) {
+                    c_old_to_new.push(new_code.len());
+                    if (cinst.op == .Ret) {
+                        new_code.push(Inst{
+                            op = .Move,
+                            dst = inst.dst,
+                            a = rmap[cinst.a as usize],
+                            b = 0,
+                            imm = 0,
+                            line = inst.line,
+                        });
+                        orig_pcs.push(pci);
+                        if (cpci + 1 < prog.fns[cidx].code.len()) {
+                            ret_jmps.push(new_code.len());
+                            new_code.push(Inst{
+                                op = .Jmp,
+                                dst = 0,
+                                a = 0,
+                                b = 0,
+                                imm = 0,
+                                line = inst.line,
+                            });
+                            orig_pcs.push(pci);
+                        }
+                    } else {
+                        var remapped = cinst;
+                        let op = cinst.op;
+                        if (op == .LoadInt || op == .LoadFloat || op == .LoadBool || op == .LoadVoid || op == .MakeNull) {
+                            remapped.dst = rmap[cinst.dst as usize];
+                        } else if (op == .Move || op == .NegI64 || op == .NegF64 || op == .IntToFloat || op == .Not || op == .IsNull || op == .ListLen) {
+                            remapped.dst = rmap[cinst.dst as usize];
+                            remapped.a = rmap[cinst.a as usize];
+                        } else if (op == .JmpIfFalse) {
+                            remapped.a = rmap[cinst.a as usize];
+                        } else if (op != .Jmp) {
+                            remapped.dst = rmap[cinst.dst as usize];
+                            remapped.a = rmap[cinst.a as usize];
+                            remapped.b = rmap[cinst.b as usize];
+                        }
+                        new_code.push(remapped);
+                        orig_pcs.push(pci);
+                    }
+                }
+                let after_inline = new_code.len();
+                for (rj in ret_jmps) {
+                    new_code[rj].imm = after_inline as i64;
+                }
+                for (k in emit_base..after_inline) {
+                    let op = new_code[k].op;
+                    if (op == .Jmp || op == .JmpIfFalse) {
+                        var is_ret_j = false;
+                        for (rj in ret_jmps) { if (rj == k) { is_ret_j = true; break; } }
+                        if (!is_ret_j) {
+                            new_code[k].imm = c_old_to_new[new_code[k].imm as usize] as i64;
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        new_code.push(inst);
+        orig_pcs.push(pci);
+    }
+
+    for (k in 0..new_code.len()) {
+        let opci = orig_pcs[k];
+        if (old_to_new[opci] == k && (prog.fns[fi].code[opci].op == .Jmp || prog.fns[fi].code[opci].op == .JmpIfFalse)) {
+            let old_tgt = prog.fns[fi].code[opci].imm as usize;
+            new_code[k].imm = old_to_new[old_tgt] as i64;
+        }
+    }
+
+    var params_copy = List[ValType].new();
+    for (p in prog.fns[fi].params) { params_copy.push(p.clone()); }
+    return (FnProto{
+        name = prog.fns[fi].name,
+        params = move params_copy,
+        ret_type = prog.fns[fi].ret_type.clone(),
+        reg_types = move new_regs,
+        code = move new_code,
+    }, move orig_pcs);
+}
+
+// Count how many instructions read each VM register (for sound fusion passes).
+fn count_reg_reads(fp: FnProto) List[u32] {
+    var reads = List[u32].new();
+    for (_ in 0..fp.reg_types.len()) { reads.push(0); }
+    for (inst in fp.code) {
+        let op = inst.op;
+        if (op == .LoadInt || op == .LoadFloat || op == .LoadBool || op == .LoadStr ||
+        op == .LoadVoid || op == .MakeNull || op == .NewList || op == .NewMap ||
+        op == .NewBuilder || op == .Jmp) {
+            continue;
+        } else if (op == .JmpIfFalse || op == .Ret || op == .Trap) {
+            reads[inst.a as usize] += 1;
+        } else if (op == .Move || op == .NegI64 || op == .NegF64 || op == .IntToFloat ||
+        op == .FloatToInt || op == .ToStr || op == .Not || op == .StrLen || op == .StrTrim ||
+        op == .BuilderFinish || op == .ListLen || op == .ListPop || op == .MapLen ||
+        op == .MakeSome || op == .IsNull || op == .UnwrapOpt || op == .MakeOk || op == .MakeErr ||
+        op == .IsErr || op == .UnwrapOk || op == .UnwrapErr || op == .GetField ||
+        op == .EnumTag || op == .EnumPayload) {
+            reads[inst.a as usize] += 1;
+        } else if (op == .BuilderPush) {
+            reads[inst.dst as usize] += 1;
+            reads[inst.a as usize] += 1;
+        } else if (op == .ListSet || op == .MapSet) {
+            reads[inst.dst as usize] += 1;
+            reads[inst.a as usize] += 1;
+            reads[inst.b as usize] += 1;
+        } else if (op == .SetField) {
+            reads[inst.dst as usize] += 1;
+            reads[inst.b as usize] += 1;
+        } else if (op == .MakeEnum) {
+            reads[inst.b as usize] += 1;
+        } else if (op == .StrReplace || op == .StrSlice) {
+            reads[inst.a as usize] += 1;
+            reads[inst.b as usize] += 1;
+            reads[inst.imm as usize] += 1;
+        } else if (op == .Call || op == .CallHost || op == .NewStruct) {
+            for (ai in 0..(inst.b as usize)) {
+                reads[(inst.a as usize) + ai] += 1;
+            }
+        } else {
+            reads[inst.a as usize] += 1;
+            reads[inst.b as usize] += 1;
+        }
+    }
+    return move reads;
+}
+
+// ---- Compiled JIT module & public VM entrypoints ---------------------------
+
+/// Compiled native machine-code image for a verified `Program`.
+pub struct JitModule {
+    code_ptr: *c_void;
+    code_size: usize;
+    entry_offset: usize;
+    max_frame_regs: usize;
+}
+
+pub fn JitModule.drop(mut self) {
+    if (self.code_size > 0) {
+        unsafe { _ = munmap(self.code_ptr, self.code_size); }
+        self.code_size = 0;
+    }
+}
+
+@when(target.ARCH == .Aarch64)
+fn compile_jit_arch(prog: Program) JitModule ! VmError {
+    return try compile_arm64(prog);
+}
+
+@when(target.ARCH == .X86_64)
+fn compile_jit_arch(prog: Program) JitModule ! VmError {
+    return try compile_x86_64(prog);
+}
+
+/// Verify and JIT-compile `prog` into a reusable native `JitModule`.
+pub fn Vm.compile_jit(self, prog: Program) JitModule ! VmError {
+    verify(prog) catch (ve) fail .Verify(ve);
+    return try compile_jit_arch(prog);
+}
+
+/// Execute a pre-compiled `JitModule` for `prog` under this VM's sandbox limits.
+pub fn Vm.exec_jit(self, prog: Program, jmod: JitModule) RunResult ! VmError {
+    var host_map = List[usize].new();
+    for (hs in prog.hosts) {
+        var found: ?usize = null;
+        for (hi, hf in self.hosts) {
+            if (hf.sig.name == hs.name && hf.sig.params.len() == hs.params.len() && hf.sig.ret_type.eq(hs.ret_type)) {
+                var ok = true;
+                for (pi, pt in hs.params) {
+                    if (!hf.sig.params[pi].eq(pt)) { ok = false; break; }
+                }
+                if (ok) { found = hi; break; }
+            }
+        }
+        let idx = found ?? fail .Verify(VerifyError{
+            fn_idx = 0,
+            pc = 0,
+            message = fmt.str("unregistered host capability '{}'", hs.name),
+        });
+        host_map.push(idx);
+    }
+
+    // Pre-allocate flat u64 register stack sized for `max_depth` frames.
+    var max_frame_regs = jmod.max_frame_regs;
+    for (fp in prog.fns) {
+        if (fp.reg_types.len() > max_frame_regs) {
+            max_frame_regs = fp.reg_types.len();
+        }
+    }
+    let stack_words = (self.config.max_depth as usize + 2) * max_frame_regs;
+    var stack = List[u64].with_capacity(stack_words);
+    for (_ in 0..stack_words) { stack.push(0); }
+
+    var rt = JitRuntimeState{
+        vm_ptr = unsafe { ptr_of(self) },
+        prog_ptr = unsafe { ptr_of(prog) },
+        host_map = move host_map,
+        heap = VmHeap.new(prog.strings[..]),
+        list_meta = List[JitListMeta].new(),
+        str_meta = List[JitStrMeta].new(),
+        struct_meta = List[?*u64].new(),
+        mem_used = 0,
+        mem_limit = self.config.mem_limit,
+        trap_kind = null,
+    };
+
+    var ctx = JitCtx{
+        fuel_left = self.config.fuel_limit,
+        ret_word = 0,
+        depth = 1,
+        max_depth = self.config.max_depth as u64,
+        trap_line = 0,
+        trap_fn = 0,
+        list_meta_ptr = null,
+        helper_fn = jit_helper_trampoline,
+        rt_ptr = unsafe { bitcast[*c_void](ptr_of(mut rt)) },
+        stack_limit = unsafe { ptr_of(mut stack[0]) + stack_words },
+        str_meta_ptr = null,
+        struct_meta_ptr = null,
+    };
+    sync_str_meta(mut rt, unsafe { ptr_of(mut ctx) });
+
+    let entry_addr = unsafe { bitcast[*u8](jmod.code_ptr) + jmod.entry_offset };
+    let entry_fn = unsafe { bitcast[extern fn(*c_void, *u64) i64](entry_addr) };
+    let trap_code = unsafe { entry_fn(bitcast[*c_void](ptr_of(mut ctx)), ptr_of(mut stack[0])) };
+
+    let fuel_used = if (ctx.fuel_left <= self.config.fuel_limit) self.config.fuel_limit - ctx.fuel_left else self.config.fuel_limit;
+    if (trap_code != JTRAP_OK) {
+        let fn_name = if ((ctx.trap_fn as usize) < prog.fns.len()) prog.fns[ctx.trap_fn as usize].name else "main";
+        let line = ctx.trap_line as u32;
+        if (trap_code == JTRAP_OOF) { fail make_trap(.OutOfFuel, fn_name, line); }
+        if (trap_code == JTRAP_OVF) { fail make_trap(.IntOverflow, fn_name, line); }
+        if (trap_code == JTRAP_DIV0) { fail make_trap(.DivByZero, fn_name, line); }
+        if (trap_code == JTRAP_STACK) { fail make_trap(.StackOverflow, fn_name, line); }
+        if (trap_code == JTRAP_OOB) { fail make_trap(.IndexOutOfBounds, fn_name, line); }
+        if (trap_code == JTRAP_NULL) { fail make_trap(.NullUnwrap, fn_name, line); }
+        if let (tk = move rt.trap_kind) {
+            fail make_trap(move tk, fn_name, line);
+        }
+        fail make_trap(.ExplicitTrap("JIT trap"), fn_name, line);
+    }
+
+    let boxed = box_word(rt.heap, prog, ctx.ret_word, prog.fns[prog.entry as usize].ret_type);
+    return RunResult{
+        value = move boxed,
+        stats = VmStats{ fuel_used = fuel_used, mem_used = rt.mem_used, steps = fuel_used },
+    };
+}
+
+/// Compile, independently verify, and execute `prog` via the native baseline JIT.
+pub fn Vm.run_jit(self, prog: Program) RunResult ! VmError {
+    let jmod = try self.compile_jit(prog);
+    return try self.exec_jit(prog, jmod);
+}
+
+/// Compile, verify, and execute BunnyHopper Script source via the native baseline JIT.
+pub fn Vm.eval_jit(self, src: str) RunResult ! VmError {
+    let prog = self.compile(src) catch (ce) fail .Compile(ce);
+    return try self.run_jit(prog);
+}

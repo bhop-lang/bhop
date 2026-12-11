@@ -1,0 +1,474 @@
+import "pkg/metal";
+import "std/io";
+import "std/math";
+
+// Rectangular mixed-precision GEMM (f16 * f16 -> f32) with non-multiple-of-16 dimensions.
+// Zero target intrinsics, zero lane/fragment layout code.
+kernel fn tile_gemm_f16(a: []f16, b: []f16, c: []mut f32, m: usize, n: usize, k_dim: usize) {
+    let row0 = workgroup.id_y() * 16;
+    let col0 = workgroup.id_x() * 16;
+    let vr = if (row0 < m) m - row0 else 0;
+    let vc = if (col0 < n) n - col0 else 0;
+    var acc = tile[f32, 16, 16].zero();
+    var k0: usize = 0;
+    while (k0 < k_dim) {
+        let vk = k_dim - k0;
+        let ta = tile[f16, 16, 16].load_or(a, row0 * k_dim + k0, k_dim, vr, vk, 0.0 as f16);
+        let tb = tile[f16, 16, 16].load_or(b, k0 * n + col0, n, vk, vc, 0.0 as f16);
+        acc = subgroup.mma(ta, tb, acc);
+        k0 += 16;
+    }
+    acc.store_bounds(c, row0 * n + col0, n, vr, vc);
+}
+
+// Fused causal FlashAttention (multi-row per subgroup, partial final K/V tile, online softmax).
+// Zero target intrinsics, zero lane/fragment layout code.
+kernel fn tile_flash_attn_causal(q: []f16, k_mat: []f16, v_mat: []f16, out: []mut f32, seq_len: usize, scale: f32) {
+    let q_row0 = workgroup.id_x() * 16;
+    let vq = if (q_row0 < seq_len) seq_len - q_row0 else 0;
+    let tq = tile[f16, 16, 16].load_or(q, q_row0 * 16, 16, vq, 16, 0.0 as f16);
+    var acc = tile[f32, 16, 16].zero();
+    var m_vec = [16]f32{};
+    var l_vec = [16]f32{};
+    var r0: usize = 0;
+    while (r0 < 16) {
+        m_vec[r0] = -1.0e30;
+        l_vec[r0] = 0.0;
+        r0 += 1;
+    }
+    var k0: usize = 0;
+    while (k0 < seq_len && k0 < q_row0 + 16) {
+        let vk = seq_len - k0;
+        let tk_t = tile[f16, 16, 16].load_t_or(k_mat, k0 * 16, 16, vk, 16, 0.0 as f16);
+        let tv = tile[f16, 16, 16].load_or(v_mat, k0 * 16, 16, vk, 16, 0.0 as f16);
+        var scores = subgroup.mma(tq, tk_t, tile[f32, 16, 16].zero());
+        scores = scores.scale(scale).mask_causal(q_row0, k0, vk, -1.0e30);
+        let row_m = scores.row_max();
+        var m_new = [16]f32{};
+        var alpha = [16]f32{};
+        var r1: usize = 0;
+        while (r1 < 16) {
+            let mn = if (row_m[r1] > m_vec[r1]) row_m[r1] else m_vec[r1];
+            m_new[r1] = mn;
+            alpha[r1] = math.exp(m_vec[r1] - mn);
+            r1 += 1;
+        }
+        let probs = scores.sub_rows(m_new).exp();
+        let row_s = probs.row_sum();
+        var r2: usize = 0;
+        while (r2 < 16) {
+            l_vec[r2] = l_vec[r2] * alpha[r2] + row_s[r2];
+            m_vec[r2] = m_new[r2];
+            r2 += 1;
+        }
+        acc = acc.mul_rows(alpha);
+        acc = subgroup.mma(probs.cast_f16(), tv, acc);
+        k0 += 16;
+    }
+    var inv_l = [16]f32{};
+    var r3: usize = 0;
+    while (r3 < 16) {
+        inv_l[r3] = if (l_vec[r3] > 0.0) 1.0 / l_vec[r3] else 0.0;
+        r3 += 1;
+    }
+    acc = acc.mul_rows(inv_l);
+    acc.store_bounds(out, q_row0 * 16, 16, vq, 16);
+}
+
+// Helper function containing tile staging ops, called from an entry launched with >16 SIMD groups.
+kernel fn tile_helper_row_sum(val: f32) f32 {
+    let s = tile[f32, 8, 8].fill(val).row_sum();
+    return s[0];
+}
+
+kernel fn tile_helper_wide_tg(out: []mut f32) {
+    let sg = subgroup.index() as usize;
+    let sum = tile_helper_row_sum((sg + 1) as f32);
+    if (subgroup.lane() == 0) {
+        out[sg] = sum;
+    }
+}
+
+// Refactoring invariance: direct, helper, and nested-helper forms of the same
+// explicit-geometry kernel must share the exact same host ABI (`bias` is a
+// host scalar in all three, never a grid coordinate).
+kernel fn local_idx_inner() usize {
+    return workgroup.local_index();
+}
+
+kernel fn local_idx_outer() usize {
+    return local_idx_inner();
+}
+
+kernel fn refactor_direct(out: []mut f32, bias: usize) {
+    let i = workgroup.local_index();
+    out[i] = (bias + 7) as f32;
+}
+
+kernel fn refactor_helper(out: []mut f32, bias: usize) {
+    let i = local_idx_inner();
+    out[i] = (bias + 7) as f32;
+}
+
+kernel fn refactor_nested(out: []mut f32, bias: usize) {
+    let i = local_idx_outer();
+    out[i] = (bias + 7) as f32;
+}
+
+// Kitchen-sink helper combining @workgroup var, workgroup.sum, tile staging,
+// workgroup.local_index, subgroup.index, and tile-by-value parameter/return.
+kernel fn scale_tile_8x16(t: tile[f32, 8, 16], s: f32) tile[f32, 8, 16] {
+    return t.scale(s);
+}
+
+kernel fn kitchen_sink_inner(x: f32) f32 {
+    @workgroup var shared_bias: f32;
+    if (workgroup.local_index() == 0) {
+        shared_bias = 3.0;
+    }
+    workgroup.barrier();
+    let wg_total = workgroup.sum(x);
+    let a = scale_tile_8x16(tile[f32, 8, 16].fill(1.0), 0.5);
+    let b = tile[f32, 16, 8].fill(2.0);
+    let c = subgroup.mma(a, b, tile[f32, 8, 8].zero());
+    let row0 = c.row_sum()[0]; // 8 * 16.0 = 128.0
+    return wg_total + shared_bias + row0 + (subgroup.index() as f32);
+}
+
+kernel fn kitchen_sink_outer(out: []mut f32) {
+    let v = kitchen_sink_inner(1.0);
+    let idx = workgroup.local_index();
+    out[idx] = v;
+}
+
+kernel fn tile_bounds_probe(out: []mut f32, off: usize, stride: usize, vr: usize, vc: usize) {
+    let t = tile[f32, 8, 8].fill(7.0);
+    t.store_bounds(out, off, stride, vr, vc);
+}
+
+kernel fn tile_view_probe(src: []f32, out: []mut f32) {
+    let t = tile[f32, 8, 8].load(src[1..], 0, 8);
+    t.store(out, 0, 8);
+}
+
+fn pack_u64(dst: []mut u8, off: usize, v: u64) {
+    for (b in 0..8 as usize) {
+        dst[off + b] = ((v >> (b * 8)) & 255) as u8;
+    }
+}
+
+fn pack_f32(dst: []mut u8, off: usize, v: f32) {
+    let bits = unsafe { bitcast[u32](v) };
+    for (b in 0..4 as usize) {
+        dst[off + b] = ((bits >> (b * 8)) & 255) as u8;
+    }
+}
+
+fn expect_metal_fail(res: f64 ! metal.MetalError, msg: str) {
+    _ = res catch (_) { return; };
+    panic(msg);
+}
+
+pub fn main() {
+    let dev = metal.Device.default() catch (_) {
+        io.print("no metal device\n");
+        return;
+    };
+
+    // --- Test 1: Rectangular mixed-precision tail GEMM (37 x 29 x 43) ---
+    let m: usize = 37;
+    let n: usize = 29;
+    let k_dim: usize = 43;
+    var a_host = List[f16].with_capacity(m * k_dim);
+    var b_host = List[f16].with_capacity(k_dim * n);
+    for (i in 0..(m * k_dim)) {
+        let v = (((i * 7 + 3) % 13) as f32 - 6.0) * 0.25;
+        a_host.push(v as f16);
+    }
+    for (i in 0..(k_dim * n)) {
+        let v = (((i * 11 + 5) % 17) as f32 - 8.0) * 0.25;
+        b_host.push(v as f16);
+    }
+    let a_buf = dev.buffer_from_f16(a_host[..]) catch (_) { panic("alloc a failed"); };
+    let b_buf = dev.buffer_from_f16(b_host[..]) catch (_) { panic("alloc b failed"); };
+    let c_buf = dev.alloc_f32(m * n) catch (_) { panic("alloc c failed"); };
+    let pipe_gemm = dev.load_kernel("tile_gemm_f16") catch (_) { panic("load tile_gemm_f16 failed"); };
+    var cb_gemm = dev.batch() catch (_) { panic("batch gemm failed"); };
+    let refs_gemm = [3]metal.BufRef{ a_buf.bind(), b_buf.bind(), c_buf.bind() };
+    var gemm_args = [24]u8{};
+    pack_u64(mut gemm_args[..], 0, m as u64);
+    pack_u64(mut gemm_args[..], 8, n as u64);
+    pack_u64(mut gemm_args[..], 16, k_dim as u64);
+    let gx = ((n + 15) / 16) as u64;
+    let gy = ((m + 15) / 16) as u64;
+    cb_gemm.dispatch_groups(pipe_gemm, refs_gemm[..], gemm_args[..], [3]u64{ gx, gy, 1 }, [3]u64{ 32, 1, 1 }) catch (_) {
+        panic("dispatch gemm failed");
+    };
+    _ = cb_gemm.commit_and_wait() catch (_) { panic("commit gemm failed"); };
+
+    var gemm_bad: usize = 0;
+    c_buf.with_f32() do (got) {
+        for (r in 0..m) {
+            for (c_col in 0..n) {
+                var ref_sum: f32 = 0.0;
+                for (kk in 0..k_dim) {
+                    ref_sum += (a_host[r * k_dim + kk] as f32) * (b_host[kk * n + c_col] as f32);
+                }
+                let diff = got[r * n + c_col] - ref_sum;
+                if (!(diff >= -0.05 && diff <= 0.05)) {
+                    if (gemm_bad < 5) {
+                        io.print("gemm mismatch ({},{}): got={} ref={}\n", r, c_col, got[r * n + c_col], ref_sum);
+                    }
+                    gemm_bad += 1;
+                }
+            }
+        }
+    } catch (_) { panic("read c failed"); };
+    if (gemm_bad != 0) {
+        io.print("gemm failed: {} mismatches\n", gemm_bad);
+        panic("gemm failed");
+    }
+
+    // --- Test 2: Fused Causal FlashAttention (seq = 27, head_dim = 16) ---
+    let seq: usize = 27;
+    let d: usize = 16;
+    let scale: f32 = 0.25; // 1 / sqrt(16)
+    var q_host = List[f16].with_capacity(seq * d);
+    var k_host = List[f16].with_capacity(seq * d);
+    var v_host = List[f16].with_capacity(seq * d);
+    for (i in 0..(seq * d)) {
+        q_host.push(((((i * 5 + 1) % 11) as f32 - 5.0) * 0.2) as f16);
+        k_host.push(((((i * 3 + 7) % 13) as f32 - 6.0) * 0.2) as f16);
+        v_host.push(((((i * 9 + 2) % 15) as f32 - 7.0) * 0.2) as f16);
+    }
+    let q_buf = dev.buffer_from_f16(q_host[..]) catch (_) { panic("alloc q failed"); };
+    let k_buf = dev.buffer_from_f16(k_host[..]) catch (_) { panic("alloc k failed"); };
+    let v_buf = dev.buffer_from_f16(v_host[..]) catch (_) { panic("alloc v failed"); };
+    let o_buf = dev.alloc_f32(seq * d) catch (_) { panic("alloc o failed"); };
+    let pipe_attn = dev.load_kernel("tile_flash_attn_causal") catch (_) { panic("load tile_flash_attn_causal failed"); };
+    var cb_attn = dev.batch() catch (_) { panic("batch attn failed"); };
+    let refs_attn = [4]metal.BufRef{ q_buf.bind(), k_buf.bind(), v_buf.bind(), o_buf.bind() };
+    var attn_args = [16]u8{};
+    pack_u64(mut attn_args[..], 0, seq as u64);
+    pack_f32(mut attn_args[..], 8, scale);
+    let q_groups = ((seq + 15) / 16) as u64;
+    cb_attn.dispatch_groups(pipe_attn, refs_attn[..], attn_args[..], [3]u64{ q_groups, 1, 1 }, [3]u64{ 32, 1, 1 }) catch (_) {
+        panic("dispatch attn failed");
+    };
+    _ = cb_attn.commit_and_wait() catch (_) { panic("commit attn failed"); };
+
+    var attn_bad: usize = 0;
+    o_buf.with_f32() do (got) {
+        for (qr in 0..seq) {
+            var scores = [27]f32{};
+            var mx: f32 = -1.0e30;
+            for (kc in 0..(qr + 1)) {
+                var dot: f32 = 0.0;
+                for (h in 0..d) {
+                    dot += (q_host[qr * d + h] as f32) * (k_host[kc * d + h] as f32);
+                }
+                let sc = dot * scale;
+                scores[kc] = sc;
+                if (sc > mx) { mx = sc; }
+            }
+            var sum_e: f32 = 0.0;
+            for (kc in 0..(qr + 1)) {
+                scores[kc] = math.exp(scores[kc] - mx);
+                sum_e += scores[kc];
+            }
+            for (h in 0..d) {
+                var ref_o: f32 = 0.0;
+                for (kc in 0..(qr + 1)) {
+                    ref_o += (scores[kc] / sum_e) * (v_host[kc * d + h] as f32);
+                }
+                let diff = got[qr * d + h] - ref_o;
+                if (!(diff >= -0.02 && diff <= 0.02)) {
+                    if (attn_bad < 5) {
+                        io.print("attn mismatch ({},{}): got={} ref={}\n", qr, h, got[qr * d + h], ref_o);
+                    }
+                    attn_bad += 1;
+                }
+            }
+        }
+    } catch (_) { panic("read o failed"); };
+    if (attn_bad != 0) {
+        io.print("attn failed: {} mismatches\n", attn_bad);
+        panic("attn failed");
+    }
+
+    // --- Test 3: Helper with tile staging + 20 SIMD groups (640 threads > 16*32) ---
+    let n_sg: usize = 20;
+    let h_buf = dev.alloc_f32(n_sg) catch (_) { panic("alloc h_buf failed"); };
+    let pipe_hlp = dev.load_kernel("tile_helper_wide_tg") catch (_) { panic("load tile_helper_wide_tg failed"); };
+    var cb_hlp = dev.batch() catch (_) { panic("batch hlp failed"); };
+    let refs_hlp = [1]metal.BufRef{ h_buf.bind() };
+    cb_hlp.dispatch_groups(pipe_hlp, refs_hlp[..], [0]u8{}[..], [3]u64{ 1, 1, 1 }, [3]u64{ (n_sg * 32) as u64, 1, 1 }) catch (_) {
+        panic("dispatch hlp failed");
+    };
+    _ = cb_hlp.commit_and_wait() catch (_) { panic("commit hlp failed"); };
+    var hlp_bad: usize = 0;
+    h_buf.with_f32() do (got) {
+        for (sg in 0..n_sg) {
+            let want = ((sg + 1) as f32) * 8.0;
+            let diff = got[sg] - want;
+            if (!(diff >= -0.01 && diff <= 0.01)) {
+                io.print("helper wide tg mismatch sg={}: got={} want={}\n", sg, got[sg], want);
+                hlp_bad += 1;
+            }
+        }
+    } catch (_) { panic("read h_buf failed"); };
+    if (hlp_bad != 0) {
+        panic("helper wide tg failed");
+    }
+
+    // --- Test 4: Refactoring invariance (direct / helper / nested-helper) ---
+    let r_names = [3]str{ "refactor_direct", "refactor_helper", "refactor_nested" };
+    var r_args = [8]u8{};
+    pack_u64(mut r_args[..], 0, 100);
+    for (ri in 0..3 as usize) {
+        let r_buf = dev.alloc_f32(32) catch (_) { panic("alloc r_buf failed"); };
+        let pipe_r = dev.load_kernel(r_names[ri]) catch (_) { panic("load refactor kernel failed"); };
+        var cb_r = dev.batch() catch (_) { panic("batch r failed"); };
+        let refs_r = [1]metal.BufRef{ r_buf.bind() };
+        cb_r.dispatch_groups(pipe_r, refs_r[..], r_args[..], [3]u64{ 1, 1, 1 }, [3]u64{ 32, 1, 1 }) catch (_) {
+            panic("dispatch r failed");
+        };
+        _ = cb_r.commit_and_wait() catch (_) { panic("commit r failed"); };
+        var r_bad: usize = 0;
+        r_buf.with_f32() do (got) {
+            for (lane in 0..32 as usize) {
+                if (got[lane] != 107.0) { r_bad += 1; }
+            }
+        } catch (_) { panic("read r_buf failed"); };
+        if (r_bad != 0) {
+            io.print("refactor invariance failed on {}: {} bad\n", r_names[ri], r_bad);
+            panic("refactor invariance failed");
+        }
+    }
+
+    // --- Test 5: Kitchen-sink helper (@workgroup var + workgroup.sum + tile param/return + f32 MMA) ---
+    let ks_buf = dev.alloc_f32(64) catch (_) { panic("alloc ks_buf failed"); };
+    let pipe_ks = dev.load_kernel("kitchen_sink_outer") catch (_) { panic("load kitchen_sink_outer failed"); };
+    var cb_ks = dev.batch() catch (_) { panic("batch ks failed"); };
+    let refs_ks = [1]metal.BufRef{ ks_buf.bind() };
+    cb_ks.dispatch_groups(pipe_ks, refs_ks[..], [0]u8{}[..], [3]u64{ 1, 1, 1 }, [3]u64{ 64, 1, 1 }) catch (_) {
+        panic("dispatch ks failed");
+    };
+    _ = cb_ks.commit_and_wait() catch (_) { panic("commit ks failed"); };
+    var ks_bad: usize = 0;
+    ks_buf.with_f32() do (got) {
+        for (i in 0..64 as usize) {
+            // wg_total=64.0 + shared_bias=3.0 + row0=128.0 + sg_idx (0 or 1)
+            let want = 195.0 + ((i / 32) as f32);
+            let diff = got[i] - want;
+            if (!(diff >= -0.01 && diff <= 0.01)) {
+                if (ks_bad < 4) {
+                    io.print("kitchen_sink mismatch i={}: got={} want={}\n", i, got[i], want);
+                }
+                ks_bad += 1;
+            }
+        }
+    } catch (_) { panic("read ks_buf failed"); };
+    if (ks_bad != 0) {
+        panic("kitchen_sink failed");
+    }
+
+    // --- Test 6: Whole-rectangle Metal tile bounds & overflow enforcement ---
+    // Out-of-bounds store_bounds and overflowing stride (1 << 63) must fail
+    // `commit_and_wait()` and leave the destination buffer completely untouched.
+    // An empty active rectangle (vr == 0) must succeed even with huge stride.
+    let pipe_bp = dev.load_kernel("tile_bounds_probe") catch (_) { panic("load tile_bounds_probe failed"); };
+    let small_buf = dev.alloc_f32(32) catch (_) { panic("alloc small_buf failed"); };
+    var bp_args = [32]u8{};
+    // Case A: 8x8 store_bounds into a 32-element buffer (OOB, must fail & write nothing).
+    pack_u64(mut bp_args[..], 0, 0);
+    pack_u64(mut bp_args[..], 8, 8);
+    pack_u64(mut bp_args[..], 16, 8);
+    pack_u64(mut bp_args[..], 24, 8);
+    var cb_bp1 = dev.batch() catch (_) { panic("batch bp1 failed"); };
+    let refs_bp = [1]metal.BufRef{ small_buf.bind() };
+    cb_bp1.dispatch_groups(pipe_bp, refs_bp[..], bp_args[..], [3]u64{ 1, 1, 1 }, [3]u64{ 32, 1, 1 }) catch (_) {
+        panic("dispatch bp1 failed");
+    };
+    expect_metal_fail(cb_bp1.commit_and_wait(), "expected Metal OOB tile store_bounds to fail");
+
+    // Case B: overflowing 64-bit stride (1 << 63) with 4x2 active rectangle (must fail & write nothing).
+    pack_u64(mut bp_args[..], 0, 0);
+    pack_u64(mut bp_args[..], 8, (1 as u64) << 63);
+    pack_u64(mut bp_args[..], 16, 4);
+    pack_u64(mut bp_args[..], 24, 2);
+    var cb_bp2 = dev.batch() catch (_) { panic("batch bp2 failed"); };
+    cb_bp2.dispatch_groups(pipe_bp, refs_bp[..], bp_args[..], [3]u64{ 1, 1, 1 }, [3]u64{ 32, 1, 1 }) catch (_) {
+        panic("dispatch bp2 failed");
+    };
+    expect_metal_fail(cb_bp2.commit_and_wait(), "expected Metal overflowing-stride tile store_bounds to fail");
+
+    // Case C: empty active rectangle (vr == 0) with 64-bit stride (1 << 63) (must succeed).
+    pack_u64(mut bp_args[..], 0, 0);
+    pack_u64(mut bp_args[..], 8, (1 as u64) << 63);
+    pack_u64(mut bp_args[..], 16, 0);
+    pack_u64(mut bp_args[..], 24, 8);
+    var cb_bp3 = dev.batch() catch (_) { panic("batch bp3 failed"); };
+    cb_bp3.dispatch_groups(pipe_bp, refs_bp[..], bp_args[..], [3]u64{ 1, 1, 1 }, [3]u64{ 32, 1, 1 }) catch (_) {
+        panic("dispatch bp3 failed");
+    };
+    _ = cb_bp3.commit_and_wait() catch (_) { panic("expected empty-rectangle tile store_bounds to succeed"); };
+
+    // Confirm zero partial writes across all three dispatches.
+    var bp_bad: usize = 0;
+    small_buf.with_f32() do (got) {
+        for (i in 0..32 as usize) {
+            if (got[i] != 0.0) { bp_bad += 1; }
+        }
+    } catch (_) { panic("read small_buf failed"); };
+    if (bp_bad != 0) { panic("Metal OOB tile store performed partial writes"); }
+
+    // Case D: logical 4-byte sub-slice of a 256-byte (64 f32) buffer must fail 8x8 store_bounds & write nothing.
+    let big_buf = dev.alloc_f32(64) catch (_) { panic("alloc big_buf failed"); };
+    pack_u64(mut bp_args[..], 0, 0);
+    pack_u64(mut bp_args[..], 8, 8);
+    pack_u64(mut bp_args[..], 16, 8);
+    pack_u64(mut bp_args[..], 24, 8);
+    var cb_bp4 = dev.batch() catch (_) { panic("batch bp4 failed"); };
+    let refs_sub = [1]metal.BufRef{ big_buf.bind_slice(0, 4) };
+    cb_bp4.dispatch_groups(pipe_bp, refs_sub[..], bp_args[..], [3]u64{ 1, 1, 1 }, [3]u64{ 32, 1, 1 }) catch (_) {
+        panic("dispatch bp4 failed");
+    };
+    expect_metal_fail(cb_bp4.commit_and_wait(), "expected Metal logical sub-slice OOB tile store to fail");
+    var sub_bad: usize = 0;
+    big_buf.with_f32() do (got) {
+        for (i in 0..64 as usize) {
+            if (got[i] != 0.0) { sub_bad += 1; }
+        }
+    } catch (_) { panic("read big_buf failed"); };
+    if (sub_bad != 0) { panic("Metal logical sub-slice OOB store performed partial writes"); }
+
+    // --- Test 7: Sliced tile operand `src[1..]` (`KR_SLICE`) on Metal ---
+    let pipe_vp = dev.load_kernel("tile_view_probe") catch (_) { panic("load tile_view_probe failed"); };
+    var vp_host = List[f32].with_capacity(65);
+    for (i in 0..65 as usize) { vp_host.push((i as f32) * 0.5 + 1.0); }
+    let vp_src = dev.buffer_from_f32(vp_host[..]) catch (_) { panic("alloc vp_src failed"); };
+    let vp_out = dev.alloc_f32(64) catch (_) { panic("alloc vp_out failed"); };
+    var cb_vp1 = dev.batch() catch (_) { panic("batch vp1 failed"); };
+    let refs_vp1 = [2]metal.BufRef{ vp_src.bind(), vp_out.bind() };
+    cb_vp1.dispatch_groups(pipe_vp, refs_vp1[..], [0]u8{}[..], [3]u64{ 1, 1, 1 }, [3]u64{ 32, 1, 1 }) catch (_) {
+        panic("dispatch vp1 failed");
+    };
+    _ = cb_vp1.commit_and_wait() catch (_) { panic("commit vp1 failed"); };
+    var vp_bad: usize = 0;
+    vp_out.with_f32() do (got) {
+        for (i in 0..64 as usize) {
+            if (got[i] != vp_host[i + 1]) { vp_bad += 1; }
+        }
+    } catch (_) { panic("read vp_out failed"); };
+    if (vp_bad != 0) { panic("tile_view_probe values mismatch"); }
+    // Binding only 64 elements (256 bytes) leaves src[1..] with 63 < 64 elements -> must fail.
+    var cb_vp2 = dev.batch() catch (_) { panic("batch vp2 failed"); };
+    let refs_vp2 = [2]metal.BufRef{ vp_src.bind_slice(0, 256), vp_out.bind() };
+    cb_vp2.dispatch_groups(pipe_vp, refs_vp2[..], [0]u8{}[..], [3]u64{ 1, 1, 1 }, [3]u64{ 32, 1, 1 }) catch (_) {
+        panic("dispatch vp2 failed");
+    };
+    expect_metal_fail(cb_vp2.commit_and_wait(), "expected src[1..] OOB tile load to fail");
+
+    io.print("ok\n");
+}

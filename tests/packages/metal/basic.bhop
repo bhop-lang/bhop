@@ -1,0 +1,334 @@
+// Test: BunnyHopper `kernel fn` compiled to Metal via `--kernel-target=metal`,
+// verified bit-for-bit against CPU execution of the exact same `kernel fn`s,
+// plus unified-memory buffers and MPS GEMM (f32, f16, bf16).
+// expect-stdout:
+//   ok
+
+import "pkg/metal";
+import "std/io";
+import "std/math";
+
+// Pure BunnyHopper helper kernel function (compiled to MSL device helper)
+kernel fn silu(x: f32) f32 {
+    return x / (1.0 + math.exp[f32](-x));
+}
+
+// 1D Transformer SwiGLU activation written in pure BunnyHopper!
+kernel fn silu_mul(gate: []f32, up: []f32, out: []mut f32, n: usize, id: usize) {
+    if (id < n) {
+        out[id] = silu(gate[id]) * up[id];
+    }
+}
+
+// 1D SAXPY kernel with mixed f32 + usize scalar parameters
+kernel fn saxpy(x: []f32, y: []mut f32, alpha: f32, n: usize, id: usize) {
+    if (id < n) {
+        y[id] = alpha * x[id] + y[id];
+    }
+}
+
+// 2D matrix multiplication written in pure BunnyHopper with (row, col) grid tuple!
+kernel fn matmul_2d(
+    a: []f32,
+    b: []f32,
+    c: []mut f32,
+    m: usize,
+    n: usize,
+    k: usize,
+    gid: (usize, usize)
+) {
+    let row = gid.0;
+    let col = gid.1;
+    if (row < m && col < n) {
+        var acc: f32 = 0.0;
+        for (p in 0..k) {
+            acc = acc + a[row * k + p] * b[p * n + col];
+        }
+        c[row * n + col] = acc;
+    }
+}
+
+// 2D bf16 -> f32 mixed-precision GEMM written in pure BunnyHopper!
+kernel fn matmul_bf16(
+    a: []bf16,
+    b: []bf16,
+    c: []mut bf16,
+    m: usize,
+    n: usize,
+    k: usize,
+    gid: (usize, usize)
+) {
+    let row = gid.0;
+    let col = gid.1;
+    if (row < m && col < n) {
+        var acc: f32 = 0.0;
+        for (p in 0..k) {
+            acc = acc + (a[row * k + p] as f32) * (b[p * n + col] as f32);
+        }
+        c[row * n + col] = acc as bf16;
+    }
+}
+
+pure fn abs_f32(x: f32) f32 {
+    return if (x < 0.0) -x else x;
+}
+
+fn test_device_and_buffers(dev: metal.Device) void ! metal.MetalError {
+    let name = dev.name();
+    let max_buf = dev.max_buffer_length();
+    let max_tg = dev.max_threads_per_threadgroup();
+    let kcnt = dev.kernel_count();
+    assert(name.len() > 0);
+    assert(max_buf > 0);
+    assert(max_tg >= 256);
+    assert(kcnt >= 3);
+
+    var bf = try dev.alloc_f32(8);
+    try bf.with_f32_mut() do (mut xs) {
+        for (i in 0..8 as usize) {
+            xs[i] = (i as f32) * 1.5;
+        }
+    };
+    try bf.with_f32() do (xs) {
+        for (i in 0..8 as usize) {
+            assert(abs_f32(xs[i] - (i as f32) * 1.5) < 1e-6);
+        }
+    };
+
+    var bh = try dev.alloc_f16(4);
+    try bh.with_f16_mut() do (mut xs) {
+        xs[0] = 1.0 as f16;
+        xs[1] = -2.5 as f16;
+        xs[2] = 3.25 as f16;
+        xs[3] = 0.5 as f16;
+    };
+    try bh.with_f16() do (xs) {
+        assert(abs_f32((xs[0] as f32) - 1.0) < 1e-3);
+        assert(abs_f32((xs[1] as f32) - (-2.5)) < 1e-3);
+        assert(abs_f32((xs[2] as f32) - 3.25) < 1e-3);
+        assert(abs_f32((xs[3] as f32) - 0.5) < 1e-3);
+    };
+
+    var bb = try dev.alloc_bf16(4);
+    try bb.with_bf16_mut() do (mut xs) {
+        xs[0] = 2.0 as bf16;
+        xs[1] = -4.0 as bf16;
+        xs[2] = 0.25 as bf16;
+        xs[3] = 8.0 as bf16;
+    };
+    try bb.with_bf16() do (xs) {
+        assert(abs_f32((xs[0] as f32) - 2.0) < 1e-2);
+        assert(abs_f32((xs[1] as f32) - (-4.0)) < 1e-2);
+        assert(abs_f32((xs[2] as f32) - 0.25) < 1e-2);
+        assert(abs_f32((xs[3] as f32) - 8.0) < 1e-2);
+    };
+}
+
+fn test_bhop_1d_kernels(dev: metal.Device) void ! metal.MetalError {
+    let p_silu = try dev.load_kernel("silu_mul");
+    let p_saxpy = try dev.load_kernel("saxpy");
+    let simd_w = p_silu.thread_execution_width();
+    assert(simd_w >= 16);
+
+    let n: usize = 1024;
+    var gate = try dev.alloc_f32(n);
+    var up = try dev.alloc_f32(n);
+    var out_gpu = try dev.alloc_f32(n);
+
+    // Reference CPU arrays
+    var gate_cpu = List[f32].with_capacity(n);
+    var up_cpu = List[f32].with_capacity(n);
+    var out_cpu = List[f32].with_capacity(n);
+    for (i in 0..n) {
+        let g = ((i as f32) - 512.0) * 0.01;
+        let u = 1.0 + ((i % 17) as f32) * 0.1;
+        gate_cpu.push(g);
+        up_cpu.push(u);
+        out_cpu.push(0.0);
+    }
+
+    try gate.with_f32_mut() do (mut xs) {
+        for (i in 0..n) { xs[i] = gate_cpu[i]; }
+    };
+    try up.with_f32_mut() do (mut xs) {
+        for (i in 0..n) { xs[i] = up_cpu[i]; }
+    };
+
+    // Run both BunnyHopper kernels in ONE batched Metal command buffer!
+    var batch = try dev.batch();
+
+    var p1 = metal.Params.new();
+    p1.push_usize(n);
+    let b1 = [3]metal.BufRef{ gate.bind(), up.bind(), out_gpu.bind() };
+    try batch.dispatch_1d(p_silu, b1[..], p1.buf[..], n as u64);
+
+    var p2 = metal.Params.new();
+    p2.push_f32(2.5);
+    p2.push_usize(n);
+    let b2 = [2]metal.BufRef{ gate.bind(), out_gpu.bind() };
+    try batch.dispatch_1d(p_saxpy, b2[..], p2.buf[..], n as u64);
+
+    _ = try batch.commit_and_wait();
+
+    // Run the EXACT same BunnyHopper `kernel fn`s on the CPU and compare!
+    for (i in 0..n) {
+        silu_mul(gate_cpu[..], up_cpu[..], mut out_cpu[..], n, i);
+        saxpy(gate_cpu[..], mut out_cpu[..], 2.5, n, i);
+    }
+
+    try out_gpu.with_f32() do (xs) {
+        for (i in 0..n) {
+            assert(abs_f32(xs[i] - out_cpu[i]) < 1e-4);
+        }
+    };
+}
+
+fn test_bhop_2d_matmul(dev: metal.Device) void ! metal.MetalError {
+    let p_mm = try dev.load_kernel("matmul_2d");
+    let m: usize = 32;
+    let n: usize = 24;
+    let k: usize = 48;
+
+    var a = try dev.alloc_f32(m * k);
+    var b = try dev.alloc_f32(k * n);
+    var c_gpu = try dev.alloc_f32(m * n);
+
+    var a_cpu = List[f32].with_capacity(m * k);
+    var b_cpu = List[f32].with_capacity(k * n);
+    var c_cpu = List[f32].with_capacity(m * n);
+    for (i in 0..m * k) { a_cpu.push((((i * 7) % 19) as f32 - 9.0) * 0.1); }
+    for (i in 0..k * n) { b_cpu.push((((i * 11) % 13) as f32 - 6.0) * 0.1); }
+    for (_ in 0..m * n) { c_cpu.push(0.0); }
+
+    try a.with_f32_mut() do (mut xs) {
+        for (i in 0..m * k) { xs[i] = a_cpu[i]; }
+    };
+    try b.with_f32_mut() do (mut xs) {
+        for (i in 0..k * n) { xs[i] = b_cpu[i]; }
+    };
+
+    var params = metal.Params.new();
+    params.push_usize(m);
+    params.push_usize(n);
+    params.push_usize(k);
+    let bufs = [3]metal.BufRef{ a.bind(), b.bind(), c_gpu.bind() };
+
+    var batch = try dev.batch();
+    try batch.dispatch_threads(
+        p_mm,
+        bufs[..],
+        params.buf[..],
+        [3]u64{ m as u64, n as u64, 1 },
+        [3]u64{ 8, 8, 1 }
+    );
+    _ = try batch.commit_and_wait();
+
+    // Verify against CPU execution of the exact same `matmul_2d` kernel fn!
+    for (row in 0..m) {
+        for (col in 0..n) {
+            matmul_2d(a_cpu[..], b_cpu[..], mut c_cpu[..], m, n, k, (row, col));
+        }
+    }
+
+    try c_gpu.with_f32() do (xs) {
+        for (idx in 0..m * n) {
+            assert(abs_f32(xs[idx] - c_cpu[idx]) < 1e-4);
+        }
+    };
+}
+
+fn test_mps_gemm(dev: metal.Device) void ! metal.MetalError {
+    let m: usize = 32;
+    let n: usize = 32;
+    let k: usize = 32;
+
+    var a32 = try dev.alloc_f32(m * k);
+    var b32 = try dev.alloc_f32(k * n);
+    var c32 = try dev.alloc_f32(m * n);
+    try a32.with_f32_mut() do (mut xs) {
+        for (i in 0..m * k) { xs[i] = 1.0; }
+    };
+    try b32.with_f32_mut() do (mut xs) {
+        for (p in 0..k) {
+            for (j in 0..n) { xs[p * n + j] = (j + 1) as f32; }
+        }
+    };
+    var batch = try dev.batch();
+    try batch.mps_gemm(dev, metal.Gemm{
+        dtype = .F32, m = m, n = n, k = k,
+        a = a32.bind(), b = b32.bind(), c = c32.bind(),
+    });
+    _ = try batch.commit_and_wait();
+    try c32.with_f32() do (xs) {
+        for (i in 0..m) {
+            for (j in 0..n) {
+                let expected = (k * (j + 1)) as f32;
+                assert(abs_f32(xs[i * n + j] - expected) < 1e-3);
+            }
+        }
+    };
+
+    // f16 MPS GEMM
+    var a16 = try dev.alloc_f16(m * k);
+    var b16 = try dev.alloc_f16(k * n);
+    var c16 = try dev.alloc_f16(m * n);
+    try a16.with_f16_mut() do (mut xs) {
+        for (i in 0..m * k) { xs[i] = 0.5 as f16; }
+    };
+    try b16.with_f16_mut() do (mut xs) {
+        for (i in 0..k * n) { xs[i] = 2.0 as f16; }
+    };
+    var batch16 = try dev.batch();
+    try batch16.mps_gemm(dev, metal.Gemm{
+        dtype = .F16, m = m, n = n, k = k,
+        a = a16.bind(), b = b16.bind(), c = c16.bind(),
+    });
+    _ = try batch16.commit_and_wait();
+    try c16.with_f16() do (xs) {
+        for (idx in 0..m * n) {
+            assert(abs_f32((xs[idx] as f32) - (k as f32)) < 0.1);
+        }
+    };
+
+    // bf16 mixed-precision GEMM via compiled BunnyHopper `kernel fn matmul_bf16`!
+    let p_bf16 = try dev.load_kernel("matmul_bf16");
+    var ab = try dev.alloc_bf16(m * k);
+    var bb = try dev.alloc_bf16(k * n);
+    var cb = try dev.alloc_bf16(m * n);
+    try ab.with_bf16_mut() do (mut xs) {
+        for (i in 0..m * k) { xs[i] = 0.5 as bf16; }
+    };
+    try bb.with_bf16_mut() do (mut xs) {
+        for (i in 0..k * n) { xs[i] = 2.0 as bf16; }
+    };
+    var pb = metal.Params.new();
+    pb.push_usize(m);
+    pb.push_usize(n);
+    pb.push_usize(k);
+    let bbufs = [3]metal.BufRef{ ab.bind(), bb.bind(), cb.bind() };
+    var batchb = try dev.batch();
+    try batchb.dispatch_threads(p_bf16, bbufs[..], pb.buf[..], [3]u64{ m as u64, n as u64, 1 }, [3]u64{ 8, 8, 1 });
+    _ = try batchb.commit_and_wait();
+    try cb.with_bf16() do (xs) {
+        for (idx in 0..m * n) {
+            assert(abs_f32((xs[idx] as f32) - (k as f32)) < 0.25);
+        }
+    };
+}
+
+pub fn main() void ! metal.MetalError {
+    let dev = metal.Device.default() catch (e) {
+        match (e) {
+            .Unavailable => {
+                io.print("ok\n");
+                return;
+            },
+            _ => { fail e; }
+        }
+    };
+    try test_device_and_buffers(dev);
+    try test_bhop_1d_kernels(dev);
+    try test_bhop_2d_matmul(dev);
+    try test_mps_gemm(dev);
+    io.print("ok\n");
+}

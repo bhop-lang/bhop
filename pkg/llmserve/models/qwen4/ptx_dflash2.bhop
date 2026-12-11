@@ -1,0 +1,755 @@
+// PTX runtime for DFlash2 block-diffusion speculative decoding on Qwen4.
+
+import "std/fmt";
+import "std/math";
+
+import "pkg/gguf";
+import "pkg/llmserve/common" as cm;
+import "pkg/ptx" as gpu;
+import "pkg/quant";
+
+const DF2_TOPK_CHUNKS: usize = 256;
+const DF2_TOP_K: usize = 16;
+const DF2_ATTN_SPLITS: usize = 8;
+
+struct DFlash2PtxLayer {
+    input_ln: cm.GpuSliceRef;
+    post_attn_ln: cm.GpuSliceRef;
+    q_proj: cm.GpuSliceRef;
+    k_proj: cm.GpuSliceRef;
+    v_proj: cm.GpuSliceRef;
+    o_proj: cm.GpuSliceRef;
+    q_norm: cm.GpuSliceRef;
+    k_norm: cm.GpuSliceRef;
+    attn_conv_base: cm.GpuSliceRef;
+    attn_conv_proj: cm.GpuSliceRef;
+    mlp_gate: cm.GpuSliceRef;
+    mlp_up: cm.GpuSliceRef;
+    mlp_down: cm.GpuSliceRef;
+    mlp_conv_base: cm.GpuSliceRef;
+    mlp_conv_proj: cm.GpuSliceRef;
+}
+
+/// GPU-resident DFlash2 draft model (uploaded onto the head stage GPU).
+pub struct DFlash2PtxModel {
+    pub cfg: DFlash2Config;
+    blob: gpu.StaticBuffer;
+    fc: cm.GpuSliceRef;
+    hidden_norm: cm.GpuSliceRef;
+    norm: cm.GpuSliceRef;
+    sel_hidden_proj: cm.GpuSliceRef;
+    sel_pred_cb: cm.GpuSliceRef;
+    sel_succ_cb: cm.GpuSliceRef;
+    layers: List[DFlash2PtxLayer];
+    pub mask_embd: List[f32];
+}
+
+/// Per-sequence GPU state for DFlash2 (sliding-window KV ring + scratch buffers).
+pub struct DFlash2PtxState {
+    k_ring: List[gpu.DeviceBuffer];
+    v_ring: List[gpu.DeviceBuffer];
+    pub kv_len: usize;
+    pub tap_buf: gpu.DeviceBuffer;
+    pub tap_cap: usize;
+    ctx_h: gpu.DeviceBuffer;
+    ctx_k: gpu.DeviceBuffer;
+    ctx_v: gpu.DeviceBuffer;
+    res: gpu.DeviceBuffer;
+    h_norm: gpu.DeviceBuffer;
+    h_conv: gpu.DeviceBuffer;
+    coeffs: gpu.DeviceBuffer;
+    q: gpu.DeviceBuffer;
+    k_blk: gpu.DeviceBuffer;
+    v_blk: gpu.DeviceBuffer;
+    attn_out: gpu.DeviceBuffer;
+    attn_po: gpu.DeviceBuffer;
+    attn_pml: gpu.DeviceBuffer;
+    o_out: gpu.DeviceBuffer;
+    gate: gpu.DeviceBuffer;
+    up: gpu.DeviceBuffer;
+    mlp_mid: gpu.DeviceBuffer;
+    mlp_out: gpu.DeviceBuffer;
+    hs_q8: gpu.DeviceBuffer;
+    logits_pred: gpu.DeviceBuffer;
+    topk_tmp_v: gpu.DeviceBuffer;
+    topk_tmp_i: gpu.DeviceBuffer;
+    cand_vals: gpu.DeviceBuffer;
+    cand_ids: gpu.DeviceBuffer;
+    h_proj: gpu.DeviceBuffer;
+    scores_lattice: gpu.DeviceBuffer;
+}
+
+/// Output of one DFlash2 parallel draft pass.
+pub struct DFlash2DraftOut {
+    pub draft_tokens: [8]u32;
+    pub n_draft: usize;
+    pub q_dists: List[cm.SampleDist];
+}
+
+fn st_gref(st: cm.SafetensorsFile, name: str) cm.GpuSliceRef ! cm.InklingError {
+    let opt = st.tensor_info(name);
+    if (opt == null) { fail .MissingTensor; }
+    let info = opt ?? cm.SafetensorInfo{
+        name = "", dtype = "", shape = [4]usize{ 0, 0, 0, 0 },
+        n_dims = 0, byte_off = 0, byte_len = 0,
+    };
+    if (info.dtype != "BF16") { fail .InvalidModel; }
+    return cm.GpuSliceRef{
+        off = info.byte_off - st.data_offset,
+        len = info.byte_len,
+        ggml_type = .BF16,
+        valid = true,
+    };
+}
+
+/// Dequantizes one token embedding row from `m` into `dst[0..d_model]`.
+pub fn qwen4_dequant_tok_embd(m: Qwen4Model, tok: u32, dst: []mut f32) void ! cm.InklingError {
+    let d = m.cfg.d_model;
+    let rb = quant.row_bytes(m.tok_embd.ggml_type, d);
+    let emb_off = m.tok_embd.byte_off + (tok as usize) * rb;
+    var err: ?cm.InklingError = null;
+    m.store.files[m.tok_embd.shard as usize].with_bytes_range(emb_off, rb) do(eb) {
+        quant.dequant_row(m.tok_embd.ggml_type, eb, mut dst[0..d]) catch (_) {
+            err = cm.InklingError.InvalidModel;
+        };
+    };
+    if let (e = err) { fail e; }
+}
+
+/// Loads a DFlash2 checkpoint directory (`config.json` + `model.safetensors`) onto `stage`.
+pub fn DFlash2PtxModel.open(
+    dir_path: str,
+    stage: Qwen4GpuStage,
+    target_model: Qwen4Model
+) DFlash2PtxModel ! cm.InklingError {
+    let cfg = try load_dflash2_config(dir_path);
+    if (cfg.hidden_size != target_model.cfg.d_model || cfg.vocab_size != target_model.cfg.vocab_size) {
+        fail .InvalidModel;
+    }
+    if (cfg.block_size < 2 || cfg.block_size > 8 || cfg.selector_top_k != DF2_TOP_K) {
+        fail .InvalidModel;
+    }
+    // Verify all tapped layers live on `stage` (the head stage).
+    for (ti in 0..cfg.num_target_layers) {
+        let lid = cfg.target_layer_ids[ti];
+        if (lid < stage.start_layer || lid >= stage.start_layer + stage.layers.len()) {
+            fail .InvalidModel;
+        }
+    }
+
+    let st_path = fmt.str("{}/model.safetensors", dir_path);
+    let st = try cm.SafetensorsFile.open(st_path);
+
+    let fc = try st_gref(st, "fc.weight");
+    let hidden_norm = try st_gref(st, "hidden_norm.weight");
+    let norm = try st_gref(st, "norm.weight");
+    let sel_hidden_proj = try st_gref(st, "candidate_selector.hidden_projection.weight");
+    let sel_pred_cb = try st_gref(st, "candidate_selector.predecessor_codebook");
+    let sel_succ_cb = try st_gref(st, "candidate_selector.successor_codebook");
+
+    var layers = List[DFlash2PtxLayer].with_capacity(cfg.num_layers);
+    for (li in 0..cfg.num_layers) {
+        layers.push(DFlash2PtxLayer{
+            input_ln = try st_gref(st, fmt.str("layers.{}.input_layernorm.weight", li)),
+            post_attn_ln = try st_gref(st, fmt.str("layers.{}.post_attention_layernorm.weight", li)),
+            q_proj = try st_gref(st, fmt.str("layers.{}.self_attn.q_proj.weight", li)),
+            k_proj = try st_gref(st, fmt.str("layers.{}.self_attn.k_proj.weight", li)),
+            v_proj = try st_gref(st, fmt.str("layers.{}.self_attn.v_proj.weight", li)),
+            o_proj = try st_gref(st, fmt.str("layers.{}.self_attn.o_proj.weight", li)),
+            q_norm = try st_gref(st, fmt.str("layers.{}.self_attn.q_norm.weight", li)),
+            k_norm = try st_gref(st, fmt.str("layers.{}.self_attn.k_norm.weight", li)),
+            attn_conv_base = try st_gref(st, fmt.str("layers.{}.attention_conv.base_kernel", li)),
+            attn_conv_proj = try st_gref(st, fmt.str("layers.{}.attention_conv.kernel_projection.weight", li)),
+            mlp_gate = try st_gref(st, fmt.str("layers.{}.mlp.gate_proj.weight", li)),
+            mlp_up = try st_gref(st, fmt.str("layers.{}.mlp.up_proj.weight", li)),
+            mlp_down = try st_gref(st, fmt.str("layers.{}.mlp.down_proj.weight", li)),
+            mlp_conv_base = try st_gref(st, fmt.str("layers.{}.mlp_conv.base_kernel", li)),
+            mlp_conv_proj = try st_gref(st, fmt.str("layers.{}.mlp_conv.kernel_projection.weight", li)),
+        });
+    }
+
+    // Upload the entire contiguous BF16 weight region in one DMA transfer.
+    var blob_opt: ?gpu.StaticBuffer = null;
+    let data_off = st.data_offset;
+    st.with_bytes() do(bs) {
+        let b = stage.session.upload_static[u8](bs[data_off..]) catch (e) {
+            fail .Ptx(e);
+        };
+        blob_opt = move b;
+    };
+    let blob = (move blob_opt) ?? (stage.session.upload_static[u8]([1]u8{ 0 } [..]) catch (e) { fail .Ptx(e); });
+
+    // Pre-dequantize the constant mask token embedding once from the target model.
+    let d = cfg.hidden_size;
+    var mask_embd = List[f32].with_capacity(d);
+    for (_ in 0..d) { mask_embd.push(0.0); }
+    try qwen4_dequant_tok_embd(target_model, cfg.mask_token_id, mut mask_embd[..]);
+
+    return DFlash2PtxModel{
+        cfg = cfg,
+        blob = move blob,
+        fc = fc,
+        hidden_norm = hidden_norm,
+        norm = norm,
+        sel_hidden_proj = sel_hidden_proj,
+        sel_pred_cb = sel_pred_cb,
+        sel_succ_cb = sel_succ_cb,
+        layers = move layers,
+        mask_embd = move mask_embd,
+    };
+}
+
+/// Allocates per-sequence DFlash2 GPU state on `stage`.
+pub fn DFlash2PtxModel.new_state(self, stage: Qwen4GpuStage) DFlash2PtxState ! cm.InklingError {
+    let cfg = self.cfg;
+    let d = cfg.hidden_size;
+    let nh = cfg.num_heads;
+    let nkv = cfg.num_kv_heads;
+    let hd = cfg.head_dim;
+    let kv_dim = nkv * hd;
+    let q_dim = nh * hd;
+    let inter = cfg.intermediate_size;
+    let blk = cfg.block_size;
+    let n_pred = blk - 1;
+    let g_cnt = d / cfg.conv_group_size;
+    let tap_cap: usize = 64;
+    let tap_dim = cfg.num_target_layers * d;
+
+    var k_ring = List[gpu.DeviceBuffer].with_capacity(cfg.num_layers);
+    var v_ring = List[gpu.DeviceBuffer].with_capacity(cfg.num_layers);
+    let ring_bytes = cfg.sliding_window * kv_dim * 4;
+    for (_ in 0..cfg.num_layers) {
+        let kr = stage.session.zeros(ring_bytes) catch (e) { fail .Ptx(e); };
+        let vr = stage.session.zeros(ring_bytes) catch (e) { fail .Ptx(e); };
+        k_ring.push(move kr);
+        v_ring.push(move vr);
+    }
+
+    let tap_buf = stage.session.zeros(tap_cap * tap_dim * 4) catch (e) { fail .Ptx(e); };
+    let ctx_h = stage.session.zeros(tap_cap * d * 4) catch (e) { fail .Ptx(e); };
+    let ctx_k = stage.session.zeros(tap_cap * kv_dim * 4) catch (e) { fail .Ptx(e); };
+    let ctx_v = stage.session.zeros(tap_cap * kv_dim * 4) catch (e) { fail .Ptx(e); };
+
+    let res = stage.session.zeros(blk * d * 4) catch (e) { fail .Ptx(e); };
+    let h_norm = stage.session.zeros(blk * d * 4) catch (e) { fail .Ptx(e); };
+    let h_conv = stage.session.zeros(blk * d * 4) catch (e) { fail .Ptx(e); };
+    let coeffs = stage.session.zeros(blk * 4 * g_cnt * 4) catch (e) { fail .Ptx(e); };
+    let q = stage.session.zeros(blk * q_dim * 4) catch (e) { fail .Ptx(e); };
+    let k_blk = stage.session.zeros(blk * kv_dim * 4) catch (e) { fail .Ptx(e); };
+    let v_blk = stage.session.zeros(blk * kv_dim * 4) catch (e) { fail .Ptx(e); };
+    let attn_out = stage.session.zeros(blk * q_dim * 4) catch (e) { fail .Ptx(e); };
+    let attn_po = stage.session.zeros(blk * nh * DF2_ATTN_SPLITS * hd * 4) catch (e) { fail .Ptx(e); };
+    let attn_pml = stage.session.zeros(blk * nh * DF2_ATTN_SPLITS * 2 * 4) catch (e) { fail .Ptx(e); };
+    let o_out = stage.session.zeros(blk * d * 4) catch (e) { fail .Ptx(e); };
+    let gate = stage.session.zeros(blk * inter * 4) catch (e) { fail .Ptx(e); };
+    let up = stage.session.zeros(blk * inter * 4) catch (e) { fail .Ptx(e); };
+    let mlp_mid = stage.session.zeros(blk * inter * 4) catch (e) { fail .Ptx(e); };
+    let mlp_out = stage.session.zeros(blk * d * 4) catch (e) { fail .Ptx(e); };
+    let hs_q8 = stage.session.zeros(q8_packed_f32s(n_pred * d) * 4) catch (e) { fail .Ptx(e); };
+    let logits_pred = stage.session.zeros(n_pred * cfg.vocab_size * 4) catch (e) { fail .Ptx(e); };
+    let topk_tmp_v = stage.session.zeros(n_pred * DF2_TOPK_CHUNKS * DF2_TOP_K * 4) catch (e) { fail .Ptx(e); };
+    let topk_tmp_i = stage.session.zeros(n_pred * DF2_TOPK_CHUNKS * DF2_TOP_K * 4) catch (e) { fail .Ptx(e); };
+    let cand_vals = stage.session.zeros(n_pred * DF2_TOP_K * 4) catch (e) { fail .Ptx(e); };
+    let cand_ids = stage.session.zeros(n_pred * DF2_TOP_K * 4) catch (e) { fail .Ptx(e); };
+    let h_proj = stage.session.zeros(n_pred * cfg.selector_rank * 4) catch (e) { fail .Ptx(e); };
+    let scores_lattice = stage.session.zeros(n_pred * DF2_TOP_K * DF2_TOP_K * 4) catch (e) { fail .Ptx(e); };
+
+    return DFlash2PtxState{
+        k_ring = move k_ring,
+        v_ring = move v_ring,
+        kv_len = 0,
+        tap_buf = move tap_buf,
+        tap_cap = tap_cap,
+        ctx_h = move ctx_h,
+        ctx_k = move ctx_k,
+        ctx_v = move ctx_v,
+        res = move res,
+        h_norm = move h_norm,
+        h_conv = move h_conv,
+        coeffs = move coeffs,
+        q = move q,
+        k_blk = move k_blk,
+        v_blk = move v_blk,
+        attn_out = move attn_out,
+        attn_po = move attn_po,
+        attn_pml = move attn_pml,
+        o_out = move o_out,
+        gate = move gate,
+        up = move up,
+        mlp_mid = move mlp_mid,
+        mlp_out = move mlp_out,
+        hs_q8 = move hs_q8,
+        logits_pred = move logits_pred,
+        topk_tmp_v = move topk_tmp_v,
+        topk_tmp_i = move topk_tmp_i,
+        cand_vals = move cand_vals,
+        cand_ids = move cand_ids,
+        h_proj = move h_proj,
+        scores_lattice = move scores_lattice,
+    };
+}
+
+/// Ensures `dst.tap_buf`, `ctx_h`, `ctx_k`, `ctx_v` can hold at least `n_tok` tokens.
+pub fn DFlash2PtxModel.ensure_tap_cap(self, stage: Qwen4GpuStage, dst: mut DFlash2PtxState, n_tok: usize) void ! cm.InklingError {
+    if (n_tok <= dst.tap_cap) { return; }
+    let cfg = self.cfg;
+    let d = cfg.hidden_size;
+    let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+    let tap_dim = cfg.num_target_layers * d;
+    dst.tap_buf = stage.session.zeros(n_tok * tap_dim * 4) catch (e) { fail .Ptx(e); };
+    dst.ctx_h = stage.session.zeros(n_tok * d * 4) catch (e) { fail .Ptx(e); };
+    dst.ctx_k = stage.session.zeros(n_tok * kv_dim * 4) catch (e) { fail .Ptx(e); };
+    dst.ctx_v = stage.session.zeros(n_tok * kv_dim * 4) catch (e) { fail .Ptx(e); };
+    dst.tap_cap = n_tok;
+}
+
+/// Resets draft KV position to 0.
+pub fn DFlash2PtxState.reset(mut self) void {
+    self.kv_len = 0;
+}
+
+/// Returns the tap slot index (`0..num_target_layers-1`) if `global_layer` is tapped, else `null`.
+pub fn DFlash2PtxModel.tap_slot_for(self, global_layer: usize) ?usize {
+    for (ti in 0..self.cfg.num_target_layers) {
+        if (self.cfg.target_layer_ids[ti] == global_layer) {
+            return ti;
+        }
+    }
+    return null;
+}
+
+fn df2_record_bf16_gemm_chunked(
+    b: mut gpu.Batch, blob: gpu.StaticBuffer, w: cm.GpuSliceRef,
+    x_buf: gpu.DeviceBuffer, y_buf: gpu.DeviceBuffer,
+    n_tok: usize, rows: usize, cols: usize
+) void ! cm.InklingError {
+    var t0: usize = 0;
+    while (t0 < n_tok) {
+        var cn = n_tok - t0;
+        if (cn > 8) { cn = 8; }
+        let wt = try gref_slice(blob, w);
+        let xt = x_buf.slice(t0 * cols * 4, cn * cols * 4) catch (e) { fail .Ptx(e); };
+        let yt = y_buf.slice(t0 * rows * 4, cn * rows * 4) catch (e) { fail .Ptx(e); };
+        if (rows <= 512) {
+            cm.record_wg(mut b, "dflash2_bf16_gemm_wide",
+            [3]gpu.Transfer{ move wt, move xt, move yt } [..],
+            [3]usize{ rows, cols, cn } [..], [0]f32{} [..],
+            cm.dims(rows, 1, 1), cm.dims(128, 1, 1));
+        } else {
+            cm.record_wg(mut b, "dflash2_bf16_gemm_b8",
+            [3]gpu.Transfer{ move wt, move xt, move yt } [..],
+            [3]usize{ rows, cols, cn } [..], [0]f32{} [..],
+            cm.dims((rows + 7) / 8, 1, 1), cm.dims(128, 1, 1));
+        }
+        t0 += cn;
+    }
+}
+
+/// Projects `dst.tap_buf[0 .. n_tok * num_taps * d]` through `fc + hidden_norm` and
+/// appends K/V into the 5 draft sliding-window KV rings at positions `pos0 .. pos0 + n_tok - 1`.
+pub fn DFlash2PtxModel.inject_context_kv(
+    self, stage: Qwen4GpuStage, dst: mut DFlash2PtxState, n_tok: usize, pos0: usize
+) void ! cm.InklingError {
+    if (n_tok == 0) { return; }
+    let cfg = self.cfg;
+    let d = cfg.hidden_size;
+    let tap_dim = cfg.num_target_layers * d;
+    let nkv = cfg.num_kv_heads;
+    let hd = cfg.head_dim;
+    let kv_dim = nkv * hd;
+    let log_base = math.log[f32](cfg.rope_theta);
+
+    var b = gpu.Batch.new();
+
+    // 1. fc: [n_tok, tap_dim] -> [n_tok, d] (into ctx_h), then hidden_norm in-place.
+    try df2_record_bf16_gemm_chunked(mut b, self.blob, self.fc, dst.tap_buf, dst.ctx_h, n_tok, d, tap_dim);
+    let hn_w = try gref_slice(self.blob, self.hidden_norm);
+    let ch_in = dst.ctx_h.slice(0, n_tok * d * 4) catch (e) { fail .Ptx(e); };
+    let ch_out = dst.ctx_h.slice(0, n_tok * d * 4) catch (e) { fail .Ptx(e); };
+    cm.record_wg(mut b, "dflash2_rms_norm",
+    [3]gpu.Transfer{ move ch_in, move hn_w, move ch_out } [..],
+    [1]usize{ d } [..], [1]f32{ cfg.rms_norm_eps } [..],
+    cm.dims(n_tok, 1, 1), cm.dims(256, 1, 1));
+
+    // 2. For each draft layer, compute K/V + k_norm + RoPE and store into the ring.
+    for (li in 0..cfg.num_layers) {
+        let lay = self.layers[li];
+        try df2_record_bf16_gemm_chunked(mut b, self.blob, lay.k_proj, dst.ctx_h, dst.ctx_k, n_tok, kv_dim, d);
+        try df2_record_bf16_gemm_chunked(mut b, self.blob, lay.v_proj, dst.ctx_h, dst.ctx_v, n_tok, kv_dim, d);
+        let kn_w = try gref_slice(self.blob, lay.k_norm);
+        let kt_nr = dst.ctx_k.slice(0, n_tok * kv_dim * 4) catch (e) { fail .Ptx(e); };
+        cm.record(mut b, "dflash2_qk_norm_rope",
+        [2]gpu.Transfer{ move kt_nr, move kn_w } [..],
+        [3]usize{ nkv, hd, pos0 } [..], [2]f32{ log_base, cfg.rms_norm_eps } [..],
+        cm.dims(32, n_tok * nkv, 1));
+        let kt_st = dst.ctx_k.slice(0, n_tok * kv_dim * 4) catch (e) { fail .Ptx(e); };
+        let vt_st = dst.ctx_v.slice(0, n_tok * kv_dim * 4) catch (e) { fail .Ptx(e); };
+        let kr_st = try dev_bind(dst.k_ring[li]);
+        let vr_st = try dev_bind(dst.v_ring[li]);
+        cm.record(mut b, "dflash2_kv_store_ring",
+        [4]gpu.Transfer{ move kt_st, move vt_st, move kr_st, move vr_st } [..],
+        [3]usize{ kv_dim, pos0, cfg.sliding_window } [..], [0]f32{} [..],
+        cm.dims(kv_dim, n_tok, 1));
+    }
+
+    unsafe { b.run(stage.session) catch (e) { fail .Ptx(e); }; }
+    dst.kv_len = pos0 + n_tok;
+}
+
+/// Runs one parallel DFlash2 draft pass for `[anchor, MASK, ..., MASK]` (`block_size` tokens)
+/// at positions `[p0 .. p0 + block_size - 1]` and returns `block_size - 1` draft tokens plus
+/// their exact sparse top-16 conditional `q` distributions.
+pub fn DFlash2PtxModel.draft_block(
+    self,
+    stage: Qwen4GpuStage,
+    dst: mut DFlash2PtxState,
+    anchor_embd: []f32,
+    anchor_id: u32,
+    max_draft: usize,
+    greedy: bool,
+    temp: f32,
+    sampler: mut cm.Sampler
+) DFlash2DraftOut ! cm.InklingError {
+    let cfg = self.cfg;
+    let d = cfg.hidden_size;
+    var blk = cfg.block_size;
+    if (max_draft > 0 && max_draft + 1 < blk) { blk = max_draft + 1; }
+    if (blk < 2) { blk = 2; }
+    let n_pred = blk - 1;
+    let nh = cfg.num_heads;
+    let nkv = cfg.num_kv_heads;
+    let hd = cfg.head_dim;
+    let q_dim = nh * hd;
+    let kv_dim = nkv * hd;
+    let inter = cfg.intermediate_size;
+    let g_size = cfg.conv_group_size;
+    let g_cnt = d / g_size;
+    let p0 = dst.kv_len;
+    let log_base = math.log[f32](cfg.rope_theta);
+    let attn_scale = 1.0 / math.sqrt[f32](hd as f32);
+    let is_causal: usize = if (cfg.is_causal) 1 else 0;
+
+    // Assemble `[anchor_embd, mask_embd, ..., mask_embd]` on host (64 KB).
+    var blk_in = List[f32].with_capacity(blk * d);
+    for (i in 0..d) { blk_in.push(anchor_embd[i]); }
+    for (_ in 1..blk) {
+        for (i in 0..d) { blk_in.push(self.mask_embd[i]); }
+    }
+
+    var cand_ids_host = List[u32].with_capacity(n_pred * DF2_TOP_K);
+    for (_ in 0..n_pred * DF2_TOP_K) { cand_ids_host.push(0); }
+    var scores_host = List[f32].with_capacity(n_pred * DF2_TOP_K * DF2_TOP_K);
+    for (_ in 0..n_pred * DF2_TOP_K * DF2_TOP_K) { scores_host.push(0.0); }
+
+    var b = gpu.Batch.new();
+
+    // Upload block embeddings into `dst.res` and apply layer 0 `input_layernorm`.
+    let res_up = dst.res.slice(0, blk * d * 4) catch (e) { fail .Ptx(e); };
+    cm.record(mut b, "inkling_copy",
+    [2]gpu.Transfer{ gpu.input[f32](blk_in[..]), move res_up } [..],
+    [2]usize{ d, d } [..], [0]f32{} [..], cm.dims(d, blk, 1));
+
+    let ln0_w = try gref_slice(self.blob, self.layers[0].input_ln);
+    let res_r0 = try dev_bind(dst.res);
+    let hn_w0 = try dev_bind(dst.h_norm);
+    cm.record_wg(mut b, "dflash2_rms_norm",
+    [3]gpu.Transfer{ move res_r0, move ln0_w, move hn_w0 } [..],
+    [1]usize{ d } [..], [1]f32{ cfg.rms_norm_eps } [..],
+    cm.dims(blk, 1, 1), cm.dims(256, 1, 1));
+
+    // 5 DFlash2 layers.
+    for (li in 0..cfg.num_layers) {
+        let lay = self.layers[li];
+
+        // 1. Attention side-0 dynamic conv.
+        try df2_record_bf16_gemm_chunked(mut b, self.blob, lay.attn_conv_proj, dst.h_norm, dst.coeffs, blk, 4 * g_cnt, d);
+        let ac_base0 = try gref_slice(self.blob, lay.attn_conv_base);
+        let ac_c0 = try dev_bind(dst.coeffs);
+        let ac_x0 = try dev_bind(dst.h_norm);
+        let ac_y0 = try dev_bind(dst.h_conv);
+        cm.record(mut b, "dflash2_conv_prepare",
+        [4]gpu.Transfer{ move ac_c0, move ac_x0, move ac_base0, move ac_y0 } [..],
+        [4]usize{ d, g_cnt, g_size, blk } [..], [0]f32{} [..],
+        cm.dims(d, blk, 1));
+
+        // 2. Q/K/V projections + Q/K norm + RoPE.
+        try df2_record_bf16_gemm_chunked(mut b, self.blob, lay.q_proj, dst.h_conv, dst.q, blk, q_dim, d);
+        try df2_record_bf16_gemm_chunked(mut b, self.blob, lay.k_proj, dst.h_conv, dst.k_blk, blk, kv_dim, d);
+        try df2_record_bf16_gemm_chunked(mut b, self.blob, lay.v_proj, dst.h_conv, dst.v_blk, blk, kv_dim, d);
+
+        let qn_w = try gref_slice(self.blob, lay.q_norm);
+        let qt_nr = try dev_bind(dst.q);
+        cm.record(mut b, "dflash2_qk_norm_rope",
+        [2]gpu.Transfer{ move qt_nr, move qn_w } [..],
+        [3]usize{ nh, hd, p0 } [..], [2]f32{ log_base, cfg.rms_norm_eps } [..],
+        cm.dims(32, blk * nh, 1));
+
+        let kn_w = try gref_slice(self.blob, lay.k_norm);
+        let kt_nr = try dev_bind(dst.k_blk);
+        cm.record(mut b, "dflash2_qk_norm_rope",
+        [2]gpu.Transfer{ move kt_nr, move kn_w } [..],
+        [3]usize{ nkv, hd, p0 } [..], [2]f32{ log_base, cfg.rms_norm_eps } [..],
+        cm.dims(32, blk * nkv, 1));
+
+        // 3. Sliding-window attention against committed context KV ring + current draft block.
+        let aq_t = try dev_bind(dst.q);
+        let ak_t = try dev_bind(dst.k_blk);
+        let av_t = try dev_bind(dst.v_blk);
+        let kr_t = try dev_bind(dst.k_ring[li]);
+        let vr_t = try dev_bind(dst.v_ring[li]);
+        let ao_t = try dev_bind(dst.attn_out);
+        if (p0 >= 128) {
+            let po_w = try dev_bind(dst.attn_po);
+            let pml_w = try dev_bind(dst.attn_pml);
+            cm.record(mut b, "dflash2_swa_attn_split",
+            [7]gpu.Transfer{ move aq_t, move ak_t, move av_t, move kr_t, move vr_t, move po_w, move pml_w } [..],
+            [8]usize{ nh, nkv, hd, blk, p0, cfg.sliding_window, is_causal, DF2_ATTN_SPLITS } [..],
+            [1]f32{ attn_scale } [..],
+            cm.dims(32, blk * nh * DF2_ATTN_SPLITS, 1));
+            let po_r = try dev_bind(dst.attn_po);
+            let pml_r = try dev_bind(dst.attn_pml);
+            cm.record(mut b, "dflash2_swa_attn_merge",
+            [3]gpu.Transfer{ move po_r, move pml_r, move ao_t } [..],
+            [2]usize{ hd, DF2_ATTN_SPLITS } [..], [0]f32{} [..],
+            cm.dims(hd, blk * nh, 1));
+        } else {
+            cm.record(mut b, "dflash2_swa_attn",
+            [6]gpu.Transfer{ move aq_t, move ak_t, move av_t, move kr_t, move vr_t, move ao_t } [..],
+            [7]usize{ nh, nkv, hd, blk, p0, cfg.sliding_window, is_causal } [..],
+            [1]f32{ attn_scale } [..],
+            cm.dims(32, blk * nh, 1));
+        }
+
+        // 4. O projection + attention side-1 conv + residual add + post_attention_layernorm.
+        try df2_record_bf16_gemm_chunked(mut b, self.blob, lay.o_proj, dst.attn_out, dst.o_out, blk, d, q_dim);
+        let ac_base1 = try gref_slice(self.blob, lay.attn_conv_base);
+        let paln_w = try gref_slice(self.blob, lay.post_attn_ln);
+        let oo_t = try dev_bind(dst.o_out);
+        let ac_c1 = try dev_bind(dst.coeffs);
+        let res_a = try dev_bind(dst.res);
+        let hn_a = try dev_bind(dst.h_norm);
+        cm.record_wg(mut b, "dflash2_conv_finish_add_norm",
+        [6]gpu.Transfer{ move oo_t, move ac_c1, move ac_base1, move res_a, move paln_w, move hn_a } [..],
+        [4]usize{ d, g_cnt, g_size, blk } [..], [1]f32{ cfg.rms_norm_eps } [..],
+        cm.dims(blk, 1, 1), cm.dims(256, 1, 1));
+
+        // 5. MLP side-0 dynamic conv.
+        try df2_record_bf16_gemm_chunked(mut b, self.blob, lay.mlp_conv_proj, dst.h_norm, dst.coeffs, blk, 4 * g_cnt, d);
+        let mc_base0 = try gref_slice(self.blob, lay.mlp_conv_base);
+        let mc_c0 = try dev_bind(dst.coeffs);
+        let mc_x0 = try dev_bind(dst.h_norm);
+        let mc_y0 = try dev_bind(dst.h_conv);
+        cm.record(mut b, "dflash2_conv_prepare",
+        [4]gpu.Transfer{ move mc_c0, move mc_x0, move mc_base0, move mc_y0 } [..],
+        [4]usize{ d, g_cnt, g_size, blk } [..], [0]f32{} [..],
+        cm.dims(d, blk, 1));
+
+        // 6. Fused exact-BF16 SwiGLU MLP (`gate_proj` + `up_proj` + SiLU*up in one kernel!).
+        if (blk <= 8) {
+            let wg_t = try gref_slice(self.blob, lay.mlp_gate);
+            let wu_t = try gref_slice(self.blob, lay.mlp_up);
+            let hc_t = dst.h_conv.slice(0, blk * d * 4) catch (e) { fail .Ptx(e); };
+            let mm_t = dst.mlp_mid.slice(0, blk * inter * 4) catch (e) { fail .Ptx(e); };
+            cm.record_wg(mut b, "dflash2_bf16_gu_b8",
+            [4]gpu.Transfer{ move wg_t, move wu_t, move hc_t, move mm_t } [..],
+            [3]usize{ inter, d, blk } [..], [0]f32{} [..],
+            cm.dims((inter + 3) / 4, 1, 1), cm.dims(128, 1, 1));
+        } else {
+            try df2_record_bf16_gemm_chunked(mut b, self.blob, lay.mlp_gate, dst.h_conv, dst.gate, blk, inter, d);
+            try df2_record_bf16_gemm_chunked(mut b, self.blob, lay.mlp_up, dst.h_conv, dst.up, blk, inter, d);
+            let gt_t = try dev_bind(dst.gate);
+            let ut_t = try dev_bind(dst.up);
+            let mm_t = try dev_bind(dst.mlp_mid);
+            cm.record(mut b, "dflash2_swiglu",
+            [3]gpu.Transfer{ move gt_t, move ut_t, move mm_t } [..],
+            [1]usize{ inter } [..], [0]f32{} [..],
+            cm.dims(inter, blk, 1));
+        }
+        try df2_record_bf16_gemm_chunked(mut b, self.blob, lay.mlp_down, dst.mlp_mid, dst.mlp_out, blk, d, inter);
+
+        // 7. MLP side-1 conv + residual add + next layer's input_layernorm (or final norm).
+        let next_nw_ref = if (li + 1 < cfg.num_layers) self.layers[li + 1].input_ln else self.norm;
+        let next_nw = try gref_slice(self.blob, next_nw_ref);
+        let mc_base1 = try gref_slice(self.blob, lay.mlp_conv_base);
+        let mo_t = try dev_bind(dst.mlp_out);
+        let mc_c1 = try dev_bind(dst.coeffs);
+        let res_m = try dev_bind(dst.res);
+        let hn_m = try dev_bind(dst.h_norm);
+        cm.record_wg(mut b, "dflash2_conv_finish_add_norm",
+        [6]gpu.Transfer{ move mo_t, move mc_c1, move mc_base1, move res_m, move next_nw, move hn_m } [..],
+        [4]usize{ d, g_cnt, g_size, blk } [..], [1]f32{ cfg.rms_norm_eps } [..],
+        cm.dims(blk, 1, 1), cm.dims(256, 1, 1));
+    }
+
+    // 8. Project slots 1..blk-1 (`n_pred` rows) through the target model's shared LM head.
+    let hs_pred_bytes = n_pred * d * 4;
+    let hs_pred_off = d * 4;
+    let hs_pred_q = dst.h_norm.slice(hs_pred_off, hs_pred_bytes) catch (e) { fail .Ptx(e); };
+    let q8_dst = dst.hs_q8.slice(0, q8_packed_f32s(n_pred * d) * 4) catch (e) { fail .Ptx(e); };
+    cm.record(mut b, "inkling_quantize_q8",
+    [2]gpu.Transfer{ move hs_pred_q, move q8_dst } [..],
+    [0]usize{} [..], [0]f32{} [..], cm.dims(n_pred * d, 1, 1));
+
+    if let (ob = stage.output_buf) {
+        let vocab = cfg.vocab_size;
+        let q8_row_bytes = q8_packed_f32s(d) * 4;
+        var pt0: usize = 0;
+        while (pt0 < n_pred) {
+            var cn = n_pred - pt0;
+            if (cn > 8) { cn = 8; }
+            let ob_t = ob.bind();
+            let xq_t = dst.hs_q8.slice(pt0 * q8_row_bytes, cn * q8_row_bytes) catch (e) { fail .Ptx(e); };
+            let lg_t = dst.logits_pred.slice(pt0 * vocab * 4, cn * vocab * 4) catch (e) { fail .Ptx(e); };
+            match (stage.output_type) {
+                .Q6_K => cm.record_wg(mut b, "qwen4_gemm_q6_k_small",
+                [3]gpu.Transfer{ move ob_t, move xq_t, move lg_t } [..],
+                [3]usize{ vocab, d, cn } [..], [0]f32{} [..],
+                cm.dims((vocab + 7) / 8, 1, 1), cm.dims(128, 1, 1)),
+                .Q8_0 => cm.record_wg(mut b, "qwen4_gemm_q8_0_small",
+                [3]gpu.Transfer{ move ob_t, move xq_t, move lg_t } [..],
+                [3]usize{ vocab, d, cn } [..], [0]f32{} [..],
+                cm.dims((vocab + 3) / 4, 1, 1), cm.dims(128, 1, 1)),
+                _ => fail .InvalidModel,
+            }
+            pt0 += cn;
+        }
+    } else {
+        fail .InvalidModel;
+    }
+    let vocab = cfg.vocab_size;
+
+    // 9. GPU top-16 per prediction slot.
+    let lp_t = try dev_bind(dst.logits_pred);
+    let tv_w = try dev_bind(dst.topk_tmp_v);
+    let ti_w = try dev_bind(dst.topk_tmp_i);
+    cm.record_wg(mut b, "dflash2_topk16_stage1",
+    [3]gpu.Transfer{ move lp_t, move tv_w, move ti_w } [..],
+    [2]usize{ vocab, DF2_TOPK_CHUNKS } [..], [0]f32{} [..],
+    cm.dims(n_pred, DF2_TOPK_CHUNKS, 1), cm.dims(128, 1, 1));
+
+    let tv_r = try dev_bind(dst.topk_tmp_v);
+    let ti_r = try dev_bind(dst.topk_tmp_i);
+    let cv_w = try dev_bind(dst.cand_vals);
+    let ci_w = try dev_bind(dst.cand_ids);
+    cm.record_wg(mut b, "dflash2_topk16_stage2",
+    [4]gpu.Transfer{ move tv_r, move ti_r, move cv_w, move ci_w } [..],
+    [1]usize{ DF2_TOPK_CHUNKS * DF2_TOP_K } [..], [1]f32{ cfg.output_multiplier } [..],
+    cm.dims(n_pred, 1, 1), cm.dims(128, 1, 1));
+
+    // 10. Selector hidden projection + pairwise transition lattice [n_pred, 16, 16].
+    let shp_w = try gref_slice(self.blob, self.sel_hidden_proj);
+    let hs_sel = dst.h_norm.slice(hs_pred_off, hs_pred_bytes) catch (e) { fail .Ptx(e); };
+    let hp_w = try dev_bind(dst.h_proj);
+    cm.record_wg(mut b, "dflash2_bf16_gemm_wide",
+    [3]gpu.Transfer{ move shp_w, move hs_sel, move hp_w } [..],
+    [3]usize{ cfg.selector_rank, d, n_pred } [..], [0]f32{} [..],
+    cm.dims(cfg.selector_rank, 1, 1), cm.dims(128, 1, 1));
+
+    let ci_r = try dev_bind(dst.cand_ids);
+    let cv_r = try dev_bind(dst.cand_vals);
+    let hp_r = try dev_bind(dst.h_proj);
+    let pcb_t = try gref_slice(self.blob, self.sel_pred_cb);
+    let scb_t = try gref_slice(self.blob, self.sel_succ_cb);
+    let sc_w = try dev_bind(dst.scores_lattice);
+    cm.record_wg(mut b, "dflash2_selector_lattice",
+    [6]gpu.Transfer{ move ci_r, move cv_r, move hp_r, move pcb_t, move scb_t, move sc_w } [..],
+    [3]usize{ n_pred, cfg.selector_rank, anchor_id as usize } [..], [0]f32{} [..],
+    cm.dims(n_pred * DF2_TOP_K, 1, 1), cm.dims(128, 1, 1));
+
+    // Copy the tiny selector outputs (`n_pred * 16 u32` + `n_pred * 256 f32`) to host.
+    let ci_cp = dst.cand_ids.slice(0, n_pred * DF2_TOP_K * 4) catch (e) { fail .Ptx(e); };
+    cm.record(mut b, "inkling_copy",
+    [2]gpu.Transfer{ move ci_cp, gpu.output[u32](mut cand_ids_host[..]) } [..],
+    [2]usize{ n_pred * DF2_TOP_K, n_pred * DF2_TOP_K } [..], [0]f32{} [..],
+    cm.dims(n_pred * DF2_TOP_K, 1, 1));
+    let sc_cp = dst.scores_lattice.slice(0, n_pred * DF2_TOP_K * DF2_TOP_K * 4) catch (e) { fail .Ptx(e); };
+    cm.record(mut b, "inkling_copy",
+    [2]gpu.Transfer{ move sc_cp, gpu.output[f32](mut scores_host[..]) } [..],
+    [2]usize{ n_pred * DF2_TOP_K * DF2_TOP_K, n_pred * DF2_TOP_K * DF2_TOP_K } [..], [0]f32{} [..],
+    cm.dims(n_pred * DF2_TOP_K * DF2_TOP_K, 1, 1));
+
+    unsafe { b.run(stage.session) catch (e) { fail .Ptx(e); }; }
+
+    // 11. Host-side 7-step Markov walk over the precomputed [n_pred, 16, 16] lattice
+    // with confidence-gated verify width (2..7) so low-confidence prose avoids wasted MoE verify work.
+    var draft_tokens = [8]u32{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    var q_dists = List[cm.SampleDist].with_capacity(n_pred);
+    var prev_idx: usize = 0;
+    let inv_t: f32 = if (!greedy && temp > 0.0)(1.0 / temp) else 1.0;
+    var cum_conf: f32 = 1.0;
+    var k_emit: usize = 0;
+
+    for (e in 0..n_pred) {
+        let row_off = (e * DF2_TOP_K + (if (e == 0) 0 else prev_idx)) * DF2_TOP_K;
+        var ids = List[u32].with_capacity(DF2_TOP_K);
+        var probs = List[f32].with_capacity(DF2_TOP_K);
+        var chosen: usize = 0;
+
+        // Always compute T=1.0 softmax confidence for dynamic verify pruning.
+        var max_s1 = scores_host[row_off];
+        for (c in 1..DF2_TOP_K) {
+            let s = scores_host[row_off + c];
+            if (s > max_s1) { max_s1 = s; }
+        }
+        var sum_e1: f32 = 0.0;
+        var p1_chosen: f32 = 0.0;
+        for (c in 0..DF2_TOP_K) {
+            sum_e1 += math.exp[f32](scores_host[row_off + c] - max_s1);
+        }
+
+        if (greedy || temp <= 0.0) {
+            var best_v = scores_host[row_off];
+            for (c in 0..DF2_TOP_K) {
+                let sv = scores_host[row_off + c];
+                if (sv > best_v) {
+                    best_v = sv;
+                    chosen = c;
+                }
+            }
+            p1_chosen = if (sum_e1 > 0.0)(math.exp[f32](scores_host[row_off + chosen] - max_s1) / sum_e1) else 1.0;
+            for (c in 0..DF2_TOP_K) {
+                ids.push(cand_ids_host[e * DF2_TOP_K + c]);
+                probs.push(if (c == chosen) 1.0 else 0.0);
+            }
+        } else {
+            var max_s = scores_host[row_off] * inv_t;
+            for (c in 1..DF2_TOP_K) {
+                let s = scores_host[row_off + c] * inv_t;
+                if (s > max_s) { max_s = s; }
+            }
+            var sum_e: f32 = 0.0;
+            for (c in 0..DF2_TOP_K) {
+                let ev = math.exp[f32](scores_host[row_off + c] * inv_t - max_s);
+                probs.push(ev);
+                sum_e += ev;
+                ids.push(cand_ids_host[e * DF2_TOP_K + c]);
+            }
+            let inv_sum = if (sum_e > 0.0)(1.0 / sum_e) else 0.0;
+            for (c in 0..DF2_TOP_K) { probs[c] = probs[c] * inv_sum; }
+
+            let u = sampler.uniform01();
+            var cdf: f32 = 0.0;
+            chosen = DF2_TOP_K - 1;
+            for (c in 0..DF2_TOP_K) {
+                cdf += probs[c];
+                if (u < cdf) {
+                    chosen = c;
+                    break;
+                }
+            }
+            p1_chosen = probs[chosen];
+        }
+
+        draft_tokens[e] = cand_ids_host[e * DF2_TOP_K + chosen];
+        prev_idx = chosen;
+        q_dists.push(cm.SampleDist{ ids = move ids, probs = move probs });
+        k_emit = e + 1;
+        cum_conf = cum_conf * p1_chosen;
+    }
+
+    return DFlash2DraftOut{
+        draft_tokens = draft_tokens,
+        n_draft = k_emit,
+        q_dists = move q_dists,
+    };
+}

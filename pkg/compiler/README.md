@@ -1,0 +1,49 @@
+# Self-hosted compiler
+
+`bhopc-ng check` accepts a file or module directory. The package also exposes KIR, LIR and native emission as library APIs. The CLI currently implements parsing and semantic checking.
+
+## Reproducing the front-end measurement
+
+From the repository root, with the bootstrap compiler built:
+
+```sh
+mkdir -p build
+BHOPC_STD="$PWD/lib/std" bootstrap/build/bhopc build pkg/compiler/cmd/bhopc-ng -o build/bhopc-ng
+python3 tests/run.py --frontend-only --jobs 2 --compiler build/bhopc-ng
+python3 tests/run.py --frontend-only --jobs 2 --compiler bootstrap/build/bhopc
+```
+
+Pass a chapter directory to either invocation to narrow the run. The runner compares severity, slug, file and line for every expected diagnostic, rejects unexpected and duplicate diagnostics, validates ranges and checks the process exit status. Directory fixtures count once. Parse-mode fixtures stop after parsing. For fixtures with runtime expectations this mode checks the input source only. Use the normal conformance runner with a build-capable compiler to measure execution.
+
+## Front-end results
+
+Measured on macOS ARM64 against the fixture tree at `acf3181`. Each column counts fixtures. Bootstrap passed all 2,761 under the same command.
+
+| Chapter | Local main at acf3181 | After refactoring | Fixtures |
+|---|---:|---:|---:|
+| 02 lexical | 44 | 44 | 57 |
+| 03 types | 170 | 172 | 215 |
+| 04 declarations | 175 | 182 | 214 |
+| 05 expressions | 337 | 337 | 449 |
+| 06 statements | 155 | 155 | 190 |
+| 07 memory | 147 | 184 | 267 |
+| 07 ownership | 0 | 0 | 2 |
+| 08 generics | 105 | 117 | 346 |
+| 09 errors | 67 | 67 | 146 |
+| 10 modules | 3 | 14 | 32 |
+| 11 concurrency | 101 | 104 | 190 |
+| 12 kernels | 35 | 36 | 73 |
+| 13 C interop | 10 | 18 | 69 |
+| 14 contracts | 15 | 15 | 43 |
+| A grammar | 84 | 85 | 86 |
+| Standard library | 144 | 152 | 382 |
+| **Total** | **1,592** | **1,682** | **2,761** |
+
+The 1,682 passes comprise 651 of 1,411 check/parse fixtures and 1,031 of 1,350 sources of executable fixtures. For 07-memory those figures are 61/139 and 123/128. The earlier scratch semantic harness skipped parse-mode cases, walked individual source files including directory-fixture helpers, and considered a negative test successful when the first expected error slug appeared anywhere. For example, `06-statements/defer-block-argument-jumps.bhop` reports that slug elsewhere but misses it on line 35.
+
+## Architecture and remaining gaps
+
+- **Module loading and symbols.** The loader assigns a source ID to each file and resolves its import edges. Semantic analysis collects module declarations, resolves signatures, and checks bodies with per-file import aliases and expression tables. Symbol metadata carries facts such as generic arity across file boundaries. Some constant evaluation and generic bound checks still need the declaring file's AST. Cross-file forward references need an explicit declaration-resolution order.
+- **Standard library imports.** The normal checker uses installed library declarations and signatures for name and type lookup. It suppresses diagnostics from those semantic passes on imported standard modules and skips their bodies. Local module diagnostics propagate. The whole-program library entry point checks bodies in every module.
+- **Ownership.** The checker follows inline fields, variants and wrappers to classify owned and scoped values. It rejects whole-place replacement of scoped values. Lexical loans and partial moves still need control-flow analysis in the CLI. For example, the checker accepts forbidden owner mutation in `07-ownership/lexical-slice-borrow-conflict.bhop`. The library's KIR flow pass already tracks initialization and moves for the subset that lowers.
+- **Lowering and execution.** AST-to-KIR lowering returns a source-located error for unsupported statements, expressions and call targets. Native package tests exercise arithmetic, control flow, aggregate moves and calls on small linked programs. Full source semantics still exceed what KIR and both machine-code emitters implement. For example, the AArch64 AOT emitter handles checked addition with a plain add. A passing front-end fixture gives no evidence about its overflow behavior.

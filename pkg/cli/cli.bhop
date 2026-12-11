@@ -1,0 +1,857 @@
+// pkg/cli: the command line as a format of the data model (docs/std.md 6,
+// Command-line arguments; 9.2).
+//
+// `parse_args[T]` decodes the arguments into a `T: Decode` through
+// `ArgDecoder`, an `encoding.Decoder`. The type descriptions that
+// tools/derive writes give the fields' names, aliases, documentation and
+// whether they are optional or positional, but not their types, which
+// decide whether `--verbose x` gives `x` to `--verbose` or leaves it a
+// positional argument. So decoding takes two passes over `T.decode`:
+//
+// 1. A probe. The decoder gives every field of the record in turn, and
+//    learns from the first call the field's decoder makes what it takes:
+//    `bool` is a flag, `begin_seq` a repeatable option, `variant` one of
+//    the variant names, any other value one argument. It answers with
+//    placeholder values (`0`, `""`, `false`), and the value built from
+//    them is destroyed. The probe also gives the help its value names.
+// 2. The decoding. `begin_record` splits the arguments into each field's
+//    values by what the probe learned, then the record's decoder reads
+//    them, each value parsed with the rules of the field's type.
+//
+// The parsed type is a record, whose fields are options and positional
+// arguments, or an enum with payloads, whose variants are subcommands
+// named by the first argument; a subcommand's payload is a record. A
+// field whose own type is a record or a map has no command-line form
+// (`Unsupported`).
+
+import "std/encoding";
+import "std/fmt";
+import "std/io";
+import "std/math";
+import "std/os";
+
+/// A command line that `parse_args` cannot decode, or a request for help.
+pub struct Error: Format {
+    pub help: bool; // --help or -h was given: `message` is the help text
+    pub message: str; // the help, or what is wrong
+    pub usage: str; // the usage line, `Usage: serve [options] <addr>`
+}
+
+/// Prints the message.
+pub fn Error.format(self, f: mut Formatter) {
+    f.write(self.message);
+}
+
+/// Decodes `os.args()` into a `T`. Prints the help to standard output and
+/// exits with status 0 for `--help`; prints the error and the usage to
+/// standard error and exits with status 2 for bad input.
+pub fn parse[T: Decode]() T {
+    let args = os.args() catch (e) {
+        io.eprint("error: argument {} is not UTF-8\n", e.index);
+        os.exit(2);
+    };
+    return parse_args[T](args) catch (e) {
+        if (e.help) {
+            io.print("{}", e.message);
+            os.exit(0);
+        }
+        io.eprint("error: {}\n\n{}\n\nFor more information, try '--help'.\n", e.message, e.usage);
+        os.exit(2);
+    };
+}
+
+/// Decodes `args`, whose element 0 is the program's name, into a `T`.
+/// Prints nothing and never exits: `--help` fails with `help` set.
+pub fn parse_args[T: Decode](args: []str) T ! Error {
+    var probe = ArgDecoder.new(args, true);
+    let dummy: ?T = T.decode[ArgDecoder](mut probe) catch null;
+    _ = move dummy;
+    if let (problem = probe.problem) {
+        fail Error{ help = false, message = problem, usage = probe.usage() };
+    }
+    if (probe.wants_help()) {
+        fail Error{ help = true, message = probe.help(), usage = probe.usage() };
+    }
+    var d = ArgDecoder.new(args, false);
+    d.uses = take(mut probe.uses);
+    let v = T.decode[ArgDecoder](mut d) catch (e) fail Error{ help = false, message = d.explain(e), usage = probe.usage() };
+    return move v;
+}
+
+// ---- What a field takes ---------------------------------------------------------------------
+
+// What the probe learned of a field.
+enum Shape: Eq { Unknown; Flag; Value; List; Choice; }
+
+pure fn Shape.eq(self, other: Shape) bool {
+    return self == other;
+}
+
+struct FieldUse {
+    shape: Shape;
+    what: str; // the value's name in the help: `int`, `str`, ...
+    choices: List[str]; // a Choice's variant names
+}
+
+// No field.
+const NONE: usize = 0xFFFF_FFFF_FFFF_FFFF;
+
+// ---- The decoder -----------------------------------------------------------------------------
+
+struct ArgDecoder: encoding.Decoder {
+    probing: bool;
+    args: List[str]; // the arguments after the program's name
+    pos: usize; // the next argument a subcommand or a record takes
+    prog: str;
+    // The subcommands: their description and the one chosen.
+    commands: ?encoding.Variants;
+    command: usize; // NONE before one is chosen
+    // The record being decoded: the parsed type's, or a subcommand's.
+    schema: ?encoding.Record;
+    uses: List[FieldUse]; // learned by the probe, one per field
+    values: List[List[str]]; // each field's values, in order
+    next: usize; // the next field `next_field` considers
+    field: usize; // the field being decoded, or NONE
+    item: usize; // its next value
+    in_seq: bool; // its values are read as a sequence
+    probe_items: usize; // the elements the probe has given in a sequence
+    problem: ?str; // what makes the type undecodable from a command line
+}
+
+fn ArgDecoder.new(args: []str, probing: bool) ArgDecoder {
+    var rest = List[str].new();
+    var prog: str = "";
+    for (i, a in args) {
+        if (i == 0) {
+            prog = base_name(a);
+        } else {
+            rest.push(a);
+        }
+    }
+    return ArgDecoder{
+        probing = probing, args = move rest, pos = 0, prog = prog,
+        commands = null, command = NONE,
+        schema = null, uses = List[FieldUse].new(), values = List[List[str]].new(),
+        next = 0, field = NONE, item = 0, in_seq = false, probe_items = 0, problem = null,
+    };
+}
+
+// The part of a path after its last `/`.
+fn base_name(path: str) str {
+    var start: usize = 0;
+    for (i, b in path.bytes()) {
+        if (b == b'/') {
+            start = i + 1;
+        }
+    }
+    return path[start..];
+}
+
+// A `DecodeError` at the field being decoded.
+fn ArgDecoder.fault(self, kind: encoding.DecodeKind, detail: str) encoding.DecodeError {
+    return encoding.DecodeError{ kind = kind, at = self.where(), detail = detail, io = null };
+}
+
+// The field being decoded as the command line names it: `--port`, `<addr>`.
+fn ArgDecoder.where(self) str {
+    if (self.field == NONE) {
+        return "";
+    }
+    if let (s = self.schema) {
+        return display_name((*s).fields[self.field]);
+    }
+    return "";
+}
+
+fn display_name(f: encoding.FieldInfo) str {
+    if (f.positional) {
+        return fmt.str("<{}>", f.name);
+    }
+    return fmt.str("--{}", flag_name(f.name));
+}
+
+// `name` with its underscores as hyphens.
+fn flag_name(name: str) str {
+    var sb = StringBuilder.new();
+    let b = name;
+    var from: usize = 0;
+    for (i, c in b.bytes()) {
+        if (c == b'_') {
+            sb.push(name[from..i]);
+            sb.push("-");
+            from = i + 1;
+        }
+    }
+    sb.push(name[from..]);
+    return sb.finish();
+}
+
+// Whether the option `arg` names `name`, a hyphen matching an underscore.
+pure fn same_flag(arg: str, name: str) bool {
+    let a = arg;
+    let n = name;
+    if (a.len() != n.len()) {
+        return false;
+    }
+    for (i, c in a.bytes()) {
+        if (c != n[i] && !(c == b'-' && n[i] == b'_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Notes what the field being probed takes, from its decoder's first call.
+fn ArgDecoder.learn(mut self, shape: Shape, what: str) {
+    if (!self.probing || self.field == NONE) {
+        return;
+    }
+    if (self.uses[self.field].shape == .Unknown) {
+        self.uses[self.field].shape = shape;
+    }
+    if (self.uses[self.field].what.len() == 0) {
+        self.uses[self.field].what = what;
+    }
+}
+
+// The next value of the field being decoded.
+fn ArgDecoder.text(mut self) str ! encoding.DecodeError {
+    if (self.field == NONE) {
+        fail self.fault(.UnexpectedKind, "a value outside a record's field");
+    }
+    if (self.item >= self.values[self.field].len()) {
+        fail self.fault(.UnexpectedKind, "no value");
+    }
+    let s = self.values[self.field][self.item];
+    if (self.in_seq) {
+        self.item += 1;
+    }
+    return s;
+}
+
+fn ArgDecoder.bad(self, s: str, expected: str) encoding.DecodeError {
+    return self.fault(.Invalid, fmt.str("invalid value '{}': expected {}", s, expected));
+}
+
+fn ArgDecoder.value[V: encoding.ModelBuilder](mut self) V ! encoding.DecodeError {
+    return try encoding.read_model[V, ArgDecoder](mut self);
+}
+
+fn ArgDecoder.peek(mut self) encoding.Kind ! encoding.DecodeError {
+    return .String;
+}
+
+fn ArgDecoder.none(mut self) void ! encoding.DecodeError {
+    if (self.probing) {
+        return;
+    }
+    fail self.fault(.UnexpectedKind, "a null");
+}
+
+fn ArgDecoder.try_none(mut self) bool ! encoding.DecodeError {
+    return false;
+}
+
+fn ArgDecoder.bool(mut self) bool ! encoding.DecodeError {
+    if (self.probing) {
+        self.learn(.Flag, "bool");
+        return false;
+    }
+    let s = try self.text();
+    if (s == "true") {
+        return true;
+    }
+    if (s == "false") {
+        return false;
+    }
+    fail self.bad(s, "true or false");
+}
+
+fn ArgDecoder.int(mut self) i64 ! encoding.DecodeError {
+    if (self.probing) {
+        self.learn(.Value, "int");
+        return 0;
+    }
+    let s = try self.text();
+    return parse_int[i64](s.bytes(), 10) catch fail self.bad(s, "an integer");
+}
+
+fn ArgDecoder.uint(mut self) u64 ! encoding.DecodeError {
+    if (self.probing) {
+        self.learn(.Value, "uint");
+        return 0;
+    }
+    let s = try self.text();
+    return parse_int[u64](s.bytes(), 10) catch fail self.bad(s, "an unsigned integer");
+}
+
+fn ArgDecoder.int128(mut self) i128 ! encoding.DecodeError {
+    if (self.probing) {
+        self.learn(.Value, "int");
+        return 0;
+    }
+    let s = try self.text();
+    return parse_int[i128](s.bytes(), 10) catch fail self.bad(s, "an integer");
+}
+
+fn ArgDecoder.uint128(mut self) u128 ! encoding.DecodeError {
+    if (self.probing) {
+        self.learn(.Value, "uint");
+        return 0;
+    }
+    let s = try self.text();
+    return parse_int[u128](s.bytes(), 10) catch fail self.bad(s, "an unsigned integer");
+}
+
+fn ArgDecoder.float(mut self) f64 ! encoding.DecodeError {
+    if (self.probing) {
+        self.learn(.Value, "float");
+        return 0.0;
+    }
+    let s = try self.text();
+    return parse_float[f64](s.bytes()) catch fail self.bad(s, "a number");
+}
+
+fn ArgDecoder.float32(mut self) f32 ! encoding.DecodeError {
+    if (self.probing) {
+        self.learn(.Value, "float");
+        return 0.0;
+    }
+    let s = try self.text();
+    return parse_float[f32](s.bytes()) catch fail self.bad(s, "a number");
+}
+
+fn ArgDecoder.float16(mut self) f16 ! encoding.DecodeError {
+    if (self.probing) {
+        self.learn(.Value, "float");
+        return 0.0;
+    }
+    let s = try self.text();
+    return parse_float[f16](s.bytes()) catch fail self.bad(s, "a number");
+}
+
+fn ArgDecoder.bfloat16(mut self) bf16 ! encoding.DecodeError {
+    if (self.probing) {
+        self.learn(.Value, "float");
+        return 0.0;
+    }
+    let s = try self.text();
+    return parse_float[bf16](s.bytes()) catch fail self.bad(s, "a number");
+}
+
+fn ArgDecoder.number(mut self) encoding.Number ! encoding.DecodeError {
+    if (self.probing) {
+        self.learn(.Value, "number");
+        return .Int(0);
+    }
+    let s = try self.text();
+    let f: ?f64 = parse_float[f64](s.bytes()) catch null;
+    if (f == null) {
+        fail self.bad(s, "a number");
+    }
+    let i: ?i64 = parse_int[i64](s.bytes(), 10) catch null;
+    if let (v = i) {
+        // Only the canonical spelling is an `Int` (docs/std.md 9.2).
+        let b = s;
+        let lead = if (b[0] == b'-') 1 as usize else 0 as usize;
+        if (b[0] != b'+' && !(b.len() > lead + 1 && b[lead] == b'0') && !(v == 0 && lead == 1)) {
+            return .Int(v);
+        }
+    }
+    return .Text(s);
+}
+
+fn ArgDecoder.string(mut self) str ! encoding.DecodeError {
+    if (self.probing) {
+        self.learn(.Value, "str");
+        return "";
+    }
+    return self.text();
+}
+
+fn ArgDecoder.bytes(mut self, out: mut List[u8]) void ! encoding.DecodeError {
+    if (self.probing) {
+        self.learn(.Value, "str");
+        return;
+    }
+    let s = try self.text();
+    for (b in s.bytes()) {
+        out.push(b);
+    }
+}
+
+fn ArgDecoder.begin_seq(mut self) void ! encoding.DecodeError {
+    if (self.field == NONE) {
+        fail self.fault(.Invalid, "a sequence outside a record's field");
+    }
+    if (self.probing) {
+        self.learn(.List, "");
+        self.probe_items = 0;
+    }
+    self.in_seq = true;
+    self.item = 0;
+}
+
+fn ArgDecoder.next_element(mut self) bool ! encoding.DecodeError {
+    if (self.probing) {
+        // One placeholder element, so that the element's decoder names
+        // its value.
+        self.probe_items += 1;
+        return self.probe_items == 1;
+    }
+    if (self.field != NONE && self.item < self.values[self.field].len()) {
+        return true;
+    }
+    self.in_seq = false;
+    return false;
+}
+
+fn ArgDecoder.begin_map(mut self) void ! encoding.DecodeError {
+    self.unsupported("a map");
+    fail self.fault(.Invalid, "a map has no command-line form");
+}
+
+fn ArgDecoder.next_entry(mut self) bool ! encoding.DecodeError {
+    return false;
+}
+
+// Notes, in the probe, that the field being probed has no command-line
+// form.
+fn ArgDecoder.unsupported(mut self, what: str) {
+    if (self.probing && self.problem == null) {
+        self.problem = fmt.str("{} {} has no command-line form", self.where(), what);
+    }
+}
+
+fn ArgDecoder.begin_record(mut self, schema: encoding.Record) void ! encoding.DecodeError {
+    if (self.schema != null) {
+        self.unsupported("a record");
+        fail self.fault(.Invalid, "a record inside a record has no command-line form");
+    }
+    self.schema = schema;
+    self.next = 0;
+    self.field = NONE;
+    self.values.clear();
+    for (_ in 0..(*schema).fields.len()) {
+        self.values.push(List[str].new());
+    }
+    if (self.probing) {
+        self.uses.clear();
+        for (_ in 0..(*schema).fields.len()) {
+            self.uses.push(FieldUse{ shape = .Unknown, what = "", choices = List[str].new() });
+        }
+        return;
+    }
+    try self.split(schema);
+}
+
+fn ArgDecoder.next_field(mut self) ?usize ! encoding.DecodeError {
+    let s = self.schema ?? fail self.fault(.UnexpectedKind, "a field outside a record");
+    self.in_seq = false;
+    self.item = 0;
+    while (self.next < (*s).fields.len()) {
+        let i = self.next;
+        self.next += 1;
+        if (self.probing || self.values[i].len() > 0) {
+            self.field = i;
+            return i;
+        }
+    }
+    self.field = NONE;
+    return null;
+}
+
+fn ArgDecoder.variant(mut self, schema: encoding.Variants) usize ! encoding.DecodeError {
+    if (self.field == NONE && self.schema == null) {
+        return self.subcommand(schema);
+    }
+    if (self.probing) {
+        self.learn(.Choice, "");
+        if (self.field != NONE && self.uses[self.field].choices.len() == 0) {
+            for (v in (*schema).variants) {
+                self.uses[self.field].choices.push(v.name);
+                if (v.payload != null || v.value) {
+                    self.unsupported("an enum with payloads");
+                }
+            }
+        }
+        return 0;
+    }
+    let s = try self.text();
+    for (i, v in (*schema).variants) {
+        if (v.name == s) {
+            return i;
+        }
+        for (a in v.aliases) {
+            if (a == s) {
+                return i;
+            }
+        }
+    }
+    var names = StringBuilder.new();
+    for (i, v in (*schema).variants) {
+        if (i > 0) {
+            names.push(", ");
+        }
+        names.push(v.name);
+    }
+    fail self.fault(.UnknownVariant,
+    fmt.str("invalid value '{}': expected one of {}", s, names.finish()));
+}
+
+// The subcommand the next argument names.
+fn ArgDecoder.subcommand(mut self, schema: encoding.Variants) usize ! encoding.DecodeError {
+    self.commands = schema;
+    if (self.pos >= self.args.len()) {
+        fail self.fault(.MissingField, "a command");
+    }
+    let name = self.args[self.pos];
+    for (i, v in (*schema).variants) {
+        var hit = v.name == name;
+        for (a in v.aliases) {
+            if (a == name) {
+                hit = true;
+            }
+        }
+        if (hit) {
+            self.pos += 1;
+            self.command = i;
+            return i;
+        }
+    }
+    fail self.fault(.UnknownVariant, fmt.str("unknown command '{}'", name));
+}
+
+fn ArgDecoder.end_variant(mut self) void ! encoding.DecodeError {}
+
+fn ArgDecoder.skip(mut self) void ! encoding.DecodeError {
+    if (self.in_seq) {
+        self.item += 1;
+    }
+}
+
+// CLI values use semantic events; all pre-encoded formats decline without effects.
+fn ArgDecoder.encoded_value(mut self, format_id: str, out: mut List[u8]) bool ! encoding.DecodeError {
+    return false;
+}
+
+fn ArgDecoder.error(mut self, kind: encoding.DecodeKind, detail: ?str) encoding.DecodeError {
+    return encoding.DecodeError{ kind = kind, at = self.where(), detail = detail, io = null };
+}
+
+// ---- Splitting the arguments --------------------------------------------------------------
+
+// Gives each argument from `pos` on to its field of `schema`, by what the
+// probe learned the fields take.
+fn ArgDecoder.split(mut self, schema: encoding.Record) void ! encoding.DecodeError {
+    var positionals = List[str].new();
+    var only_positional = false;
+    while (self.pos < self.args.len()) {
+        let a = self.args[self.pos];
+        self.pos += 1;
+        let b = a;
+        if (only_positional || b.len() < 2 || b[0] != b'-') {
+            positionals.push(a);
+            continue;
+        }
+        if (a == "--") {
+            only_positional = true;
+            continue;
+        }
+        let long = b[1] == b'-';
+        let body = if (long) a[2..] else a[1..];
+        var name = body;
+        var value: ?str = null;
+        for (i, c in body.bytes()) {
+            if (c == b'=') {
+                name = body[..i];
+                value = body[i + 1..];
+                break;
+            }
+        }
+        let fi = find_option(schema, name, long) ?? fail usage_fault(fmt.str("unknown option '{}'", a));
+        let shape = if (fi < self.uses.len()) self.uses[fi].shape else Shape.Value;
+        if (shape == .Flag) {
+            if let (v = value) {
+                if (v != "true" && v != "false") {
+                    fail usage_fault(fmt.str("'{}' takes no value", a));
+                }
+                self.values[fi].push(v);
+            } else {
+                self.values[fi].push("true");
+            }
+            continue;
+        }
+        var text: str = "";
+        if let (v = value) {
+            text = v;
+        } else {
+            if (self.pos >= self.args.len()) {
+                fail usage_fault(fmt.str("'{}' needs a value", a));
+            }
+            text = self.args[self.pos];
+            self.pos += 1;
+        }
+        if (shape != .List && self.values[fi].len() > 0) {
+            fail usage_fault(fmt.str("'{}' is given more than once", display_name((*schema).fields[fi])));
+        }
+        self.values[fi].push(text);
+    }
+    var k: usize = 0;
+    for (fi, f in (*schema).fields) {
+        if (!f.positional) {
+            continue;
+        }
+        let shape = if (fi < self.uses.len()) self.uses[fi].shape else Shape.Value;
+        if (shape == .List) {
+            while (k < positionals.len()) {
+                self.values[fi].push(positionals[k]);
+                k += 1;
+            }
+        } else if (k < positionals.len()) {
+            self.values[fi].push(positionals[k]);
+            k += 1;
+        }
+    }
+    if (k < positionals.len()) {
+        fail usage_fault(fmt.str("unexpected argument '{}'", positionals[k]));
+    }
+}
+
+// The field the option `name` names: a long option its name or a longer
+// alias, a short one a one-letter alias.
+fn find_option(schema: encoding.Record, name: str, long: bool) ?usize {
+    for (i, f in (*schema).fields) {
+        if (f.positional) {
+            continue;
+        }
+        if (long && same_flag(name, f.name)) {
+            return i;
+        }
+        for (a in f.aliases) {
+            if ((a.len() == 1) != long && same_flag(name, a)) {
+                return i;
+            }
+        }
+    }
+    return null;
+}
+
+fn usage_fault(message: str) encoding.DecodeError {
+    return encoding.DecodeError{ kind = .Invalid, at = "", detail = message, io = null };
+}
+
+// The message for a failed decoding.
+fn ArgDecoder.explain(self, e: encoding.DecodeError) str {
+    let detail = e.detail ?? "";
+    if (e.kind == .MissingField) {
+        if let (s = self.schema) {
+            for (f in (*s).fields) {
+                if (f.name == detail) {
+                    return fmt.str("missing {}", display_name(f));
+                }
+            }
+        }
+        return fmt.str("missing {}", detail);
+    }
+    if (e.at.len() > 0 && detail.len() > 0) {
+        return fmt.str("{}: {}", e.at, detail);
+    }
+    if (detail.len() > 0) {
+        return detail;
+    }
+    if (e.at.len() > 0) {
+        return fmt.str("{}: {}", e.at, e.kind);
+    }
+    return fmt.str("{}", e.kind);
+}
+
+// ---- Help --------------------------------------------------------------------------------------
+
+// Whether `--help` or `-h` comes before `--`, unless a field takes that
+// name.
+fn ArgDecoder.wants_help(self) bool {
+    for (a in self.args) {
+        if (a == "--") {
+            return false;
+        }
+        if (a == "--help" || a == "-h") {
+            if let (s = self.schema) {
+                let long = a == "--help";
+                if (find_option(s, if (long) "help" else "h", long) != null) {
+                    continue;
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+// The program's name, and the chosen command's.
+fn ArgDecoder.command_line(self) str {
+    if let (c = self.commands) {
+        if (self.command != NONE) {
+            return fmt.str("{} {}", self.prog, (*c).variants[self.command].name);
+        }
+    }
+    return self.prog;
+}
+
+// `Usage: serve [options] <addr>`.
+fn ArgDecoder.usage(self) str {
+    var sb = StringBuilder.new();
+    sb.push("Usage: ");
+    sb.push(self.command_line());
+    if (self.commands != null && self.command == NONE) {
+        sb.push(" <command>");
+        return sb.finish();
+    }
+    if let (s = self.schema) {
+        var options = false;
+        for (f in (*s).fields) {
+            if (!f.positional) {
+                options = true;
+            }
+        }
+        if (options) {
+            sb.push(" [options]");
+        }
+        for (i, f in (*s).fields) {
+            if (!f.positional) {
+                continue;
+            }
+            let many = i < self.uses.len() && self.uses[i].shape == .List;
+            let needed = !f.optional && !f.has_default && !many;
+            if (needed) {
+                sb.print(" <{}>", f.name);
+            } else {
+                sb.print(" [{}]", f.name);
+            }
+            if (many) {
+                sb.push("...");
+            }
+        }
+    }
+    return sb.finish();
+}
+
+// One line of the help: `left`, padded to `column`, then `doc`.
+fn help_line(sb: mut StringBuilder, left: str, column: usize, doc: str) {
+    sb.push(left);
+    if (doc.len() > 0) {
+        var n = left.len();
+        while (n < column) {
+            sb.push(" ");
+            n += 1;
+        }
+        sb.push(doc);
+    }
+    sb.push("\n");
+}
+
+// The left part of an option's line: `  -p, --port <uint>`.
+fn ArgDecoder.option_left(self, i: usize, f: encoding.FieldInfo) str {
+    var sb = StringBuilder.new();
+    var short = "";
+    var longer = StringBuilder.new();
+    for (a in f.aliases) {
+        if (a.len() == 1 && short.len() == 0) {
+            short = a;
+        } else if (a.len() > 1) {
+            longer.print(", --{}", flag_name(a));
+        }
+    }
+    if (short.len() > 0) {
+        sb.print("  -{}, ", short);
+    } else {
+        sb.push("      ");
+    }
+    sb.print("--{}", flag_name(f.name));
+    sb.push(longer.finish());
+    if (i < self.uses.len()) {
+        match (self.uses[i].shape) {
+            .Flag => {},
+            .Choice => {
+                sb.push(" <");
+                for (k, c in self.uses[i].choices) {
+                    if (k > 0) {
+                        sb.push("|");
+                    }
+                    sb.push(c);
+                }
+                sb.push(">");
+            },
+            _ => sb.print(" <{}>", if (self.uses[i].what.len() > 0) self.uses[i].what else "value"),
+        }
+    } else {
+        sb.push(" <value>");
+    }
+    return sb.finish();
+}
+
+// The help: the description, the usage, the arguments and the options,
+// or the commands.
+fn ArgDecoder.help(self) str {
+    var sb = StringBuilder.new();
+    var doc: str = "";
+    if let (c = self.commands) {
+        doc = if (self.command != NONE)(*c).variants[self.command].doc else (*c).doc;
+    } else if let (s = self.schema) {
+        doc = (*s).doc;
+    }
+    if (doc.len() > 0) {
+        sb.push(doc);
+        sb.push("\n\n");
+    }
+    sb.push(self.usage());
+    sb.push("\n");
+    if let (c = self.commands) {
+        if (self.command == NONE) {
+            var column: usize = 0;
+            for (v in (*c).variants) {
+                column = math.max[usize](column, v.name.len() + 2);
+            }
+            column = math.max[usize](column, "  -h, --help" .len()) + 3;
+            sb.push("\nCommands:\n");
+            for (v in (*c).variants) {
+                help_line(mut sb, fmt.str("  {}", v.name), column, v.doc);
+            }
+            sb.push("\nOptions:\n");
+            help_line(mut sb, "  -h, --help", column, "Print this help.");
+            return sb.finish();
+        }
+    }
+    let s = self.schema ?? return sb.finish();
+    // One column for the documentation of every line.
+    var lefts = List[str].new();
+    var column = "  -h, --help" .len();
+    for (i, f in (*s).fields) {
+        let left = if (f.positional) fmt.str("  <{}>", f.name) else self.option_left(i, f);
+        column = math.max[usize](column, left.len());
+        lefts.push(left);
+    }
+    column += 3;
+    var positional = false;
+    for (f in (*s).fields) {
+        if (f.positional) {
+            positional = true;
+        }
+    }
+    if (positional) {
+        sb.push("\nArguments:\n");
+        for (i, f in (*s).fields) {
+            if (f.positional) {
+                help_line(mut sb, lefts[i], column, f.doc);
+            }
+        }
+    }
+    sb.push("\nOptions:\n");
+    for (i, f in (*s).fields) {
+        if (!f.positional) {
+            help_line(mut sb, lefts[i], column, f.doc);
+        }
+    }
+    help_line(mut sb, "  -h, --help", column, "Print this help.");
+    return sb.finish();
+}

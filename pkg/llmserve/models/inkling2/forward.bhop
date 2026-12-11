@@ -1,0 +1,711 @@
+// Complete `inkling2_loop` single-token forward pass with KV cache, ShortConv cache,
+// attention residuals, 3x looped core, relative + SWA attention with sinks, and 128-expert SITU MoE.
+
+import "std/math";
+
+import "pkg/quant";
+import "pkg/llmserve/common" as cm;
+
+/// Per-virtual-layer KV cache and ShortConv recurrent state.
+pub struct SlotCache {
+    pub k_cache: List[f32]; // [max_seq, n_heads_kv * head_dim]
+    pub v_cache: List[f32]; // [max_seq, n_heads_kv * head_dim]
+    pub k_conv: List[f32]; // [n_heads_kv * head_dim * (conv_len - 1)]
+    pub v_conv: List[f32]; // [n_heads_kv * head_dim * (conv_len - 1)]
+    pub attn_post_conv: List[f32]; // [d_model * (conv_len - 1)]
+    pub ffn_post_conv: List[f32]; // [d_model * (conv_len - 1)]
+}
+
+fn zeros_f32(n: usize) List[f32] {
+    var out = List[f32].with_capacity(n);
+    for (_ in 0..n) { out.push(0.0); }
+    return move out;
+}
+
+/// Mutable inference state (all 48 virtual layer caches + reusable scratch buffers + output logits).
+pub struct State {
+    resident: List[ResidentPtxState];
+    pub max_seq: usize;
+    pub slots: List[SlotCache];
+    pub cur: List[f32];
+    pub inp_sa: List[f32];
+    pub ffn_inp: List[f32];
+    pub prelude: List[f32];
+    pub bank_out: List[f32];
+    pub blocks_norm: List[f32]; // up to 16 normalized block vectors [16 * d_model]
+    pub prelude_blocks: List[f32];
+    pub bank_norm: List[f32];
+    pub mixed: List[f32]; // [4 * d_model]
+    pub msgs: List[f32]; // [4 * d_model]
+    pub in_q: List[f32];
+    pub in_k: List[f32];
+    pub in_v: List[f32];
+    pub q_buf: List[f32]; // [n_heads * head_dim]
+    pub k_buf: List[f32]; // [n_heads_kv * head_dim]
+    pub v_buf: List[f32]; // [n_heads_kv * head_dim]
+    pub r_buf: List[f32]; // [n_heads * rel_len]
+    pub sink_buf: List[f32]; // [n_heads]
+    pub dyn_taps: List[f32]; // [n_heads_kv * conv_len]
+    pub attn_out: List[f32]; // [n_heads * head_dim]
+    pub gate_buf: List[f32]; // [n_heads * head_dim]
+    pub proj_out: List[f32]; // [d_model]
+    pub norm_tmp: List[f32]; // [d_model]
+    pub q_mix_tmp: List[f32]; // [4 * d_model]
+    pub ctrl_in: List[f32]; // [2 * d_model]
+    pub ctrl_h: List[f32]; // [loop_gate_rank]
+    pub ctrl_g: List[f32]; // [d_model]
+    pub ctrl_f: List[f32]; // [d_model]
+    pub moe_logits: List[f32]; // [n_experts]
+    pub moe_probs: List[f32]; // [n_experts]
+    pub moe_bias: List[f32]; // [n_experts]
+    pub moe_gu: List[f32]; // [2 * d_ff_exp]
+    pub moe_act: List[f32]; // [d_ff_exp]
+    pub moe_exp_out: List[f32]; // [d_model]
+    pub moe_acc: List[f32]; // [d_model]
+    pub rel_bias_row: List[f32]; // [rel_len]
+    pub scores_buf: List[f32]; // [max_seq]
+    pub logits: List[f32]; // [vocab_padded]
+}
+
+/// Allocates inference state for up to `max_seq` tokens.
+pub fn State.new(cfg: Config, max_seq: usize) State {
+    let d = cfg.d_model;
+    let kv_dim = cfg.n_heads_kv * cfg.head_dim;
+    let hlen = cfg.conv_len - 1;
+
+    var slots = List[SlotCache].with_capacity(cfg.n_slots);
+    for (_ in 0..cfg.n_slots) {
+        slots.push(SlotCache{
+            k_cache = zeros_f32(max_seq * kv_dim),
+            v_cache = zeros_f32(max_seq * kv_dim),
+            k_conv = zeros_f32(kv_dim * hlen),
+            v_conv = zeros_f32(kv_dim * hlen),
+            attn_post_conv = zeros_f32(d * hlen),
+            ffn_post_conv = zeros_f32(d * hlen),
+        });
+    }
+
+    let q_dim = cfg.n_heads * cfg.head_dim;
+    return State{
+        resident = List[ResidentPtxState].new(),
+        max_seq = max_seq,
+        slots = move slots,
+        cur = zeros_f32(d),
+        inp_sa = zeros_f32(d),
+        ffn_inp = zeros_f32(d),
+        prelude = zeros_f32(d),
+        bank_out = zeros_f32(d),
+        blocks_norm = zeros_f32(16 * d),
+        prelude_blocks = zeros_f32(16 * d),
+        bank_norm = zeros_f32(16 * d),
+        mixed = zeros_f32(4 * d),
+        msgs = zeros_f32(4 * d),
+        in_q = zeros_f32(d),
+        in_k = zeros_f32(d),
+        in_v = zeros_f32(d),
+        q_buf = zeros_f32(q_dim),
+        k_buf = zeros_f32(kv_dim),
+        v_buf = zeros_f32(kv_dim),
+        r_buf = zeros_f32(cfg.n_heads * cfg.rel_len),
+        sink_buf = zeros_f32(cfg.n_heads),
+        dyn_taps = zeros_f32(cfg.n_heads_kv * cfg.conv_len),
+        attn_out = zeros_f32(q_dim),
+        gate_buf = zeros_f32(q_dim),
+        proj_out = zeros_f32(d),
+        norm_tmp = zeros_f32(d),
+        q_mix_tmp = zeros_f32(4 * d),
+        ctrl_in = zeros_f32(2 * d),
+        ctrl_h = zeros_f32(cfg.loop_gate_rank),
+        ctrl_g = zeros_f32(d),
+        ctrl_f = zeros_f32(d),
+        moe_logits = zeros_f32(cfg.n_experts),
+        moe_probs = zeros_f32(cfg.n_experts),
+        moe_bias = zeros_f32(cfg.n_experts),
+        moe_gu = zeros_f32(2 * cfg.d_ff_exp),
+        moe_act = zeros_f32(cfg.d_ff_exp),
+        moe_exp_out = zeros_f32(d),
+        moe_acc = zeros_f32(d),
+        rel_bias_row = zeros_f32(cfg.rel_len),
+        scores_buf = zeros_f32(max_seq),
+        logits = zeros_f32(cfg.vocab_padded),
+    };
+}
+
+fn copy_f32(dst: []mut f32, src: []f32) {
+    for (i in 0..dst.len()) { dst[i] = src[i]; }
+}
+
+fn apply_loop_ctrl(m: Model, st: mut State, msg_idx: usize, loop_idx: usize) void ! cm.InklingError {
+    let d = m.cfg.d_model;
+    let lw = m.loop_layers[loop_idx];
+    let rank = m.cfg.loop_gate_rank;
+    controller_input(mut st, msg_idx, d);
+    try matvec_w(m, lw.ctrl_down[msg_idx], rank, 2 * d, st.ctrl_in[0..2 * d], mut st.ctrl_h[..]);
+    try matvec_w(m, lw.ctrl_gain[msg_idx], d, rank, st.ctrl_h[..], mut st.ctrl_g[..]);
+    try matvec_w(m, lw.ctrl_forget[msg_idx], d, rank, st.ctrl_h[..], mut st.ctrl_f[..]);
+    apply_controller(mut st, msg_idx, d);
+}
+
+fn run_conv(m: Model, cur: []mut f32, conv_w: cm.WeightRef, hist: []mut f32, has_dyn: bool, dyn_taps: []f32) {
+    let n_ch = cur.len();
+    let conv_len = m.cfg.conv_len;
+    let hlen = conv_len - 1;
+    let n_heads = m.cfg.n_heads_kv;
+    let scale = 1.0 / math.sqrt[f32]((if (has_dyn) 2 * conv_len + 1 else conv_len + 1) as f32);
+    let head_ch = if (has_dyn && n_heads > 0) n_ch / n_heads else n_ch;
+
+    m.file.with_bytes_range(conv_w.byte_off, conv_w.byte_len) do(wb) {
+        for (c in 0..n_ch) {
+            let x_cur = cur[c];
+            let hoff = c * hlen;
+            let woff = c * conv_len * 4;
+            var acc: f32 = 0.0;
+            for (k in 0..hlen) {
+                let bits = (wb[woff + k * 4] as u32) |
+                ((wb[woff + k * 4 + 1] as u32) << 8) |
+                ((wb[woff + k * 4 + 2] as u32) << 16) |
+                ((wb[woff + k * 4 + 3] as u32) << 24);
+                acc = acc + hist[hoff + k] * (unsafe { bitcast[f32](bits) });
+            }
+            let bits_last = (wb[woff + hlen * 4] as u32) |
+            ((wb[woff + hlen * 4 + 1] as u32) << 8) |
+            ((wb[woff + hlen * 4 + 2] as u32) << 16) |
+            ((wb[woff + hlen * 4 + 3] as u32) << 24);
+            acc = acc + x_cur * (unsafe { bitcast[f32](bits_last) });
+
+            if (has_dyn) {
+                let h = c / head_ch;
+                let toff = h * conv_len;
+                acc = acc + dyn_taps[toff] * x_cur;
+                for (lag in 1..conv_len) {
+                    acc = acc + dyn_taps[toff + lag] * hist[hoff + (hlen - lag)];
+                }
+            }
+
+            for (k in 0..hlen - 1) {
+                hist[hoff + k] = hist[hoff + k + 1];
+            }
+            hist[hoff + hlen - 1] = x_cur;
+            cur[c] = (x_cur + acc) * scale;
+        }
+    };
+}
+
+fn run_mix(m: Model, st: mut State, use_bank: bool, n_blocks: usize, query_w: cm.WeightRef, n_queries: usize, into_msgs: bool) {
+    let d = m.cfg.d_model;
+    if (use_bank) {
+        rms_norm_unit(st.bank_out[..], 1e-6, mut st.norm_tmp[..]);
+    } else {
+        rms_norm_unit(st.cur[..], 1e-6, mut st.norm_tmp[..]);
+    }
+    read_f32_vec(m, query_w, mut st.q_mix_tmp[0..n_queries * d]);
+    let inv_sqrt_d = 1.0 / math.sqrt[f32](d as f32);
+    let n_states = n_blocks + 1;
+
+    var scores = List[f32].with_capacity(n_states);
+    for (_ in 0..n_states) { scores.push(0.0); }
+
+    for (qi in 0..n_queries) {
+        let qoff = qi * d;
+        var mx: f32 = -1e30;
+        for (bi in 0..n_blocks) {
+            let boff = bi * d;
+            var dot: f32 = 0.0;
+            if (use_bank) {
+                for (j in 0..d) { dot = dot + st.bank_norm[boff + j] * st.q_mix_tmp[qoff + j]; }
+            } else {
+                for (j in 0..d) { dot = dot + st.blocks_norm[boff + j] * st.q_mix_tmp[qoff + j]; }
+            }
+            let sc = dot * inv_sqrt_d;
+            scores[bi] = sc;
+            if (sc > mx) { mx = sc; }
+        }
+        var dot_c: f32 = 0.0;
+        for (j in 0..d) { dot_c = dot_c + st.norm_tmp[j] * st.q_mix_tmp[qoff + j]; }
+        let sc_c = dot_c * inv_sqrt_d;
+        scores[n_blocks] = sc_c;
+        if (sc_c > mx) { mx = sc_c; }
+
+        var sm: f32 = 0.0;
+        for (si in 0..n_states) {
+            let e = math.exp[f32](scores[si] - mx);
+            scores[si] = e;
+            sm = sm + e;
+        }
+        let inv_sm = 1.0 / sm;
+        let ooff = qi * d;
+        let wc = scores[n_blocks] * inv_sm;
+        if (into_msgs) {
+            for (j in 0..d) { st.msgs[ooff + j] = wc * st.norm_tmp[j]; }
+            for (bi in 0..n_blocks) {
+                let wb = scores[bi] * inv_sm;
+                let boff = bi * d;
+                if (use_bank) {
+                    for (j in 0..d) { st.msgs[ooff + j] = st.msgs[ooff + j] + wb * st.bank_norm[boff + j]; }
+                } else {
+                    for (j in 0..d) { st.msgs[ooff + j] = st.msgs[ooff + j] + wb * st.blocks_norm[boff + j]; }
+                }
+            }
+        } else {
+            for (j in 0..d) { st.mixed[ooff + j] = wc * st.norm_tmp[j]; }
+            for (bi in 0..n_blocks) {
+                let wb = scores[bi] * inv_sm;
+                let boff = bi * d;
+                for (j in 0..d) { st.mixed[ooff + j] = st.mixed[ooff + j] + wb * st.blocks_norm[boff + j]; }
+            }
+        }
+    }
+}
+
+struct LayerStep {
+    slot_idx: usize;
+    phys_idx: usize;
+    pos: usize;
+    tau: f32;
+    has_loop: bool;
+    loop_idx: usize;
+}
+
+fn run_layer(m: Model, st: mut State, step: LayerStep, n_blocks: mut usize) void ! cm.InklingError {
+    let slot_idx = step.slot_idx;
+    let phys_idx = step.phys_idx;
+    let pos = step.pos;
+    let tau = step.tau;
+    let has_loop = step.has_loop;
+    let loop_idx = step.loop_idx;
+    let lw = m.layers[phys_idx];
+    let d = m.cfg.d_model;
+    let n_heads = m.cfg.n_heads;
+    let n_heads_kv = m.cfg.n_heads_kv;
+    let hd = m.cfg.head_dim;
+    let q_dim = n_heads * hd;
+    let kv_dim = n_heads_kv * hd;
+    let rel_len = m.cfg.rel_len;
+
+    attention_inputs(m, mut st, lw, n_blocks);
+    // 2. Looped cross-pass controllers for Q, K, V
+    if (has_loop) {
+        try apply_loop_ctrl(m, mut st, 0, loop_idx);
+        try apply_loop_ctrl(m, mut st, 1, loop_idx);
+        try apply_loop_ctrl(m, mut st, 2, loop_idx);
+    }
+
+    norm_attention(m, mut st, lw, has_loop);
+    // 4. Q, K, V, R, Sink projections + K/V ShortConv
+    try matvec_w(m, lw.wq, q_dim, d, st.in_q[..], mut st.q_buf[..]);
+    try matvec_w(m, lw.wk, kv_dim, d, st.in_k[..], mut st.k_buf[..]);
+    if (!lw.is_swa) {
+        try matvec_w(m, lw.attn_k_conv_proj, n_heads_kv * m.cfg.conv_len, d, st.in_k[..], mut st.dyn_taps[..]);
+    }
+    run_conv(m, mut st.k_buf[..], lw.attn_k_conv, mut st.slots[slot_idx].k_conv[..], !lw.is_swa, st.dyn_taps[..]);
+
+    try matvec_w(m, lw.wv, kv_dim, d, st.in_v[..], mut st.v_buf[..]);
+    if (!lw.is_swa) {
+        try matvec_w(m, lw.attn_v_conv_proj, n_heads_kv * m.cfg.conv_len, d, st.in_v[..], mut st.dyn_taps[..]);
+    }
+    run_conv(m, mut st.v_buf[..], lw.attn_v_conv, mut st.slots[slot_idx].v_conv[..], !lw.is_swa, st.dyn_taps[..]);
+
+    try matvec_w(m, lw.attn_rel, n_heads * rel_len, d, st.in_q[..], mut st.r_buf[..]);
+    try matvec_w(m, lw.attn_sink_proj, n_heads, d, st.in_q[..], mut st.sink_buf[..]);
+
+    clip_attention(m, mut st, lw, tau);
+    causal_attention(m, lw, pos, mut st.slots[slot_idx], st.q_buf[..], st.k_buf[..], st.v_buf[..],
+    st.r_buf[..], st.sink_buf[..], mut st.attn_out[..], mut st.scores_buf[..]);
+    // 8. Output gate + O projection + attn_post_conv
+    try matvec_w(m, lw.wgate, q_dim, d, st.in_q[..], mut st.gate_buf[..]);
+    for (i in 0..q_dim) {
+        st.attn_out[i] = st.attn_out[i] * cm.sigmoid_f32(st.gate_buf[i]);
+    }
+    try matvec_w(m, lw.wo, d, q_dim, st.attn_out[..], mut st.cur[..]);
+    run_conv(m, mut st.cur[..], lw.attn_post_conv, mut st.slots[slot_idx].attn_post_conv[..], false, st.dyn_taps[..]);
+
+    ffn_inputs(m, mut st, lw, phys_idx, mut n_blocks);
+    if (has_loop) {
+        try apply_loop_ctrl(m, mut st, 3, loop_idx);
+    }
+    rms_norm_w(m, st.cur[..], lw.ffn_norm, m.cfg.rms_eps, mut st.norm_tmp[..]);
+    copy_f32(mut st.cur[..], st.norm_tmp[..]);
+
+    // 11. 128-Expert Top-8 MoE with Sigmoid routing + exp_probs_b + SITU activation
+    try token_experts(m, mut st, lw);
+
+    // 12. ffn_post_conv + residual add
+    copy_f32(mut st.cur[..], st.moe_acc[..]);
+    run_conv(m, mut st.cur[..], lw.ffn_post_conv, mut st.slots[slot_idx].ffn_post_conv[..], false, st.dyn_taps[..]);
+    for (i in 0..d) { st.cur[i] = st.ffn_inp[i] + st.cur[i]; }
+}
+
+fn token_experts(m: Model, st: mut State, lw: LayerWeights) void ! cm.InklingError {
+    let d = m.cfg.d_model;
+    let n_exp = m.cfg.n_experts;
+    let k_exp = m.cfg.n_experts_used;
+    try matvec_w(m, lw.ffn_gate_inp, n_exp, d, st.cur[..], mut st.moe_logits[..]);
+    var top_ids = [8]usize{};
+    var top_w = [8]f32{};
+    route_experts(m, mut st, lw, mut top_ids[..], mut top_w[..]);
+    let d_ff = m.cfg.d_ff_exp;
+    for (i in 0..d) { st.moe_acc[i] = 0.0; }
+
+    for (ki in 0..k_exp) {
+        let ei = top_ids[ki];
+        let ew = top_w[ki];
+        try matvec_expert(m, lw.ffn_gate_up_exps, lw.ffn_gate_up_scale, ei, 2 * d_ff, d, st.cur[..], mut st.moe_gu[..]);
+        activate_expert(m, st.moe_gu[..], mut st.moe_act[..]);
+        try matvec_expert(m, lw.ffn_down_exps, lw.ffn_down_scale, ei, d, d_ff, st.moe_act[..], mut st.moe_exp_out[..]);
+        for (j in 0..d) {
+            st.moe_acc[j] = st.moe_acc[j] + ew * st.moe_exp_out[j];
+        }
+    }
+}
+
+/// Runs one token through the full 48-virtual-layer `inkling2_loop` graph.
+/// If `compute_logits` is true, populates `st.logits[0..cfg.vocab_unpadded]`.
+pub fn Model.forward_token(self, st: mut State, token_id: u32, pos: usize, compute_logits: bool) void ! cm.InklingError {
+    if (pos >= st.max_seq) { fail .ContextFull; }
+    if (self.gpu_ptx != null) {
+        try append_resident(self, mut st, [1]u32{ token_id } [..], pos, 1, compute_logits);
+        return;
+    }
+    if (st.resident.len() > 0) { fail .InvalidModel; }
+    let d = self.cfg.d_model;
+
+    // 1. Log-scale factor tau for full-attention layers
+    let ratio = ((pos + 1) as f32) / self.cfg.log_scale_floor;
+    let clamped = if (ratio > 1.0) ratio else 1.0;
+    let tau = 1.0 + self.cfg.log_scale_alpha * math.log[f32](clamped);
+
+    try embed_token(self, mut st, token_id);
+    var n_blocks: usize = 0;
+
+    // 3. Prelude layers: 0 .. loop_start
+    for (il in 0..self.cfg.loop_start) {
+        try run_layer(self, mut st, LayerStep{ slot_idx = il, phys_idx = il, pos = pos, tau = tau, has_loop = false, loop_idx = 0 }, mut n_blocks);
+    }
+
+    // 4. Looped core: `loop_count` passes over `loop_start .. loop_end`
+    copy_f32(mut st.prelude[..], st.cur[..]);
+    let n_prelude_blocks = n_blocks;
+    copy_f32(mut st.prelude_blocks[0..n_prelude_blocks * d], st.blocks_norm[0..n_prelude_blocks * d]);
+
+    let core_len = self.cfg.loop_end - self.cfg.loop_start;
+    var n_bank: usize = 0;
+
+    for (pass in 0..self.cfg.loop_count) {
+        if (pass > 0) {
+            n_bank = if (n_blocks > n_prelude_blocks + 1) n_blocks - (n_prelude_blocks + 1) else 0;
+            restore_prelude(mut st, d, n_bank, n_prelude_blocks);
+            n_blocks = n_prelude_blocks;
+        }
+
+        for (off in 0..core_len) {
+            let ip = self.cfg.loop_start + off;
+            let slot_idx = if (pass == 0) ip else self.cfg.n_phys + (pass - 1) * core_len + off;
+            if (pass == 0) {
+                try run_layer(self, mut st, LayerStep{ slot_idx = slot_idx, phys_idx = ip, pos = pos, tau = tau, has_loop = false, loop_idx = 0 }, mut n_blocks);
+            } else {
+                run_mix(self, mut st, true, n_bank, self.loop_layers[off].msg_query, 4, true);
+                try run_layer(self, mut st, LayerStep{ slot_idx = slot_idx, phys_idx = ip, pos = pos, tau = tau, has_loop = true, loop_idx = off }, mut n_blocks);
+            }
+        }
+    }
+
+    // 5. Epilogue layers: loop_end .. n_phys
+    for (il in self.cfg.loop_end..self.cfg.n_phys) {
+        try run_layer(self, mut st, LayerStep{ slot_idx = il, phys_idx = il, pos = pos, tau = tau, has_loop = false, loop_idx = 0 }, mut n_blocks);
+    }
+
+    // 6. Output head (only needed when predicting the next token!)
+    if (compute_logits) {
+        try output_head(self, mut st, n_blocks);
+    }
+}
+
+fn embed_token(m: Model, st: mut State, token_id: u32) void ! cm.InklingError {
+    let d = m.cfg.d_model;
+    // 2. Token embedding + tok_norm
+    var ok_emb = true;
+    m.file.with_bytes_range(m.tok_embd.byte_off, m.tok_embd.byte_len) do(wb) {
+        quant.dequant_row_at(m.tok_embd.ggml_type, wb, token_id as usize, d, mut st.norm_tmp[..]) catch (_) {
+            ok_emb = false;
+            break;
+        };
+    };
+    if (!ok_emb) { fail .InvalidModel; }
+    rms_norm_w(m, st.norm_tmp[..], m.tok_norm, m.cfg.rms_eps, mut st.cur[..]);
+}
+
+fn output_head(m: Model, st: mut State, n_blocks: usize) void ! cm.InklingError {
+    let d = m.cfg.d_model;
+    run_mix(m, mut st, false, n_blocks, m.output_res_query, 1, false);
+    rms_norm_w(m, st.mixed[0..d], m.output_norm, m.cfg.rms_eps, mut st.cur[..]);
+    try matvec_w(m, m.output, m.cfg.vocab_unpadded, d, st.cur[..], mut st.logits[0..m.cfg.vocab_unpadded]);
+    if (m.cfg.logit_softcap > 0.0) {
+        let cap = m.cfg.logit_softcap;
+        let inv_cap = 1.0 / cap;
+        for (i in 0..m.cfg.vocab_unpadded) {
+            st.logits[i] = cap * tanh_f32(st.logits[i] * inv_cap);
+        }
+    }
+}
+
+fn restore_prelude(st: mut State, d: usize, n_bank: usize, n_prelude_blocks: usize) {
+    // Bank = blocks after the first core block (`n_prelude_blocks + 1 .. n_blocks`) + `cur`
+    for (bi in 0..n_bank) {
+        let src_i = n_prelude_blocks + 1 + bi;
+        copy_f32(mut st.bank_norm[bi * d..(bi + 1) * d], st.blocks_norm[src_i * d..(src_i + 1) * d]);
+    }
+    copy_f32(mut st.bank_out[..], st.cur[..]);
+    copy_f32(mut st.cur[..], st.prelude[..]);
+    copy_f32(mut st.blocks_norm[0..n_prelude_blocks * d], st.prelude_blocks[0..n_prelude_blocks * d]);
+}
+
+fn attention_inputs(m: Model, st: mut State, lw: LayerWeights, n_blocks: usize) {
+    let d = m.cfg.d_model;
+    copy_f32(mut st.inp_sa[..], st.cur[..]);
+
+    // 1. Attention residual mix
+    if (lw.attn_res_query.valid) {
+        let nq: usize = if (lw.is_swa) 1 else 3;
+        run_mix(m, mut st, false, n_blocks, lw.attn_res_query, nq, false);
+        copy_f32(mut st.in_q[..], st.mixed[0..d]);
+        if (lw.is_swa) {
+            copy_f32(mut st.in_k[..], st.mixed[0..d]);
+            copy_f32(mut st.in_v[..], st.mixed[0..d]);
+        } else {
+            copy_f32(mut st.in_k[..], st.mixed[d..2 * d]);
+            copy_f32(mut st.in_v[..], st.mixed[2 * d..3 * d]);
+        }
+    } else {
+        copy_f32(mut st.in_q[..], st.cur[..]);
+        copy_f32(mut st.in_k[..], st.cur[..]);
+        copy_f32(mut st.in_v[..], st.cur[..]);
+    }
+}
+
+fn norm_attention(m: Model, st: mut State, lw: LayerWeights, has_loop: bool) {
+    // 3. Attention input RMSNorms
+    if (lw.is_swa && has_loop) {
+        rms_norm_w(m, st.in_q[..], lw.attn_norm, m.cfg.rms_eps, mut st.norm_tmp[..]);
+        copy_f32(mut st.in_q[..], st.norm_tmp[..]);
+        rms_norm_w(m, st.in_k[..], lw.attn_norm, m.cfg.rms_eps, mut st.norm_tmp[..]);
+        copy_f32(mut st.in_k[..], st.norm_tmp[..]);
+        rms_norm_w(m, st.in_v[..], lw.attn_norm, m.cfg.rms_eps, mut st.norm_tmp[..]);
+        copy_f32(mut st.in_v[..], st.norm_tmp[..]);
+    } else if (lw.is_swa) {
+        rms_norm_w(m, st.in_q[..], lw.attn_norm, m.cfg.rms_eps, mut st.norm_tmp[..]);
+        copy_f32(mut st.in_q[..], st.norm_tmp[..]);
+        copy_f32(mut st.in_k[..], st.norm_tmp[..]);
+        copy_f32(mut st.in_v[..], st.norm_tmp[..]);
+    } else {
+        rms_norm_w(m, st.in_q[..], lw.attn_q_inp_norm, m.cfg.rms_eps, mut st.norm_tmp[..]);
+        copy_f32(mut st.in_q[..], st.norm_tmp[..]);
+        rms_norm_w(m, st.in_k[..], lw.attn_k_inp_norm, m.cfg.rms_eps, mut st.norm_tmp[..]);
+        copy_f32(mut st.in_k[..], st.norm_tmp[..]);
+        rms_norm_w(m, st.in_v[..], lw.attn_v_inp_norm, m.cfg.rms_eps, mut st.norm_tmp[..]);
+        copy_f32(mut st.in_v[..], st.norm_tmp[..]);
+    }
+}
+
+fn clip_attention(m: Model, st: mut State, lw: LayerWeights, tau: f32) {
+    let n_heads = m.cfg.n_heads;
+    let n_heads_kv = m.cfg.n_heads_kv;
+    let hd = m.cfg.head_dim;
+    let q_dim = n_heads * hd;
+    let rel_len = m.cfg.rel_len;
+    // 5. Q/K/R clipping, V per-head RMSNorm, and full-attention log-scale tau
+    clip_heads(m, mut st.q_buf[..], n_heads, hd, lw.attn_q_clip, m.cfg.qk_clip);
+    clip_heads(m, mut st.k_buf[..], n_heads_kv, hd, cm.empty_weight(), m.cfg.qk_clip);
+    for (h in 0..n_heads_kv) {
+        let base = h * hd;
+        var ss: f32 = 0.0;
+        for (j in 0..hd) { ss = ss + st.v_buf[base + j] * st.v_buf[base + j]; }
+        let inv = 1.0 / math.sqrt[f32](ss / (hd as f32) + m.cfg.rms_eps);
+        for (j in 0..hd) { st.v_buf[base + j] = st.v_buf[base + j] * inv; }
+    }
+    clip_heads(m, mut st.r_buf[..], n_heads, rel_len, lw.attn_rel_clip, m.cfg.rel_clip);
+
+    if (!lw.is_swa) {
+        for (i in 0..q_dim) { st.q_buf[i] = st.q_buf[i] * tau; }
+        for (i in 0..n_heads * rel_len) { st.r_buf[i] = st.r_buf[i] * tau; }
+    }
+}
+
+fn causal_attention(m: Model, lw: LayerWeights, pos: usize, slot: mut SlotCache, q: []f32, k: []f32, v: []f32,
+rel: []f32, sink: []f32, out: []mut f32, scores: []mut f32) {
+    let n_heads = m.cfg.n_heads;
+    let n_heads_kv = m.cfg.n_heads_kv;
+    let hd = m.cfg.head_dim;
+    let kv_dim = n_heads_kv * hd;
+    let rel_len = m.cfg.rel_len;
+    // 6. Store K and V into KV cache at `pos`
+    let kv_off = pos * kv_dim;
+    for (i in 0..kv_dim) {
+        slot.k_cache[kv_off + i] = k[i];
+        slot.v_cache[kv_off + i] = v[i];
+    }
+
+    // 7. Grouped-Query Attention with Relative Bias + Sink Logits + Sliding Window
+    let extent = if (lw.is_swa) m.cfg.swa_window else m.cfg.rel_extent;
+    let start_t: usize = if (lw.is_swa && pos + 1 > m.cfg.swa_window) pos + 1 - m.cfg.swa_window else 0;
+    let inv_sqrt_hd = 1.0 / math.sqrt[f32](hd as f32);
+    let gqa_ratio = n_heads / n_heads_kv;
+
+    m.file.with_bytes_range(lw.attn_rel_bias.byte_off, lw.attn_rel_bias.byte_len) do(rb_bytes) {
+        for (h in 0..n_heads) {
+            let kvh = h / gqa_ratio;
+            let qoff = h * hd;
+            let roff = h * rel_len;
+            let sink_h = sink[h];
+            // Sink has logit 0.0 after subtracting sink_h from all key scores
+            var mx: f32 = 0.0;
+
+            for (t in start_t..pos + 1) {
+                let koff = t * kv_dim + kvh * hd;
+                var dot: f32 = 0.0;
+                for (j in 0..hd) {
+                    dot = dot + q[qoff + j] * slot.k_cache[koff + j];
+                }
+                let dist = pos - t;
+                var rbias: f32 = 0.0;
+                if (dist < extent) {
+                    let b_off = dist * rel_len * 4;
+                    for (j in 0..rel_len) {
+                        let bits = (rb_bytes[b_off + j * 4] as u32) |
+                        ((rb_bytes[b_off + j * 4 + 1] as u32) << 8) |
+                        ((rb_bytes[b_off + j * 4 + 2] as u32) << 16) |
+                        ((rb_bytes[b_off + j * 4 + 3] as u32) << 24);
+                        rbias = rbias + rel[roff + j] * (unsafe { bitcast[f32](bits) });
+                    }
+                }
+                let sc = dot * inv_sqrt_hd + rbias - sink_h;
+                scores[t] = sc;
+                if (sc > mx) { mx = sc; }
+            }
+
+            // Softmax with zero-value sink at logit 0.0
+            var denom = math.exp[f32](0.0 - mx);
+            for (t in start_t..pos + 1) {
+                let e = math.exp[f32](scores[t] - mx);
+                scores[t] = e;
+                denom = denom + e;
+            }
+            let inv_d = 1.0 / denom;
+            for (j in 0..hd) { out[qoff + j] = 0.0; }
+            for (t in start_t..pos + 1) {
+                let w = scores[t] * inv_d;
+                let voff = t * kv_dim + kvh * hd;
+                for (j in 0..hd) {
+                    out[qoff + j] = out[qoff + j] + w * slot.v_cache[voff + j];
+                }
+            }
+        }
+    };
+}
+
+fn ffn_inputs(m: Model, st: mut State, lw: LayerWeights, phys_idx: usize, n_blocks: mut usize) {
+    let d = m.cfg.d_model;
+    // 9. Block residual stream management
+    if ((phys_idx % m.cfg.attn_res_block) == 0) {
+        rms_norm_unit(st.inp_sa[..], 1e-6, mut st.blocks_norm[n_blocks * d..(n_blocks + 1) * d]);
+        n_blocks = n_blocks + 1;
+    } else {
+        for (i in 0..d) { st.cur[i] = st.inp_sa[i] + st.cur[i]; }
+    }
+    copy_f32(mut st.ffn_inp[..], st.cur[..]);
+
+    // 10. FFN residual mix + optional loop controller + RMSNorm
+    run_mix(m, mut st, false, n_blocks, lw.ffn_res_query, 1, false);
+    copy_f32(mut st.cur[..], st.mixed[0..d]);
+}
+
+fn route_experts(m: Model, st: mut State, lw: LayerWeights, top_ids: []mut usize, top_w: []mut f32) {
+    let n_exp = m.cfg.n_experts;
+    let k_exp = m.cfg.n_experts_used;
+    if (lw.exp_probs_b.valid) {
+        read_f32_vec(m, lw.exp_probs_b, mut st.moe_bias[..]);
+    } else {
+        for (i in 0..n_exp) { st.moe_bias[i] = 0.0; }
+    }
+    for (i in 0..n_exp) {
+        st.moe_probs[i] = cm.sigmoid_f32(st.moe_logits[i]);
+    }
+
+    // Select top-k experts by (probs + bias)
+    var chosen = List[bool].with_capacity(n_exp);
+    for (_ in 0..n_exp) { chosen.push(false); }
+    var w_sum: f32 = 1e-20;
+    for (ki in 0..k_exp) {
+        var best_i: usize = 0;
+        var best_s: f32 = -1e30;
+        for (ei in 0..n_exp) {
+            if (!chosen[ei]) {
+                let s = st.moe_probs[ei] + st.moe_bias[ei];
+                if (s > best_s) {
+                    best_s = s;
+                    best_i = ei;
+                }
+            }
+        }
+        chosen[best_i] = true;
+        top_ids[ki] = best_i;
+        top_w[ki] = st.moe_probs[best_i];
+        w_sum = w_sum + top_w[ki];
+    }
+    let w_norm = m.cfg.expert_weights_scale / w_sum;
+    for (ki in 0..k_exp) { top_w[ki] = top_w[ki] * w_norm; }
+}
+
+fn activate_expert(m: Model, gu: []f32, act: []mut f32) {
+    let d_ff = m.cfg.d_ff_exp;
+    let beta = m.cfg.situ_beta;
+    let lb = m.cfg.situ_linear_beta;
+    for (j in 0..d_ff) {
+        let g = gu[j];
+        let u = gu[d_ff + j];
+        let act_g = beta * tanh_f32(g / beta) * cm.sigmoid_f32(g);
+        let act_u = if (lb > 0.0) lb * tanh_f32(u / lb) else u;
+        act[j] = act_g * act_u;
+    }
+}
+
+fn controller_input(st: mut State, msg_idx: usize, d: usize) {
+    if (msg_idx == 0) {
+        rms_norm_unit(st.in_q[..], 1e-6, mut st.ctrl_in[0..d]);
+    } else if (msg_idx == 1) {
+        rms_norm_unit(st.in_k[..], 1e-6, mut st.ctrl_in[0..d]);
+    } else if (msg_idx == 2) {
+        rms_norm_unit(st.in_v[..], 1e-6, mut st.ctrl_in[0..d]);
+    } else {
+        rms_norm_unit(st.cur[..], 1e-6, mut st.ctrl_in[0..d]);
+    }
+    rms_norm_unit(st.msgs[msg_idx * d..(msg_idx + 1) * d], 1e-6, mut st.ctrl_in[d..2 * d]);
+}
+
+fn apply_controller(st: mut State, msg_idx: usize, d: usize) {
+    let moff = msg_idx * d;
+    if (msg_idx == 0) {
+        for (i in 0..d) {
+            let g = tanh_f32(st.ctrl_g[i]);
+            let f = tanh_f32(st.ctrl_f[i]);
+            st.in_q[i] = st.in_q[i] - f * st.in_q[i] + g * st.msgs[moff + i];
+        }
+    } else if (msg_idx == 1) {
+        for (i in 0..d) {
+            let g = tanh_f32(st.ctrl_g[i]);
+            let f = tanh_f32(st.ctrl_f[i]);
+            st.in_k[i] = st.in_k[i] - f * st.in_k[i] + g * st.msgs[moff + i];
+        }
+    } else if (msg_idx == 2) {
+        for (i in 0..d) {
+            let g = tanh_f32(st.ctrl_g[i]);
+            let f = tanh_f32(st.ctrl_f[i]);
+            st.in_v[i] = st.in_v[i] - f * st.in_v[i] + g * st.msgs[moff + i];
+        }
+    } else {
+        for (i in 0..d) {
+            let g = tanh_f32(st.ctrl_g[i]);
+            let f = tanh_f32(st.ctrl_f[i]);
+            st.cur[i] = st.cur[i] - f * st.cur[i] + g * st.msgs[moff + i];
+        }
+    }
+}

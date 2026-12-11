@@ -1,0 +1,778 @@
+// PTX compute kernels for DFlash2 block-diffusion speculative decoding on Qwen4.
+
+import "std/math";
+
+/// Collapses the `hc` hyper-connection streams `[n, hc, d]` by their mean into
+/// tap slot `tap_slot` of `[n, num_taps, d]` (`[n, num_taps * d]` row-major).
+kernel fn qwen4_hc_stream_mean(
+    res_hc: []f32, dst: []mut f32,
+    d: usize, hc: usize, num_taps: usize, tap_slot: usize, grid: (usize, usize)
+) {
+    let c = grid.0;
+    let t = grid.1;
+    if (c >= d) { return; }
+    let src_t = t * hc * d;
+    var acc: f32 = 0.0;
+    for (s in 0..hc) {
+        acc += res_hc[src_t + s * d + c];
+    }
+    dst[(t * num_taps + tap_slot) * d + c] = acc / (hc as f32);
+}
+
+/// 2-rows-per-warp exact-BF16 GEMM for `1 <= n <= 8` (DFlash2 draft block & context inject).
+/// Loads `x[0..n-1]` once per column and reuses across 2 rows; 100% coalesced BF16 loads.
+/// Grid: `((rows + 7) / 8, 1, 1)`, WG: 128 (4 warps = 8 rows/WG).
+@workgroup_size(128, 4)
+kernel fn dflash2_bf16_gemm_b8(
+    w: []bf16, x: []f32, out: []mut f32,
+    rows: usize, cols: usize, n: usize
+) {
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane() as usize;
+    let row0 = (workgroup.id_x() * 4 + sg) * 2;
+    if (row0 >= rows) { return; }
+    let r1 = if (row0 + 1 < rows) (row0 + 1) else row0;
+    let b0 = row0 * cols;
+    let b1 = r1 * cols;
+    var a0: f32 = 0.0; var a1: f32 = 0.0; var a2: f32 = 0.0; var a3: f32 = 0.0;
+    var a4: f32 = 0.0; var a5: f32 = 0.0; var a6: f32 = 0.0; var a7: f32 = 0.0;
+    var c0: f32 = 0.0; var c1: f32 = 0.0; var c2: f32 = 0.0; var c3: f32 = 0.0;
+    var c4: f32 = 0.0; var c5: f32 = 0.0; var c6: f32 = 0.0; var c7: f32 = 0.0;
+    var j = lane;
+    while (j < cols) {
+        let w0 = w[b0 + j] as f32;
+        let w1 = w[b1 + j] as f32;
+        let x0 = x[j];
+        a0 += w0 * x0; c0 += w1 * x0;
+        if (n > 1) { let x1 = x[cols + j];     a1 += w0 * x1; c1 += w1 * x1; }
+        if (n > 2) { let x2 = x[2 * cols + j]; a2 += w0 * x2; c2 += w1 * x2; }
+        if (n > 3) { let x3 = x[3 * cols + j]; a3 += w0 * x3; c3 += w1 * x3; }
+        if (n > 4) { let x4 = x[4 * cols + j]; a4 += w0 * x4; c4 += w1 * x4; }
+        if (n > 5) { let x5 = x[5 * cols + j]; a5 += w0 * x5; c5 += w1 * x5; }
+        if (n > 6) { let x6 = x[6 * cols + j]; a6 += w0 * x6; c6 += w1 * x6; }
+        if (n > 7) { let x7 = x[7 * cols + j]; a7 += w0 * x7; c7 += w1 * x7; }
+        j += 32;
+    }
+    let sa0 = subgroup.sum(a0); let sc0 = subgroup.sum(c0);
+    if (lane == 0) { out[row0] = sa0; if (row0 + 1 < rows) { out[r1] = sc0; } }
+    if (n > 1) { let s = subgroup.sum(a1); let t = subgroup.sum(c1); if (lane == 0) { out[rows + row0] = s; if (row0 + 1 < rows) { out[rows + r1] = t; } } }
+    if (n > 2) { let s = subgroup.sum(a2); let t = subgroup.sum(c2); if (lane == 0) { out[2 * rows + row0] = s; if (row0 + 1 < rows) { out[2 * rows + r1] = t; } } }
+    if (n > 3) { let s = subgroup.sum(a3); let t = subgroup.sum(c3); if (lane == 0) { out[3 * rows + row0] = s; if (row0 + 1 < rows) { out[3 * rows + r1] = t; } } }
+    if (n > 4) { let s = subgroup.sum(a4); let t = subgroup.sum(c4); if (lane == 0) { out[4 * rows + row0] = s; if (row0 + 1 < rows) { out[4 * rows + r1] = t; } } }
+    if (n > 5) { let s = subgroup.sum(a5); let t = subgroup.sum(c5); if (lane == 0) { out[5 * rows + row0] = s; if (row0 + 1 < rows) { out[5 * rows + r1] = t; } } }
+    if (n > 6) { let s = subgroup.sum(a6); let t = subgroup.sum(c6); if (lane == 0) { out[6 * rows + row0] = s; if (row0 + 1 < rows) { out[6 * rows + r1] = t; } } }
+    if (n > 7) { let s = subgroup.sum(a7); let t = subgroup.sum(c7); if (lane == 0) { out[7 * rows + row0] = s; if (row0 + 1 < rows) { out[7 * rows + r1] = t; } } }
+}
+
+/// Fused exact-BF16 `gate_proj + up_proj + SwiGLU` for `1 <= n <= 8` (DFlash2 MLP).
+/// Loads `x[0..n-1]` once across both `w_gate` and `w_up` and writes `SiLU(g) * u` directly.
+/// Grid: `((rows + 3) / 4, 1, 1)`, WG: 128.
+@workgroup_size(128, 4)
+kernel fn dflash2_bf16_gu_b8(
+    w_gate: []bf16, w_up: []bf16, x: []f32, out: []mut f32,
+    rows: usize, cols: usize, n: usize
+) {
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane() as usize;
+    let row = workgroup.id_x() * 4 + sg;
+    if (row >= rows) { return; }
+    let base = row * cols;
+    var g0: f32 = 0.0; var u0: f32 = 0.0;
+    var g1: f32 = 0.0; var u1: f32 = 0.0;
+    var g2: f32 = 0.0; var u2: f32 = 0.0;
+    var g3: f32 = 0.0; var u3: f32 = 0.0;
+    var g4: f32 = 0.0; var u4: f32 = 0.0;
+    var g5: f32 = 0.0; var u5: f32 = 0.0;
+    var g6: f32 = 0.0; var u6: f32 = 0.0;
+    var g7: f32 = 0.0; var u7: f32 = 0.0;
+    var j = lane;
+    while (j < cols) {
+        let wg = w_gate[base + j] as f32;
+        let wu = w_up[base + j] as f32;
+        let x0 = x[j];
+        g0 += wg * x0; u0 += wu * x0;
+        if (n > 1) { let x1 = x[cols + j];     g1 += wg * x1; u1 += wu * x1; }
+        if (n > 2) { let x2 = x[2 * cols + j]; g2 += wg * x2; u2 += wu * x2; }
+        if (n > 3) { let x3 = x[3 * cols + j]; g3 += wg * x3; u3 += wu * x3; }
+        if (n > 4) { let x4 = x[4 * cols + j]; g4 += wg * x4; u4 += wu * x4; }
+        if (n > 5) { let x5 = x[5 * cols + j]; g5 += wg * x5; u5 += wu * x5; }
+        if (n > 6) { let x6 = x[6 * cols + j]; g6 += wg * x6; u6 += wu * x6; }
+        if (n > 7) { let x7 = x[7 * cols + j]; g7 += wg * x7; u7 += wu * x7; }
+        j += 32;
+    }
+    { let sg0 = subgroup.sum(g0); let su0 = subgroup.sum(u0); if (lane == 0) { out[row] = (sg0 / (1.0 + math.exp[f32](-sg0))) * su0; } }
+    if (n > 1) { let sg1 = subgroup.sum(g1); let su1 = subgroup.sum(u1); if (lane == 0) { out[rows + row] = (sg1 / (1.0 + math.exp[f32](-sg1))) * su1; } }
+    if (n > 2) { let sg2 = subgroup.sum(g2); let su2 = subgroup.sum(u2); if (lane == 0) { out[2 * rows + row] = (sg2 / (1.0 + math.exp[f32](-sg2))) * su2; } }
+    if (n > 3) { let sg3 = subgroup.sum(g3); let su3 = subgroup.sum(u3); if (lane == 0) { out[3 * rows + row] = (sg3 / (1.0 + math.exp[f32](-sg3))) * su3; } }
+    if (n > 4) { let sg4 = subgroup.sum(g4); let su4 = subgroup.sum(u4); if (lane == 0) { out[4 * rows + row] = (sg4 / (1.0 + math.exp[f32](-sg4))) * su4; } }
+    if (n > 5) { let sg5 = subgroup.sum(g5); let su5 = subgroup.sum(u5); if (lane == 0) { out[5 * rows + row] = (sg5 / (1.0 + math.exp[f32](-sg5))) * su5; } }
+    if (n > 6) { let sg6 = subgroup.sum(g6); let su6 = subgroup.sum(u6); if (lane == 0) { out[6 * rows + row] = (sg6 / (1.0 + math.exp[f32](-sg6))) * su6; } }
+    if (n > 7) { let sg7 = subgroup.sum(g7); let su7 = subgroup.sum(u7); if (lane == 0) { out[7 * rows + row] = (sg7 / (1.0 + math.exp[f32](-sg7))) * su7; } }
+}
+
+/// Wide (128 threads/row) exact-BF16 GEMM for small `rows <= 512` and `1 <= n <= 8`
+/// (`k_proj`, `v_proj`, `conv_proj`, `sel_hidden_proj`), saturating all SMs.
+/// Grid: `(rows, 1, 1)`, WG: 128.
+@workgroup_size(128, 4)
+kernel fn dflash2_bf16_gemm_wide(
+    w: []bf16, x: []f32, out: []mut f32,
+    rows: usize, cols: usize, n: usize
+) {
+    let row = workgroup.id_x();
+    if (row >= rows) { return; }
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane() as usize;
+    let wbase = row * cols;
+    var a0: f32 = 0.0; var a1: f32 = 0.0; var a2: f32 = 0.0; var a3: f32 = 0.0;
+    var a4: f32 = 0.0; var a5: f32 = 0.0; var a6: f32 = 0.0; var a7: f32 = 0.0;
+    var j = tid;
+    while (j < cols) {
+        let wv = w[wbase + j] as f32;
+        a0 += wv * x[j];
+        if (n > 1) { a1 += wv * x[cols + j]; }
+        if (n > 2) { a2 += wv * x[2 * cols + j]; }
+        if (n > 3) { a3 += wv * x[3 * cols + j]; }
+        if (n > 4) { a4 += wv * x[4 * cols + j]; }
+        if (n > 5) { a5 += wv * x[5 * cols + j]; }
+        if (n > 6) { a6 += wv * x[6 * cols + j]; }
+        if (n > 7) { a7 += wv * x[7 * cols + j]; }
+        j += 128;
+    }
+    @workgroup var sh: [32]f32;
+    let s0 = subgroup.sum(a0);
+    let s1 = subgroup.sum(a1);
+    let s2 = subgroup.sum(a2);
+    let s3 = subgroup.sum(a3);
+    let s4 = subgroup.sum(a4);
+    let s5 = subgroup.sum(a5);
+    let s6 = subgroup.sum(a6);
+    let s7 = subgroup.sum(a7);
+    if (lane == 0) {
+        sh[sg] = s0;
+        sh[4 + sg] = s1;
+        sh[8 + sg] = s2;
+        sh[12 + sg] = s3;
+        sh[16 + sg] = s4;
+        sh[20 + sg] = s5;
+        sh[24 + sg] = s6;
+        sh[28 + sg] = s7;
+    }
+    workgroup.barrier();
+    if (tid < n) {
+        let sb = tid * 4;
+        out[tid * rows + row] = sh[sb] + sh[sb + 1] + sh[sb + 2] + sh[sb + 3];
+    }
+}
+
+/// Coalesced 4x-unrolled small-batch BF16 GEMM (`n <= 8`, `cols % 128 == 0`):
+/// 4 warps/WG, 1 warp per output row; adjacent lanes read adjacent BF16 elements
+/// (`stride 1` across the warp = 100% coalesced 64B sectors) and accumulate up to 8 tokens in registers.
+@workgroup_size(128, 4)
+kernel fn dflash2_bf16_gemm_small(
+    w: []bf16, x: []f32, out: []mut f32,
+    rows: usize, cols: usize, n: usize
+) {
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane() as usize;
+    let row = workgroup.id_x() * 4 + sg;
+    if (row >= rows) { return; }
+    let wbase = row * cols;
+    var a0: f32 = 0.0;
+    var a1: f32 = 0.0;
+    var a2: f32 = 0.0;
+    var a3: f32 = 0.0;
+    var a4: f32 = 0.0;
+    var a5: f32 = 0.0;
+    var a6: f32 = 0.0;
+    var a7: f32 = 0.0;
+    var j = lane;
+    while (j + 96 < cols) {
+        let w0 = w[wbase + j] as f32;
+        let w1 = w[wbase + j + 32] as f32;
+        let w2 = w[wbase + j + 64] as f32;
+        let w3 = w[wbase + j + 96] as f32;
+        a0 += w0 * x[j] + w1 * x[j + 32] + w2 * x[j + 64] + w3 * x[j + 96];
+        if (n > 1) { let b = cols + j; a1 += w0 * x[b] + w1 * x[b + 32] + w2 * x[b + 64] + w3 * x[b + 96]; }
+        if (n > 2) { let b = 2 * cols + j; a2 += w0 * x[b] + w1 * x[b + 32] + w2 * x[b + 64] + w3 * x[b + 96]; }
+        if (n > 3) { let b = 3 * cols + j; a3 += w0 * x[b] + w1 * x[b + 32] + w2 * x[b + 64] + w3 * x[b + 96]; }
+        if (n > 4) { let b = 4 * cols + j; a4 += w0 * x[b] + w1 * x[b + 32] + w2 * x[b + 64] + w3 * x[b + 96]; }
+        if (n > 5) { let b = 5 * cols + j; a5 += w0 * x[b] + w1 * x[b + 32] + w2 * x[b + 64] + w3 * x[b + 96]; }
+        if (n > 6) { let b = 6 * cols + j; a6 += w0 * x[b] + w1 * x[b + 32] + w2 * x[b + 64] + w3 * x[b + 96]; }
+        if (n > 7) { let b = 7 * cols + j; a7 += w0 * x[b] + w1 * x[b + 32] + w2 * x[b + 64] + w3 * x[b + 96]; }
+        j += 128;
+    }
+    while (j < cols) {
+        let w0 = w[wbase + j] as f32;
+        a0 += w0 * x[j];
+        if (n > 1) { a1 += w0 * x[cols + j]; }
+        if (n > 2) { a2 += w0 * x[2 * cols + j]; }
+        if (n > 3) { a3 += w0 * x[3 * cols + j]; }
+        if (n > 4) { a4 += w0 * x[4 * cols + j]; }
+        if (n > 5) { a5 += w0 * x[5 * cols + j]; }
+        if (n > 6) { a6 += w0 * x[6 * cols + j]; }
+        if (n > 7) { a7 += w0 * x[7 * cols + j]; }
+        j += 32;
+    }
+    let s0 = subgroup.sum(a0);
+    if (lane == 0) { out[row] = s0; }
+    if (n > 1) {
+        let s1 = subgroup.sum(a1);
+        if (lane == 0) { out[rows + row] = s1; }
+    }
+    if (n > 2) {
+        let s2 = subgroup.sum(a2);
+        if (lane == 0) { out[2 * rows + row] = s2; }
+    }
+    if (n > 3) {
+        let s3 = subgroup.sum(a3);
+        if (lane == 0) { out[3 * rows + row] = s3; }
+    }
+    if (n > 4) {
+        let s4 = subgroup.sum(a4);
+        if (lane == 0) { out[4 * rows + row] = s4; }
+    }
+    if (n > 5) {
+        let s5 = subgroup.sum(a5);
+        if (lane == 0) { out[5 * rows + row] = s5; }
+    }
+    if (n > 6) {
+        let s6 = subgroup.sum(a6);
+        if (lane == 0) { out[6 * rows + row] = s6; }
+    }
+    if (n > 7) {
+        let s7 = subgroup.sum(a7);
+        if (lane == 0) { out[7 * rows + row] = s7; }
+    }
+}
+
+/// RMSNorm over `[n, d]` FP32 rows with BF16 weight `[d]`. Grid: `(n, 1, 1)`, WG: 256.
+@workgroup_size(256, 2)
+kernel fn dflash2_rms_norm(
+    src: []f32, w: []bf16, dst: []mut f32,
+    d: usize, eps: f32
+) {
+    let t = workgroup.id_x();
+    let tid = workgroup.local_index();
+    let base = t * d;
+    var ss: f32 = 0.0;
+    var i = tid;
+    while (i < d) {
+        let v = src[base + i];
+        ss += v * v;
+        i += 256;
+    }
+    let inv = 1.0 / math.sqrt[f32](workgroup.sum(ss) / (d as f32) + eps);
+    i = tid;
+    while (i < d) {
+        dst[base + i] = src[base + i] * inv * (w[i] as f32);
+        i += 256;
+    }
+}
+
+/// DFlash2 side-0 two-tap grouped dynamic causal convolution inside each draft block.
+/// `coeffs` is `[n, 4 * g_cnt]` (layout `[side=2, tap=2, g_cnt]`); `base` is `[2, 2, d]`.
+kernel fn dflash2_conv_prepare(
+    coeffs: []f32, x: []f32, base: []bf16, y: []mut f32,
+    d: usize, g_cnt: usize, g_size: usize, block_size: usize, grid: (usize, usize)
+) {
+    let c = grid.0;
+    let t = grid.1;
+    if (c >= d) { return; }
+    let pos = t % block_size;
+    let g = c / g_size;
+    let cbase = t * 4 * g_cnt;
+    let w0 = (base[c] as f32) + coeffs[cbase + g];
+    var acc = w0 * x[t * d + c];
+    if (pos >= 1) {
+        let w1 = (base[d + c] as f32) + coeffs[cbase + g_cnt + g];
+        acc += w1 * x[(t - 1) * d + c];
+    }
+    y[t * d + c] = acc;
+}
+
+/// DFlash2 side-1 two-tap grouped dynamic causal convolution + residual add + RMSNorm.
+/// Grid: `(n, 1, 1)`, WG: 256.
+@workgroup_size(256, 2)
+kernel fn dflash2_conv_finish_add_norm(
+    x: []f32, coeffs: []f32, base: []bf16,
+    res: []mut f32, norm_w: []bf16, y_norm: []mut f32,
+    d: usize, g_cnt: usize, g_size: usize, block_size: usize, eps: f32
+) {
+    let t = workgroup.id_x();
+    let tid = workgroup.local_index();
+    let pos = t % block_size;
+    let cbase = t * 4 * g_cnt;
+    let row = t * d;
+    var ss: f32 = 0.0;
+    var i = tid;
+    while (i < d) {
+        let g = i / g_size;
+        let w0 = (base[2 * d + i] as f32) + coeffs[cbase + 2 * g_cnt + g];
+        var acc = w0 * x[row + i];
+        if (pos >= 1) {
+            let w1 = (base[3 * d + i] as f32) + coeffs[cbase + 3 * g_cnt + g];
+            acc += w1 * x[(t - 1) * d + i];
+        }
+        let s = res[row + i] + acc;
+        res[row + i] = s;
+        ss += s * s;
+        i += 256;
+    }
+    let inv = 1.0 / math.sqrt[f32](workgroup.sum(ss) / (d as f32) + eps);
+    i = tid;
+    while (i < d) {
+        y_norm[row + i] = res[row + i] * inv * (norm_w[i] as f32);
+        i += 256;
+    }
+}
+
+/// Per-head RMSNorm (BF16 weight) + NeoX RoPE in-place on `[n, n_heads * hd]`.
+/// Grid: `(32, n * n_heads, 1)` (1 warp per `(token, head)`).
+kernel fn dflash2_qk_norm_rope(
+    qk: []mut f32, nw: []bf16,
+    n_heads: usize, hd: usize, pos0: usize, log_freq_base: f32, eps: f32, grid: (usize, usize)
+) {
+    let lane = grid.0 & 31;
+    let th = grid.1;
+    let t = th / n_heads;
+    let h = th % n_heads;
+    let base = (t * n_heads + h) * hd;
+    var ss: f32 = 0.0;
+    var i = lane;
+    while (i < hd) {
+        let v = qk[base + i];
+        ss += v * v;
+        i += 32;
+    }
+    let inv = 1.0 / math.sqrt[f32](subgroup.sum(ss) / (hd as f32) + eps);
+    let half = hd >> 1;
+    let p = (pos0 + t) as f32;
+    i = lane;
+    while (i < half) {
+        let x0 = qk[base + i] * inv * (nw[i] as f32);
+        let x1 = qk[base + i + half] * inv * (nw[i + half] as f32);
+        let theta = p * math.exp[f32]((-((2 * i) as f32) / (hd as f32)) * log_freq_base);
+        let c = math.cos[f32](theta);
+        let s = math.sin[f32](theta);
+        qk[base + i] = x0 * c - x1 * s;
+        qk[base + i + half] = x0 * s + x1 * c;
+        i += 32;
+    }
+}
+
+/// Appends `[n, kv_dim]` K and V into the sliding-window ring buffers `[swa, kv_dim]`.
+kernel fn dflash2_kv_store_ring(
+    k_in: []f32, v_in: []f32, k_ring: []mut f32, v_ring: []mut f32,
+    kv_dim: usize, pos0: usize, swa: usize, grid: (usize, usize)
+) {
+    let c = grid.0;
+    let t = grid.1;
+    if (c >= kv_dim) { return; }
+    let slot = (pos0 + t) % swa;
+    k_ring[slot * kv_dim + c] = k_in[t * kv_dim + c];
+    v_ring[slot * kv_dim + c] = v_in[t * kv_dim + c];
+}
+
+/// Sliding-window GQA for DFlash2 draft block (`n = block_size`, `hd = 128`).
+/// 1 warp (32 threads) per `(t, h)`, each lane holds 4 dims (`f32x4`) with warp-shuffle `subgroup.sum`
+/// (zero workgroup barriers, zero shared memory!).
+/// Grid: `(32, n * nh, 1)`.
+kernel fn dflash2_swa_attn(
+    q: []f32x4, k_blk: []f32x4, v_blk: []f32x4, k_ring: []f32x4, v_ring: []f32x4, out: []mut f32,
+    nh: usize, nkv: usize, hd: usize, n: usize, p0: usize, swa: usize, is_causal: usize, scale: f32, grid: (usize, usize)
+) {
+    let lane = grid.0 & 31;
+    let th = grid.1;
+    let t = th / nh;
+    let h = th % nh;
+    let kv_h = h / (nh / nkv);
+    let hd4 = hd >> 2; // 32 for hd=128
+    let qv = q[(t * nh + h) * hd4 + lane];
+    let pos = p0 + t;
+    let start = if (pos + 1 > swa) (pos + 1 - swa) else 0 as usize;
+
+    var m: f32 = -1e30;
+    var l: f32 = 0.0;
+    var ax: f32 = 0.0;
+    var ay: f32 = 0.0;
+    var az: f32 = 0.0;
+    var aw: f32 = 0.0;
+
+    var j = start;
+    while (j < p0) {
+        let slot = j % swa;
+        let kv_off = (slot * nkv + kv_h) * hd4 + lane;
+        let kv = k_ring[kv_off];
+        let vv = v_ring[kv_off];
+        let dot = subgroup.sum(qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w) * scale;
+        let m_new = if (dot > m) dot else m;
+        let alpha = math.exp[f32](m - m_new);
+        let w = math.exp[f32](dot - m_new);
+        l = l * alpha + w;
+        ax = ax * alpha + w * vv.x;
+        ay = ay * alpha + w * vv.y;
+        az = az * alpha + w * vv.z;
+        aw = aw * alpha + w * vv.w;
+        m = m_new;
+        j += 1;
+    }
+
+    let blk_end = if (is_causal != 0) (t + 1) else n;
+    var bi: usize = 0;
+    while (bi < blk_end) {
+        let kv_off = (bi * nkv + kv_h) * hd4 + lane;
+        let kv = k_blk[kv_off];
+        let vv = v_blk[kv_off];
+        let dot = subgroup.sum(qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w) * scale;
+        let m_new = if (dot > m) dot else m;
+        let alpha = math.exp[f32](m - m_new);
+        let w = math.exp[f32](dot - m_new);
+        l = l * alpha + w;
+        ax = ax * alpha + w * vv.x;
+        ay = ay * alpha + w * vv.y;
+        az = az * alpha + w * vv.z;
+        aw = aw * alpha + w * vv.w;
+        m = m_new;
+        bi += 1;
+    }
+
+    let inv_l = if (l > 0.0) (1.0 / l) else 0.0;
+    let out_base = (t * nh + h) * hd + (lane << 2);
+    out[out_base] = ax * inv_l;
+    out[out_base + 1] = ay * inv_l;
+    out[out_base + 2] = az * inv_l;
+    out[out_base + 3] = aw * inv_l;
+}
+
+/// 8-way Split-KV sliding-window GQA for DFlash2 (`p0 >= 128`, `hd = 128`):
+/// launches `n_splits * n * nh` warps (1,024 warps = 8 warps/SM on RTX 4090) to hide VRAM latency.
+/// Grid: `(32, n * nh * n_splits, 1)`.
+kernel fn dflash2_swa_attn_split(
+    q: []f32x4, k_blk: []f32x4, v_blk: []f32x4, k_ring: []f32x4, v_ring: []f32x4,
+    po: []mut f32, pml: []mut f32,
+    nh: usize, nkv: usize, hd: usize, n: usize, p0: usize, swa: usize, is_causal: usize, n_splits: usize, scale: f32,
+    grid: (usize, usize)
+) {
+    let lane = grid.0 & 31;
+    let idx = grid.1;
+    let sp = idx % n_splits;
+    let th = idx / n_splits;
+    let t = th / nh;
+    let h = th % nh;
+    let kv_h = h / (nh / nkv);
+    let hd4 = hd >> 2;
+    let qv = q[(t * nh + h) * hd4 + lane];
+    let pos = p0 + t;
+    let start = if (pos + 1 > swa) (pos + 1 - swa) else 0 as usize;
+    let ring_len = if (p0 > start) (p0 - start) else 0 as usize;
+    let blk_end = if (is_causal != 0) (t + 1) else n;
+    let total_k = ring_len + blk_end;
+    let chunk = (total_k + n_splits - 1) / n_splits;
+    let k_lo = sp * chunk;
+    var k_hi = k_lo + chunk;
+    if (k_hi > total_k) { k_hi = total_k; }
+
+    var m: f32 = -1e30;
+    var l: f32 = 0.0;
+    var ax: f32 = 0.0;
+    var ay: f32 = 0.0;
+    var az: f32 = 0.0;
+    var aw: f32 = 0.0;
+
+    var ki = k_lo;
+    while (ki < k_hi) {
+        var kv = qv;
+        var vv = qv;
+        if (ki < ring_len) {
+            let slot = (start + ki) % swa;
+            let kv_off = (slot * nkv + kv_h) * hd4 + lane;
+            kv = k_ring[kv_off];
+            vv = v_ring[kv_off];
+        } else {
+            let bi = ki - ring_len;
+            let kv_off = (bi * nkv + kv_h) * hd4 + lane;
+            kv = k_blk[kv_off];
+            vv = v_blk[kv_off];
+        }
+        let dot = subgroup.sum(qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w) * scale;
+        let m_new = if (dot > m) dot else m;
+        let alpha = math.exp[f32](m - m_new);
+        let w = math.exp[f32](dot - m_new);
+        l = l * alpha + w;
+        ax = ax * alpha + w * vv.x;
+        ay = ay * alpha + w * vv.y;
+        az = az * alpha + w * vv.z;
+        aw = aw * alpha + w * vv.w;
+        m = m_new;
+        ki += 1;
+    }
+
+    let po_base = (th * n_splits + sp) * hd + (lane << 2);
+    po[po_base] = ax;
+    po[po_base + 1] = ay;
+    po[po_base + 2] = az;
+    po[po_base + 3] = aw;
+    if (lane == 0) {
+        let ml_base = (th * n_splits + sp) * 2;
+        pml[ml_base] = m;
+        pml[ml_base + 1] = l;
+    }
+}
+
+/// Merges `n_splits` partial attention accumulators from `dflash2_swa_attn_split` into `out [n * nh, hd]`.
+/// Grid: `(hd, n * nh, 1)`.
+kernel fn dflash2_swa_attn_merge(
+    po: []f32, pml: []f32, out: []mut f32,
+    hd: usize, n_splits: usize, grid: (usize, usize)
+) {
+    let d_i = grid.0;
+    let th = grid.1;
+    if (d_i >= hd) { return; }
+    let ml0 = th * n_splits * 2;
+    var m_max: f32 = -1e30;
+    var sp: usize = 0;
+    while (sp < n_splits) {
+        let ms = pml[ml0 + sp * 2];
+        if (ms > m_max) { m_max = ms; }
+        sp += 1;
+    }
+    var l_tot: f32 = 0.0;
+    var acc: f32 = 0.0;
+    sp = 0;
+    while (sp < n_splits) {
+        let ms = pml[ml0 + sp * 2];
+        let ls = pml[ml0 + sp * 2 + 1];
+        if (ls > 0.0) {
+            let e = math.exp[f32](ms - m_max);
+            l_tot += ls * e;
+            acc += po[(th * n_splits + sp) * hd + d_i] * e;
+        }
+        sp += 1;
+    }
+    out[th * hd + d_i] = if (l_tot > 0.0) (acc / l_tot) else 0.0;
+}
+
+/// Element-wise SwiGLU: `out = SiLU(gate) * up`.
+kernel fn dflash2_swiglu(
+    gate: []f32, up: []f32, out: []mut f32,
+    inter: usize, grid: (usize, usize)
+) {
+    let c = grid.0;
+    let t = grid.1;
+    if (c >= inter) { return; }
+    let idx = t * inter + c;
+    let g = gate[idx];
+    out[idx] = (g / (1.0 + math.exp[f32](-g))) * up[idx];
+}
+
+/// Stage 1 of GPU top-16 over `[n_rows, vocab]` FP32 logits (single global scan!).
+/// Each of 128 threads keeps its local top-4 in registers during ONE pass over the chunk,
+/// then writes 512 candidates to shared memory and extracts the chunk's top-16 from smem.
+/// Grid: `(n_rows, n_chunks, 1)` where `n_chunks = 256`, WG: 128.
+@workgroup_size(128, 2)
+kernel fn dflash2_topk16_stage1(
+    logits: []f32, out_vals: []mut f32, out_ids: []mut u32,
+    vocab: usize, n_chunks: usize
+) {
+    let row = workgroup.id_x();
+    let chunk = workgroup.id_y();
+    let tid = workgroup.local_index();
+    let chunk_size = (vocab + n_chunks - 1) / n_chunks;
+    let col_start = chunk * chunk_size;
+    var col_end = col_start + chunk_size;
+    if (col_end > vocab) { col_end = vocab; }
+
+    var tv0: f32 = -1e30; var ti0: u32 = 2147483647;
+    var tv1: f32 = -1e30; var ti1: u32 = 2147483647;
+    var tv2: f32 = -1e30; var ti2: u32 = 2147483647;
+    var tv3: f32 = -1e30; var ti3: u32 = 2147483647;
+
+    let row_base = row * vocab;
+    var c = col_start + tid;
+    while (c < col_end) {
+        let v = logits[row_base + c];
+        let cu = c as u32;
+        if (v > tv3 || (v == tv3 && cu < ti3)) {
+            if (v > tv0 || (v == tv0 && cu < ti0)) {
+                tv3 = tv2; ti3 = ti2;
+                tv2 = tv1; ti2 = ti1;
+                tv1 = tv0; ti1 = ti0;
+                tv0 = v;   ti0 = cu;
+            } else if (v > tv1 || (v == tv1 && cu < ti1)) {
+                tv3 = tv2; ti3 = ti2;
+                tv2 = tv1; ti2 = ti1;
+                tv1 = v;   ti1 = cu;
+            } else if (v > tv2 || (v == tv2 && cu < ti2)) {
+                tv3 = tv2; ti3 = ti2;
+                tv2 = v;   ti2 = cu;
+            } else {
+                tv3 = v;   ti3 = cu;
+            }
+        }
+        c += 128;
+    }
+
+    @workgroup var cand_v: [512]f32;
+    @workgroup var cand_i: [512]u32;
+    @workgroup var sh_val: [128]f32;
+    @workgroup var sh_id: [128]u32;
+    @workgroup var sh_pos: [128]usize;
+
+    cand_v[tid] = tv0;       cand_i[tid] = ti0;
+    cand_v[128 + tid] = tv1; cand_i[128 + tid] = ti1;
+    cand_v[256 + tid] = tv2; cand_i[256 + tid] = ti2;
+    cand_v[384 + tid] = tv3; cand_i[384 + tid] = ti3;
+    workgroup.barrier();
+
+    let out_base = (row * n_chunks + chunk) * 16;
+    var k: usize = 0;
+    while (k < 16) {
+        var best_v = cand_v[tid];
+        var best_id = cand_i[tid];
+        var best_p = tid;
+        let v1 = cand_v[128 + tid]; let i1 = cand_i[128 + tid];
+        if (v1 > best_v || (v1 == best_v && i1 < best_id)) { best_v = v1; best_id = i1; best_p = 128 + tid; }
+        let v2 = cand_v[256 + tid]; let i2 = cand_i[256 + tid];
+        if (v2 > best_v || (v2 == best_v && i2 < best_id)) { best_v = v2; best_id = i2; best_p = 256 + tid; }
+        let v3 = cand_v[384 + tid]; let i3 = cand_i[384 + tid];
+        if (v3 > best_v || (v3 == best_v && i3 < best_id)) { best_v = v3; best_id = i3; best_p = 384 + tid; }
+
+        sh_val[tid] = best_v;
+        sh_id[tid] = best_id;
+        sh_pos[tid] = best_p;
+        workgroup.barrier();
+
+        var stride: usize = 64;
+        while (stride > 0) {
+            if (tid < stride) {
+                let ov = sh_val[tid + stride];
+                let oi = sh_id[tid + stride];
+                let mv = sh_val[tid];
+                let mi = sh_id[tid];
+                if (ov > mv || (ov == mv && oi < mi)) {
+                    sh_val[tid] = ov;
+                    sh_id[tid] = oi;
+                    sh_pos[tid] = sh_pos[tid + stride];
+                }
+            }
+            workgroup.barrier();
+            stride = stride >> 1;
+        }
+        if (tid == 0) {
+            out_vals[out_base + k] = sh_val[0];
+            out_ids[out_base + k] = sh_id[0];
+            cand_v[sh_pos[0]] = -1e30;
+            cand_i[sh_pos[0]] = 2147483647;
+        }
+        workgroup.barrier();
+        k += 1;
+    }
+}
+
+/// Stage 2 of GPU top-16: merges `n_chunks * 16` candidates per row into `[n_rows, 16]`.
+/// Grid: `(n_rows, 1, 1)`, WG: 128.
+@workgroup_size(128, 2)
+kernel fn dflash2_topk16_stage2(
+    in_vals: []f32, in_ids: []u32, out_vals: []mut f32, out_ids: []mut u32,
+    total_cands: usize, out_mult: f32
+) {
+    let row = workgroup.id_x();
+    let tid = workgroup.local_index();
+    let in_base = row * total_cands;
+    let out_base = row * 16;
+
+    @workgroup var sh_val: [128]f32;
+    @workgroup var sh_id: [128]u32;
+    @workgroup var chosen_ids: [16]u32;
+
+    var k: usize = 0;
+    while (k < 16) {
+        var best_v: f32 = -1e30;
+        var best_id: u32 = 2147483647;
+        var i = tid;
+        while (i < total_cands) {
+            let cid = in_ids[in_base + i];
+            var skip = false;
+            var p: usize = 0;
+            while (p < k) {
+                if (chosen_ids[p] == cid) { skip = true; }
+                p += 1;
+            }
+            if (!skip) {
+                let v = in_vals[in_base + i];
+                if (v > best_v || (v == best_v && cid < best_id)) {
+                    best_v = v;
+                    best_id = cid;
+                }
+            }
+            i += 128;
+        }
+        sh_val[tid] = best_v;
+        sh_id[tid] = best_id;
+        workgroup.barrier();
+
+        var stride: usize = 64;
+        while (stride > 0) {
+            if (tid < stride) {
+                let ov = sh_val[tid + stride];
+                let oi = sh_id[tid + stride];
+                let mv = sh_val[tid];
+                let mi = sh_id[tid];
+                if (ov > mv || (ov == mv && oi < mi)) {
+                    sh_val[tid] = ov;
+                    sh_id[tid] = oi;
+                }
+            }
+            workgroup.barrier();
+            stride = stride >> 1;
+        }
+        if (tid == 0) {
+            chosen_ids[k] = sh_id[0];
+            out_vals[out_base + k] = sh_val[0] * out_mult;
+            out_ids[out_base + k] = sh_id[0];
+        }
+        workgroup.barrier();
+        k += 1;
+    }
+}
+
+/// Computes the full `[n_slots, 16, 16]` pairwise transition score lattice:
+/// `score[e, p, c] = cand_vals[e, c] + dot(pred_cb[pred] * h_proj[e], succ_cb[cand_ids[e, c]])`.
+/// Grid: `(n_slots * 16, 1, 1)`, WG: 128 (assumes `rank == 256`, 2 elements/thread).
+@workgroup_size(128, 2)
+kernel fn dflash2_selector_lattice(
+    cand_ids: []u32, cand_vals: []f32, h_proj: []f32,
+    pred_cb: []bf16, succ_cb: []bf16, scores_out: []mut f32,
+    n_slots: usize, rank: usize, anchor_id: usize
+) {
+    let ep = workgroup.id_x();
+    let e = ep / 16;
+    let p = ep % 16;
+    if (e >= n_slots) { return; }
+    if (e == 0 && p > 0) { return; }
+    let tid = workgroup.local_index();
+
+    let pred_tok = if (e == 0) anchor_id else (cand_ids[(e - 1) * 16 + p] as usize);
+    let hbase = e * rank;
+    let pbase = pred_tok * rank;
+
+    let ah0 = (pred_cb[pbase + tid] as f32) * h_proj[hbase + tid];
+    let ah1 = if (tid + 128 < rank) ((pred_cb[pbase + tid + 128] as f32) * h_proj[hbase + tid + 128]) else 0.0;
+
+    let out_base = (e * 16 + p) * 16;
+    var c: usize = 0;
+    while (c < 16) {
+        let succ_tok = cand_ids[e * 16 + c] as usize;
+        let sbase = succ_tok * rank;
+        var part = ah0 * (succ_cb[sbase + tid] as f32);
+        if (tid + 128 < rank) {
+            part += ah1 * (succ_cb[sbase + tid + 128] as f32);
+        }
+        let dot = workgroup.sum(part);
+        if (tid == 0) {
+            scores_out[out_base + c] = cand_vals[e * 16 + c] + dot;
+        }
+        c += 1;
+    }
+}

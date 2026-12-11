@@ -1,0 +1,669 @@
+import "std/math";
+
+@when(target.OS == .Macos)
+import "pkg/metal" as gpu;
+@when(target.OS != .Macos)
+import "pkg/ptx" as gpu;
+import "pkg/llmserve/common" as cm;
+
+/// Returns the current sequence length stored in this resident PTX state.
+pub fn ResidentPtxState.pos_len(self) usize { return self.pos; }
+
+/// Returns the maximum sequence length allocated for this resident PTX state.
+pub fn ResidentPtxState.max_len(self) usize { return self.max_seq; }
+
+/// Resets a resident PTX state to position 0 for reuse without reallocating VRAM.
+pub fn ResidentPtxState.reset(mut self) void ! cm.InklingError {
+    self.history.zero_range(0, self.history.size()) catch (e) { fail .Ptx(e); };
+    self.pos = 0;
+    self.local_start = 0;
+    self.cold4_len = 0;
+    self.compact_cursor = 0;
+    self.compact_count = 0;
+    self.failed = false;
+}
+
+/// Compact host-RAM snapshot of a resident PTX state's live KV cache and
+/// convolution history at `pos`. Only active prefix rows are stored, not the
+/// full `max_seq` allocation.
+pub struct PtxPrefixSnapshot {
+    pub pos: usize;
+    pub local_start: usize;
+    pub mixed: bool;
+    pub kv4: bool = false;
+    pub max_seq: usize;
+    pub ring_cap: usize;
+    pub cold4_len: usize = 0;
+    pub compact_cursor: usize = 0;
+    pub compact_count: usize = 0;
+    pub history: List[u8];
+    pub cache: List[u8];
+}
+
+pub fn PtxPrefixSnapshot.byte_size(self) usize {
+    return self.history.len() + self.cache.len();
+}
+
+fn slot_live_ranges_mixed(is_swa: bool, window: usize, max_seq: usize, ring_cap: usize,
+kv: usize, pos: usize)(usize, usize, usize) {
+    let length = mixed_capacity(is_swa, window, max_seq);
+    let ring_bytes = ring_cap * kv * 2;
+    let live_ring_rows = if (pos < ring_cap) pos else ring_cap;
+    let live_ring_bytes = live_ring_rows * kv * 2;
+    let archive_rows = if (length > CACHE_RECENT) cache_older(pos) else 0 as usize;
+    let live_archive_bytes = archive_rows * kv;
+    return (ring_bytes, live_ring_bytes, live_archive_bytes);
+}
+
+/// Downloads the live KV cache and convolution history of `st` into host RAM.
+pub fn Model.snapshot_ptx_state(self, st: ResidentPtxState) PtxPrefixSnapshot ! cm.InklingError {
+    if let (g = self.gpu_ptx) {
+        if (st.failed || !st.cache.belongs_to(g.session)) { fail .InvalidModel; }
+        let mixed = g.cache_tables != null;
+        let kv4 = g.kv_fp4_after > 0;
+        let kh = self.cfg.n_heads_kv;
+        let kv = kh * self.cfg.head_dim;
+        let window = self.cfg.swa_window;
+        let core = self.cfg.loop_end - self.cfg.loop_start;
+        let ring_cap = if (mixed) cache_ring_cap(st.max_seq) else 0 as usize;
+
+        var hist = List[u8].with_capacity(st.history.size());
+        for (_ in 0..st.history.size()) { hist.push(0); }
+        st.history.download(0, mut hist[..]) catch (e) { fail .Ptx(e); };
+
+        var total_cache: usize = 0;
+        for (slot in 0..self.cfg.n_slots) {
+            let phys = if (slot < self.cfg.n_phys) slot else self.cfg.loop_start + (slot - self.cfg.n_phys) % core;
+            if (mixed && kv4 && !self.layers[phys].is_swa) {
+                let lay = kv4_slot_layout(st.max_seq, kv, kh, g.kv_fp4_after, g.kv_compact_limit);
+                let lr = (if (st.pos < lay.ring_cap) st.pos else lay.ring_cap) * kv * 2;
+                let older_n = cache_older(st.pos);
+                let lw = (if (older_n < lay.warm_cap) older_n else lay.warm_cap) * kv;
+                let lc4 = st.cold4_len * (kv / 2);
+                let lm = st.cold4_len * kh * 8;
+                total_cache += 2 * lr + 2 * lw + 2 * lc4 + lm;
+            } else if (mixed) {
+                let (_, lr, la) = slot_live_ranges_mixed(self.layers[phys].is_swa, window, st.max_seq, ring_cap, kv, st.pos);
+                total_cache += 2 * (lr + la);
+            } else {
+                let rows = if (self.layers[phys].is_swa) st.pos - st.local_start else st.pos;
+                total_cache += 2 * rows * kv * sizeof(f32);
+            }
+        }
+
+        var cache_bytes = List[u8].with_capacity(total_cache);
+        for (_ in 0..total_cache) { cache_bytes.push(0); }
+        var cursor: usize = 0;
+        for (slot in 0..self.cfg.n_slots) {
+            let phys = if (slot < self.cfg.n_phys) slot else self.cfg.loop_start + (slot - self.cfg.n_phys) % core;
+            let base = st.slot_offsets[slot];
+            if (mixed && kv4 && !self.layers[phys].is_swa) {
+                let lay = kv4_slot_layout(st.max_seq, kv, kh, g.kv_fp4_after, g.kv_compact_limit);
+                let lr = (if (st.pos < lay.ring_cap) st.pos else lay.ring_cap) * kv * 2;
+                let older_n = cache_older(st.pos);
+                let lw = (if (older_n < lay.warm_cap) older_n else lay.warm_cap) * kv;
+                let lc4 = st.cold4_len * (kv / 2);
+                let lm = st.cold4_len * kh * 8;
+                if (lr > 0) {
+                    st.cache.download(base + lay.k_ring_off, mut cache_bytes[cursor..cursor + lr]) catch (e) { fail .Ptx(e); }; cursor += lr;
+                    st.cache.download(base + lay.v_ring_off, mut cache_bytes[cursor..cursor + lr]) catch (e) { fail .Ptx(e); }; cursor += lr;
+                }
+                if (lw > 0) {
+                    st.cache.download(base + lay.k_warm_off, mut cache_bytes[cursor..cursor + lw]) catch (e) { fail .Ptx(e); }; cursor += lw;
+                    st.cache.download(base + lay.v_warm_off, mut cache_bytes[cursor..cursor + lw]) catch (e) { fail .Ptx(e); }; cursor += lw;
+                }
+                if (lc4 > 0) {
+                    st.cache.download(base + lay.k4_off, mut cache_bytes[cursor..cursor + lc4]) catch (e) { fail .Ptx(e); }; cursor += lc4;
+                    st.cache.download(base + lay.v4_off, mut cache_bytes[cursor..cursor + lc4]) catch (e) { fail .Ptx(e); }; cursor += lc4;
+                    st.cache.download(base + lay.meta_off, mut cache_bytes[cursor..cursor + lm]) catch (e) { fail .Ptx(e); }; cursor += lm;
+                }
+            } else if (mixed) {
+                let length = mixed_capacity(self.layers[phys].is_swa, window, st.max_seq);
+                let plane = cache_plane(length, ring_cap, kv);
+                let (ring_bytes, lr, la) = slot_live_ranges_mixed(self.layers[phys].is_swa, window, st.max_seq, ring_cap, kv, st.pos);
+                if (lr > 0) {
+                    st.cache.download(base, mut cache_bytes[cursor..cursor + lr]) catch (e) { fail .Ptx(e); };
+                    cursor += lr;
+                }
+                if (la > 0) {
+                    st.cache.download(base + ring_bytes, mut cache_bytes[cursor..cursor + la]) catch (e) { fail .Ptx(e); };
+                    cursor += la;
+                }
+                let vbase = base + plane;
+                if (lr > 0) {
+                    st.cache.download(vbase, mut cache_bytes[cursor..cursor + lr]) catch (e) { fail .Ptx(e); };
+                    cursor += lr;
+                }
+                if (la > 0) {
+                    st.cache.download(vbase + ring_bytes, mut cache_bytes[cursor..cursor + la]) catch (e) { fail .Ptx(e); };
+                    cursor += la;
+                }
+            } else {
+                let cap = if (self.layers[phys].is_swa) st.local_capacity else st.max_seq;
+                let rows = if (self.layers[phys].is_swa) st.pos - st.local_start else st.pos;
+                let bytes = rows * kv * sizeof(f32);
+                if (bytes > 0) {
+                    st.cache.download(base, mut cache_bytes[cursor..cursor + bytes]) catch (e) { fail .Ptx(e); };
+                    cursor += bytes;
+                    let vbase = base + cap * kv * sizeof(f32);
+                    st.cache.download(vbase, mut cache_bytes[cursor..cursor + bytes]) catch (e) { fail .Ptx(e); };
+                    cursor += bytes;
+                }
+            }
+        }
+        return PtxPrefixSnapshot{
+            pos = st.pos,
+            local_start = st.local_start,
+            mixed = mixed,
+            kv4 = kv4,
+            max_seq = st.max_seq,
+            ring_cap = ring_cap,
+            cold4_len = st.cold4_len,
+            compact_cursor = st.compact_cursor,
+            compact_count = st.compact_count,
+            history = move hist,
+            cache = move cache_bytes,
+        };
+    }
+    fail .InvalidModel;
+}
+
+/// Restores a host-RAM snapshot into `st` over PCIe.
+pub fn Model.restore_ptx_state(self, st: mut ResidentPtxState, snap: PtxPrefixSnapshot) void ! cm.InklingError {
+    if let (g = self.gpu_ptx) {
+        let mixed = g.cache_tables != null;
+        let kv4 = g.kv_fp4_after > 0;
+        if (snap.mixed != mixed || snap.kv4 != kv4 || (g.kv_compact_limit == 0 && snap.pos > st.max_seq) || !st.cache.belongs_to(g.session)) { fail .InvalidModel; }
+        if (mixed && snap.ring_cap != cache_ring_cap(st.max_seq)) { fail .InvalidModel; }
+        if (snap.history.len() != st.history.size()) { fail .InvalidModel; }
+
+        st.history.upload(0, snap.history[..]) catch (e) { fail .Ptx(e); };
+        let kh = self.cfg.n_heads_kv;
+        let kv = kh * self.cfg.head_dim;
+        let window = self.cfg.swa_window;
+        let core = self.cfg.loop_end - self.cfg.loop_start;
+        var cursor: usize = 0;
+        for (slot in 0..self.cfg.n_slots) {
+            let phys = if (slot < self.cfg.n_phys) slot else self.cfg.loop_start + (slot - self.cfg.n_phys) % core;
+            let base = st.slot_offsets[slot];
+            if (mixed && kv4 && !self.layers[phys].is_swa) {
+                let lay = kv4_slot_layout(st.max_seq, kv, kh, g.kv_fp4_after, g.kv_compact_limit);
+                let lr = (if (snap.pos < lay.ring_cap) snap.pos else lay.ring_cap) * kv * 2;
+                let older_n = cache_older(snap.pos);
+                let lw = (if (older_n < lay.warm_cap) older_n else lay.warm_cap) * kv;
+                let lc4 = snap.cold4_len * (kv / 2);
+                let lm = snap.cold4_len * kh * 8;
+                if (lr > 0) {
+                    st.cache.upload(base + lay.k_ring_off, snap.cache[cursor..cursor + lr]) catch (e) { fail .Ptx(e); }; cursor += lr;
+                    st.cache.upload(base + lay.v_ring_off, snap.cache[cursor..cursor + lr]) catch (e) { fail .Ptx(e); }; cursor += lr;
+                }
+                if (lw > 0) {
+                    st.cache.upload(base + lay.k_warm_off, snap.cache[cursor..cursor + lw]) catch (e) { fail .Ptx(e); }; cursor += lw;
+                    st.cache.upload(base + lay.v_warm_off, snap.cache[cursor..cursor + lw]) catch (e) { fail .Ptx(e); }; cursor += lw;
+                }
+                if (lc4 > 0) {
+                    st.cache.upload(base + lay.k4_off, snap.cache[cursor..cursor + lc4]) catch (e) { fail .Ptx(e); }; cursor += lc4;
+                    st.cache.upload(base + lay.v4_off, snap.cache[cursor..cursor + lc4]) catch (e) { fail .Ptx(e); }; cursor += lc4;
+                    st.cache.upload(base + lay.meta_off, snap.cache[cursor..cursor + lm]) catch (e) { fail .Ptx(e); }; cursor += lm;
+                }
+            } else if (mixed) {
+                let length = mixed_capacity(self.layers[phys].is_swa, window, st.max_seq);
+                let plane = cache_plane(length, snap.ring_cap, kv);
+                let (ring_bytes, lr, la) = slot_live_ranges_mixed(self.layers[phys].is_swa, window, st.max_seq, snap.ring_cap, kv, snap.pos);
+                if (lr > 0) {
+                    st.cache.upload(base, snap.cache[cursor..cursor + lr]) catch (e) { fail .Ptx(e); };
+                    cursor += lr;
+                }
+                if (la > 0) {
+                    st.cache.upload(base + ring_bytes, snap.cache[cursor..cursor + la]) catch (e) { fail .Ptx(e); };
+                    cursor += la;
+                }
+                let vbase = base + plane;
+                if (lr > 0) {
+                    st.cache.upload(vbase, snap.cache[cursor..cursor + lr]) catch (e) { fail .Ptx(e); };
+                    cursor += lr;
+                }
+                if (la > 0) {
+                    st.cache.upload(vbase + ring_bytes, snap.cache[cursor..cursor + la]) catch (e) { fail .Ptx(e); };
+                    cursor += la;
+                }
+            } else {
+                let cap = if (self.layers[phys].is_swa) st.local_capacity else st.max_seq;
+                let rows = if (self.layers[phys].is_swa) snap.pos - snap.local_start else snap.pos;
+                let bytes = rows * kv * sizeof(f32);
+                if (bytes > 0) {
+                    st.cache.upload(base, snap.cache[cursor..cursor + bytes]) catch (e) { fail .Ptx(e); };
+                    cursor += bytes;
+                    let vbase = base + cap * kv * sizeof(f32);
+                    st.cache.upload(vbase, snap.cache[cursor..cursor + bytes]) catch (e) { fail .Ptx(e); };
+                    cursor += bytes;
+                }
+            }
+        }
+        st.pos = snap.pos;
+        st.local_start = snap.local_start;
+        st.cold4_len = snap.cold4_len;
+        st.compact_cursor = snap.compact_cursor;
+        st.compact_count = snap.compact_count;
+        st.failed = false;
+        return;
+    }
+    fail .InvalidModel;
+}
+
+/// Copies live KV cache and convolution history directly between two VRAM states (D2D).
+pub fn Model.copy_ptx_state(self, dst: mut ResidentPtxState, src: ResidentPtxState) void ! cm.InklingError {
+    if let (g = self.gpu_ptx) {
+        if (src.failed || (g.kv_compact_limit == 0 && src.pos > dst.max_seq) || !dst.cache.belongs_to(g.session) || !src.cache.belongs_to(g.session)) {
+            fail .InvalidModel;
+        }
+        let mixed = g.cache_tables != null;
+        let kv4 = g.kv_fp4_after > 0;
+        if (mixed && cache_ring_cap(src.max_seq) != cache_ring_cap(dst.max_seq)) { fail .InvalidModel; }
+        dst.history.copy_from(0, src.history, 0, src.history.size()) catch (e) { fail .Ptx(e); };
+        let kh = self.cfg.n_heads_kv;
+        let kv = kh * self.cfg.head_dim;
+        let window = self.cfg.swa_window;
+        let core = self.cfg.loop_end - self.cfg.loop_start;
+        let ring_cap = if (mixed) cache_ring_cap(dst.max_seq) else 0 as usize;
+        for (slot in 0..self.cfg.n_slots) {
+            let phys = if (slot < self.cfg.n_phys) slot else self.cfg.loop_start + (slot - self.cfg.n_phys) % core;
+            let dbase = dst.slot_offsets[slot];
+            let sbase = src.slot_offsets[slot];
+            if (mixed && kv4 && !self.layers[phys].is_swa) {
+                let dlay = kv4_slot_layout(dst.max_seq, kv, kh, g.kv_fp4_after, g.kv_compact_limit);
+                let slay = kv4_slot_layout(src.max_seq, kv, kh, g.kv_fp4_after, g.kv_compact_limit);
+                let lr = (if (src.pos < dlay.ring_cap) src.pos else dlay.ring_cap) * kv * 2;
+                let older_n = cache_older(src.pos);
+                let lw = (if (older_n < dlay.warm_cap) older_n else dlay.warm_cap) * kv;
+                let lc4 = src.cold4_len * (kv / 2);
+                let lm = src.cold4_len * kh * 8;
+                if (lr > 0) {
+                    dst.cache.copy_from(dbase + dlay.k_ring_off, src.cache, sbase + slay.k_ring_off, lr) catch (e) { fail .Ptx(e); };
+                    dst.cache.copy_from(dbase + dlay.v_ring_off, src.cache, sbase + slay.v_ring_off, lr) catch (e) { fail .Ptx(e); };
+                }
+                if (lw > 0) {
+                    dst.cache.copy_from(dbase + dlay.k_warm_off, src.cache, sbase + slay.k_warm_off, lw) catch (e) { fail .Ptx(e); };
+                    dst.cache.copy_from(dbase + dlay.v_warm_off, src.cache, sbase + slay.v_warm_off, lw) catch (e) { fail .Ptx(e); };
+                }
+                if (lc4 > 0) {
+                    dst.cache.copy_from(dbase + dlay.k4_off, src.cache, sbase + slay.k4_off, lc4) catch (e) { fail .Ptx(e); };
+                    dst.cache.copy_from(dbase + dlay.v4_off, src.cache, sbase + slay.v4_off, lc4) catch (e) { fail .Ptx(e); };
+                    dst.cache.copy_from(dbase + dlay.meta_off, src.cache, sbase + slay.meta_off, lm) catch (e) { fail .Ptx(e); };
+                }
+            } else if (mixed) {
+                let dlen = mixed_capacity(self.layers[phys].is_swa, window, dst.max_seq);
+                let slen = mixed_capacity(self.layers[phys].is_swa, window, src.max_seq);
+                let dplane = cache_plane(dlen, ring_cap, kv);
+                let splane = cache_plane(slen, ring_cap, kv);
+                let (ring_bytes, lr, la) = slot_live_ranges_mixed(self.layers[phys].is_swa, window, dst.max_seq, ring_cap, kv, src.pos);
+                if (lr > 0) {
+                    dst.cache.copy_from(dbase, src.cache, sbase, lr) catch (e) { fail .Ptx(e); };
+                    dst.cache.copy_from(dbase + dplane, src.cache, sbase + splane, lr) catch (e) { fail .Ptx(e); };
+                }
+                if (la > 0) {
+                    dst.cache.copy_from(dbase + ring_bytes, src.cache, sbase + ring_bytes, la) catch (e) { fail .Ptx(e); };
+                    dst.cache.copy_from(dbase + dplane + ring_bytes, src.cache, sbase + splane + ring_bytes, la) catch (e) { fail .Ptx(e); };
+                }
+            } else {
+                let dcap = if (self.layers[phys].is_swa) dst.local_capacity else dst.max_seq;
+                let scap = if (self.layers[phys].is_swa) src.local_capacity else src.max_seq;
+                let rows = if (self.layers[phys].is_swa) src.pos - src.local_start else src.pos;
+                let bytes = rows * kv * sizeof(f32);
+                if (bytes > 0) {
+                    dst.cache.copy_from(dbase, src.cache, sbase, bytes) catch (e) { fail .Ptx(e); };
+                    dst.cache.copy_from(dbase + dcap * kv * sizeof(f32), src.cache, sbase + scap * kv * sizeof(f32), bytes) catch (e) { fail .Ptx(e); };
+                }
+            }
+        }
+        dst.pos = src.pos;
+        dst.local_start = src.local_start;
+        dst.cold4_len = src.cold4_len;
+        dst.compact_cursor = src.compact_cursor;
+        dst.compact_count = src.compact_count;
+        dst.failed = false;
+        return;
+    }
+    fail .InvalidModel;
+}
+
+/// Processes a single prefill chunk on `st`. When `want_logits` is true, writes
+/// the final token's vocabulary logits into `logits_out`.
+pub fn Model.prefill_chunk_ptx(self, st: mut ResidentPtxState, ids: []u32, batch: usize,
+want_logits: bool, logits_out: []mut f32) void ! cm.InklingError {
+    if (want_logits) {
+        if (logits_out.len() != self.cfg.vocab_unpadded) { fail .InvalidModel; }
+        _ = try self.resident_run(mut st, ids, batch, true, mut logits_out);
+    } else {
+        var empty = [0]f32{};
+        _ = try self.resident_run(mut st, ids, batch, false, mut empty[..]);
+    }
+}
+
+fn attention_flash_at(b: mut gpu.Batch, g: PtxEngine, wts: gpu.StaticBuffer, c: Config,
+lw: LayerWeights, keys: gpu.Transfer, values: gpu.Transfer, window: usize,
+past: usize, mixed: ?MixedAttention, bi: usize) void ! cm.InklingError {
+    let heads = c.n_heads;
+    let hd = c.head_dim;
+    let kv = c.n_heads_kv * hd;
+    let q = heads * hd;
+    let rel = c.rel_len;
+    let width = past + 1;
+    let extent = if (window != 0) window else c.rel_extent;
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+    if let (m = mixed) {
+        let span = flash_decode_span(width);
+        let parts = 1 + (width - 1) / span;
+        let stats = parts * heads * 2;
+        let partial = parts * q;
+        if (hd == 128 && heads == 3 * c.n_heads_kv) {
+            cm.record(mut b, "inkling_cache_flash_decode_gqa3", [11]gpu.Transfer{
+                R_Q.at(bi * q).buf(q), keys.clone(), m.key.clone(), values.clone(), m.value.clone(), m.levels.clone(),
+                try cm.tensor(wts, lw.attn_rel_bias), R_RELATIVE.at(bi * heads * rel).buf(heads * rel),
+                R_SINK.at(bi * heads).buf(heads), R_ATTNSCORES.buf(stats), R_MMA_PARTS.buf(partial)
+            } [..],
+            [8]usize{ heads, kv, rel, width, extent, m.origin, m.ring_mask, span } [..],
+            [1]f32{ scale } [..], cm.dims(parts * 32, c.n_heads_kv, 1));
+        } else {
+            cm.record(mut b, "inkling_cache_flash_decode", [12]gpu.Transfer{
+                R_Q.at(bi * q).buf(q), keys.clone(), m.key.clone(), values.clone(), m.value.clone(), m.levels.clone(),
+                try cm.tensor(wts, lw.attn_rel_bias), g.head_groups.bind(), R_RELATIVE.at(bi * heads * rel).buf(heads * rel),
+                R_SINK.at(bi * heads).buf(heads), R_ATTNSCORES.buf(stats), R_MMA_PARTS.buf(partial)
+            } [..],
+            [9]usize{ heads, hd, kv, rel, width, extent, m.origin, m.ring_mask, span } [..],
+            [1]f32{ scale } [..], cm.dims(parts * 32, heads, 1));
+        }
+        cm.record(mut b, "inkling_flash_decode_merge", [4]gpu.Transfer{
+            R_ATTNSCORES.buf(stats), R_MMA_PARTS.buf(partial), R_GATE.at(bi * q).buf(q), R_ATTENDED.at(bi * q).buf(q)
+        } [..],
+        [3]usize{ heads, hd, parts } [..], [0]f32{} [..], cm.dims(heads * 128, 1, 1));
+        return;
+    }
+    let scores = heads * width;
+    let visible = if (window != 0 && window < width) window else width;
+    let warps = (visible + 3) / 4;
+    cm.record(mut b, "inkling_attention_scores", [7]gpu.Transfer{
+        R_Q.at(bi * q).buf(q), keys.clone(), try cm.tensor(wts, lw.attn_rel_bias), g.head_groups.bind(),
+        R_RELATIVE.at(bi * heads * rel).buf(heads * rel), R_SINK.at(bi * heads).buf(heads), R_ATTNSCORES.buf(scores)
+    } [..],
+    [8]usize{ heads, hd, kv, rel, width, past, window, extent } [..], [1]f32{ scale } [..], cm.dims(warps * 32, heads, 1));
+    cm.record(mut b, "inkling_attention_softmax", [1]gpu.Transfer{ R_ATTNSCORES.buf(scores) } [..],
+    [4]usize{ heads, width, past, window } [..], [0]f32{} [..], try cm.warp_grid(heads, 1));
+    let parallel_context = width >= 32;
+    let value_grid = if (parallel_context) try cm.warp_grid(hd, heads) else cm.dims(hd, heads, 1);
+    cm.record(mut b, if (parallel_context) "inkling_attention_values_warp" else "inkling_attention_values", [5]gpu.Transfer {
+        R_ATTNSCORES.buf(scores), values.clone(), R_GATE.at(bi * q).buf(q), g.head_groups.bind(), R_ATTENDED.at(bi * q).buf(q)
+    } [..],
+    [7]usize { heads, hd, kv, rel, width, past, window } [..], [0]f32 {} [..], value_grid);
+}
+
+fn attention_gpu_batch(b: mut gpu.Batch, g: PtxEngine, wts: gpu.StaticBuffer, c: Config, lw: LayerWeights,
+qin: cm.GpuView, kin: cm.GpuView, vin: cm.GpuView, states: []ResidentPtxState,
+slot: usize) void ! cm.InklingError {
+    let n = states.len();
+    let d = c.d_model;
+    let heads = c.n_heads;
+    let kh = c.n_heads_kv;
+    let hd = c.head_dim;
+    let q = heads * hd;
+    let kv = kh * hd;
+    let rel = c.rel_len;
+    let len = c.conv_len;
+    let hist = slot * 2 * (kv + d) * (len - 1);
+
+    // 1. Batched projections shared across all B concurrent decode sequences.
+    let projections = [6]AttentionProjection{
+        AttentionProjection{ weight = lw.wq, input = qin, output = R_Q, rows = q },
+        AttentionProjection{ weight = lw.attn_rel, input = qin, output = R_RELATIVE, rows = heads * rel },
+        AttentionProjection{ weight = lw.attn_sink_proj, input = qin, output = R_SINK, rows = heads },
+        AttentionProjection{ weight = lw.wgate, input = qin, output = R_GATE, rows = q },
+        AttentionProjection{ weight = lw.wk, input = kin, output = R_K, rows = kv },
+        AttentionProjection{ weight = lw.wv, input = vin, output = R_V, rows = kv }
+    };
+    var packing = cm.Q8Packing{};
+    var index: usize = 0;
+    while (index < projections.len()) {
+        let p = projections[index];
+        index += 1;
+        if (index < projections.len() && can_pair_projections(g, p, projections[index], n)) {
+            let other = projections[index];
+            try check_projection_shape(p.weight, p.rows, d, 1);
+            try check_projection_shape(other.weight, other.rows, d, 1);
+            let packed = try packed_projection_input(mut b, p.input, n, d, false, mut packing);
+            cm.record(mut b, "inkling_q8_projection_pair", [5]gpu.Transfer{ try cm.tensor(wts, p.weight), try cm.tensor(wts, other.weight),
+            R_MMA_INPUT.buf(packed), p.output.buf(n * p.rows), other.output.buf(n * other.rows) } [..],
+            [3]usize{ d / 32, p.rows, other.rows } [..], [0]f32{} [..], try cm.warp_grid(p.rows + other.rows, n));
+            index += 1;
+            continue;
+        }
+        try project(mut b, g, wts, p.weight, p.input, p.output, n, p.rows, d,
+        gpu.input[u8]([0]u8{} [..]), 1, n, 4, mut packing);
+    }
+
+    // Dynamic K/V conv taps for global layers (batched across all B sequences).
+    let dyn_scale = [1]f32{ 1.0 / math.sqrt[f32]((2 * len + 1) as f32) };
+    let dyn_shape = [5]usize{ 1, kv, len, kh, kv / kh };
+    if (!lw.is_swa) {
+        try dense(mut b, g, wts, lw.attn_k_conv_proj, kin, R_TAPS, n, kh * len, d);
+    }
+    for (bi in 0..n) {
+        if (!lw.is_swa) {
+            cm.record(mut b, "inkling_convolution", [4]gpu.Transfer{
+                R_K.at(bi * kv).buf(kv), try cm.tensor(wts, lw.attn_k_conv),
+                try resident_range(states[bi].history, hist, kv * (len - 1)), R_TAPS.at(bi * kh * len).buf(kh * len)
+            } [..],
+            dyn_shape[..], dyn_scale[..], cm.dims(kv / kh, kh, 1));
+        } else {
+            try convolution_gpu(mut b, wts, states[bi], lw.attn_k_conv, R_K.at(bi * kv), 1, kv, kh, len, hist, false);
+        }
+    }
+    if (!lw.is_swa) {
+        try dense(mut b, g, wts, lw.attn_v_conv_proj, vin, R_TAPS, n, kh * len, d);
+    }
+    for (bi in 0..n) {
+        if (!lw.is_swa) {
+            cm.record(mut b, "inkling_convolution", [4]gpu.Transfer{
+                R_V.at(bi * kv).buf(kv), try cm.tensor(wts, lw.attn_v_conv),
+                try resident_range(states[bi].history, hist + kv * (len - 1), kv * (len - 1)), R_TAPS.at(bi * kh * len).buf(kh * len)
+            } [..],
+            dyn_shape[..], dyn_scale[..], cm.dims(kv / kh, kh, 1));
+        } else {
+            try convolution_gpu(mut b, wts, states[bi], lw.attn_v_conv, R_V.at(bi * kv), 1, kv, kh, len, hist + kv * (len - 1), false);
+        }
+    }
+
+    // 2. Per-sequence attention norm, KV cache update, and FlashDecoding.
+    let alpha = if (lw.is_swa) 0.0 else c.log_scale_alpha;
+    let window = if (lw.is_swa) c.swa_window else 0 as usize;
+    for (bi in 0..n) {
+        let pos = states[bi].pos;
+        let start = if (window > 0) states[bi].local_start else 0 as usize;
+        let capacity = if (window > 0) states[bi].local_capacity else states[bi].max_seq;
+        let spill = pos + 1 - start > capacity;
+        let kbase = states[bi].slot_offsets[slot] / 4;
+        let vbase = kbase + capacity * kv;
+        let first = if (window > 0 && pos + 1 > window) pos + 1 - window else 0 as usize;
+        let past = pos - first;
+        let append = CacheAppend{ first = first - start, past = past, count = 1, kv = kv, window = window, spill = spill };
+        let kdst = if (g.cache_tables != null) R_K.at(bi * kv).buf(kv) else try append.destination(states[bi].cache, kbase, R_WINDOW_K);
+        let vdst = if (g.cache_tables != null) R_V.at(bi * kv).buf(kv) else try append.destination(states[bi].cache, vbase, R_WINDOW_V);
+        if (hd <= cm.BLOCK_WIDTH && rel <= cm.BLOCK_WIDTH) {
+            cm.record(mut b, "inkling_attention_norm", [10]gpu.Transfer{
+                R_Q.at(bi * q).buf(q), R_K.at(bi * kv).buf(kv), R_V.at(bi * kv).buf(kv),
+                R_RELATIVE.at(bi * heads * rel).buf(heads * rel), try cm.tensor(wts, lw.attn_q_clip), try cm.tensor(wts, lw.attn_rel_clip),
+                R_Q.at(bi * q).buf(q), move kdst, move vdst, R_RELATIVE.at(bi * heads * rel).buf(heads * rel)
+            } [..],
+            [5]usize{ heads, kh, hd, rel, pos } [..], [5]f32{ c.rms_eps, c.qk_clip, c.rel_clip, alpha, c.log_scale_floor } [..],
+            try cm.warp_grid(2 * (heads + kh), 1));
+        } else {
+            try row_norm(mut b, wts, R_Q.at(bi * q), R_Q.at(bi * q).buf(q), lw.attn_q_clip, 1, heads, hd, q, q, pos, 1, 0.0, c.qk_clip, alpha, c.log_scale_floor);
+            try row_norm(mut b, wts, R_RELATIVE.at(bi * heads * rel), R_RELATIVE.at(bi * heads * rel).buf(heads * rel), lw.attn_rel_clip, 1, heads, rel, heads * rel, heads * rel, pos, 1, 0.0, c.rel_clip, alpha, c.log_scale_floor);
+            try row_norm(mut b, wts, R_K.at(bi * kv), move kdst, cm.empty_weight(), 1, kh, hd, kv, kv, pos, 1, 0.0, c.qk_clip, 0.0, 1.0);
+            try row_norm(mut b, wts, R_V.at(bi * kv), move vdst, cm.empty_weight(), 1, kh, hd, kv, kv, pos, 0, c.rms_eps, 0.0, 0.0, 1.0);
+        }
+        if let (tables = g.cache_tables) {
+            let base = states[bi].slot_offsets[slot];
+            if (g.kv_fp4_after > 0 && !lw.is_swa) {
+                let layout = kv4_slot_layout(states[bi].max_seq, kv, kh, g.kv_fp4_after, g.kv_compact_limit);
+                let (kv4, _, _) = try kv4_append(mut b, tables, states[bi].cache, base, layout, kv, kh, pos, 1,
+                states[bi].cold4_len, states[bi].compact_cursor, g.kv_pin_prefix,
+                g.kv_compact_limit > 0, R_K.at(bi * kv), R_V.at(bi * kv));
+                try attention_flash_kv4_at(mut b, g, wts, c, lw, kv4, 1, bi);
+            } else {
+                let length = mixed_capacity(lw.is_swa, window, states[bi].max_seq);
+                let ring_cap = cache_ring_cap(states[bi].max_seq);
+                let keys = try cache_append(mut b, tables, states[bi].cache, base, length, ring_cap, kv, pos, 1, R_K.at(bi * kv));
+                let vals = try cache_append(mut b, tables, states[bi].cache, base + cache_plane(length, ring_cap, kv), length, ring_cap, kv, pos, 1, R_V.at(bi * kv));
+                let mixed = MixedAttention{ key = move keys.older, value = move vals.older, levels = tables.decode.bind(), origin = first,
+                ring_mask = ring_cap - 1, cold_end = if (length > CACHE_RECENT) cache_older(pos + 1) else 0 as usize };
+                try attention_flash_at(mut b, g, wts, c, lw, keys.recent, vals.recent, window, past, move mixed, bi);
+            }
+        } else {
+            let keys = try append.visible(mut b, states[bi].cache, kbase, R_WINDOW_K);
+            let values = try append.visible(mut b, states[bi].cache, vbase, R_WINDOW_V);
+            try attention_flash_at(mut b, g, wts, c, lw, move keys, move values, window, past, null, bi);
+        }
+    }
+
+    // 3. Batched output projection across all B sequences.
+    try dense(mut b, g, wts, lw.wo, R_ATTENDED, R_CUR, n, d, q);
+}
+
+fn resident_layer_batch(b: mut gpu.Batch, m: Model, g: PtxEngine, wts: gpu.StaticBuffer,
+states: []ResidentPtxState, phys: usize, slot: usize, loop_idx: ?usize,
+blocks: mut usize) void ! cm.InklingError {
+    let n = states.len();
+    let lw = m.layers[phys];
+    let d = m.cfg.d_model;
+    let size = n * d;
+    device_copy(mut b, R_CUR, R_RESIDUAL, n, d);
+    var qs = R_CUR;
+    var ks = R_CUR;
+    var vs = R_CUR;
+    if (lw.attn_res_query.valid) {
+        try depth_mix(mut b, wts, R_CUR, R_BLOCKS, R_MIXED, lw.attn_res_query, n, d, blocks, if (lw.is_swa) 1 else 3);
+        qs = R_MIXED; ks = if (lw.is_swa) qs else R_MIXED.at(size);
+        vs = if (lw.is_swa) qs else R_MIXED.at(2 * size);
+    }
+    if let (idx = loop_idx) {
+        device_copy(mut b, qs, R_QIN, n, d); device_copy(mut b, ks, R_KIN, n, d); device_copy(mut b, vs, R_VIN, n, d);
+        try control_gpu(mut b, g, wts, m.loop_layers[idx], 0, R_QIN, n, d, m.cfg.loop_gate_rank);
+        try control_gpu(mut b, g, wts, m.loop_layers[idx], 1, R_KIN, n, d, m.cfg.loop_gate_rank);
+        try control_gpu(mut b, g, wts, m.loop_layers[idx], 2, R_VIN, n, d, m.cfg.loop_gate_rank);
+        qs = R_QIN; ks = R_KIN; vs = R_VIN;
+    }
+    try rms_gpu(mut b, wts, qs, R_QIN, if (lw.is_swa) lw.attn_norm else lw.attn_q_inp_norm, n, d, m.cfg.rms_eps);
+    let share_input = lw.is_swa && loop_idx == null;
+    if (!share_input) {
+        try rms_gpu(mut b, wts, ks, R_KIN, if (lw.is_swa) lw.attn_norm else lw.attn_k_inp_norm, n, d, m.cfg.rms_eps);
+        try rms_gpu(mut b, wts, vs, R_VIN, if (lw.is_swa) lw.attn_norm else lw.attn_v_inp_norm, n, d, m.cfg.rms_eps);
+    }
+    try attention_gpu_batch(mut b, g, wts, m.cfg, lw, R_QIN, if (share_input) R_QIN else R_KIN,
+    if (share_input) R_QIN else R_VIN, states, slot);
+    let kv = m.cfg.n_heads_kv * m.cfg.head_dim;
+    let len = m.cfg.conv_len;
+    let hist = (slot * 2 * (kv + d) + 2 * kv) * (len - 1);
+    for (bi in 0..n) {
+        try convolution_gpu(mut b, wts, states[bi], lw.attn_post_conv, R_CUR.at(bi * d), 1, d, 1, len, hist, false);
+    }
+    if (phys % m.cfg.attn_res_block == 0) {
+        try rms_gpu(mut b, wts, R_RESIDUAL, R_BLOCKS.at(blocks * size), cm.empty_weight(), n, d, 1e-6);
+        blocks += 1;
+    } else { device_add(mut b, R_RESIDUAL, R_CUR, R_CUR, size); }
+    device_copy(mut b, R_CUR, R_FFBASE, n, d);
+    try depth_mix(mut b, wts, R_CUR, R_BLOCKS, R_MIXED, lw.ffn_res_query, n, d, blocks, 1);
+    if let (idx = loop_idx) { try control_gpu(mut b, g, wts, m.loop_layers[idx], 3, R_MIXED, n, d, m.cfg.loop_gate_rank); }
+    try rms_gpu(mut b, wts, R_MIXED, R_CUR, lw.ffn_norm, n, d, m.cfg.rms_eps);
+    try gpu_experts(mut b, g, wts, m.cfg, lw, n);
+    for (bi in 0..n) {
+        try convolution_gpu(mut b, wts, states[bi], lw.ffn_post_conv, R_CUR.at(bi * d), 1, d, 1, len, hist + d * (len - 1), false);
+    }
+    device_add(mut b, R_FFBASE, R_CUR, R_CUR, size);
+}
+
+/// Runs one batched decode step across `states.len()` active sequences in a
+/// single GPU submission, amortizing all model weight reads across the batch.
+/// Writes `states.len() * cfg.vocab_unpadded` logits into `logits_out` and
+/// advances each state's position by 1.
+pub fn Model.step_decode_batch(self, states: []mut ResidentPtxState, ids: []u32,
+logits_out: []mut f32) void ! cm.InklingError {
+    let n = states.len();
+    let vocab = self.cfg.vocab_unpadded;
+    if (n == 0 || ids.len() != n || logits_out.len() != n * vocab) { fail .InvalidModel; }
+    if let (g = self.gpu_ptx) {
+        for (bi in 0..n) {
+            if (states[bi].failed || !states[bi].cache.belongs_to(g.session)) { fail .InvalidModel; }
+            if (g.kv_compact_limit == 0 && states[bi].pos >= states[bi].max_seq) { fail .ContextFull; }
+            if ((ids[bi] as usize) >= self.cfg.vocab_padded) { fail .InvalidModel; }
+        }
+        if (n == 1) {
+            _ = try self.resident_run(mut states[0], ids, 1, true, mut logits_out);
+            return;
+        }
+        let d = self.cfg.d_model;
+        let size = n * d;
+        var b = gpu.Batch.new();
+        cm.record(mut b, "inkling_embed_q8", [3]gpu.Transfer{ try cm.tensor(g.weights, self.tok_embd), gpu.input[u32](ids), R_EMBED.buf(size) } [..],
+        [1]usize{ d } [..], [0]f32{} [..], cm.dims(d, n, 1));
+        try rms_gpu(mut b, g.weights, R_EMBED, R_CUR, self.tok_norm, n, d, self.cfg.rms_eps);
+        var blocks: usize = 0;
+        for (i in 0..self.cfg.loop_start) { try resident_layer_batch(mut b, self, g, g.weights, states, i, i, null, mut blocks); }
+        device_copy(mut b, R_CUR, R_PRELUDE, n, d);
+        let pre = blocks;
+        let core = self.cfg.loop_end - self.cfg.loop_start;
+        for (pass in 0..self.cfg.loop_count) {
+            var bank: usize = 0;
+            if (pass > 0) {
+                bank = if (blocks > pre + 1) blocks - pre - 1 else 0;
+                if (bank > 0) { device_copy(mut b, R_BLOCKS.at((pre + 1) * size), R_BANK, 1, bank * size); }
+                device_copy(mut b, R_CUR, R_BANKOUT, n, d);
+                device_copy(mut b, R_PRELUDE, R_CUR, n, d);
+                blocks = pre;
+            }
+            for (off in 0..core) {
+                let phys = self.cfg.loop_start + off;
+                var idx: ?usize = null;
+                let slot = if (pass == 0) phys else self.cfg.n_phys + (pass - 1) * core + off;
+                if (pass > 0) {
+                    try depth_mix(mut b, g.weights, R_BANKOUT, R_BANK, R_MSG, self.loop_layers[off].msg_query, n, d, bank, 4);
+                    idx = off;
+                }
+                try resident_layer_batch(mut b, self, g, g.weights, states, phys, slot, idx, mut blocks);
+            }
+        }
+        for (i in self.cfg.loop_end..self.cfg.n_phys) { try resident_layer_batch(mut b, self, g, g.weights, states, i, i, null, mut blocks); }
+        try depth_mix(mut b, g.weights, R_CUR, R_BLOCKS, R_MIXED, self.output_res_query, n, d, blocks, 1);
+        try rms_gpu(mut b, g.weights, R_MIXED, R_CUR, self.output_norm, n, d, self.cfg.rms_eps);
+        try dense(mut b, g, g.weights, self.output, R_CUR, R_LOGITS, n, vocab, d);
+        cm.record(mut b, "inkling_softcap", [2]gpu.Transfer{ R_LOGITS.buf(n * vocab), gpu.output[f32](mut logits_out) } [..],
+        [0]usize{} [..], [1]f32{ self.cfg.logit_softcap } [..], cm.dims(n * vocab, 1, 1));
+        unsafe {
+            b.run(g.session) catch (e) {
+                for (bi in 0..n) { states[bi].failed = true; }
+                fail .Ptx(e);
+            };
+        }
+        let kv = self.cfg.n_heads_kv * self.cfg.head_dim;
+        for (bi in 0..n) {
+            if (g.kv_fp4_after > 0) {
+                let layout = kv4_slot_layout(states[bi].max_seq, kv, self.cfg.n_heads_kv, g.kv_fp4_after, g.kv_compact_limit);
+                let warm_thresh = CACHE_RECENT + layout.warm_window;
+                let age2_start = if (states[bi].pos > warm_thresh) states[bi].pos - warm_thresh else 0 as usize;
+                let age2_end = if (states[bi].pos + 1 > warm_thresh) states[bi].pos + 1 - warm_thresh else 0 as usize;
+                let (new_len, new_cur, did_compact, _, _) = kv4_plan_compact(
+                    states[bi].cold4_len, layout.cold4_cap, states[bi].compact_cursor, g.kv_pin_prefix,
+                    age2_end - age2_start, g.kv_compact_limit > 0
+                );
+                states[bi].cold4_len = new_len;
+                states[bi].compact_cursor = new_cur;
+                if (did_compact) { states[bi].compact_count += 1; }
+            }
+            states[bi].pos += 1;
+            if (states[bi].pos - states[bi].local_start > states[bi].local_capacity) {
+                states[bi].local_start = states[bi].pos - (self.cfg.swa_window - 1);
+            }
+        }
+        return;
+    }
+    fail .InvalidModel;
+}

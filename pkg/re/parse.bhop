@@ -1,0 +1,758 @@
+// Recursive-descent regex parser producing HIR directly.
+// Supports RE2 / Rust regex syntax: alternation, concatenation, groups,
+// named captures (?P<name>...) and (?<name>...), inline & scoped flags
+// (?imsUx-imsUx), quantifiers (*, +, ?, {m,n} + lazy ?), anchors
+// (^, $, \A, \z, \b, \B), character classes with escapes and POSIX classes.
+
+enum LookKind: Plain {
+    StartText;
+    EndText;
+    StartLine;
+    EndLine;
+    StartLineCRLF;
+    EndLineCRLF;
+    WordAscii;
+    NotWordAscii;
+    WordUnicode;
+    NotWordUnicode;
+}
+
+enum Hir {
+    Empty;
+    Byte(u8);
+    Class(List[CharRange]);
+    Look(LookKind);
+    Capture{ index: usize; name: ?str; inner: Hir; }
+    Concat(List[Hir]);
+    Alt(List[Hir]);
+    Repeat{ inner: Hir; min: usize; max: ?usize; greedy: bool; }
+}
+
+struct Flags: Plain {
+    case_insensitive: bool = false;
+    multi_line: bool = false;
+    dot_matches_new_line: bool = false;
+    swap_greed: bool = false;
+    ignore_whitespace: bool = false;
+    crlf: bool = false;
+    unicode: bool = true;
+}
+
+struct Parser {
+    src: str;
+    pos: usize;
+    flags: Flags;
+    capture_count: usize;
+    capture_names: List[?str];
+    depth: usize;
+    last_was_flag_only: bool;
+}
+
+const MAX_PARSE_DEPTH: usize = 128;
+const MAX_REPEAT_BOUND: usize = 1000;
+
+fn parse_err(kind: ErrorKind, offset: usize, msg: str) Error {
+    return Error{ kind = kind, offset = offset, message = msg };
+}
+
+fn Parser.eof(self) bool { return self.pos >= self.src.len(); }
+fn Parser.peek(self) u8 { return self.src[self.pos]; }
+
+// Decode one UTF-8 scalar at `self.pos` and advance `self.pos`.
+fn Parser.next_char(mut self) u32 {
+    let b0 = self.src[self.pos] as u32;
+    if (b0 < 0x80) {
+        self.pos += 1;
+        return b0;
+    }
+    if ((b0 & 0xE0) == 0xC0) {
+        let b1 = self.src[self.pos + 1] as u32;
+        self.pos += 2;
+        return ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+    }
+    if ((b0 & 0xF0) == 0xE0) {
+        let b1 = self.src[self.pos + 1] as u32;
+        let b2 = self.src[self.pos + 2] as u32;
+        self.pos += 3;
+        return ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+    }
+    let b1 = self.src[self.pos + 1] as u32;
+    let b2 = self.src[self.pos + 2] as u32;
+    let b3 = self.src[self.pos + 3] as u32;
+    self.pos += 4;
+    return ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+}
+
+fn Parser.skip_ws(mut self) {
+    if (!self.flags.ignore_whitespace) { return; }
+    while (!self.eof()) {
+        let b = self.peek();
+        if (b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 0x0B || b == 0x0C) {
+            self.pos += 1;
+        } else if (b == b'#') {
+            self.pos += 1;
+            while (!self.eof() && self.peek() != b'\n') { self.pos += 1; }
+        } else {
+            break;
+        }
+    }
+}
+
+fn parse_pattern(pattern: str)(Hir, usize, List[?str]) ! Error {
+    var names = List[?str].new();
+    names.push(null); // group 0
+    var p = Parser{
+        src = pattern,
+        pos = 0,
+        flags = Flags{},
+        capture_count = 1,
+        capture_names = move names,
+        depth = 0,
+        last_was_flag_only = false,
+    };
+    let hir = try p.parse_alt();
+    if (!p.eof()) {
+        fail parse_err(.Syntax, p.pos, "unexpected ')'");
+    }
+    return (move hir, p.capture_count, move p.capture_names);
+}
+
+fn Parser.parse_alt(mut self) Hir ! Error {
+    self.depth += 1;
+    if (self.depth > MAX_PARSE_DEPTH) { fail parse_err(.TooLarge, self.pos, "pattern nesting too deep"); }
+    defer { self.depth -= 1; }
+
+    var branches = List[Hir].new();
+    let first = try self.parse_concat();
+    branches.push(move first);
+    while (!self.eof()) {
+        self.skip_ws();
+        if (self.eof() || self.peek() != b'|') { break; }
+        self.pos += 1;
+        let next = try self.parse_concat();
+        branches.push(move next);
+    }
+    if (branches.len() == 1) { return branches.pop()!; }
+    return .Alt(move branches);
+}
+
+fn Parser.parse_concat(mut self) Hir ! Error {
+    let saved_flags = self.flags;
+    defer { self.flags = saved_flags; }
+    var items = List[Hir].new();
+    while (true) {
+        self.skip_ws();
+        if (self.eof()) { break; }
+        let b = self.peek();
+        if (b == b'|' || b == b')') { break; }
+        self.last_was_flag_only = false;
+        let atom = try self.parse_atom();
+        let was_flag_only = self.last_was_flag_only;
+        var node = move atom;
+        self.skip_ws();
+        if (!self.eof()) {
+            let q = self.peek();
+            if (q == b'*' || q == b'+' || q == b'?' || q == b'{') {
+                if (was_flag_only) {
+                    fail parse_err(.InvalidRepeat, self.pos, "repetition operator cannot apply to flag group");
+                }
+                node = try self.parse_quantifier(move node);
+            }
+        }
+        if (node is not .Empty) {
+            items.push(move node);
+        }
+    }
+    if (items.len() == 0) { return .Empty; }
+    if (items.len() == 1) { return items.pop()!; }
+    return .Concat(move items);
+}
+
+fn Parser.parse_quantifier(mut self, inner: move Hir) Hir ! Error {
+    let q_pos = self.pos;
+    let q = self.peek();
+    var min: usize = 0;
+    var max: ?usize = null;
+    if (q == b'*') {
+        self.pos += 1;
+        min = 0;
+        max = null;
+    } else if (q == b'+') {
+        self.pos += 1;
+        min = 1;
+        max = null;
+    } else if (q == b'?') {
+        self.pos += 1;
+        min = 0;
+        max = 1;
+    } else {
+        // `{m}`, `{m,}`, `{m,n}`
+        let (lo, hi) = try self.parse_braced_repeat();
+        min = lo;
+        max = hi;
+    }
+    var greedy = !self.flags.swap_greed;
+    self.skip_ws();
+    if (!self.eof() && self.peek() == b'?') {
+        self.pos += 1;
+        greedy = !greedy;
+    }
+    // Reject stacked ungrouped quantifiers like `a**` or `a+?+`.
+    self.skip_ws();
+    if (!self.eof()) {
+        let next = self.peek();
+        if (next == b'*' || next == b'+' || next == b'?') {
+            fail parse_err(.InvalidRepeat, self.pos, "unexpected repetition operator");
+        }
+    }
+    if (min > MAX_REPEAT_BOUND) {
+        fail parse_err(.TooLarge, q_pos, "repetition count too large");
+    }
+    if let (hi = max) {
+        if (hi > MAX_REPEAT_BOUND) {
+            fail parse_err(.TooLarge, q_pos, "repetition count too large");
+        }
+        if (hi < min) {
+            fail parse_err(.InvalidRepeat, q_pos, "repetition max less than min");
+        }
+    }
+    return .Repeat{ inner = move inner, min = min, max = max, greedy = greedy };
+}
+
+fn Parser.parse_uint(mut self) ?usize {
+    if (self.eof() || self.peek() < b'0' || self.peek() > b'9') { return null; }
+    var v: usize = 0;
+    while (!self.eof() && self.peek() >= b'0' && self.peek() <= b'9') {
+        let d = (self.peek() - b'0') as usize;
+        if (v > (usize.MAX - d) / 10) { return usize.MAX; }
+        v = v * 10 + d;
+        self.pos += 1;
+    }
+    return v;
+}
+
+fn Parser.parse_braced_repeat(mut self)(usize, ?usize) ! Error {
+    let start = self.pos;
+    self.pos += 1; // '{'
+    self.skip_ws();
+    let min = self.parse_uint() ?? fail parse_err(.InvalidRepeat, start, "expected repetition count");
+    self.skip_ws();
+    if (self.eof()) { fail parse_err(.InvalidRepeat, start, "unclosed repetition brace"); }
+    if (self.peek() == b'}') {
+        self.pos += 1;
+        return (min, min);
+    }
+    if (self.peek() != b',') { fail parse_err(.InvalidRepeat, self.pos, "expected ',' or '}' in repetition"); }
+    self.pos += 1;
+    self.skip_ws();
+    if (self.eof()) { fail parse_err(.InvalidRepeat, start, "unclosed repetition brace"); }
+    if (self.peek() == b'}') {
+        self.pos += 1;
+        return (min, null);
+    }
+    let max = self.parse_uint() ?? fail parse_err(.InvalidRepeat, self.pos, "expected max repetition count");
+    self.skip_ws();
+    if (self.eof() || self.peek() != b'}') { fail parse_err(.InvalidRepeat, start, "unclosed repetition brace"); }
+    self.pos += 1;
+    return (min, max);
+}
+
+fn Parser.parse_atom(mut self) Hir ! Error {
+    let start = self.pos;
+    let b = self.peek();
+    if (b == b'*' || b == b'+' || b == b'?' || b == b'{') {
+        fail parse_err(.InvalidRepeat, start, "repetition operator missing target");
+    }
+    if (b == b'^') {
+        self.pos += 1;
+        if (self.flags.multi_line) {
+            return .Look(if (self.flags.crlf).StartLineCRLF else .StartLine);
+        }
+        return .Look(.StartText);
+    }
+    if (b == b'$') {
+        self.pos += 1;
+        if (self.flags.multi_line) {
+            return .Look(if (self.flags.crlf).EndLineCRLF else .EndLine);
+        }
+        return .Look(.EndText);
+    }
+    if (b == b'.') {
+        self.pos += 1;
+        var ranges = List[CharRange].new();
+        if (self.flags.dot_matches_new_line) {
+            push_valid_scalars(mut ranges, 0, 0x10FFFF);
+        } else if (self.flags.crlf) {
+            push_valid_scalars(mut ranges, 0, 9);
+            push_valid_scalars(mut ranges, 11, 12);
+            push_valid_scalars(mut ranges, 14, 0x10FFFF);
+        } else {
+            push_valid_scalars(mut ranges, 0, 9);
+            push_valid_scalars(mut ranges, 11, 0x10FFFF);
+        }
+        return .Class(move ranges);
+    }
+    if (b == b'(') {
+        return try self.parse_group();
+    }
+    if (b == b'[') {
+        return try self.parse_class();
+    }
+    if (b == b'\\') {
+        return try self.parse_escape_atom();
+    }
+    let cp = self.next_char();
+    return self.char_hir(cp);
+}
+
+fn Parser.char_hir(self, cp: u32) Hir {
+    if (self.flags.case_insensitive) {
+        var ranges = List[CharRange].new();
+        ranges.push(CharRange{ lo = cp, hi = cp });
+        if (self.flags.unicode) {
+            unicode_fold_ranges(mut ranges);
+        } else {
+            ascii_fold_ranges(mut ranges);
+        }
+        if (ranges.len() > 1 || ranges[0].lo != ranges[0].hi || ranges[0].lo > 0x7F) {
+            return .Class(move ranges);
+        }
+        return .Byte(ranges[0].lo as u8);
+    }
+    if (cp <= 0x7F) {
+        return .Byte(cp as u8);
+    }
+    var ranges = List[CharRange].new();
+    ranges.push(CharRange{ lo = cp, hi = cp });
+    return .Class(move ranges);
+}
+
+fn Parser.parse_group(mut self) Hir ! Error {
+    let start = self.pos;
+    self.pos += 1; // '('
+    if (self.eof()) { fail parse_err(.UnclosedGroup, start, "unclosed '('"); }
+    if (self.peek() == b'?') {
+        self.pos += 1;
+        if (self.eof()) { fail parse_err(.UnclosedGroup, start, "unclosed group"); }
+        let c = self.peek();
+        if (c == b':') {
+            self.pos += 1;
+            let inner = try self.parse_alt();
+            if (self.eof() || self.peek() != b')') { fail parse_err(.UnclosedGroup, start, "unclosed '(?:'"); }
+            self.pos += 1;
+            return move inner;
+        }
+        if (c == b'P' || c == b'<') {
+            if (c == b'P') {
+                self.pos += 1;
+                if (self.eof() || self.peek() != b'<') {
+                    fail parse_err(.Syntax, self.pos, "expected '<' in named capture");
+                }
+            }
+            self.pos += 1; // '<'
+            let name_start = self.pos;
+            while (!self.eof() && self.peek() != b'>') {
+                let ch = self.peek();
+                let ok = (ch >= b'a' && ch <= b'z') || (ch >= b'A' && ch <= b'Z') ||
+                ch == b'_' || (self.pos > name_start && ch >= b'0' && ch <= b'9');
+                if (!ok) { fail parse_err(.Syntax, self.pos, "invalid capture name character"); }
+                self.pos += 1;
+            }
+            if (self.eof() || self.pos == name_start) {
+                fail parse_err(.Syntax, name_start, "invalid or unclosed capture name");
+            }
+            let name = self.src[name_start..self.pos];
+            self.pos += 1; // '>'
+            for (existing in self.capture_names) {
+                if let (e = existing) {
+                    if (e == name) { fail parse_err(.DuplicateName, name_start, "duplicate capture name"); }
+                }
+            }
+            let idx = self.capture_count;
+            self.capture_count += 1;
+            self.capture_names.push(name);
+            let inner = try self.parse_alt();
+            if (self.eof() || self.peek() != b')') { fail parse_err(.UnclosedGroup, start, "unclosed named capture"); }
+            self.pos += 1;
+            return .Capture{ index = idx, name = name, inner = move inner };
+        }
+        // Inline or scoped flags: (?imsUx-imsUx) or (?imsUx-imsUx:...)
+        var next_flags = self.flags;
+        var enable = true;
+        var saw_flag = false;
+        while (!self.eof()) {
+            let f = self.peek();
+            if (f == b')') {
+                if (!saw_flag) { fail parse_err(.InvalidFlag, self.pos, "empty flag group"); }
+                self.pos += 1;
+                self.flags = next_flags;
+                self.last_was_flag_only = true;
+                return .Empty;
+            }
+            if (f == b':') {
+                self.pos += 1;
+                let saved = self.flags;
+                self.flags = next_flags;
+                let inner = try self.parse_alt();
+                self.flags = saved;
+                if (self.eof() || self.peek() != b')') { fail parse_err(.UnclosedGroup, start, "unclosed flag group"); }
+                self.pos += 1;
+                return move inner;
+            }
+            if (f == b'-') {
+                if (!enable) { fail parse_err(.InvalidFlag, self.pos, "duplicate '-' in flags"); }
+                enable = false;
+                self.pos += 1;
+                continue;
+            }
+            saw_flag = true;
+            if (f == b'i') { next_flags.case_insensitive = enable; }
+            else if (f == b'm') { next_flags.multi_line = enable; }
+            else if (f == b's') { next_flags.dot_matches_new_line = enable; }
+            else if (f == b'U') { next_flags.swap_greed = enable; }
+            else if (f == b'x') { next_flags.ignore_whitespace = enable; }
+            else if (f == b'R') { next_flags.crlf = enable; }
+            else if (f == b'u') { next_flags.unicode = enable; }
+            else { fail parse_err(.InvalidFlag, self.pos, "unknown flag"); }
+            self.pos += 1;
+        }
+        fail parse_err(.UnclosedGroup, start, "unclosed flag group");
+    }
+    let idx = self.capture_count;
+    self.capture_count += 1;
+    self.capture_names.push(null);
+    let inner = try self.parse_alt();
+    if (self.eof() || self.peek() != b')') { fail parse_err(.UnclosedGroup, start, "unclosed '('"); }
+    self.pos += 1;
+    return .Capture{ index = idx, name = null, inner = move inner };
+}
+
+fn push_ascii_digit(out: mut List[CharRange]) {
+    out.push(CharRange{ lo = b'0' as u32, hi = b'9' as u32 });
+}
+
+fn push_ascii_word(out: mut List[CharRange]) {
+    out.push(CharRange{ lo = b'0' as u32, hi = b'9' as u32 });
+    out.push(CharRange{ lo = b'A' as u32, hi = b'Z' as u32 });
+    out.push(CharRange{ lo = b'_' as u32, hi = b'_' as u32 });
+    out.push(CharRange{ lo = b'a' as u32, hi = b'z' as u32 });
+}
+
+fn push_ascii_space(out: mut List[CharRange]) {
+    out.push(CharRange{ lo = 0x09, hi = 0x0D });
+    out.push(CharRange{ lo = 0x20, hi = 0x20 });
+}
+
+fn hex_digit(b: u8) ?u32 {
+    if (b >= b'0' && b <= b'9') { return (b - b'0') as u32; }
+    if (b >= b'a' && b <= b'f') { return (b - b'a' + 10) as u32; }
+    if (b >= b'A' && b <= b'F') { return (b - b'A' + 10) as u32; }
+    return null;
+}
+
+fn Parser.parse_hex_fixed(mut self, count: usize) u32 ! Error {
+    let start = self.pos;
+    var v: u32 = 0;
+    for (_ in (0 as usize)..count) {
+        if (self.eof()) { fail parse_err(.InvalidEscape, start, "incomplete hex escape"); }
+        let d = hex_digit(self.peek()) ?? fail parse_err(.InvalidEscape, self.pos, "invalid hex digit");
+        v = (v << 4) | d;
+        self.pos += 1;
+    }
+    if (v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF)) {
+        fail parse_err(.InvalidEscape, start, "invalid Unicode scalar value");
+    }
+    return v;
+}
+
+fn Parser.parse_hex_braced(mut self) u32 ! Error {
+    let start = self.pos;
+    self.pos += 1; // '{'
+    var v: u32 = 0;
+    var digits: usize = 0;
+    while (!self.eof() && self.peek() != b'}') {
+        let d = hex_digit(self.peek()) ?? fail parse_err(.InvalidEscape, self.pos, "invalid hex digit");
+        if (digits >= 8) { fail parse_err(.InvalidEscape, self.pos, "hex escape too long"); }
+        v = (v << 4) | d;
+        digits += 1;
+        self.pos += 1;
+    }
+    if (self.eof() || digits == 0) { fail parse_err(.InvalidEscape, start, "invalid braced hex escape"); }
+    self.pos += 1; // '}'
+    if (v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF)) {
+        fail parse_err(.InvalidEscape, start, "invalid Unicode scalar value");
+    }
+    return v;
+}
+
+// Parse a single escaped scalar (after consuming '\').
+fn Parser.parse_escape_char(mut self, esc_pos: usize) u32 ! Error {
+    if (self.eof()) { fail parse_err(.InvalidEscape, esc_pos, "trailing backslash"); }
+    let b = self.peek();
+    if (b == b'n') { self.pos += 1; return 0x0A; }
+    if (b == b'r') { self.pos += 1; return 0x0D; }
+    if (b == b't') { self.pos += 1; return 0x09; }
+    if (b == b'f') { self.pos += 1; return 0x0C; }
+    if (b == b'v') { self.pos += 1; return 0x0B; }
+    if (b == b'a') { self.pos += 1; return 0x07; }
+    if (b == b'x') {
+        self.pos += 1;
+        if (!self.eof() && self.peek() == b'{') { return try self.parse_hex_braced(); }
+        return try self.parse_hex_fixed(2);
+    }
+    if (b == b'u') {
+        self.pos += 1;
+        if (!self.eof() && self.peek() == b'{') { return try self.parse_hex_braced(); }
+        return try self.parse_hex_fixed(4);
+    }
+    if (b == b'U') {
+        self.pos += 1;
+        if (!self.eof() && self.peek() == b'{') { return try self.parse_hex_braced(); }
+        return try self.parse_hex_fixed(8);
+    }
+    // Punctuation / meta escapes (or literal escaped chars).
+    let is_ascii_alpha = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9');
+    if (is_ascii_alpha) {
+        fail parse_err(.InvalidEscape, esc_pos, "unrecognized escape sequence");
+    }
+    return self.next_char();
+}
+
+fn Parser.parse_unicode_prop_ranges(mut self, esc_pos: usize, negated: bool) List[CharRange] ! Error {
+    if (self.eof()) { fail parse_err(.InvalidEscape, esc_pos, "incomplete \\p escape"); }
+    var name = "";
+    if (self.peek() == b'{') {
+        self.pos += 1;
+        var inner_neg = false;
+        if (!self.eof() && self.peek() == b'^') {
+            inner_neg = true;
+            self.pos += 1;
+        }
+        let n_start = self.pos;
+        while (!self.eof() && self.peek() != b'}') { self.pos += 1; }
+        if (self.eof() || self.pos == n_start) {
+            fail parse_err(.InvalidEscape, esc_pos, "unclosed or empty \\p{...}");
+        }
+        name = self.src[n_start..self.pos];
+        self.pos += 1; // '}'
+        var ranges = List[CharRange].new();
+        if (!push_unicode_property(name, mut ranges)) {
+            fail parse_err(.InvalidEscape, esc_pos, "unknown Unicode property");
+        }
+        normalize_ranges(mut ranges);
+        if (self.flags.case_insensitive) {
+            if (self.flags.unicode) { unicode_fold_ranges(mut ranges); }
+            else { ascii_fold_ranges(mut ranges); }
+        }
+        if (negated != inner_neg) { ranges = negate_ranges(ranges[..]); }
+        return move ranges;
+    }
+    let ch = self.peek();
+    if (!((ch >= b'a' && ch <= b'z') || (ch >= b'A' && ch <= b'Z'))) {
+        fail parse_err(.InvalidEscape, esc_pos, "expected property name after \\p");
+    }
+    name = self.src[self.pos..self.pos + 1];
+    self.pos += 1;
+    var ranges = List[CharRange].new();
+    if (!push_unicode_property(name, mut ranges)) {
+        fail parse_err(.InvalidEscape, esc_pos, "unknown Unicode property");
+    }
+    normalize_ranges(mut ranges);
+    if (self.flags.case_insensitive) {
+        if (self.flags.unicode) { unicode_fold_ranges(mut ranges); }
+        else { ascii_fold_ranges(mut ranges); }
+    }
+    if (negated) { ranges = negate_ranges(ranges[..]); }
+    return move ranges;
+}
+
+fn Parser.parse_escape_atom(mut self) Hir ! Error {
+    let start = self.pos;
+    self.pos += 1; // '\'
+    if (self.eof()) { fail parse_err(.InvalidEscape, start, "trailing backslash"); }
+    let b = self.peek();
+    if (b == b'A') { self.pos += 1; return .Look(.StartText); }
+    if (b == b'z') { self.pos += 1; return .Look(.EndText); }
+    if (b == b'b') {
+        self.pos += 1;
+        return .Look(if (self.flags.unicode).WordUnicode else .WordAscii);
+    }
+    if (b == b'B') {
+        self.pos += 1;
+        return .Look(if (self.flags.unicode).NotWordUnicode else .NotWordAscii);
+    }
+    if (b == b'p' || b == b'P') {
+        self.pos += 1;
+        let ranges = try self.parse_unicode_prop_ranges(start, b == b'P');
+        return .Class(move ranges);
+    }
+    if (b == b'd' || b == b'D' || b == b'w' || b == b'W' || b == b's' || b == b'S') {
+        self.pos += 1;
+        var ranges = List[CharRange].new();
+        if (b == b'd' || b == b'D') {
+            if (self.flags.unicode) { push_unicode_digit(mut ranges); }
+            else { push_ascii_digit(mut ranges); }
+        } else if (b == b'w' || b == b'W') {
+            if (self.flags.unicode) { push_unicode_word(mut ranges); }
+            else { push_ascii_word(mut ranges); }
+        } else {
+            if (self.flags.unicode) { push_unicode_space(mut ranges); }
+            else { push_ascii_space(mut ranges); }
+        }
+        normalize_ranges(mut ranges);
+        if (b == b'D' || b == b'W' || b == b'S') {
+            ranges = negate_ranges(ranges[..]);
+        }
+        return .Class(move ranges);
+    }
+    let cp = try self.parse_escape_char(start);
+    return self.char_hir(cp);
+}
+
+fn push_posix_class(name: str, out: mut List[CharRange]) bool {
+    if (name == "alnum") {
+        out.push(CharRange{ lo = b'0' as u32, hi = b'9' as u32 });
+        out.push(CharRange{ lo = b'A' as u32, hi = b'Z' as u32 });
+        out.push(CharRange{ lo = b'a' as u32, hi = b'z' as u32 });
+        return true;
+    }
+    if (name == "alpha") {
+        out.push(CharRange{ lo = b'A' as u32, hi = b'Z' as u32 });
+        out.push(CharRange{ lo = b'a' as u32, hi = b'z' as u32 });
+        return true;
+    }
+    if (name == "ascii") { out.push(CharRange{ lo = 0, hi = 0x7F }); return true; }
+    if (name == "blank") {
+        out.push(CharRange{ lo = 0x09, hi = 0x09 });
+        out.push(CharRange{ lo = 0x20, hi = 0x20 });
+        return true;
+    }
+    if (name == "cntrl") {
+        out.push(CharRange{ lo = 0, hi = 0x1F });
+        out.push(CharRange{ lo = 0x7F, hi = 0x7F });
+        return true;
+    }
+    if (name == "digit") { push_ascii_digit(mut out); return true; }
+    if (name == "graph") { out.push(CharRange{ lo = 0x21, hi = 0x7E }); return true; }
+    if (name == "lower") { out.push(CharRange{ lo = b'a' as u32, hi = b'z' as u32 }); return true; }
+    if (name == "print") { out.push(CharRange{ lo = 0x20, hi = 0x7E }); return true; }
+    if (name == "punct") {
+        out.push(CharRange{ lo = 0x21, hi = 0x2F });
+        out.push(CharRange{ lo = 0x3A, hi = 0x40 });
+        out.push(CharRange{ lo = 0x5B, hi = 0x60 });
+        out.push(CharRange{ lo = 0x7B, hi = 0x7E });
+        return true;
+    }
+    if (name == "space") { push_ascii_space(mut out); return true; }
+    if (name == "upper") { out.push(CharRange{ lo = b'A' as u32, hi = b'Z' as u32 }); return true; }
+    if (name == "word") { push_ascii_word(mut out); return true; }
+    if (name == "xdigit") {
+        out.push(CharRange{ lo = b'0' as u32, hi = b'9' as u32 });
+        out.push(CharRange{ lo = b'A' as u32, hi = b'F' as u32 });
+        out.push(CharRange{ lo = b'a' as u32, hi = b'f' as u32 });
+        return true;
+    }
+    return false;
+}
+
+fn Parser.parse_class(mut self) Hir ! Error {
+    let start = self.pos;
+    self.pos += 1; // '['
+    if (self.eof()) { fail parse_err(.UnclosedClass, start, "unclosed '['"); }
+    var negated = false;
+    if (self.peek() == b'^') {
+        negated = true;
+        self.pos += 1;
+    }
+    var ranges = List[CharRange].new();
+    var first = true;
+    while (!self.eof()) {
+        if (!first && self.peek() == b']') {
+            self.pos += 1;
+            normalize_ranges(mut ranges);
+            if (self.flags.case_insensitive) {
+                if (self.flags.unicode) { unicode_fold_ranges(mut ranges); }
+                else { ascii_fold_ranges(mut ranges); }
+            }
+            if (negated) { ranges = negate_ranges(ranges[..]); }
+            return .Class(move ranges);
+        }
+        first = false;
+        // POSIX class [:name:] or [:^name:]
+        if (self.peek() == b'[' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b':') {
+            var end = self.pos + 2;
+            while (end + 1 < self.src.len() && !(self.src[end] == b':' && self.src[end + 1] == b']')) {
+                end += 1;
+            }
+            if (end + 1 < self.src.len()) {
+                var neg_posix = false;
+                var name_start = self.pos + 2;
+                if (name_start < end && self.src[name_start] == b'^') {
+                    neg_posix = true;
+                    name_start += 1;
+                }
+                let name = self.src[name_start..end];
+                var sub = List[CharRange].new();
+                if (!push_posix_class(name, mut sub)) {
+                    fail parse_err(.Syntax, self.pos, "unknown POSIX character class");
+                }
+                normalize_ranges(mut sub);
+                if (neg_posix) { sub = negate_ranges(sub[..]); }
+                for (r in sub) { ranges.push(r); }
+                self.pos = end + 2;
+                continue;
+            }
+        }
+        // Escape shorthand class inside [...]
+        if (self.peek() == b'\\' && self.pos + 1 < self.src.len()) {
+            let next = self.src[self.pos + 1];
+            if (next == b'p' || next == b'P') {
+                let esc_pos = self.pos;
+                self.pos += 2;
+                let sub = try self.parse_unicode_prop_ranges(esc_pos, next == b'P');
+                for (r in sub) { ranges.push(r); }
+                continue;
+            }
+            if (next == b'd' || next == b'D' || next == b'w' || next == b'W' || next == b's' || next == b'S') {
+                self.pos += 2;
+                var sub = List[CharRange].new();
+                if (next == b'd' || next == b'D') {
+                    if (self.flags.unicode) { push_unicode_digit(mut sub); }
+                    else { push_ascii_digit(mut sub); }
+                } else if (next == b'w' || next == b'W') {
+                    if (self.flags.unicode) { push_unicode_word(mut sub); }
+                    else { push_ascii_word(mut sub); }
+                } else {
+                    if (self.flags.unicode) { push_unicode_space(mut sub); }
+                    else { push_ascii_space(mut sub); }
+                }
+                normalize_ranges(mut sub);
+                if (next == b'D' || next == b'W' || next == b'S') { sub = negate_ranges(sub[..]); }
+                for (r in sub) { ranges.push(r); }
+                continue;
+            }
+        }
+        let lo = try self.parse_class_char();
+        // Check for range `lo-hi` where `-` is not immediately followed by `]`.
+        if (!self.eof() && self.peek() == b'-' &&
+        self.pos + 1 < self.src.len() && self.src[self.pos + 1] != b']') {
+            let dash_pos = self.pos;
+            self.pos += 1;
+            let hi = try self.parse_class_char();
+            if (hi < lo) { fail parse_err(.InvalidRange, dash_pos, "character class range out of order"); }
+            ranges.push(CharRange{ lo = lo, hi = hi });
+        } else {
+            ranges.push(CharRange{ lo = lo, hi = lo });
+        }
+    }
+    fail parse_err(.UnclosedClass, start, "unclosed character class");
+}
+
+fn Parser.parse_class_char(mut self) u32 ! Error {
+    if (self.peek() == b'\\') {
+        let pos = self.pos;
+        self.pos += 1;
+        return try self.parse_escape_char(pos);
+    }
+    return self.next_char();
+}

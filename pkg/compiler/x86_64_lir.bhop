@@ -1,0 +1,584 @@
+// pkg/compiler: Shared x86-64 (System V AMD64) LIR -> X64Asm lowering backend.
+//
+// Takes an optimized `LirModule`, runs `allocate_regs` (callee-saved RBX +
+// caller-saved RSI, RDI, R8, R9), and emits native x86-64 machine code onto `X64Asm`.
+//
+// Reserved registers in the JIT/VM ABI:
+//   rbp = frame pointer
+//   r12 = *JitCtx
+//   r13 = *u64 (frame register slice)
+//   r14 = u64  (fuel_left)
+//   r15 = *JitListMeta
+//   rax, rcx, rdx, r10, r11 = scratch temporaries (never allocated by regalloc)
+
+fn lir_cond_to_x64(c: LirCond) u8 {
+    return match (c) {
+        .Eq => XCC_E,
+        .Ne => XCC_NE,
+        .Slt => XCC_L,
+        .Sle => XCC_LE,
+        .Sgt => XCC_G,
+        .Sge => XCC_GE,
+        .Ult => XCC_B,
+        .Ule => 0x6, // BE
+        .Ugt => XCC_A,
+        .Uge => XCC_AE,
+    };
+}
+
+fn lir_x64_read(asm: mut X64Asm, preg: []u8, vreg: u32, scratch: u8) u8 {
+    let p = preg[vreg as usize];
+    if (p != REG_SPILLED) { return p; }
+    asm.load_mem(scratch, X_R13, (vreg as i32) * 8);
+    return scratch;
+}
+
+fn lir_x64_dst(preg: []u8, dst: u32, scratch: u8) u8 {
+    let p = preg[dst as usize];
+    if (p != REG_SPILLED) { return p; }
+    return scratch;
+}
+
+fn lir_x64_commit(asm: mut X64Asm, preg: []u8, dst: u32, rd: u8) {
+    let p = preg[dst as usize];
+    if (p == REG_SPILLED) {
+        asm.store_mem(X_R13, (dst as i32) * 8, rd);
+    } else if (p != rd) {
+        asm.mov_rr(p, rd);
+    }
+}
+
+fn lir_x64_epilogue(asm: mut X64Asm) {
+    asm.store_mem(X_R12, 0, X_R14);
+    asm.alu_ri32(0, X_RSP, 8);
+    asm.pop_reg(X_R15);
+    asm.pop_reg(X_R14);
+    asm.pop_reg(X_R13);
+    asm.pop_reg(X_R12);
+    asm.pop_reg(X_RBX);
+    asm.pop_reg(X_RBP);
+    asm.ret();
+}
+
+fn lir_x64_trap_exit(asm: mut X64Asm, code: i64, fn_idx: u32) {
+    asm.mov_imm64(X_R10, fn_idx as u64);
+    asm.store_mem(X_R12, 40, X_R10);
+    asm.mov_imm64(X_R10, 0);
+    asm.store_mem(X_R12, 32, X_R10);
+    asm.mov_imm64(X_RAX, code as u64);
+    lir_x64_epilogue(mut asm);
+}
+
+/// Lower an entire `LirModule` to x86-64 machine code using linear-scan register
+/// allocation. Returns `(asm, fn_entry_byte_offsets)`.
+pub fn emit_x86_64_lir_jit(m: LirModule)(X64Asm, List[usize]) {
+    var asm = X64Asm.new();
+
+    var callee_pool = List[u8].new();
+    callee_pool.push(X_RBX);
+    var caller_pool = List[u8].new();
+    caller_pool.push(X_RSI);
+    caller_pool.push(X_RDI);
+    caller_pool.push(X_R8);
+    caller_pool.push(X_R9);
+
+    var fn_labels = List[Label].new();
+    var fn_entries = List[usize].new();
+    for (_ in 0..m.fns.len()) {
+        fn_labels.push(asm.new_label());
+        fn_entries.push(0);
+    }
+
+    for (fi, fp in m.fns) {
+        fn_entries[fi] = asm.byte_pos();
+        asm.bind(fn_labels[fi]);
+
+        let ra = allocate_regs(fp, callee_pool[..], caller_pool[..], false);
+
+        var bb_labels = List[Label].new();
+        for (_ in 0..fp.blocks.len()) { bb_labels.push(asm.new_label()); }
+
+        let lbl_oof = asm.new_label();
+        let lbl_ovf = asm.new_label();
+        let lbl_div0 = asm.new_label();
+        let lbl_oob = asm.new_label();
+        let lbl_stk = asm.new_label();
+        let lbl_prop = asm.new_label();
+        var used_oof = false;
+        var used_ovf = false;
+        var used_div0 = false;
+        var used_oob = false;
+        var used_stk = false;
+        var used_prop = false;
+
+        // SysV AMD64 prologue (16-byte stack aligned)
+        asm.push_reg(X_RBP);
+        asm.mov_rr(X_RBP, X_RSP);
+        asm.push_reg(X_RBX);
+        asm.push_reg(X_R12);
+        asm.push_reg(X_R13);
+        asm.push_reg(X_R14);
+        asm.push_reg(X_R15);
+        asm.alu_ri32(5, X_RSP, 8);
+        asm.mov_rr(X_R12, X_RDI);
+        asm.mov_rr(X_R13, X_RSI);
+        asm.load_mem(X_R14, X_R12, 0);
+        asm.load_mem(X_R15, X_R12, 48);
+
+        for (p in 0..fp.num_params) {
+            let pr = ra.preg[p as usize];
+            if (pr != REG_SPILLED) {
+                asm.load_mem(pr, X_R13, (p as i32) * 8);
+            }
+        }
+
+        for (bi, blk in fp.blocks) {
+            asm.bind(bb_labels[bi]);
+
+            for (inst in blk.insts) {
+                match (inst.op) {
+                    .ConstI64 => {
+                        let rd = lir_x64_dst(ra.preg[..], inst.dst, X_RAX);
+                        asm.mov_imm64(rd, unsafe { bitcast[u64](inst.imm) });
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, rd);
+                    },
+                    .Copy => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, r_a);
+                    },
+                    .Add => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let r_b = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        asm.mov_rr(X_RAX, r_a);
+                        asm.add_rr(X_RAX, r_b);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, X_RAX);
+                    },
+                    .Sub => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let r_b = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        asm.mov_rr(X_RAX, r_a);
+                        asm.sub_rr(X_RAX, r_b);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, X_RAX);
+                    },
+                    .Mul => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let r_b = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        asm.mov_rr(X_RAX, r_a);
+                        asm.imul_rr(X_RAX, r_b);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, X_RAX);
+                    },
+                    .AddOvf => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let r_b = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        asm.mov_rr(X_RAX, r_a);
+                        asm.add_rr(X_RAX, r_b);
+                        asm.jcc(XCC_O, lbl_ovf);
+                        used_ovf = true;
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, X_RAX);
+                    },
+                    .SubOvf => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let r_b = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        asm.mov_rr(X_RAX, r_a);
+                        asm.sub_rr(X_RAX, r_b);
+                        asm.jcc(XCC_O, lbl_ovf);
+                        used_ovf = true;
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, X_RAX);
+                    },
+                    .AddImmOvf => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let rd = lir_x64_dst(ra.preg[..], inst.dst, X_RAX);
+                        asm.mov_rr(rd, r_a);
+                        asm.alu_ri32(0, rd, inst.imm as i32);
+                        asm.jcc(XCC_O, lbl_ovf);
+                        used_ovf = true;
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, rd);
+                    },
+                    .SubImmOvf => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let rd = lir_x64_dst(ra.preg[..], inst.dst, X_RAX);
+                        asm.mov_rr(rd, r_a);
+                        asm.alu_ri32(5, rd, inst.imm as i32);
+                        asm.jcc(XCC_O, lbl_ovf);
+                        used_ovf = true;
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, rd);
+                    },
+                    .MulOvf => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let r_b = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        asm.mov_rr(X_RAX, r_a);
+                        asm.imul_rr(X_RAX, r_b);
+                        asm.jcc(XCC_O, lbl_ovf);
+                        used_ovf = true;
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, X_RAX);
+                    },
+                    .SDiv => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let r_b = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        asm.mov_rr(X_RAX, r_a);
+                        asm.mov_rr(X_RCX, r_b);
+                        asm.test_rr(X_RCX, X_RCX);
+                        asm.jcc(XCC_E, lbl_div0);
+                        used_div0 = true;
+                        asm.mov_imm64(X_R10, 0x8000000000000000);
+                        asm.cmp_rr(X_RAX, X_R10);
+                        let l_ok = asm.new_label();
+                        asm.jcc(XCC_NE, l_ok);
+                        asm.alu_ri32(7, X_RCX, -1);
+                        asm.jcc(XCC_E, lbl_ovf);
+                        used_ovf = true;
+                        asm.bind(l_ok);
+                        asm.cqo();
+                        asm.idiv_r(X_RCX);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, X_RAX);
+                    },
+                    .SRem => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let r_b = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        asm.mov_rr(X_RAX, r_a);
+                        asm.mov_rr(X_RCX, r_b);
+                        asm.test_rr(X_RCX, X_RCX);
+                        asm.jcc(XCC_E, lbl_div0);
+                        used_div0 = true;
+                        asm.mov_imm64(X_R10, 0x8000000000000000);
+                        asm.cmp_rr(X_RAX, X_R10);
+                        let l_ok = asm.new_label();
+                        asm.jcc(XCC_NE, l_ok);
+                        asm.alu_ri32(7, X_RCX, -1);
+                        asm.jcc(XCC_E, lbl_ovf);
+                        used_ovf = true;
+                        asm.bind(l_ok);
+                        asm.cqo();
+                        asm.idiv_r(X_RCX);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, X_RDX);
+                    },
+                    .NegOvf => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        asm.mov_rr(X_RAX, r_a);
+                        asm.neg_r(X_RAX);
+                        asm.jcc(XCC_O, lbl_ovf);
+                        used_ovf = true;
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, X_RAX);
+                    },
+                    .FAdd => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let r_b = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        asm.movq_xmm_r64(0, r_a);
+                        asm.movq_xmm_r64(1, r_b);
+                        asm.addsd_01();
+                        let rd = lir_x64_dst(ra.preg[..], inst.dst, X_RAX);
+                        asm.movq_r64_xmm(rd, 0);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, rd);
+                    },
+                    .FSub => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let r_b = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        asm.movq_xmm_r64(0, r_a);
+                        asm.movq_xmm_r64(1, r_b);
+                        asm.subsd_01();
+                        let rd = lir_x64_dst(ra.preg[..], inst.dst, X_RAX);
+                        asm.movq_r64_xmm(rd, 0);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, rd);
+                    },
+                    .FMul => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let r_b = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        asm.movq_xmm_r64(0, r_a);
+                        asm.movq_xmm_r64(1, r_b);
+                        asm.mulsd_01();
+                        let rd = lir_x64_dst(ra.preg[..], inst.dst, X_RAX);
+                        asm.movq_r64_xmm(rd, 0);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, rd);
+                    },
+                    .FDiv => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let r_b = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        asm.movq_xmm_r64(0, r_a);
+                        asm.movq_xmm_r64(1, r_b);
+                        asm.divsd_01();
+                        let rd = lir_x64_dst(ra.preg[..], inst.dst, X_RAX);
+                        asm.movq_r64_xmm(rd, 0);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, rd);
+                    },
+                    .FNeg => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        asm.mov_rr(X_RAX, r_a);
+                        asm.mov_imm64(X_R10, 0x8000000000000000);
+                        asm.xor_rr(X_RAX, X_R10);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, X_RAX);
+                    },
+                    .IToF => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        asm.cvtsi2sd_xmm0(r_a);
+                        let rd = lir_x64_dst(ra.preg[..], inst.dst, X_RAX);
+                        asm.movq_r64_xmm(rd, 0);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, rd);
+                    },
+                    .ICmp => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let r_b = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        asm.cmp_rr(r_a, r_b);
+                        asm.setcc_al(lir_cond_to_x64(inst.cond));
+                        let rd = lir_x64_dst(ra.preg[..], inst.dst, X_RAX);
+                        asm.movzx_r64_al(rd);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, rd);
+                    },
+                    .FCmp => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let r_b = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        asm.movq_xmm_r64(0, r_a);
+                        asm.movq_xmm_r64(1, r_b);
+                        if (inst.cond == .Eq) {
+                            asm.ucomisd_01();
+                            asm.setcc_al(XCC_E);
+                            asm.b(0x0F);
+                            asm.b(0x9B);
+                            asm.b(0xC1); // setnp cl
+                            asm.b(0x20);
+                            asm.b(0xC8); // and al, cl
+                        } else if (inst.cond == .Slt) {
+                            asm.ucomisd_10();
+                            asm.setcc_al(XCC_A);
+                        } else {
+                            asm.ucomisd_10();
+                            asm.setcc_al(XCC_AE);
+                        }
+                        let rd = lir_x64_dst(ra.preg[..], inst.dst, X_RAX);
+                        asm.movzx_r64_al(rd);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, rd);
+                    },
+                    .NotBool => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        asm.test_rr(r_a, r_a);
+                        asm.setcc_al(XCC_E);
+                        let rd = lir_x64_dst(ra.preg[..], inst.dst, X_RAX);
+                        asm.movzx_r64_al(rd);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, rd);
+                    },
+                    .Select => {
+                        let r_a = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let r_b = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        asm.cmp_rr(r_a, r_b);
+                        let r_t = lir_x64_read(mut asm, ra.preg[..], inst.extra_a, X_R10);
+                        let r_f = lir_x64_read(mut asm, ra.preg[..], inst.extra_b, X_R11);
+                        asm.mov_rr(X_RAX, r_f);
+                        asm.cmovcc_rr(lir_cond_to_x64(inst.cond), X_RAX, r_t);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, X_RAX);
+                    },
+                    .ListLen => {
+                        let rlh = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        asm.mov_rr(X_R10, rlh);
+                        asm.shl_imm8(X_R10, 4);
+                        asm.add_rr(X_R10, X_R15);
+                        let rd = lir_x64_dst(ra.preg[..], inst.dst, X_RAX);
+                        asm.load_mem(rd, X_R10, 8);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, rd);
+                    },
+                    .ListGet => {
+                        let rlh = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let ridx = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        asm.mov_rr(X_R10, rlh);
+                        asm.shl_imm8(X_R10, 4);
+                        asm.add_rr(X_R10, X_R15);
+                        asm.load_mem(X_R11, X_R10, 8);
+                        asm.cmp_rr(ridx, X_R11);
+                        asm.jcc(XCC_AE, lbl_oob);
+                        used_oob = true;
+                        asm.load_mem(X_R10, X_R10, 0);
+                        let rd = lir_x64_dst(ra.preg[..], inst.dst, X_RAX);
+                        asm.load_indexed8(rd, X_R10, ridx);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, rd);
+                    },
+                    .ListSet => {
+                        let rlh = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let ridx = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        let rval = lir_x64_read(mut asm, ra.preg[..], inst.extra_a, X_RDX);
+                        asm.mov_rr(X_R10, rlh);
+                        asm.shl_imm8(X_R10, 4);
+                        asm.add_rr(X_R10, X_R15);
+                        asm.load_mem(X_R11, X_R10, 8);
+                        asm.cmp_rr(ridx, X_R11);
+                        asm.jcc(XCC_AE, lbl_oob);
+                        used_oob = true;
+                        asm.load_mem(X_R10, X_R10, 0);
+                        asm.store_indexed8(X_R10, ridx, rval);
+                    },
+                    .StrLen => {
+                        let rsh = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        asm.mov_rr(X_R10, rsh);
+                        asm.shl_imm8(X_R10, 4);
+                        asm.load_mem(X_R11, X_R12, 80);
+                        asm.add_rr(X_R10, X_R11);
+                        let rd = lir_x64_dst(ra.preg[..], inst.dst, X_RAX);
+                        asm.load_mem(rd, X_R10, 8);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, rd);
+                    },
+                    .StrByteAt => {
+                        let rsh = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let ridx = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        asm.mov_rr(X_R10, rsh);
+                        asm.shl_imm8(X_R10, 4);
+                        asm.load_mem(X_R11, X_R12, 80);
+                        asm.add_rr(X_R10, X_R11);
+                        asm.load_mem(X_R11, X_R10, 8);
+                        asm.cmp_rr(ridx, X_R11);
+                        asm.jcc(XCC_AE, lbl_oob);
+                        used_oob = true;
+                        asm.load_mem(X_R10, X_R10, 0);
+                        let rd = lir_x64_dst(ra.preg[..], inst.dst, X_RAX);
+                        asm.load_byte_indexed(rd, X_R10, ridx);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, rd);
+                    },
+                    .GetField => {
+                        let rsh = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        asm.load_mem(X_R10, X_R12, 88);
+                        asm.load_indexed8(X_R10, X_R10, rsh);
+                        let rd = lir_x64_dst(ra.preg[..], inst.dst, X_RAX);
+                        asm.load_mem(rd, X_R10, (inst.imm as i32) * 8);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, rd);
+                    },
+                    .SetField => {
+                        let rsh = lir_x64_read(mut asm, ra.preg[..], inst.a, X_RAX);
+                        let rval = lir_x64_read(mut asm, ra.preg[..], inst.b, X_RCX);
+                        asm.load_mem(X_R10, X_R12, 88);
+                        asm.load_indexed8(X_R10, X_R10, rsh);
+                        asm.store_mem(X_R10, (inst.imm as i32) * 8, rval);
+                    },
+                    .FuelCheck => {
+                        var c = inst.imm as i32;
+                        if (c <= 0) { c = 1; }
+                        asm.alu_ri32(5, X_R14, c);
+                        asm.jcc(XCC_B, lbl_oof);
+                        used_oof = true;
+                    },
+                    .CallDirect => {
+                        let callee_idx = inst.imm as usize;
+                        asm.load_mem(X_R10, X_R12, 16);
+                        asm.load_mem(X_R11, X_R12, 24);
+                        asm.cmp_rr(X_R10, X_R11);
+                        asm.jcc(XCC_AE, lbl_stk);
+                        used_stk = true;
+                        asm.alu_ri32(0, X_R10, 1);
+                        asm.store_mem(X_R12, 16, X_R10);
+
+                        // Compute callee_regs in X_R10 so caller-saved RSI/RDI/R8/R9 args stay intact!
+                        let caller_bytes = (fp.frame_regs as i32) * 8;
+                        let callee_bytes = (m.fns[callee_idx].frame_regs as i32) * 8;
+                        asm.mov_rr(X_R10, X_R13);
+                        asm.alu_ri32(0, X_R10, caller_bytes);
+                        asm.mov_rr(X_R11, X_R10);
+                        asm.alu_ri32(0, X_R11, callee_bytes);
+                        asm.load_mem(X_RAX, X_R12, 72);
+                        asm.cmp_rr(X_R11, X_RAX);
+                        asm.jcc(XCC_A, lbl_stk);
+
+                        let arg_start = inst.extra_a as usize;
+                        let arg_cnt = inst.extra_b as usize;
+                        for (ai in 0..arg_cnt) {
+                            let ar = lir_x64_read(mut asm, ra.preg[..], fp.call_args[arg_start + ai], X_RAX);
+                            asm.store_mem(X_R10, (ai as i32) * 8, ar);
+                        }
+                        asm.store_mem(X_R12, 0, X_R14);
+                        asm.mov_rr(X_RDI, X_R12);
+                        asm.mov_rr(X_RSI, X_R10);
+                        asm.call(fn_labels[callee_idx]);
+
+                        asm.load_mem(X_R10, X_R12, 16);
+                        asm.alu_ri32(5, X_R10, 1);
+                        asm.store_mem(X_R12, 16, X_R10);
+                        asm.load_mem(X_R14, X_R12, 0);
+                        asm.load_mem(X_R15, X_R12, 48);
+                        asm.test_rr(X_RAX, X_RAX);
+                        asm.jcc(XCC_NE, lbl_prop);
+                        used_prop = true;
+                        let rd = lir_x64_dst(ra.preg[..], inst.dst, X_RAX);
+                        asm.load_mem(rd, X_R12, 8);
+                        lir_x64_commit(mut asm, ra.preg[..], inst.dst, rd);
+                    },
+                    .CallHelper => {
+                        // Sync only exact input vregs before clobbering RDI/RSI/RDX/RCX.
+                        let arg_start = inst.extra_a as usize;
+                        let arg_cnt = inst.extra_b as usize;
+                        for (ai in 0..arg_cnt) {
+                            let vr = fp.call_args[arg_start + ai];
+                            let pr = ra.preg[vr as usize];
+                            if (pr != REG_SPILLED) {
+                                asm.store_mem(X_R13, (vr as i32) * 8, pr);
+                            }
+                        }
+                        asm.store_mem(X_R12, 0, X_R14);
+                        asm.mov_rr(X_RDI, X_R12);
+                        asm.mov_imm64(X_RSI, inst.a as u64);
+                        asm.mov_imm64(X_RDX, inst.imm as u64);
+                        asm.mov_rr(X_RCX, X_R13);
+                        asm.load_mem(X_R10, X_R12, 56);
+                        asm.call_r(X_R10);
+                        asm.load_mem(X_R14, X_R12, 0);
+                        asm.load_mem(X_R15, X_R12, 48);
+                        asm.test_rr(X_RAX, X_RAX);
+                        asm.jcc(XCC_NE, lbl_prop);
+                        used_prop = true;
+                        if (inst.dst != VREG_NONE) {
+                            let dpr = ra.preg[inst.dst as usize];
+                            if (dpr != REG_SPILLED) {
+                                asm.load_mem(dpr, X_R13, (inst.dst as i32) * 8);
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+
+            // Emit block terminator (eliding fallthrough branches to bi + 1)
+            match (blk.term) {
+                .Br(br) => {
+                    if ((br.target as usize) != bi + 1) {
+                        asm.jmp(bb_labels[br.target as usize]);
+                    }
+                },
+                .BrCond(bc) => {
+                    let r_a = lir_x64_read(mut asm, ra.preg[..], bc.a, X_RAX);
+                    let r_b = lir_x64_read(mut asm, ra.preg[..], bc.b, X_RCX);
+                    asm.cmp_rr(r_a, r_b);
+                    if ((bc.true_bb as usize) == bi + 1) {
+                        asm.jcc(lir_cond_to_x64(bc.cond.invert()), bb_labels[bc.false_bb as usize]);
+                    } else if ((bc.false_bb as usize) == bi + 1) {
+                        asm.jcc(lir_cond_to_x64(bc.cond), bb_labels[bc.true_bb as usize]);
+                    } else {
+                        asm.jcc(lir_cond_to_x64(bc.cond), bb_labels[bc.true_bb as usize]);
+                        asm.jmp(bb_labels[bc.false_bb as usize]);
+                    }
+                },
+                .BrZero(bz) => {
+                    let r_a = lir_x64_read(mut asm, ra.preg[..], bz.a, X_RAX);
+                    asm.test_rr(r_a, r_a);
+                    if ((bz.nonzero_bb as usize) == bi + 1) {
+                        asm.jcc(XCC_E, bb_labels[bz.zero_bb as usize]);
+                    } else if ((bz.zero_bb as usize) == bi + 1) {
+                        asm.jcc(XCC_NE, bb_labels[bz.nonzero_bb as usize]);
+                    } else {
+                        asm.jcc(XCC_E, bb_labels[bz.zero_bb as usize]);
+                        asm.jmp(bb_labels[bz.nonzero_bb as usize]);
+                    }
+                },
+                .Ret(rt) => {
+                    let r_v = lir_x64_read(mut asm, ra.preg[..], rt.val, X_RAX);
+                    asm.store_mem(X_R12, 8, r_v);
+                    asm.mov_imm64(X_RAX, 0);
+                    lir_x64_epilogue(mut asm);
+                },
+                .Unreachable => {},
+            }
+        }
+
+        if (used_oof) { asm.bind(lbl_oof); lir_x64_trap_exit(mut asm, 1, fp.fn_idx); }
+        if (used_ovf) { asm.bind(lbl_ovf); lir_x64_trap_exit(mut asm, 2, fp.fn_idx); }
+        if (used_div0) { asm.bind(lbl_div0); lir_x64_trap_exit(mut asm, 3, fp.fn_idx); }
+        if (used_stk) { asm.bind(lbl_stk); lir_x64_trap_exit(mut asm, 4, fp.fn_idx); }
+        if (used_oob) { asm.bind(lbl_oob); lir_x64_trap_exit(mut asm, 5, fp.fn_idx); }
+        if (used_prop) { asm.bind(lbl_prop); lir_x64_epilogue(mut asm); }
+    }
+
+    asm.resolve_labels();
+    return (move asm, move fn_entries);
+}

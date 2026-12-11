@@ -1,0 +1,198 @@
+import "std/io";
+import "std/runtime";
+import "std/time";
+
+// Responses own a checked-out connection. Only an explicit release can
+// return one to the client's bounded idle pool; drop never waits for I/O.
+import "pkg/json";
+import "pkg/net";
+
+fn dial(target: Target) net.TcpConn ! io.IoError {
+    let addresses = try net.resolve(target.host);
+    var last = io.IoError.of(.HostUnreachable, .Connect, null);
+    for (ip in addresses) {
+        if (runtime.is_cancelled()) { fail io.IoError.of(.Cancelled, .Connect, null); }
+        let addr = net.SocketAddr{ ip = ip, port = target.port };
+        match (net.connect(addr)) {
+            ok(conn) => return move conn,
+            err(err) => {
+                if (err.kind == .Cancelled) { fail err; }
+                last = err;
+            },
+        }
+    }
+    fail last;
+}
+
+enum Wire: io.Source, io.Sink {
+    Tcp(net.TcpConn);
+    Tls(TlsWire);
+}
+
+fn Wire.fill(mut self, dst: mut List[u8]) usize ! io.IoError {
+    match (mut self) {
+        .Tcp(conn) => return try conn.fill(mut dst),
+        .Tls(wire) => return try wire.fill(mut dst),
+    }
+}
+
+fn Wire.send_to(mut self, sink: mut dyn io.Sink, limit: u64) ?u64 ! io.IoError {
+    return null;
+}
+
+fn Wire.drain(mut self, head: []u8, data: []u8, splat: usize) usize ! io.IoError {
+    match (mut self) {
+        .Tcp(conn) => return try conn.drain(head, data, splat),
+        .Tls(wire) => return try wire.drain(head, data, splat),
+    }
+}
+
+fn Wire.flush(mut self) void ! io.IoError {
+    match (mut self) {
+        .Tcp(conn) => try conn.flush(),
+        .Tls(wire) => try wire.flush(),
+    }
+}
+
+struct Origin {
+    tls: bool;
+    host: str;
+    port: u16;
+}
+
+fn Origin.matches(self, other: Origin) bool {
+    return self.tls == other.tls && self.port == other.port && equal_field(self.host, other.host);
+}
+
+struct Idle {
+    origin: Origin;
+    wire: Wire;
+    since: time.Instant;
+}
+
+pub struct Client {
+    idle: List[Idle];
+    token: shared u8;
+}
+
+pub fn Client.new() Client {
+    return Client{ idle = List[Idle].new(), token = share(0 as u8) };
+}
+
+fn Client.expire(mut self, now: time.Instant) {
+    // Entries are ordered by insertion; evict oldest first.
+    while (self.idle.len() != 0 && now.since(self.idle[0].since) >= 30 * time.SECOND) {
+        _ = self.idle.remove(0);
+    }
+}
+
+fn Client.checkout(mut self, origin: Origin) ?Wire {
+    self.expire(time.now());
+    var i = self.idle.len();
+    while (i != 0) {
+        i -= 1;
+        if (self.idle[i].origin.matches(origin)) {
+            let entry = self.idle.remove(i);
+            return move entry.wire;
+        }
+    }
+    return null;
+}
+
+pub struct Response: io.Source {
+    token: shared u8;
+    origin: Origin;
+    head: Head;
+    wire: Wire;
+    decoder: Decoder;
+    failed: bool;
+}
+
+pub fn Response.status(self) u16 { return self.head.status; }
+
+pub fn Response.ok(self) bool { return self.head.status >= 200 && self.head.status < 300; }
+
+pub fn Response.header(self, name: str) ?str { return self.head.header(name); }
+
+/// Reads a body prefix. Zero for a nonempty destination marks body EOF.
+/// An error invalidates subsequent reads; dropping the response closes it.
+pub fn Response.read(mut self, dst: []mut u8) usize ! io.IoError {
+    if (self.failed) { fail io.IoError.of(.InvalidData, .Read, null); }
+    return self.decoder.read(mut self.wire, mut dst) catch (err) {
+        self.failed = true;
+        fail err;
+    };
+}
+
+/// `io.Source`: appends decoded body bytes into `dst`'s spare capacity.
+pub fn Response.fill(mut self, dst: mut List[u8]) usize ! io.IoError {
+    var got: usize = 0;
+    var failure: ?io.IoError = null;
+    unsafe {
+        dst.fill_spare() do(mut room, mut n) {
+            match (self.read(mut room)) {
+                ok(count) => { got = count; n = count; },
+                err(e) => { failure = e; },
+            }
+        };
+    }
+    if let (e = failure) { fail e; }
+    return got;
+}
+
+pub fn Response.send_to(mut self, sink: mut dyn io.Sink, limit: u64) ?u64 ! io.IoError {
+    return null;
+}
+
+/// Reads the full response body up to `limit` bytes.
+pub fn Response.bytes(mut self, limit: usize) List[u8] ! io.IoError {
+    return try io.read_all(mut self, limit);
+}
+
+/// Reads the full response body up to `limit` bytes as UTF-8 text.
+pub fn Response.text(mut self, limit: usize) str ! io.IoError {
+    return try io.read_to_str(mut self, limit);
+}
+
+/// Reads and decodes a JSON response body up to `limit` bytes into `T`.
+pub fn Response.json[T: Decode](mut self, limit: usize) T ! io.IoError {
+    let b = try self.bytes(limit);
+    return json.decode_bytes[T](move b, json.Options{}) catch fail invalid();
+}
+
+/// Convenience one-shot HTTP `GET` request (no connection pooling).
+pub fn get(url: str) Response ! io.IoError {
+    var client = Client.new();
+    let req = try Request.new("GET", url);
+    return try client.send(move req);
+}
+
+/// Consumes a response. Returns true if its clean connection was retained.
+/// Never reads or waits. A response from a different client is closed and
+/// returns false.
+pub fn Client.release(mut self, res: move Response) bool {
+    let same_client = unsafe { ptr_of(*self.token) == ptr_of(*res.token) };
+    if (!same_client || res.failed || res.head.closes || !res.decoder.reusable() || runtime.is_cancelled()) {
+        return false;
+    }
+    let now = time.now();
+    self.expire(now);
+    if (self.idle.len() == 8) { _ = self.idle.remove(0); }
+    self.idle.push(Idle{ origin = res.origin, wire = move res.wire, since = now });
+    return true;
+}
+
+/// Sends one request and returns after response headers, not body EOF.
+/// A stale idle connection can fail the send; the request is never replayed.
+pub fn Client.send(mut self, req: Request) Response ! io.IoError {
+    let head = try req.head();
+    if (runtime.is_cancelled()) { fail io.IoError.of(.Cancelled, .Connect, null); }
+    let origin = Origin{ tls = req.target.tls, host = req.target.host, port = req.target.port };
+    var wire: Wire = self.checkout(origin) ??
+    (if (req.target.tls).Tls(try tls_dial(req.target)) else .Tcp(try dial(req.target)));
+    try write_request(mut wire, req, head);
+    var decoder = Decoder.new();
+    let head_in = try decoder.head(mut wire, req.method == "HEAD");
+    return Response{ token = self.token, origin = origin, head = move head_in,
+    wire = move wire, decoder = move decoder, failed = false };
+}

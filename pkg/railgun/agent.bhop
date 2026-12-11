@@ -1,0 +1,570 @@
+// Streaming local-model coding agent loop backed by pkg/llm OpenAI client.
+
+import "std/encoding";
+import "std/fmt";
+import "std/sync";
+
+import "pkg/http";
+import "pkg/json";
+import "pkg/llm";
+
+/// Configuration for connecting Railgun to an OpenAI-compatible server (e.g. llmserve).
+pub struct AgentConfig {
+    pub base_url: str = "http://127.0.0.1:8080";
+    pub model: str = "";
+    pub api_key: str = "";
+    pub max_tokens: u32 = 64000;
+    pub max_turns: usize = 24;
+    pub compact_threshold: u64 = 160000;
+    pub compact_keep_tokens: u64 = 25000;
+    pub mcp_servers: str = "";
+}
+
+/// Incremental UI events streamed from the background agent task to the TUI.
+pub enum AgentEvent {
+    ReasoningDelta(str);
+    TextDelta(str);
+    ToolStart{
+        name: str;
+        reason: str;
+        target: str;
+    }
+    ToolDone{
+        name: str;
+        reason: str;
+        ok: bool;
+        output: str;
+    }
+    TurnUsage{
+        input_tokens: u64;
+        output_tokens: u64;
+    }
+    Notice(str);
+    Error(str);
+    Finished;
+}
+
+/// Minimal capability-focused system prompt for local coding models.
+pub fn system_prompt(cwd: str) str {
+    var sb = StringBuilder.new();
+    sb.push(fmt.str("You are Railgun, a local coding agent running in {}.\n\n", cwd));
+    sb.push("Available tools:\n");
+    sb.push("- bash(command, reason): run a shell command\n");
+    sb.push("- read_file(filepath, reason): read a file from disk with line numbers\n");
+    sb.push("- write_file(filepath, content, reason): create or overwrite a file on disk\n");
+    sb.push("- edit_file(filepath, oldstr, newstr, reason): replace one exact string in a file on disk\n\n");
+    sb.push("Each tool call includes a `reason` parameter describing why the call is made, which is displayed in the UI.");
+    return sb.finish();
+}
+
+fn trim_slash(s: str) str {
+    var end = s.len();
+    while (end > 0 && s[end - 1] == b'/') {
+        end -= 1;
+    }
+    return s[0..end];
+}
+
+/// Queries `GET {base_url}/v1/models` to auto-detect the served model ID.
+pub fn detect_model(base_url: str, api_key: str) ?str {
+    let url = fmt.str("{}/v1/models", trim_slash(base_url));
+    var hreq = http.Request.new("GET", url) catch return null;
+    if (api_key.len() > 0) {
+        if (url.starts_with("https://")) {
+            hreq.bearer_auth(api_key) catch {};
+        } else {
+            hreq.set("Authorization", fmt.str("Bearer {}", api_key)) catch {};
+        }
+    }
+    var client = http.Client.new();
+    var res = client.send(move hreq) catch return null;
+    let status = res.status();
+    let body = res.text(512 * 1024) catch "";
+    _ = client.release(move res);
+    if (status < 200 || status >= 300) { return null; }
+    let val = json.decode_value(body, json.Options{}) catch return null;
+    var found: ?str = null;
+    if let (.Object(root) = val) {
+        root.with("data") do(dv) {
+            if let (.Array(arr) = dv) {
+                if (arr.len() > 0) {
+                    if let (.Object(item) = arr[0]) {
+                        item.with("id") do(iv) {
+                            if let (.String(s) = iv) { found = s; }
+                        };
+                    }
+                }
+            }
+        };
+    }
+    return found;
+}
+
+/// Deep-clones a conversation history so it can be sent to a worker task.
+pub fn clone_messages(src: []llm.Message) List[llm.Message] {
+    var out = List[llm.Message].with_capacity(src.len());
+    for (m in src) {
+        var parts = List[llm.ContentPart].with_capacity(m.content.len());
+        for (p in m.content) {
+            match (p) {
+                Text(t) => parts.push(.Text(t)),
+                ToolUse(tc) => parts.push(.ToolUse(llm.ToolCall{
+                    id = tc.id,
+                    name = tc.name,
+                    arguments_json = tc.arguments_json,
+                })),
+                ToolResult(r) => parts.push(.ToolResult{
+                    tool_call_id = r.tool_call_id,
+                    content = r.content,
+                    is_error = r.is_error,
+                }),
+            }
+        }
+        out.push(llm.Message{ role = m.role, content = move parts });
+    }
+    return move out;
+}
+
+struct PendingToolCall {
+    index: u32;
+    id: str;
+    name: str;
+    args: StringBuilder;
+}
+
+fn send_ev(tx: mut sync.Sender[AgentEvent], ev: move AgentEvent) bool {
+    tx.send(move ev) catch return false;
+    return true;
+}
+
+/// Conservative token estimate for a single conversation message (~4 chars/token + overhead).
+pub fn estimate_message_tokens(m: llm.Message) u64 {
+    var chars: usize = 0;
+    for (p in m.content) {
+        match (p) {
+            Text(t) => { chars += t.len(); },
+            ToolUse(tc) => { chars += tc.name.len() + tc.arguments_json.len() + 24; },
+            ToolResult(r) => { chars += r.content.len() + 24; },
+        }
+    }
+    return ((chars as u64) + 3) / 4 + 8;
+}
+
+/// Conservative token estimate for a conversation history slice.
+pub fn estimate_history_tokens(msgs: []llm.Message) u64 {
+    var total: u64 = 0;
+    for (m in msgs) {
+        total += estimate_message_tokens(m);
+    }
+    return total;
+}
+
+fn msg_has_tool_result(m: llm.Message) bool {
+    for (p in m.content) {
+        if (p is .ToolResult) { return true; }
+    }
+    return false;
+}
+
+fn msg_has_tool_use(m: llm.Message) bool {
+    for (p in m.content) {
+        if (p is .ToolUse) { return true; }
+    }
+    return false;
+}
+
+/// Finds a safe split index `cut` (`0 < cut < msgs.len()`) such that `msgs[cut..]`
+/// preserves at least `keep_tokens` verbatim and NEVER splits a `ToolUse`/`ToolResult` pair.
+pub fn find_compact_split(msgs: []llm.Message, keep_tokens: u64) ?usize {
+    if (msgs.len() < 2) { return null; }
+    var kept: u64 = 0;
+    var cut = msgs.len();
+    while (cut > 0 && kept < keep_tokens) {
+        cut -= 1;
+        kept += estimate_message_tokens(msgs[cut]);
+    }
+    if (cut == 0) { return null; }
+
+    // Walk backward across any ToolResult so its matching Assistant(ToolUse) stays in the tail.
+    var back = cut;
+    while (back > 0 && (msg_has_tool_result(msgs[back]) || (back < msgs.len() && msg_has_tool_use(msgs[back - 1])))) {
+        if (msg_has_tool_result(msgs[back])) {
+            back -= 1;
+        } else if (back > 0 && msg_has_tool_use(msgs[back - 1])) {
+            // `msgs[back - 1]` is an Assistant ToolUse whose ToolResult(s) start at `back`
+            // (already handled if `msgs[back]` was ToolResult, or dangling). Keep safe boundary.
+            if (msg_has_tool_result(msgs[back])) {
+                back -= 1;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    // Verify `msgs[back]` is not a ToolResult and `msgs[back - 1]` is not a ToolUse whose result is at `back`.
+    if (back > 0 && !msg_has_tool_result(msgs[back])) {
+        return back;
+    }
+
+    // Fallback: if walking backward reached 0, try walking forward past the current tool-call group.
+    var fwd = cut;
+    while (fwd < msgs.len() && msg_has_tool_result(msgs[fwd])) {
+        fwd += 1;
+    }
+    if (fwd > 0 && fwd < msgs.len()) {
+        return fwd;
+    }
+    return null;
+}
+
+fn render_messages_for_summary(msgs: []llm.Message) str {
+    var sb = StringBuilder.new();
+    for (m in msgs) {
+        let role = match (m.role) {
+            System => "SYSTEM",
+            User => "USER",
+            Assistant => "ASSISTANT",
+            Tool => "TOOL",
+        };
+        for (p in m.content) {
+            match (p) {
+                Text(t) => {
+                    sb.push(fmt.str("[{}]\n{}\n\n", role, t));
+                },
+                ToolUse(tc) => {
+                    sb.push(fmt.str("[ASSISTANT TOOL CALL: {}]\n{}\n\n", tc.name, tc.arguments_json));
+                },
+                ToolResult(r) => {
+                    let excerpt = if (r.content.len() > 2000) fmt.str("{}\n...(truncated)...", r.content[0..floor_utf8_boundary(r.content, 2000)]) else r.content;
+                    sb.push(fmt.str("[TOOL RESULT]\n{}\n\n", excerpt));
+                },
+            }
+        }
+    }
+    return sb.finish();
+}
+
+fn floor_utf8_boundary(s: str, idx: usize) usize {
+    var i = if (idx > s.len()) s.len() else idx;
+    while (i > 0 && (s[i]& 0xC0) == 0x80) {
+        i -= 1;
+    }
+    return i;
+}
+
+fn ceil_utf8_boundary(s: str, idx: usize) usize {
+    var i = if (idx > s.len()) s.len() else idx;
+    while (i < s.len() && (s[i]& 0xC0) == 0x80) {
+        i += 1;
+    }
+    return i;
+}
+
+fn truncate_transcript_head_tail(s: str, max_chars: usize) str {
+    if (s.len() <= max_chars) { return s; }
+    let head_len = floor_utf8_boundary(s, max_chars / 3);
+    let tail_start = ceil_utf8_boundary(s, s.len() - (max_chars - (max_chars / 3)));
+    let omitted = if (tail_start > head_len)(tail_start - head_len) else 0 as usize;
+    return fmt.str(
+        "{}\n\n... [{} bytes omitted for compaction] ...\n\n{}",
+        s[0..head_len],
+        omitted,
+        s[tail_start..s.len()]
+    );
+}
+
+fn request_handover_summary(
+    client: mut llm.OpenAiResponsesClient,
+    cfg: AgentConfig,
+    cwd: str,
+    transcript: str
+) str ! llm.LlmError {
+    var prompt_sb = StringBuilder.new();
+    prompt_sb.push("Write a concise, thorough handover document summarizing the conversation below so a coding agent can seamlessly continue the work.\n");
+    prompt_sb.push("Include:\n");
+    prompt_sb.push("1. User goal, requirements, and constraints.\n");
+    prompt_sb.push("2. Files read, created, or modified (with exact paths) and key code details.\n");
+    prompt_sb.push("3. Decisions made, bugs/errors resolved, and current state.\n");
+    prompt_sb.push("4. Remaining work and immediate next steps.\n\n");
+    prompt_sb.push("Conversation to summarize:\n---\n");
+    prompt_sb.push(transcript);
+
+    var sreq = llm.Request.new(cfg.model);
+    sreq.system = fmt.str("You are a technical handover summarizer for a coding agent working in {}. Be accurate, dense, and preserve exact file paths, symbols, and commands.", cwd);
+    var smsgs = List[llm.Message].new();
+    smsgs.push(llm.Message.user(prompt_sb.finish()));
+    sreq.messages = move smsgs;
+    sreq.max_tokens = 4096;
+    sreq.stream = false;
+
+    let resp = try client.complete(sreq);
+    return resp.text().trim();
+}
+
+/// Summarizes `history[0..cut]` into a handover document and returns `[handover] + history[cut..]`.
+/// When `cut == history.len()`, summarizes the entire conversation (degenerate context fallback).
+/// If summarization fails due to length, progressively truncates the text transcript and retries.
+fn compact_history(
+    client: mut llm.OpenAiResponsesClient,
+    cfg: AgentConfig,
+    cwd: str,
+    history: List[llm.Message],
+    cut: usize,
+    tx: mut sync.Sender[AgentEvent]
+) List[llm.Message] {
+    let tail_count = history.len() - cut;
+    if (tail_count == 0) {
+        _ = send_ev(mut tx, .Notice(fmt.str(
+            "Compacting context: no clean tail split found — summarizing all {} messages into a handover document…",
+            cut
+        )));
+    } else {
+        _ = send_ev(mut tx, .Notice(fmt.str(
+            "Compacting context: summarizing {} older messages, preserving {} trailing messages verbatim…",
+            cut, tail_count
+        )));
+    }
+
+    let transcript = render_messages_for_summary(history[0..cut]);
+    var summary_text = "";
+    match (request_handover_summary(mut client, cfg, cwd, transcript)) {
+        ok(s) => { summary_text = s; },
+        err(_) => {
+            // Retry with progressively truncated head+tail transcripts if the full transcript was too long.
+            let budgets = [2]usize{ 120000, 48000 };
+            for (max_c in budgets) {
+                let short_tx = truncate_transcript_head_tail(transcript, max_c);
+                match (request_handover_summary(mut client, cfg, cwd, short_tx)) {
+                    ok(s) => {
+                        summary_text = s;
+                        break;
+                    },
+                    err(_) => {},
+                }
+            }
+        },
+    }
+    if (summary_text.len() == 0) {
+        _ = send_ev(mut tx, .Notice("Handover summary request failed; keeping truncated transcript excerpt."));
+        summary_text = fmt.str("(Fallback excerpt of compacted history)\n{}", truncate_transcript_head_tail(transcript, 12000));
+    }
+
+    var compacted = List[llm.Message].new();
+    compacted.push(llm.Message.user(fmt.str(
+        "<context_handover>\nThe earlier part of this conversation was automatically compacted into this handover summary for seamless continuation:\n\n{}\n</context_handover>",
+        summary_text
+    )));
+    if (cut < history.len()) {
+        let tail = clone_messages(history[cut..history.len()]);
+        for (m in move tail) {
+            compacted.push(move m);
+        }
+    }
+
+    _ = send_ev(mut tx, .Notice(fmt.str(
+        "Context compacted: {} older messages -> handover summary + {} verbatim trailing messages.",
+        cut, tail_count
+    )));
+    return move compacted;
+}
+
+/// Runs one full user turn (streaming assistant response + tool calls loop) and
+/// returns the updated conversation history.
+pub fn run_agent_turn(
+    cfg: AgentConfig,
+    cwd: str,
+    history_in: move List[llm.Message],
+    tx_in: move sync.Sender[AgentEvent]
+) List[llm.Message] {
+    var history = move history_in;
+    var tx = move tx_in;
+    var client = llm.OpenAiResponsesClient.with_base_url(cfg.base_url, cfg.api_key);
+    var (mcp_hub, mcp_warnings) = if (cfg.mcp_servers.len() > 0) McpHub.connect_all(cfg.mcp_servers) else (McpHub.empty(), List[str].new());
+    for (w in mcp_warnings) {
+        _ = send_ev(mut tx, .Notice(w));
+    }
+    let mcp_tools = mcp_hub.tool_defs();
+    var sys_sb = StringBuilder.new();
+    sys_sb.push(system_prompt(cwd));
+    if (mcp_tools.len() > 0) {
+        sys_sb.push("\n\nConnected MCP tools:\n");
+        for (mt in mcp_tools) {
+            sys_sb.push(fmt.str("- {}: {}\n", mt.name, mt.description));
+        }
+    }
+    let sys = sys_sb.finish();
+
+    var last_input_tokens: u64 = 0;
+    var turn: usize = 0;
+    while (turn < cfg.max_turns) {
+        turn += 1;
+
+        // Automatic compaction policy: when context reaches `compact_threshold` (default 160k),
+        // summarize the older head into a handover document and preserve the trailing ~25k verbatim.
+        // If no safe interior split point exists (degenerate context), summarize everything.
+        if (cfg.compact_threshold > 0 && history.len() > 0) {
+            let est_toks = estimate_history_tokens(history[..]);
+            if (last_input_tokens >= cfg.compact_threshold || est_toks >= cfg.compact_threshold) {
+                let cut = find_compact_split(history[..], cfg.compact_keep_tokens) ?? history.len();
+                history = compact_history(mut client, cfg, cwd, move history, cut, mut tx);
+                last_input_tokens = 0;
+            }
+        }
+
+        var req = llm.Request.new(cfg.model);
+        req.system = sys;
+        req.messages = clone_messages(history[..]);
+        var all_tools = tool_defs();
+        for (mt in mcp_hub.tool_defs()) {
+            all_tools.push(move mt);
+        }
+        req.tools = move all_tools;
+        req.max_tokens = cfg.max_tokens;
+        req.stream = true;
+
+        var text_acc = StringBuilder.new();
+        var pending = List[PendingToolCall].new();
+        var stream_ok = true;
+        var turn_usage = llm.Usage{};
+        var stop_reason = llm.StopReason.EndTurn;
+
+        client.stream(req) do(ev) {
+            match (ev) {
+                ReasoningDelta(delta) => {
+                    if (!send_ev(mut tx, .ReasoningDelta(delta))) {
+                        stream_ok = false;
+                        break;
+                    }
+                },
+                TextDelta(delta) => {
+                    text_acc.push(delta);
+                    if (!send_ev(mut tx, .TextDelta(delta))) {
+                        stream_ok = false;
+                        break;
+                    }
+                },
+                ToolCallDelta(d) => {
+                    var found_idx: ?usize = null;
+                    for (i in 0..pending.len()) {
+                        if (pending[i].index == d.index) {
+                            found_idx = i;
+                            break;
+                        }
+                    }
+                    if let (pi = found_idx) {
+                        if (d.id.len() > 0 && pending[pi].id.len() == 0) {
+                            pending[pi].id = d.id;
+                        }
+                        if (d.name.len() > 0 && pending[pi].name.len() == 0) {
+                            pending[pi].name = d.name;
+                        }
+                        if (d.arguments_delta.len() > 0) {
+                            pending[pi].args.push(d.arguments_delta);
+                        }
+                    } else {
+                        var args_sb = StringBuilder.new();
+                        if (d.arguments_delta.len() > 0) {
+                            args_sb.push(d.arguments_delta);
+                        }
+                        pending.push(PendingToolCall{
+                            index = d.index,
+                            id = d.id,
+                            name = d.name,
+                            args = move args_sb,
+                        });
+                    }
+                },
+                Done(done) => {
+                    turn_usage = done.usage;
+                    stop_reason = done.stop_reason;
+                },
+            }
+        } catch (e) {
+            _ = send_ev(mut tx, .Error(fmt.str("{}", e)));
+            stream_ok = false;
+        };
+
+        if (!stream_ok) {
+            break;
+        }
+        if (turn_usage.input_tokens > 0 || turn_usage.output_tokens > 0) {
+            if (turn_usage.input_tokens > 0) {
+                last_input_tokens = turn_usage.input_tokens;
+            }
+            _ = send_ev(mut tx, .TurnUsage{
+                input_tokens = turn_usage.input_tokens,
+                output_tokens = turn_usage.output_tokens,
+            });
+        }
+
+        let full_text = text_acc.finish();
+        var assistant_parts = List[llm.ContentPart].new();
+        if (full_text.len() > 0) {
+            assistant_parts.push(.Text(full_text));
+        }
+
+        var calls = List[llm.ToolCall].new();
+        var tc_seq: usize = 0;
+        for (mut ptc in move pending) {
+            tc_seq += 1;
+            let raw_args = ptc.args.finish();
+            let args_json = if (raw_args.len() > 0) raw_args else "{}";
+            let tcid = if (ptc.id.len() > 0) ptc.id else fmt.str("call_{}_{}", turn, tc_seq);
+            let tc = llm.ToolCall{
+                id = tcid,
+                name = ptc.name,
+                arguments_json = args_json,
+            };
+            assistant_parts.push(.ToolUse(llm.ToolCall{
+                id = tc.id,
+                name = tc.name,
+                arguments_json = tc.arguments_json,
+            }));
+            calls.push(move tc);
+        }
+
+        if (assistant_parts.len() > 0) {
+            history.push(llm.Message{ role = .Assistant, content = move assistant_parts });
+        }
+
+        if (calls.len() == 0) {
+            if (full_text.len() == 0 && stop_reason == .MaxTokens) {
+                _ = send_ev(mut tx, .Error(fmt.str(
+                    "Hit --max-tokens limit ({}) before completing response or tool call. Increase --max-tokens.",
+                    cfg.max_tokens
+                )));
+            }
+            break;
+        }
+
+        // Execute each tool call and feed results back to the model.
+        for (tc in calls) {
+            let (reason, target) = describe_tool_call(tc.name, tc.arguments_json);
+            if (!send_ev(mut tx, .ToolStart{ name = tc.name, reason = reason, target = target })) {
+                mcp_hub.close();
+                _ = send_ev(mut tx, .Finished);
+                tx.close();
+                return move history;
+            }
+            let res = if (mcp_hub.has_tool(tc.name)) mcp_hub.execute_tool(tc.name, tc.arguments_json) else execute_tool(tc.name, tc.arguments_json);
+            if (!send_ev(mut tx, .ToolDone{
+                name = tc.name,
+                reason = res.reason,
+                ok = res.ok,
+                output = res.output,
+            })) {
+                mcp_hub.close();
+                _ = send_ev(mut tx, .Finished);
+                tx.close();
+                return move history;
+            }
+            history.push(llm.Message.tool_result(tc.id, res.output, !res.ok));
+        }
+    }
+
+    mcp_hub.close();
+    _ = send_ev(mut tx, .Finished);
+    tx.close();
+    return move history;
+}

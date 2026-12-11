@@ -1,0 +1,170 @@
+// One-shot timer and descriptor registrations for collection select (spec 11.5).
+import "std/io";
+import "std/poll";
+import "std/runtime";
+import "std/time";
+
+/// A collection selects one event of type T. The timed form can instead
+/// return null, and both forms distinguish cancellation from timeout.
+pub interface Selectable[T] {
+    fn wait_event(mut self) T ! runtime.Cancelled;
+    fn wait_for_event(mut self, timeout: time.Duration) ?T ! runtime.Cancelled;
+}
+
+extern fn bhop_watch_dup(fd: i32) i32;
+extern fn bhop_watch_close(fd: i32);
+/// Owns a duplicate of the descriptor to keep its open file alive across waits.
+pub struct ReadWatch { token: i64; }
+
+pub unsafe fn ReadWatch.from_raw_fd(fd: i32) ReadWatch ! io.IoError {
+    let dup = unsafe { bhop_watch_dup(fd) };
+    if (dup < 0) { fail io.IoError.os(-dup, .Read, null); }
+    return ReadWatch{ token = (dup as i64) + 1 };
+}
+
+fn ReadWatch.drop(mut self) {
+    if (self.token != 0) { unsafe { bhop_watch_close((self.token - 1) as i32); } }
+}
+
+// A registration owns its descriptor and mapper together, whether waiting
+// in the map or retained after kernel delivery for a later commit.
+struct Registration[T] { watch: ReadWatch; mapper: once fn(?io.IoError) T; err: i32; }
+// A registered timer owns its event until a wait takes it or the set is dropped.
+pub struct WaitSet[T] {
+    deadlines: List[i64];
+    events: List[T];
+    watches: Map[usize, Registration[T]];
+    ready: List[Registration[T]];
+    queue: poll.Queue;
+}
+
+pub fn WaitSet[T].new() WaitSet[T] {
+    return WaitSet[T]{ deadlines = List[i64].new(), events = List[T].new(),
+    watches = Map[usize, Registration[T]].new(), queue = poll.Queue.new(),
+    ready = List[Registration[T]].new() };
+}
+
+pub fn WaitSet[T].add_timer(mut self, deadline: time.Instant, event: move T) {
+    self.deadlines.push(deadline.monotonic_ns());
+    self.events.push(move event);
+    var i = self.events.len() - 1;
+    while (i > 0) {
+        let parent = (i - 1) / 2;
+        if (self.deadlines[parent] <= self.deadlines[i]) { break; }
+        self.deadlines.swap(parent, i); self.events.swap(parent, i);
+        i = parent;
+    }
+}
+
+pub fn WaitSet[T].add_readable(mut self, watch: move ReadWatch, ready: move once fn(?io.IoError) T) {
+    // The owned duplicate cannot be reused until after its sole notification
+    // has been fetched and deregistered. Its number is a stable token here.
+    let fd = (watch.token - 1) as i32;
+    let status = unsafe { self.queue.add_readable(fd, fd as usize) };
+    let reg = Registration[T]{ watch = move watch, mapper = move ready,
+    err = if (status < 0) - status else 0 };
+    if (status != 0) { self.ready.push(move reg); }
+    else { _ = self.watches.insert(fd as usize, move reg); }
+}
+
+fn WaitSet[T].fail_watches(mut self, status: i32) {
+    let pending = take(mut self.watches);
+    pending.each_move() do(move id, move reg) {
+        var r = move reg;
+        r.err = -status;
+        self.ready.push(move r);
+    };
+}
+
+fn WaitSet[T].observe(mut self) i32 {
+    var tokens = [64]usize{};
+    var errors = [64]i32{};
+    let n = self.queue.fetch(mut tokens, mut errors);
+    if (n < 0) { self.fail_watches(n); return n; }
+    for (i in 0..n) {
+        let id = tokens[i as usize];
+        var r = self.watches.remove(id)!;
+        let status = self.queue.remove(id as i32);
+        r.err = if (status < 0) - status else errors[i as usize];
+        self.ready.push(move r);
+    }
+    return n;
+}
+
+enum Source { Timer; Readable; }
+fn WaitSet[T].wait_source(mut self, until: i64) ?Source ! runtime.Cancelled {
+    while (true) {
+        if (runtime.is_cancelled()) { fail . {}; }
+        let clock = builtin.clock_ns();
+        var next = until;
+        var timer: ?Source = null;
+        if (self.deadlines.len() != 0) {
+            let at = self.deadlines[0];
+            if (at <= clock && at <= until) { return .Timer; }
+            if (at <= next) { next = at; timer = .Timer; }
+        }
+        if (self.ready.len() != 0) { return .Readable; }
+        if (self.watches.len() != 0) {
+            if (self.observe() != 0) { continue; }
+            if (clock >= next) { return timer; }
+            let status = try self.queue.park(next);
+            if (status < 0) { self.fail_watches(status); }
+            if (status == 1) { return timer; }
+            continue;
+        }
+        if (clock >= until) { return null; }
+        try time.sleep((next - clock) as time.Duration);
+    }
+}
+
+fn WaitSet[T].take_event(mut self, source: Source) T {
+    if (source == .Readable) {
+        let r = self.ready.pop()!;
+        let mapper = move r.mapper;
+        if (r.err != 0) { return mapper(io.IoError.os(r.err, .Read, null)); }
+        return mapper(null);
+    }
+    _ = self.deadlines.swap_remove(0);
+    let event = self.events.swap_remove(0);
+    var root: usize = 0;
+    let n = self.deadlines.len();
+    while (root < n / 2) {
+        var child = root * 2 + 1;
+        if (child + 1 < n && self.deadlines[child + 1] < self.deadlines[child]) { child += 1; }
+        if (self.deadlines[root] <= self.deadlines[child]) { break; }
+        self.deadlines.swap(root, child); self.events.swap(root, child);
+        root = child;
+    }
+    return move event;
+}
+
+pub fn WaitSet[T].wait_event(mut self) T ! runtime.Cancelled {
+    let source = (try self.wait_source(i64.MAX))!;
+    return self.take_event(source);
+}
+
+pub fn WaitSet[T].wait_for_event(mut self, timeout: time.Duration) ?T ! runtime.Cancelled {
+    let clock = builtin.clock_ns();
+    let ns = timeout as i64;
+    let until = if (ns <= 0) clock else if (ns > i64.MAX - clock) i64.MAX else clock + ns;
+    let found = try self.wait_source(until);
+    if (found != null) {
+        return self.take_event(found!);
+    }
+    return null;
+}
+
+/// Collects the currently ready events without waiting. Kernel deliveries
+/// are collected before the first user mapper runs. An idle set returns [].
+pub fn WaitSet[T].take_ready(mut self) List[T] ! runtime.Cancelled {
+    if (runtime.is_cancelled()) { fail . {}; }
+    let cutoff = builtin.clock_ns();
+    while (self.watches.len() != 0 && self.observe() > 0) {}
+    if (runtime.is_cancelled()) { fail . {}; }
+    var out = List[T].with_capacity(self.ready.len());
+    while (self.deadlines.len() != 0 && self.deadlines[0] <= cutoff) {
+        out.push(self.take_event(.Timer));
+    }
+    while (self.ready.len() != 0) { out.push(self.take_event(.Readable)); }
+    return move out;
+}

@@ -1,0 +1,316 @@
+// An in-memory event log using the real SQLite C API, without a C shim.
+// Build/run: python3 samples/sqlite.py (see samples/sqlite.md).
+import "std/io";
+
+// The part of sqlite3.h this program uses, declared by hand (spec 13.4).
+// Nothing reads the header: these declarations are a promise that they
+// match it. Structs used only through pointers are opaque types.
+type sqlite3 = distinct c_void;
+type sqlite3_stmt = distinct c_void;
+type sqlite3_context = distinct c_void;
+type sqlite3_value = distinct c_void;
+
+const SQLITE_OK: c_int = 0;
+const SQLITE_ERROR: c_int = 1;
+const SQLITE_NOMEM: c_int = 7;
+const SQLITE_CONSTRAINT: c_int = 19;
+const SQLITE_ROW: c_int = 100;
+const SQLITE_DONE: c_int = 101;
+const SQLITE_TEXT: c_int = 3;
+const SQLITE_UTF8: c_int = 1;
+const SQLITE_DETERMINISTIC: c_int = 0x800;
+
+extern fn sqlite3_open(filename: cstr, db: *?*sqlite3) c_int;
+extern fn sqlite3_close(db: ?*sqlite3) c_int;
+extern fn sqlite3_close_v2(db: ?*sqlite3) c_int;
+extern fn sqlite3_errmsg(db: ?*sqlite3) ?cstr;
+extern fn sqlite3_errstr(rc: c_int) ?cstr;
+extern fn sqlite3_errcode(db: ?*sqlite3) c_int;
+extern fn sqlite3_prepare_v2(db: *sqlite3, text: cstr, n: c_int, stmt: *?*sqlite3_stmt,
+tail: ?*?cstr) c_int;
+extern fn sqlite3_finalize(stmt: ?*sqlite3_stmt) c_int;
+extern fn sqlite3_step(stmt: *sqlite3_stmt) c_int;
+extern fn sqlite3_reset(stmt: *sqlite3_stmt) c_int;
+extern fn sqlite3_clear_bindings(stmt: *sqlite3_stmt) c_int;
+extern fn sqlite3_bind_int64(stmt: *sqlite3_stmt, i: c_int, v: i64) c_int;
+extern fn sqlite3_bind_text(stmt: *sqlite3_stmt, i: c_int, text: cstr, n: c_int,
+destructor: ?extern fn(?*c_void)) c_int;
+extern fn sqlite3_column_int64(stmt: *sqlite3_stmt, i: c_int) i64;
+extern fn sqlite3_column_text(stmt: *sqlite3_stmt, i: c_int) ?*const u8;
+extern fn sqlite3_column_bytes(stmt: *sqlite3_stmt, i: c_int) c_int;
+extern fn sqlite3_malloc64(n: u64) ?*c_void;
+extern fn sqlite3_free(p: ?*c_void);
+extern fn sqlite3_value_type(v: *sqlite3_value) c_int;
+extern fn sqlite3_value_text(v: *sqlite3_value) ?*const u8;
+extern fn sqlite3_result_int(ctx: ?*sqlite3_context, v: c_int);
+extern fn sqlite3_result_error(ctx: ?*sqlite3_context, message: cstr, n: c_int);
+extern fn sqlite3_result_error_nomem(ctx: ?*sqlite3_context);
+extern fn sqlite3_create_function_v2(db: *sqlite3, name: cstr, nargs: c_int, flags: c_int,
+app: ?*c_void,
+func: ?extern fn(?*sqlite3_context, c_int, ?*?*sqlite3_value),
+step: ?extern fn(?*sqlite3_context, c_int, ?*?*sqlite3_value),
+last: ?extern fn(?*sqlite3_context),
+destroy: ?extern fn(?*c_void)) c_int;
+
+extern fn strcmp(a: cstr, b: cstr) c_int; // libc is always linked
+
+enum DbError: Format {
+    Sql{ operation: str; code: i32; message: str; }
+    InvalidText;
+    Unexpected{ message: str; }
+}
+
+// Format is listed, so DbError writes its format: the derived form.
+fn DbError.format(self, f: mut Formatter) {
+    match (self) {
+        Sql(e) => f.print("Sql{{ operation = {}, code = {}, message = {} }}", e.operation, e.code, e.message),
+        InvalidText => f.write("InvalidText"),
+        Unexpected(e) => f.print("Unexpected{{ message = {} }}", e.message),
+    }
+}
+
+// All raw-handle helpers are unsafe: the caller must keep the database open,
+// keep statements live, and read columns only while positioned on a row.
+unsafe fn copy_text(p: *const u8, n: usize) str ! DbError {
+    return str.from_utf8(raw_slice(p, n)) catch fail .InvalidText; // a validated copy
+}
+
+unsafe fn db_error(db: ?*sqlite3, code: i32, operation: str) DbError {
+    let raw = if (db != null) sqlite3_errmsg(db) else sqlite3_errstr(code);
+    var message: str = "SQLite supplied no error message";
+    if let (s = raw) {
+        message = s.to_str() catch "invalid UTF-8 error message";
+    }
+    return .Sql{ operation = operation, code = code, message = message };
+}
+
+unsafe fn check(db: *sqlite3, rc: i32, operation: str) void ! DbError {
+    if (rc != SQLITE_OK) { fail db_error(db, rc, operation); }
+}
+
+unsafe fn prepare(db: *sqlite3, text: cstr) * sqlite3_stmt ! DbError {
+    var stmt: ?*sqlite3_stmt = null;
+    let rc = sqlite3_prepare_v2(db, text, -1, ptr_of(mut stmt), null);
+    if (rc != SQLITE_OK) {
+        // Copy the error before cleanup can change the database's error state.
+        let e = db_error(db, rc, "prepare");
+        _ = sqlite3_finalize(stmt);
+        fail e;
+    }
+    return stmt ?? fail .Unexpected{ message = "SQL contained no statement" };
+}
+
+unsafe fn execute(db: *sqlite3, text: cstr) void ! DbError {
+    let stmt = try prepare(db, text);
+    defer { _ = sqlite3_finalize(stmt); }
+    let rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE) { fail db_error(db, rc, "execute"); }
+}
+
+// C -> BunnyHopper callback. SQLite owns each successfully passed allocation and
+// calls this when its binding is replaced, cleared, or its statement finalized.
+// It also calls it on bind failure for the non-null, non-negative-length input
+// below. C retains no pointer into BunnyHopper memory.
+@export("bhop_sqlite_free_text")
+fn free_text(p: ?*c_void) {
+    unsafe { sqlite3_free(p); }
+}
+
+// A SQL scalar function implemented in BunnyHopper. SQLite calls it synchronously;
+// only C-compatible values cross the boundary, and errors go back through
+// sqlite3_result_error rather than escaping as BunnyHopper errors or panics.
+@export("bhop_sqlite_severity_rank")
+fn severity_rank(ctx: ?*sqlite3_context, argc: i32, args: ?*?*sqlite3_value) {
+    unsafe {
+        if (argc != 1 || args == null) {
+            sqlite3_result_error(ctx, c"severity_rank expects one argument", -1);
+            return;
+        }
+        if let (value = *(args!)) {
+            if (sqlite3_value_type(value) != SQLITE_TEXT) {
+                sqlite3_result_error(ctx, c"severity_rank expects TEXT", -1);
+                return;
+            }
+            if let (bytes = sqlite3_value_text(value)) {
+                let text = cstr.from_ptr(bytes);
+                let rank: i32 = if (strcmp(text, c"ERROR") == 0) 3
+                else if (strcmp(text, c"WARN") == 0) 2
+                else if (strcmp(text, c"INFO") == 0) 1 else 0;
+                sqlite3_result_int(ctx, rank);
+            } else {
+                sqlite3_result_error_nomem(ctx);
+            }
+        } else {
+            sqlite3_result_error(ctx, c"missing SQL value", -1);
+        }
+    }
+}
+
+unsafe fn bind_text(db: *sqlite3, stmt: *sqlite3_stmt, index: i32, text: str) void ! DbError {
+    if (text.len() > 0x7fffffff) {
+        fail .Unexpected{ message = "text exceeds SQLite's signed length limit" };
+    }
+    let allocation = sqlite3_malloc64((text.len() + 1) as u64)
+    ?? fail .Sql{ operation = "allocate bound text", code = SQLITE_NOMEM, message = "out of memory" };
+    let bytes = ptr_cast[u8](allocation);
+    for (i in 0..text.len()) { *(bytes + i) = text[i]; }
+    * (bytes + text.len()) = 0;
+    let ctext = cstr.from_ptr(bytes);
+    // Explicit length preserves embedded NUL bytes. Even an empty string has
+    // a non-null allocation, so it binds as empty TEXT rather than SQL NULL.
+    try check(db, sqlite3_bind_text(stmt, index, ctext, text.len() as i32, free_text), "bind text");
+}
+
+unsafe fn insert_event(db: *sqlite3, stmt: *sqlite3_stmt,
+id: i64, source: str, severity: str, message: str) void ! DbError {
+    // Clear even after an error: this releases the callback-owned text.
+    defer { _ = sqlite3_reset(stmt); _ = sqlite3_clear_bindings(stmt); }
+    try check(db, sqlite3_bind_int64(stmt, 1, id), "bind id");
+    try bind_text(db, stmt, 2, source);
+    try bind_text(db, stmt, 3, severity);
+    try bind_text(db, stmt, 4, message);
+    let rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE) { fail db_error(db, rc, "insert event"); }
+}
+
+unsafe fn column_text(db: *sqlite3, stmt: *sqlite3_stmt, column: i32) str ! DbError {
+    // Read the pointer before the byte count, as SQLite requires. Copy while
+    // the row is live: SQLite invalidates this buffer on step/reset/finalize.
+    let p = sqlite3_column_text(stmt, column)
+    ?? fail db_error(db, sqlite3_errcode(db), "read non-null text column");
+    let n = sqlite3_column_bytes(stmt, column);
+    return try copy_text(p, n as usize);
+}
+
+unsafe fn next_row(db: *sqlite3, stmt: *sqlite3_stmt) bool ! DbError {
+    let rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) { return true; }
+    if (rc == SQLITE_DONE) { return false; }
+    fail db_error(db, rc, "read row");
+}
+
+unsafe fn event_count(db: *sqlite3) i64 ! DbError {
+    let stmt = try prepare(db, c"SELECT count(*) FROM events");
+    defer { _ = sqlite3_finalize(stmt); }
+    if (!(try next_row(db, stmt))) { fail .Unexpected{ message = "count returned no row" }; }
+    return sqlite3_column_int64(stmt, 0);
+}
+
+unsafe fn seed(db: *sqlite3) void ! DbError {
+    try execute(db, c"BEGIN");
+    errdefer { _ = execute(db, c"ROLLBACK"); }
+    let stmt = try prepare(db, c"INSERT INTO events VALUES (?1, ?2, ?3, ?4)");
+    defer { _ = sqlite3_finalize(stmt); }
+    try insert_event(db, stmt, 1, "api", "INFO", "started");
+    try insert_event(db, stmt, 2, "worker", "WARN", "queue high");
+    try insert_event(db, stmt, 3, "api", "ERROR", "database timeout");
+    // Quotes, UTF-8, empty strings and NULs are data, not SQL syntax.
+    try insert_event(db, stmt, 4, "web'edge", "INFO", "hello, café");
+    try insert_event(db, stmt, 5, "api", "INFO", "");
+    try insert_event(db, stmt, 6, "worker", "ERROR", "disk full");
+    try insert_event(db, stmt, 7, "worker", "INFO", "a\0b");
+    try execute(db, c"COMMIT");
+}
+
+unsafe fn report(db: *sqlite3) void ! DbError {
+    io.print("loaded {} events\nby severity:\n", try event_count(db));
+    {
+        let stmt = try prepare(db, c"SELECT severity, count(*) FROM events GROUP BY severity ORDER BY severity_rank(severity) DESC");
+        defer { _ = sqlite3_finalize(stmt); }
+        while (try next_row(db, stmt)) {
+            io.print("  {}: {}\n", try column_text(db, stmt, 0), sqlite3_column_int64(stmt, 1));
+        }
+    }
+    io.print("by source:\n");
+    {
+        let stmt = try prepare(db, c"SELECT source, count(*) FROM events GROUP BY source ORDER BY count(*) DESC, source");
+        defer { _ = sqlite3_finalize(stmt); }
+        while (try next_row(db, stmt)) {
+            io.print("  {}: {}\n", try column_text(db, stmt, 0), sqlite3_column_int64(stmt, 1));
+        }
+    }
+    io.print("recent errors:\n");
+    {
+        let stmt = try prepare(db, c"SELECT id, source, message FROM events WHERE severity = ?1 ORDER BY id DESC");
+        defer { _ = sqlite3_finalize(stmt); }
+        try bind_text(db, stmt, 1, "ERROR");
+        while (try next_row(db, stmt)) {
+            let source = try column_text(db, stmt, 1);
+            let message = try column_text(db, stmt, 2);
+            io.print("  #{} {}: {}\n", sqlite3_column_int64(stmt, 0), source, message);
+        }
+    }
+}
+
+unsafe fn rejected_batch(db: *sqlite3) void ! DbError {
+    try execute(db, c"BEGIN");
+    // The first insert succeeds, but must disappear when the second fails.
+    errdefer { _ = execute(db, c"ROLLBACK"); }
+    let stmt = try prepare(db, c"INSERT INTO events VALUES (?1, ?2, ?3, ?4)");
+    defer { _ = sqlite3_finalize(stmt); }
+    try insert_event(db, stmt, 99, "api", "INFO", "must be rolled back");
+    try insert_event(db, stmt, 100, "api", "BOGUS", "violates the CHECK constraint");
+    try execute(db, c"COMMIT");
+}
+
+unsafe fn saved_message(db: *sqlite3, id: i64) str ! DbError {
+    let stmt = try prepare(db, c"SELECT message FROM events WHERE id = ?1");
+    defer { _ = sqlite3_finalize(stmt); }
+    try check(db, sqlite3_bind_int64(stmt, 1, id), "bind query id");
+    if (!(try next_row(db, stmt))) { fail .Unexpected{ message = "event not found" }; }
+    return try column_text(db, stmt, 0);
+}
+
+unsafe fn run(db: *sqlite3) void ! DbError {
+    try check(db, sqlite3_create_function_v2(db, c"severity_rank", 1,
+    SQLITE_UTF8 | SQLITE_DETERMINISTIC, null, severity_rank, null, null, null),
+    "register SQL function");
+    try execute(db, c"CREATE TABLE events (id INTEGER PRIMARY KEY, source TEXT NOT NULL, severity TEXT NOT NULL CHECK (severity IN ('INFO','WARN','ERROR')), message TEXT NOT NULL)");
+    try seed(db);
+    try report(db);
+    match (rejected_batch(db)) {
+        ok(_) => fail .Unexpected{ message = "invalid severity was accepted" },
+        err(.Sql(e)) => {
+            if (e.code != SQLITE_CONSTRAINT) { fail .Sql{ operation = e.operation, code = e.code, message = e.message }; }
+            io.print("batch rejected: SQLite constraint ({})\n", e.code);
+        },
+        err(e) => fail e,
+    }
+    match (execute(db, c"SELECT severity_rank(NULL)")) {
+        ok(_) => fail .Unexpected{ message = "SQL callback accepted a non-text argument" },
+        err(.Sql(e)) => {
+            if (e.code != SQLITE_ERROR || e.message != "severity_rank expects TEXT") {
+                fail .Sql{ operation = e.operation, code = e.code, message = e.message };
+            }
+            io.print("SQL callback rejected non-text input\n");
+        },
+        err(e) => fail e,
+    }
+    let count = try event_count(db);
+    if (count != 7) { fail .Unexpected{ message = "failed batch was not rolled back" }; }
+    io.print("events after rollback: {}\n", count);
+    // Both statements have been finalized before these strings are used.
+    let saved = try saved_message(db, 3);
+    let unicode = try saved_message(db, 4);
+    if (unicode != "hello, café") { fail .Unexpected{ message = "UTF-8 text was not preserved" }; }
+    let empty = try saved_message(db, 5);
+    let nul = try saved_message(db, 7);
+    if (empty != "" || nul != "a\0b") { fail .Unexpected{ message = "bound text was not preserved" }; }
+    io.print("saved after finalize: {}\nempty text: {} bytes; embedded NUL: {} bytes\n", saved, empty.len(), nul.len());
+}
+
+pub fn main() void ! DbError {
+    unsafe {
+        var handle: ?*sqlite3 = null;
+        let rc = sqlite3_open(c":memory:", ptr_of(mut handle));
+        // open can return a handle even on failure; close it on every exit.
+        defer { if let (db = handle) { _ = sqlite3_close_v2(db); } }
+        if (rc != SQLITE_OK) { fail db_error(handle, rc, "open"); }
+        let db = handle ?? fail .Unexpected{ message = "open returned no database" };
+        try run(db);
+        // A successful non-v2 close proves that every statement was finalized.
+        try check(db, sqlite3_close(db), "close");
+        handle = null;
+        io.print("database closed cleanly\n");
+    }
+}

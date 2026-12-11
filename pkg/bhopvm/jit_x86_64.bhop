@@ -1,0 +1,724 @@
+// pkg/bhopvm: Tier-0 single-pass x86-64 baseline JIT lowering onto `pkg/compiler.X64Asm`.
+//
+// Pinned callee-saved x86-64 registers:
+//   rbp (5)  = frame pointer
+//   r12 (12) = *JitCtx        (fuel_left, ret_word, depth, max_depth, list_meta_ptr, helper_fn, ...)
+//   r13 (13) = *u64           (current frame's flat u64 register slice)
+//   r14 (14) = u64            (fuel_left cached in register; synced around calls/returns)
+//   r15 (15) = *JitListMeta   (ctx.list_meta_ptr cached in register)
+//   rbx (3)  = u64            (hottest VM register pinned in callee-saved rbx)
+
+import "pkg/compiler";
+
+fn x64_read_vreg(asm: mut compiler.X64Asm, pinned_vreg: i32, reg: u16, scratch: u8) u8 {
+    if ((reg as i32) == pinned_vreg) { return compiler.X_RBX; }
+    asm.load_mem(scratch, compiler.X_R13, (reg as i32) * 8);
+    return scratch;
+}
+
+fn x64_dst_vreg(pinned_vreg: i32, dst: u16, scratch: u8) u8 {
+    if ((dst as i32) == pinned_vreg) { return compiler.X_RBX; }
+    return scratch;
+}
+
+fn x64_commit_vreg(asm: mut compiler.X64Asm, pinned_vreg: i32, dst: u16, rd: u8) {
+    if ((dst as i32) == pinned_vreg) {
+        asm.mov_rr(compiler.X_RBX, rd);
+    } else {
+        asm.store_mem(compiler.X_R13, (dst as i32) * 8, rd);
+    }
+}
+
+fn x64_emit_epilogue(asm: mut compiler.X64Asm) {
+    asm.store_mem(compiler.X_R12, 0, compiler.X_R14);
+    asm.alu_ri32(0, compiler.X_RSP, 8);
+    asm.pop_reg(compiler.X_R15);
+    asm.pop_reg(compiler.X_R14);
+    asm.pop_reg(compiler.X_R13);
+    asm.pop_reg(compiler.X_R12);
+    asm.pop_reg(compiler.X_RBX);
+    asm.pop_reg(compiler.X_RBP);
+    asm.ret();
+}
+
+fn x64_emit_trap_exit(asm: mut compiler.X64Asm, code: i64, fn_idx: u32, line: u32) {
+    asm.mov_imm64(compiler.X_R10, fn_idx as u64);
+    asm.store_mem(compiler.X_R12, 40, compiler.X_R10);
+    asm.mov_imm64(compiler.X_R10, line as u64);
+    asm.store_mem(compiler.X_R12, 32, compiler.X_R10);
+    asm.mov_imm64(compiler.X_RAX, code as u64);
+    x64_emit_epilogue(mut asm);
+}
+
+fn x64_emit_fuel_check(asm: mut compiler.X64Asm, cost: u32, lbl_oof: compiler.Label) {
+    var c = cost;
+    if (c == 0) { c = 1; }
+    asm.alu_ri32(5, compiler.X_R14, c as i32);
+    asm.jcc(compiler.XCC_B, lbl_oof);
+}
+
+fn compile_x86_64(prog: Program) JitModule ! VmError {
+    var asm = compiler.X64Asm.new();
+
+    var inlined_fns = List[FnProto].new();
+    var inlined_orig_pcs = List[List[usize]].new();
+    var fn_labels = List[compiler.Label].new();
+    var fn_entries = List[usize].new();
+    var max_frame_regs: usize = 16;
+
+    for (fi in 0..prog.fns.len()) {
+        let (ifp, opcs) = inline_fn_for_jit(prog, fi);
+        if (ifp.reg_types.len() > max_frame_regs) {
+            max_frame_regs = ifp.reg_types.len();
+        }
+        inlined_fns.push(move ifp);
+        inlined_orig_pcs.push(move opcs);
+        fn_labels.push(asm.new_label());
+        fn_entries.push(0);
+    }
+
+    for (fi, fp in inlined_fns) {
+        let fn_idx = fi as u32;
+        fn_entries[fi] = asm.byte_pos();
+        asm.bind(fn_labels[fi]);
+
+        let hot = select_hot_vregs(fp, 1);
+        let pinned_vreg: i32 = if (hot.len() > 0)(hot[0] as i32) else -1;
+        let read_counts = count_reg_reads(fp);
+
+        var jmp_targets = List[u32].new();
+        var pc_labels = List[compiler.Label].new();
+        for (_ in 0..fp.code.len()) {
+            jmp_targets.push(0);
+            pc_labels.push(asm.new_label());
+        }
+        for (inst in fp.code) {
+            if (inst.op == .Jmp || inst.op == .JmpIfFalse) {
+                jmp_targets[inst.imm as usize] += 1;
+            }
+        }
+
+        let lbl_oof = asm.new_label();
+        let lbl_ovf = asm.new_label();
+        let lbl_div0 = asm.new_label();
+        let lbl_oob = asm.new_label();
+        let lbl_stk = asm.new_label();
+        let lbl_prop = asm.new_label();
+        var used_oof = false;
+        var used_ovf = false;
+        var used_div0 = false;
+        var used_oob = false;
+        var used_stk = false;
+        var used_prop = false;
+
+        // SysV AMD64 prologue (16-byte stack aligned)
+        asm.push_reg(compiler.X_RBP);
+        asm.mov_rr(compiler.X_RBP, compiler.X_RSP);
+        asm.push_reg(compiler.X_RBX);
+        asm.push_reg(compiler.X_R12);
+        asm.push_reg(compiler.X_R13);
+        asm.push_reg(compiler.X_R14);
+        asm.push_reg(compiler.X_R15);
+        asm.alu_ri32(5, compiler.X_RSP, 8);
+        asm.mov_rr(compiler.X_R12, compiler.X_RDI);
+        asm.mov_rr(compiler.X_R13, compiler.X_RSI);
+        asm.load_mem(compiler.X_R14, compiler.X_R12, 0);
+        asm.load_mem(compiler.X_R15, compiler.X_R12, 48);
+        if (pinned_vreg >= 0) {
+            if ((pinned_vreg as usize) < fp.params.len()) {
+                asm.load_mem(compiler.X_RBX, compiler.X_R13, pinned_vreg * 8);
+            } else {
+                asm.mov_imm64(compiler.X_RBX, 0);
+            }
+        }
+
+        var block_cost: u32 = 0;
+        var skip_count: usize = 0;
+
+        for (pci, inst in fp.code) {
+            asm.bind(pc_labels[pci]);
+            if (skip_count > 0) {
+                skip_count -= 1;
+                continue;
+            }
+            block_cost += 1;
+
+            // 1. Branchless cmovcc diamond fusion
+            if ((inst.op == .EqI64 || inst.op == .LtI64 || inst.op == .LeI64) &&
+            pci + 4 < fp.code.len() && read_counts[inst.dst as usize] == 1 &&
+            jmp_targets[pci + 1] == 0 && jmp_targets[pci + 2] == 0 &&
+            jmp_targets[pci + 3] == 0 && jmp_targets[pci + 4] == 1) {
+                let i1 = fp.code[pci + 1];
+                let i2 = fp.code[pci + 2];
+                let i3 = fp.code[pci + 3];
+                let i4 = fp.code[pci + 4];
+                if (i1.op == .JmpIfFalse && i1.a == inst.dst && (i1.imm as usize) == pci + 4 &&
+                i2.op == .Move && i3.op == .Jmp && (i3.imm as usize) == pci + 5 &&
+                i4.op == .Move && i2.dst == i4.dst) {
+                    block_cost += 4;
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let rb = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.cmp_rr(ra, rb);
+                    let rt = x64_read_vreg(mut asm, pinned_vreg, i2.a, compiler.X_R8);
+                    let rf = x64_read_vreg(mut asm, pinned_vreg, i4.a, compiler.X_R9);
+                    asm.mov_rr(compiler.X_RAX, rf);
+                    let tcc: u8 = if (inst.op == .EqI64) compiler.XCC_E else if (inst.op == .LtI64) compiler.XCC_L else compiler.XCC_LE;
+                    asm.cmovcc_rr(tcc, compiler.X_RAX, rt);
+                    x64_commit_vreg(mut asm, pinned_vreg, i2.dst, compiler.X_RAX);
+                    skip_count = 4;
+                    continue;
+                }
+            }
+
+            // 2. Compare-and-branch fusion
+            if ((inst.op == .EqI64 || inst.op == .LtI64 || inst.op == .LeI64) &&
+            pci + 1 < fp.code.len() && jmp_targets[pci + 1] == 0 &&
+            read_counts[inst.dst as usize] == 1 &&
+            fp.code[pci + 1].op == .JmpIfFalse && fp.code[pci + 1].a == inst.dst) {
+                let nxt = fp.code[pci + 1];
+                let tgt = nxt.imm as usize;
+                block_cost += 1;
+                if (tgt <= pci + 1) {
+                    x64_emit_fuel_check(mut asm, block_cost, lbl_oof);
+                    used_oof = true;
+                    block_cost = 0;
+                }
+                let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                let rb = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                asm.cmp_rr(ra, rb);
+                let fcc: u8 = if (inst.op == .EqI64) compiler.XCC_NE else if (inst.op == .LtI64) compiler.XCC_GE else compiler.XCC_G;
+                asm.jcc(fcc, pc_labels[tgt]);
+                skip_count = 1;
+                continue;
+            }
+
+            // 3. Not + JmpIfFalse -> test + jnz
+            if (inst.op == .Not && pci + 1 < fp.code.len() && jmp_targets[pci + 1] == 0 &&
+            read_counts[inst.dst as usize] == 1 &&
+            fp.code[pci + 1].op == .JmpIfFalse && fp.code[pci + 1].a == inst.dst) {
+                let nxt = fp.code[pci + 1];
+                let tgt = nxt.imm as usize;
+                block_cost += 1;
+                if (tgt <= pci + 1) {
+                    x64_emit_fuel_check(mut asm, block_cost, lbl_oof);
+                    used_oof = true;
+                    block_cost = 0;
+                }
+                let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                asm.test_rr(ra, ra);
+                asm.jcc(compiler.XCC_NE, pc_labels[tgt]);
+                skip_count = 1;
+                continue;
+            }
+
+            // 4. Small immediate folding
+            if (inst.op == .LoadInt && inst.imm >= -2147483648 && inst.imm <= 2147483647 &&
+            pci + 1 < fp.code.len() && jmp_targets[pci + 1] == 0 &&
+            read_counts[inst.dst as usize] == 1) {
+                let nxt = fp.code[pci + 1];
+                let imm32 = inst.imm as i32;
+                if (nxt.op == .AddI64 && (nxt.b == inst.dst || nxt.a == inst.dst) && nxt.a != nxt.b) {
+                    let other = if (nxt.b == inst.dst) nxt.a else nxt.b;
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, other, compiler.X_RAX);
+                    let rd = x64_dst_vreg(pinned_vreg, nxt.dst, compiler.X_RAX);
+                    asm.mov_rr(rd, ra);
+                    asm.alu_ri32(0, rd, imm32);
+                    asm.jcc(compiler.XCC_O, lbl_ovf);
+                    used_ovf = true;
+                    x64_commit_vreg(mut asm, pinned_vreg, nxt.dst, rd);
+                    block_cost += 1;
+                    skip_count = 1;
+                    continue;
+                }
+                if (nxt.op == .SubI64 && nxt.b == inst.dst && nxt.a != inst.dst) {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, nxt.a, compiler.X_RAX);
+                    let rd = x64_dst_vreg(pinned_vreg, nxt.dst, compiler.X_RAX);
+                    asm.mov_rr(rd, ra);
+                    asm.alu_ri32(5, rd, imm32);
+                    asm.jcc(compiler.XCC_O, lbl_ovf);
+                    used_ovf = true;
+                    x64_commit_vreg(mut asm, pinned_vreg, nxt.dst, rd);
+                    block_cost += 1;
+                    skip_count = 1;
+                    continue;
+                }
+                if ((nxt.op == .EqI64 || nxt.op == .LtI64 || nxt.op == .LeI64) &&
+                nxt.b == inst.dst && nxt.a != inst.dst &&
+                pci + 2 < fp.code.len() && jmp_targets[pci + 2] == 0 &&
+                read_counts[nxt.dst as usize] == 1 &&
+                fp.code[pci + 2].op == .JmpIfFalse && fp.code[pci + 2].a == nxt.dst) {
+                    let br = fp.code[pci + 2];
+                    let tgt = br.imm as usize;
+                    block_cost += 2;
+                    if (tgt <= pci + 2) {
+                        x64_emit_fuel_check(mut asm, block_cost, lbl_oof);
+                        used_oof = true;
+                        block_cost = 0;
+                    }
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, nxt.a, compiler.X_RAX);
+                    asm.alu_ri32(7, ra, imm32);
+                    let fcc: u8 = if (nxt.op == .EqI64) compiler.XCC_NE else if (nxt.op == .LtI64) compiler.XCC_GE else compiler.XCC_G;
+                    asm.jcc(fcc, pc_labels[tgt]);
+                    skip_count = 2;
+                    continue;
+                }
+            }
+
+            match (inst.op) {
+                .LoadInt => {
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.mov_imm64(rd, i64_to_u64(inst.imm));
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .LoadFloat => {
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.mov_imm64(rd, f64_to_u64(prog.floats[inst.imm as usize]));
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .LoadBool => {
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.mov_imm64(rd, if (inst.imm != 0) 1 else 0);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .LoadStr => {
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.mov_imm64(rd, (inst.imm + 1) as u64);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .LoadVoid => {
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.mov_imm64(rd, 0);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .Move => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, ra);
+                },
+                .AddI64 => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let rb = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.mov_rr(compiler.X_RAX, ra);
+                    asm.add_rr(compiler.X_RAX, rb);
+                    asm.jcc(compiler.XCC_O, lbl_ovf);
+                    used_ovf = true;
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, compiler.X_RAX);
+                },
+                .SubI64 => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let rb = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.mov_rr(compiler.X_RAX, ra);
+                    asm.sub_rr(compiler.X_RAX, rb);
+                    asm.jcc(compiler.XCC_O, lbl_ovf);
+                    used_ovf = true;
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, compiler.X_RAX);
+                },
+                .MulI64 => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let rb = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.mov_rr(compiler.X_RAX, ra);
+                    asm.imul_rr(compiler.X_RAX, rb);
+                    asm.jcc(compiler.XCC_O, lbl_ovf);
+                    used_ovf = true;
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, compiler.X_RAX);
+                },
+                .DivI64 => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let rb = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.mov_rr(compiler.X_RAX, ra);
+                    asm.mov_rr(compiler.X_RCX, rb);
+                    asm.test_rr(compiler.X_RCX, compiler.X_RCX);
+                    asm.jcc(compiler.XCC_E, lbl_div0);
+                    used_div0 = true;
+                    asm.mov_imm64(compiler.X_R10, 0x8000000000000000);
+                    asm.cmp_rr(compiler.X_RAX, compiler.X_R10);
+                    let l_ok = asm.new_label();
+                    asm.jcc(compiler.XCC_NE, l_ok);
+                    asm.alu_ri32(7, compiler.X_RCX, -1);
+                    asm.jcc(compiler.XCC_E, lbl_ovf);
+                    used_ovf = true;
+                    asm.bind(l_ok);
+                    asm.cqo();
+                    asm.idiv_r(compiler.X_RCX);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, compiler.X_RAX);
+                },
+                .ModI64 => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let rb = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.mov_rr(compiler.X_RAX, ra);
+                    asm.mov_rr(compiler.X_RCX, rb);
+                    asm.test_rr(compiler.X_RCX, compiler.X_RCX);
+                    asm.jcc(compiler.XCC_E, lbl_div0);
+                    used_div0 = true;
+                    asm.mov_imm64(compiler.X_R10, 0x8000000000000000);
+                    asm.cmp_rr(compiler.X_RAX, compiler.X_R10);
+                    let l_ok = asm.new_label();
+                    asm.jcc(compiler.XCC_NE, l_ok);
+                    asm.alu_ri32(7, compiler.X_RCX, -1);
+                    asm.jcc(compiler.XCC_E, lbl_ovf);
+                    used_ovf = true;
+                    asm.bind(l_ok);
+                    asm.cqo();
+                    asm.idiv_r(compiler.X_RCX);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, compiler.X_RDX);
+                },
+                .NegI64 => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    asm.mov_rr(compiler.X_RAX, ra);
+                    asm.neg_r(compiler.X_RAX);
+                    asm.jcc(compiler.XCC_O, lbl_ovf);
+                    used_ovf = true;
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, compiler.X_RAX);
+                },
+                .AddF64 => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let rb = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.movq_xmm_r64(0, ra);
+                    asm.movq_xmm_r64(1, rb);
+                    asm.addsd_01();
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.movq_r64_xmm(rd, 0);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .SubF64 => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let rb = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.movq_xmm_r64(0, ra);
+                    asm.movq_xmm_r64(1, rb);
+                    asm.subsd_01();
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.movq_r64_xmm(rd, 0);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .MulF64 => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let rb = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.movq_xmm_r64(0, ra);
+                    asm.movq_xmm_r64(1, rb);
+                    asm.mulsd_01();
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.movq_r64_xmm(rd, 0);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .DivF64 => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let rb = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.movq_xmm_r64(0, ra);
+                    asm.movq_xmm_r64(1, rb);
+                    asm.divsd_01();
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.movq_r64_xmm(rd, 0);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .NegF64 => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    asm.mov_rr(compiler.X_RAX, ra);
+                    asm.mov_imm64(compiler.X_R10, 0x8000000000000000);
+                    asm.xor_rr(compiler.X_RAX, compiler.X_R10);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, compiler.X_RAX);
+                },
+                .IntToFloat => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    asm.cvtsi2sd_xmm0(ra);
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.movq_r64_xmm(rd, 0);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .EqI64 => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let rb = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.cmp_rr(ra, rb);
+                    asm.setcc_al(compiler.XCC_E);
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.movzx_r64_al(rd);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .LtI64 => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let rb = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.cmp_rr(ra, rb);
+                    asm.setcc_al(compiler.XCC_L);
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.movzx_r64_al(rd);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .LeI64 => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let rb = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.cmp_rr(ra, rb);
+                    asm.setcc_al(compiler.XCC_LE);
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.movzx_r64_al(rd);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .EqF64 => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let rb = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.movq_xmm_r64(0, ra);
+                    asm.movq_xmm_r64(1, rb);
+                    asm.ucomisd_01();
+                    asm.setcc_al(compiler.XCC_E);
+                    asm.b(0x0F);
+                    asm.b(0x9B);
+                    asm.b(0xC1); // setnp cl
+                    asm.b(0x20);
+                    asm.b(0xC8); // and al, cl
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.movzx_r64_al(rd);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .LtF64 => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let rb = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.movq_xmm_r64(0, ra);
+                    asm.movq_xmm_r64(1, rb);
+                    asm.ucomisd_10();
+                    asm.setcc_al(compiler.XCC_A);
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.movzx_r64_al(rd);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .LeF64 => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let rb = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.movq_xmm_r64(0, ra);
+                    asm.movq_xmm_r64(1, rb);
+                    asm.ucomisd_10();
+                    asm.setcc_al(compiler.XCC_AE);
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.movzx_r64_al(rd);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .EqBool => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let rb = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.cmp_rr(ra, rb);
+                    asm.setcc_al(compiler.XCC_E);
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.movzx_r64_al(rd);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .Not => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    asm.test_rr(ra, ra);
+                    asm.setcc_al(compiler.XCC_E);
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.movzx_r64_al(rd);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .MakeNull => {
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.mov_imm64(rd, 0);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .IsNull => {
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    asm.test_rr(ra, ra);
+                    asm.setcc_al(compiler.XCC_E);
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.movzx_r64_al(rd);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .ListLen => {
+                    let rlh = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    asm.mov_rr(compiler.X_R10, rlh);
+                    asm.shl_imm8(compiler.X_R10, 4);
+                    asm.add_rr(compiler.X_R10, compiler.X_R15);
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.load_mem(rd, compiler.X_R10, 8);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .ListGet => {
+                    let rlh = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let ridx = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.mov_rr(compiler.X_R10, rlh);
+                    asm.shl_imm8(compiler.X_R10, 4);
+                    asm.add_rr(compiler.X_R10, compiler.X_R15);
+                    asm.load_mem(compiler.X_R11, compiler.X_R10, 8);
+                    asm.cmp_rr(ridx, compiler.X_R11);
+                    asm.jcc(compiler.XCC_AE, lbl_oob);
+                    used_oob = true;
+                    asm.load_mem(compiler.X_R10, compiler.X_R10, 0);
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.load_indexed8(rd, compiler.X_R10, ridx);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .ListSet => {
+                    let rlh = x64_read_vreg(mut asm, pinned_vreg, inst.dst, compiler.X_RAX);
+                    let ridx = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RCX);
+                    let rval = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RDX);
+                    asm.mov_rr(compiler.X_R10, rlh);
+                    asm.shl_imm8(compiler.X_R10, 4);
+                    asm.add_rr(compiler.X_R10, compiler.X_R15);
+                    asm.load_mem(compiler.X_R11, compiler.X_R10, 8);
+                    asm.cmp_rr(ridx, compiler.X_R11);
+                    asm.jcc(compiler.XCC_AE, lbl_oob);
+                    used_oob = true;
+                    asm.load_mem(compiler.X_R10, compiler.X_R10, 0);
+                    asm.store_indexed8(compiler.X_R10, ridx, rval);
+                },
+                .StrLen => {
+                    let rsh = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    asm.mov_rr(compiler.X_R10, rsh);
+                    asm.shl_imm8(compiler.X_R10, 4);
+                    asm.load_mem(compiler.X_R11, compiler.X_R12, 80);
+                    asm.add_rr(compiler.X_R10, compiler.X_R11);
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.load_mem(rd, compiler.X_R10, 8);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .StrByteAt => {
+                    let rsh = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    let ridx = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.mov_rr(compiler.X_R10, rsh);
+                    asm.shl_imm8(compiler.X_R10, 4);
+                    asm.load_mem(compiler.X_R11, compiler.X_R12, 80);
+                    asm.add_rr(compiler.X_R10, compiler.X_R11);
+                    asm.load_mem(compiler.X_R11, compiler.X_R10, 8);
+                    asm.cmp_rr(ridx, compiler.X_R11);
+                    asm.jcc(compiler.XCC_AE, lbl_oob);
+                    used_oob = true;
+                    asm.load_mem(compiler.X_R10, compiler.X_R10, 0);
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.load_byte_indexed(rd, compiler.X_R10, ridx);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .GetField => {
+                    let rsh = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    asm.load_mem(compiler.X_R10, compiler.X_R12, 88);
+                    asm.load_indexed8(compiler.X_R10, compiler.X_R10, rsh);
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.load_mem(rd, compiler.X_R10, (inst.b as i32) * 8);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .SetField => {
+                    let rsh = x64_read_vreg(mut asm, pinned_vreg, inst.dst, compiler.X_RAX);
+                    let rval = x64_read_vreg(mut asm, pinned_vreg, inst.b, compiler.X_RCX);
+                    asm.load_mem(compiler.X_R10, compiler.X_R12, 88);
+                    asm.load_indexed8(compiler.X_R10, compiler.X_R10, rsh);
+                    asm.store_mem(compiler.X_R10, (inst.a as i32) * 8, rval);
+                },
+                .Jmp => {
+                    let tgt = inst.imm as usize;
+                    if (tgt <= pci) {
+                        x64_emit_fuel_check(mut asm, block_cost, lbl_oof);
+                        used_oof = true;
+                        block_cost = 0;
+                    }
+                    asm.jmp(pc_labels[tgt]);
+                },
+                .JmpIfFalse => {
+                    let tgt = inst.imm as usize;
+                    if (tgt <= pci) {
+                        x64_emit_fuel_check(mut asm, block_cost, lbl_oof);
+                        used_oof = true;
+                        block_cost = 0;
+                    }
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    asm.test_rr(ra, ra);
+                    asm.jcc(compiler.XCC_E, pc_labels[tgt]);
+                },
+                .Call => {
+                    x64_emit_fuel_check(mut asm, block_cost, lbl_oof);
+                    used_oof = true;
+                    block_cost = 0;
+                    asm.load_mem(compiler.X_R10, compiler.X_R12, 16);
+                    asm.load_mem(compiler.X_R11, compiler.X_R12, 24);
+                    asm.cmp_rr(compiler.X_R10, compiler.X_R11);
+                    asm.jcc(compiler.XCC_AE, lbl_stk);
+                    used_stk = true;
+                    asm.alu_ri32(0, compiler.X_R10, 1);
+                    asm.store_mem(compiler.X_R12, 16, compiler.X_R10);
+
+                    let callee_idx = inst.imm as usize;
+                    let caller_bytes = (fp.reg_types.len() as i32) * 8;
+                    let callee_bytes = (inlined_fns[callee_idx].reg_types.len() as i32) * 8;
+                    asm.mov_rr(compiler.X_RSI, compiler.X_R13);
+                    asm.alu_ri32(0, compiler.X_RSI, caller_bytes);
+                    asm.mov_rr(compiler.X_R10, compiler.X_RSI);
+                    asm.alu_ri32(0, compiler.X_R10, callee_bytes);
+                    asm.load_mem(compiler.X_R11, compiler.X_R12, 72);
+                    asm.cmp_rr(compiler.X_R10, compiler.X_R11);
+                    asm.jcc(compiler.XCC_A, lbl_stk);
+
+                    for (ai in 0..(inst.b as usize)) {
+                        let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a + (ai as u16), compiler.X_RAX);
+                        asm.store_mem(compiler.X_RSI, (ai as i32) * 8, ra);
+                    }
+                    asm.store_mem(compiler.X_R12, 0, compiler.X_R14);
+                    asm.mov_rr(compiler.X_RDI, compiler.X_R12);
+                    asm.call(fn_labels[callee_idx]);
+
+                    asm.load_mem(compiler.X_R10, compiler.X_R12, 16);
+                    asm.alu_ri32(5, compiler.X_R10, 1);
+                    asm.store_mem(compiler.X_R12, 16, compiler.X_R10);
+                    asm.load_mem(compiler.X_R14, compiler.X_R12, 0);
+                    asm.load_mem(compiler.X_R15, compiler.X_R12, 48);
+                    asm.test_rr(compiler.X_RAX, compiler.X_RAX);
+                    asm.jcc(compiler.XCC_NE, lbl_prop);
+                    used_prop = true;
+                    let rd = x64_dst_vreg(pinned_vreg, inst.dst, compiler.X_RAX);
+                    asm.load_mem(rd, compiler.X_R12, 8);
+                    x64_commit_vreg(mut asm, pinned_vreg, inst.dst, rd);
+                },
+                .Ret => {
+                    if (block_cost > 0) {
+                        x64_emit_fuel_check(mut asm, block_cost, lbl_oof);
+                        used_oof = true;
+                        block_cost = 0;
+                    }
+                    let ra = x64_read_vreg(mut asm, pinned_vreg, inst.a, compiler.X_RAX);
+                    asm.store_mem(compiler.X_R12, 8, ra);
+                    asm.mov_imm64(compiler.X_RAX, 0);
+                    x64_emit_epilogue(mut asm);
+                },
+                _ => {
+                    if (pinned_vreg >= 0) {
+                        asm.store_mem(compiler.X_R13, pinned_vreg * 8, compiler.X_RBX);
+                    }
+                    asm.store_mem(compiler.X_R12, 0, compiler.X_R14);
+                    asm.mov_rr(compiler.X_RDI, compiler.X_R12);
+                    asm.mov_imm64(compiler.X_RSI, fn_idx as u64);
+                    asm.mov_imm64(compiler.X_RDX, inlined_orig_pcs[fi][pci] as u64);
+                    asm.mov_rr(compiler.X_RCX, compiler.X_R13);
+                    asm.load_mem(compiler.X_R10, compiler.X_R12, 56);
+                    asm.call_r(compiler.X_R10);
+                    asm.load_mem(compiler.X_R14, compiler.X_R12, 0);
+                    asm.load_mem(compiler.X_R15, compiler.X_R12, 48);
+                    if (pinned_vreg >= 0) {
+                        asm.load_mem(compiler.X_RBX, compiler.X_R13, pinned_vreg * 8);
+                    }
+                    asm.test_rr(compiler.X_RAX, compiler.X_RAX);
+                    asm.jcc(compiler.XCC_NE, lbl_prop);
+                    used_prop = true;
+                },
+            }
+        }
+
+        if (used_oof) { asm.bind(lbl_oof); x64_emit_trap_exit(mut asm, JTRAP_OOF, fn_idx, 0); }
+        if (used_ovf) { asm.bind(lbl_ovf); x64_emit_trap_exit(mut asm, JTRAP_OVF, fn_idx, 0); }
+        if (used_div0) { asm.bind(lbl_div0); x64_emit_trap_exit(mut asm, JTRAP_DIV0, fn_idx, 0); }
+        if (used_oob) { asm.bind(lbl_oob); x64_emit_trap_exit(mut asm, JTRAP_OOB, fn_idx, 0); }
+        if (used_stk) { asm.bind(lbl_stk); x64_emit_trap_exit(mut asm, JTRAP_STACK, fn_idx, 0); }
+        if (used_prop) { asm.bind(lbl_prop); x64_emit_epilogue(mut asm); }
+    }
+
+    asm.resolve_labels();
+
+    let raw_bytes = asm.byte_pos();
+    let page_size: usize = 4096;
+    let alloc_size = ((raw_bytes + page_size - 1) / page_size) * page_size;
+    let mem = alloc_jit_mem(alloc_size) ?? fail .Trap{
+        kind = .OutOfMemory,
+        fn_name = "jit",
+        line = 0,
+    };
+
+    write_jit_bytes(mem, asm.bytes[..], alloc_size);
+
+    return JitModule{
+        code_ptr = mem,
+        code_size = alloc_size,
+        entry_offset = fn_entries[prog.entry as usize],
+        max_frame_regs = max_frame_regs,
+    };
+}

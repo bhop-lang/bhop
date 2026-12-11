@@ -1,0 +1,894 @@
+// std/fs: files, directories and metadata (docs/std.md 6, Files).
+//
+// Written over the C functions of `shim.c`, next to this file, which take
+// portable flags and give a result or -errno (spec 13.4). A system call
+// blocks the task that makes it, which is an OS thread, and nothing else;
+// operations on files are not cancellation points (std.md 4.3). Every
+// descriptor is opened close-on-exec, so a child that `os.Command` starts
+// in another task inherits none of them.
+//
+// A path crosses to C as a copy of its bytes with a NUL appended
+// (`c_path`); a path that holds a NUL byte names no file, `InvalidInput`.
+
+import "std/io";
+import "std/time";
+import "std/wait";
+
+// ---- C ------------------------------------------------------------------------
+
+// A C `DIR`, used only through pointers.
+type DirHandle = distinct c_void;
+
+// What `bhop_std_fs_stat` fills in: struct bhop_std_fs_stat of shim.c.
+struct Stat {
+    size: u64;
+    mtime_ns: i64;
+    mode: u32;
+    pad: u32;
+}
+
+// The `how` bits of bhop_std_fs_open.
+const OPEN_READ: c_int = 1;
+const OPEN_WRITE: c_int = 2;
+const OPEN_APPEND: c_int = 4;
+const OPEN_CREATE: c_int = 8;
+const OPEN_CREATE_NEW: c_int = 16;
+const OPEN_TRUNCATE: c_int = 32;
+const OPEN_DIRECTORY: c_int = 64;
+const OPEN_NOFOLLOW: c_int = 128;
+const OPEN_SEARCH: c_int = 256;
+
+// The current directory as the `at` of the shim's functions.
+const AT_CWD: c_int = -1;
+
+// The kinds of bhop_std_fs_readdir; 0 is the end.
+const KIND_FILE: c_int = 1;
+const KIND_DIR: c_int = 2;
+const KIND_SYMLINK: c_int = 3;
+
+// The errno values of bhop_std_fs_errno.
+const E_NOENT: c_int = 0;
+const E_EXIST: c_int = 1;
+const E_LOOP: c_int = 2;
+const E_NOTDIR: c_int = 3;
+const E_MLINK: c_int = 4;
+const E_INVAL: c_int = 5;
+
+extern fn bhop_std_fs_open(at: c_int, path: cstr, how: c_int) c_int;
+extern fn bhop_std_fs_close(fd: c_int) c_int;
+extern fn bhop_std_fs_read(fd: c_int, p: *u8, n: c_size_t) c_ssize_t;
+extern fn bhop_std_fs_writev(fd: c_int, head: ?*const u8, hn: c_size_t, data: ?*const u8, dn: c_size_t, splat: c_size_t) c_ssize_t;
+extern fn bhop_std_fs_ftruncate(fd: c_int, n: i64) c_int;
+extern fn bhop_std_fs_sync(fd: c_int) c_int;
+extern fn bhop_std_fs_stat(at: c_int, path: cstr, follow: c_int, out: *Stat) c_int;
+extern fn bhop_std_fs_fstat(fd: c_int, out: *Stat) c_int;
+extern fn bhop_std_fs_mkdir(at: c_int, path: cstr, mode: c_uint) c_int;
+extern fn bhop_std_fs_unlink(at: c_int, path: cstr, dir: c_int) c_int;
+extern fn bhop_std_fs_remove(path: cstr) c_int;
+extern fn bhop_std_fs_rename(at1: c_int, from: cstr, at2: c_int, to: cstr) c_int;
+extern fn bhop_std_fs_realpath(path: cstr, buf: *u8, n: c_size_t) c_ssize_t;
+extern fn bhop_std_fs_readlink(at: c_int, path: cstr, buf: *u8, n: c_size_t) c_ssize_t;
+extern fn bhop_std_fs_fd_path(fd: c_int, buf: *u8, n: c_size_t) c_ssize_t;
+extern fn bhop_std_fs_opendir(fd: c_int, err: *c_int) ?*DirHandle;
+extern fn bhop_std_fs_closedir(d: *DirHandle);
+extern fn bhop_std_fs_dirfd(d: *DirHandle) c_int;
+extern fn bhop_std_fs_readdir(d: *DirHandle, name: *?*const u8, len: *c_size_t) c_int;
+extern fn bhop_std_fs_errno(which: c_int) c_int;
+extern fn bhop_std_fs_mmap_ro(fd: c_int, len: c_size_t, out_ptr: *?*const u8) c_int;
+extern fn bhop_std_fs_munmap(ptr: *const u8, len: c_size_t) c_int;
+
+// The errno value `which` names (E_NOENT and so on).
+fn errno_of(which: c_int) i32 {
+    return unsafe { bhop_std_fs_errno(which) };
+}
+
+// The bytes of `p` and a NUL, for C.
+fn c_path(p: str, op: io.IoOp) List[u8] ! io.IoError {
+    var b = List[u8].new();
+    b.reserve(p.len() + 1);
+    for (x in p.bytes()) {
+        if (x == 0) {
+            fail io.IoError.of(.InvalidInput, op, p);
+        }
+        b.push(x);
+    }
+    b.push(0);
+    return move b;
+}
+
+// The C string of NUL-terminated bytes, valid while they are.
+fn c_of(b: []u8) cstr {
+    return unsafe { cstr.from_ptr(b.ptr()) };
+}
+
+// `name` and a NUL; `name` holds none.
+fn with_nul(name: []u8) List[u8] {
+    var b = List[u8].new();
+    b.reserve(name.len() + 1);
+    push_all(mut b, name);
+    b.push(0);
+    return move b;
+}
+
+// Appends the bytes of `src` to `out`.
+fn push_all(out: mut List[u8], src: []u8) {
+    out.reserve(src.len());
+    for (x in src) {
+        out.push(x);
+    }
+}
+
+fn close_fd(fd: i32) {
+    unsafe { _ = bhop_std_fs_close(fd); }
+}
+
+// The text of a path that C gave, with `bytes` its bytes.
+fn path_str(bytes: []u8, op: io.IoOp, path: str) str ! io.IoError {
+    return str.from_utf8(bytes) catch fail io.IoError.of(.InvalidName, op, path);
+}
+
+// ---- File -----------------------------------------------------------------------
+
+/// How `open` opens a file; the meaning of Rust's `OpenOptions` (std.md 6).
+pub struct Options {
+    pub read: bool = false;
+    pub write: bool = false;
+    pub append: bool = false; // every write goes to the end; implies write
+    pub create: bool = false; // create the file when it is missing
+    pub create_new: bool = false; // create it, failing with AlreadyExists if it exists
+    pub truncate: bool = false; // empty an existing file
+}
+
+/// An open file, a `Source` and a `Sink`. Owned; `drop` closes it.
+pub struct File: io.Source, io.Sink {
+    fd: i32; // -1 once closed
+    name: ?str; // the path as opened, for errors; null for a descriptor std/os made
+    reads: bool; // opened for reading
+    writes: bool; // opened for writing (`write` or `append`)
+}
+
+fn File.drop(mut self) {
+    if (self.fd >= 0) {
+        close_fd(self.fd);
+    }
+}
+
+/// A file that owns the open descriptor `fd`, and closes it on `drop`; it
+/// has no path (std.md 6).
+pub unsafe fn File.from_raw_fd(fd: i32) File {
+    return File{ fd = fd, name = null, reads = true, writes = true };
+}
+
+/// Duplicates the descriptor for one-shot read readiness; no bytes are read.
+pub fn File.read_watch(self) wait.ReadWatch ! io.IoError {
+    return unsafe { wait.ReadWatch.from_raw_fd(self.fd) };
+}
+
+/// The file's descriptor, which the file still owns.
+pub fn File.raw_fd(self) i32 {
+    return self.fd;
+}
+
+/// The path the file was opened with, as given.
+pub fn File.path(self) str {
+    return self.name ?? "";
+}
+
+/// Closes the file, returning the error that `drop` would ignore.
+pub fn File.close(move self) void ! io.IoError {
+    var f = move self;
+    let fd = f.fd;
+    f.fd = -1;
+    let r = unsafe { bhop_std_fs_close(fd) };
+    if (r < 0) {
+        fail io.IoError.os(-r, .Close, f.name);
+    }
+}
+
+pub fn File.fill(mut self, dst: mut List[u8]) usize ! io.IoError {
+    if (!self.reads) {
+        fail io.IoError.of(.InvalidInput, .Read, self.name);
+    }
+    var r: isize = 0;
+    let fd = self.fd;
+    unsafe {
+        dst.fill_spare() do(mut room, mut n) {
+            r = unsafe { bhop_std_fs_read(fd, room.ptr_mut(), room.len()) };
+            if (r > 0) {
+                n = r as usize;
+            }
+        };
+    }
+    if (r < 0) {
+        fail io.IoError.os((-r) as i32, .Read, self.name);
+    }
+    return r as usize;
+}
+
+pub fn File.send_to(mut self, sink: mut dyn io.Sink, limit: u64) ?u64 ! io.IoError {
+    return null;
+}
+
+/// One write of a prefix of `head`, then `data` repeated `splat` times,
+/// as writev(2).
+pub fn File.drain(mut self, head: []u8, data: []u8, splat: usize) usize ! io.IoError {
+    if (!self.writes) {
+        fail io.IoError.of(.InvalidInput, .Write, self.name);
+    }
+    let r = unsafe { bhop_std_fs_writev(self.fd, head.ptr(), head.len(), data.ptr(), data.len(), splat) };
+    if (r < 0) {
+        fail io.IoError.os((-r) as i32, .Write, self.name);
+    }
+    return r as usize;
+}
+
+/// Nothing to do: a `File` keeps no buffer.
+pub fn File.flush(mut self) void ! io.IoError {
+}
+
+/// Writes all of `bytes` at the file's position, or at its end when it
+/// was opened with `append`, without a buffer: one write(2) when the
+/// system takes it all, more after a short or interrupted one.
+pub fn File.write_all(mut self, bytes: []u8) void ! io.IoError {
+    if (!self.writes) {
+        fail io.IoError.of(.InvalidInput, .Write, self.name);
+    }
+    try write_fd(self.fd, bytes, self.name);
+}
+
+// Writes all of `bytes` to `fd`; `written` of an error counts the bytes
+// written before it.
+fn write_fd(fd: i32, bytes: []u8, name: ?str) void ! io.IoError {
+    var done: usize = 0;
+    while (done < bytes.len()) {
+        let r = unsafe { bhop_std_fs_writev(fd, bytes[done..].ptr(), bytes.len() - done, null, 0, 0) };
+        if (r < 0) {
+            var e = io.IoError.os((-r) as i32, .Write, name);
+            e.written = done as u64;
+            fail e;
+        }
+        done += r as usize;
+    }
+}
+
+/// Makes the file `n` bytes long, cutting it or extending it with zero
+/// bytes, as ftruncate(2); the position does not change.
+pub fn File.set_len(mut self, n: u64) void ! io.IoError {
+    if (!self.writes) {
+        fail io.IoError.of(.InvalidInput, .SetLen, self.name);
+    }
+    if (n > i64.MAX as u64) {
+        fail io.IoError.of(.TooLarge, .SetLen, self.name);
+    }
+    let r = unsafe { bhop_std_fs_ftruncate(self.fd, n as i64) };
+    if (r < 0) {
+        fail io.IoError.os(-r, .SetLen, self.name);
+    }
+}
+
+/// Returns once the file's data and metadata have reached the storage
+/// device, as fsync(2) (F_FULLFSYNC on macOS).
+pub fn File.sync(mut self) void ! io.IoError {
+    let r = unsafe { bhop_std_fs_sync(self.fd) };
+    if (r < 0) {
+        fail io.IoError.os(-r, .Sync, self.name);
+    }
+}
+
+// Appends the rest of the file to `out`.
+fn File.read_all(mut self, out: mut List[u8]) void ! io.IoError {
+    var st = Stat{ size = 0, mtime_ns = 0, mode = 0, pad = 0 };
+    if (unsafe { bhop_std_fs_fstat(self.fd, ptr_of(mut st)) } == 0 && st.size > 0) {
+        out.reserve(st.size as usize + 1);
+    }
+    let fd = self.fd;
+    while (true) {
+        if (out.capacity() == out.len()) {
+            out.reserve(if (out.len() < 8192) 8192 else out.len());
+        }
+        var r: isize = 0;
+        unsafe {
+            out.fill_spare() do(mut room, mut n) {
+                r = unsafe { bhop_std_fs_read(fd, room.ptr_mut(), room.len()) };
+                if (r > 0) {
+                    n = r as usize;
+                }
+            };
+        }
+        if (r < 0) {
+            fail io.IoError.os((-r) as i32, .Read, self.name);
+        }
+        if (r == 0) {
+            return;
+        }
+    }
+}
+
+// The `how` bits of bhop_std_fs_open for `o`.
+fn open_how(path: str, o: Options) c_int ! io.IoError {
+    let writes = o.write || o.append;
+    if (((o.create || o.create_new || o.truncate) && !writes) || (o.truncate && o.append)) {
+        fail io.IoError.of(.InvalidInput, .Open, path);
+    }
+    var how: c_int = 0;
+    if (o.read || !writes) {
+        how |= OPEN_READ;
+    }
+    if (o.write) {
+        how |= OPEN_WRITE;
+    }
+    if (o.append) {
+        how |= OPEN_APPEND;
+    }
+    if (o.create) {
+        how |= OPEN_CREATE;
+    }
+    if (o.create_new) {
+        how |= OPEN_CREATE_NEW;
+    }
+    if (o.truncate) {
+        how |= OPEN_TRUNCATE;
+    }
+    return how;
+}
+
+// The file open as `fd`, by `path` with the bits `how`.
+fn File.opened(fd: i32, path: str, how: c_int) File {
+    return File{ fd = fd, name = path, reads = (how & OPEN_READ) != 0,
+    writes = (how & (OPEN_WRITE | OPEN_APPEND)) != 0 };
+}
+
+// Opens `path` in the directory `at` with the bits `how`.
+fn open_at(at: i32, c: []u8, how: c_int, path: str) File ! io.IoError {
+    let fd = unsafe { bhop_std_fs_open(at, c_of(c), how) };
+    if (fd < 0) {
+        fail io.IoError.os(-fd, .Open, path);
+    }
+    return File.opened(fd, path, how);
+}
+
+/// Opens `path` as `o` says (std.md 6).
+pub fn open(path: str, o: Options) File ! io.IoError {
+    let how = try open_how(path, o);
+    let c = try c_path(path, .Open);
+    return try open_at(AT_CWD, c, how, path);
+}
+
+// The bits of `fs.write`.
+const WRITE_HOW: c_int = OPEN_WRITE | OPEN_CREATE | OPEN_TRUNCATE;
+
+/// The whole file.
+pub fn read(path: str) List[u8] ! io.IoError {
+    let c = try c_path(path, .Open);
+    var f = try open_at(AT_CWD, c, OPEN_READ, path);
+    var out = List[u8].new();
+    try f.read_all(mut out);
+    return move out;
+}
+
+/// The whole file, which must be valid UTF-8 (`InvalidData`, op `.Read`).
+pub fn read_to_str(path: str) str ! io.IoError {
+    let bytes = try read(path);
+    return str.from_utf8(bytes) catch fail io.IoError.of(.InvalidData, .Read, path);
+}
+
+/// Creates the file, or truncates it, and writes all of `bytes`.
+pub fn write(path: str, bytes: []u8) void ! io.IoError {
+    let c = try c_path(path, .Open);
+    let f = try open_at(AT_CWD, c, WRITE_HOW, path);
+    try write_close(move f, bytes);
+}
+
+// Writes all of `bytes` to `f`, then closes it.
+fn write_close(f: move File, bytes: []u8) void ! io.IoError {
+    var g = move f;
+    try g.write_all(bytes);
+    try g.close();
+}
+
+// ---- Metadata -------------------------------------------------------------------
+
+/// The kind of a file.
+pub enum FileKind: Format {
+    File;
+    Dir;
+    Symlink;
+    Other;
+}
+
+/// The variant's name.
+pub fn FileKind.format(self, f: mut Formatter) {
+    f.write(match (self) {
+        .File => "File",
+        .Dir => "Dir",
+        .Symlink => "Symlink",
+        .Other => "Other",
+    });
+}
+
+/// What `metadata` reports of a file. Plain.
+pub struct Metadata: Plain {
+    len: u64;
+    bits: u32; // st_mode
+    mtime: i64; // st_mtim, in nanoseconds since the epoch
+}
+
+/// The length in bytes.
+pub fn Metadata.size(self) u64 {
+    return self.len;
+}
+
+/// The kind of the file.
+pub fn Metadata.kind(self) FileKind {
+    // S_IFMT and its values are the same on every POSIX system.
+    let t = self.bits & 0o170000;
+    if (t == 0o100000) {
+        return .File;
+    }
+    if (t == 0o040000) {
+        return .Dir;
+    }
+    if (t == 0o120000) {
+        return .Symlink;
+    }
+    return .Other;
+}
+
+/// The time of the last change to the contents, on the clock of
+/// `time.wall()`, at the file system's resolution.
+pub fn Metadata.modified(self) time.Timestamp {
+    return time.Timestamp.from_nanos(self.mtime);
+}
+
+// The metadata of `c` in the directory `at`, following a symbolic link
+// as the last component when `follow` is set.
+fn stat_at(at: i32, c: []u8, follow: bool, op: io.IoOp, path: str) Metadata ! io.IoError {
+    var st = Stat{ size = 0, mtime_ns = 0, mode = 0, pad = 0 };
+    let r = unsafe { bhop_std_fs_stat(at, c_of(c), if (follow) 1 else 0, ptr_of(mut st)) };
+    if (r < 0) {
+        fail io.IoError.os(-r, op, path);
+    }
+    return Metadata{ len = st.size, bits = st.mode, mtime = st.mtime_ns };
+}
+
+/// The metadata of `path`, following symbolic links.
+pub fn metadata(path: str) Metadata ! io.IoError {
+    let c = try c_path(path, .Metadata);
+    return try stat_at(AT_CWD, c, true, .Metadata, path);
+}
+
+// ---- Directories ----------------------------------------------------------------
+
+// `p` without its last component, or null when nothing is left.
+fn parent_dir(p: str) ?str {
+    var end = p.len();
+    while (end > 0 && p[end - 1] == b'/') {
+        end -= 1;
+    }
+    while (end > 0 && p[end - 1] != b'/') {
+        end -= 1;
+    }
+    while (end > 0 && p[end - 1] == b'/') {
+        end -= 1;
+    }
+    if (end == 0) {
+        return null;
+    }
+    return p[..end];
+}
+
+// Whether `c` names a directory, following links.
+fn is_dir(c: []u8) bool {
+    let m = stat_at(AT_CWD, c, true, .CreateDir, "") catch return false;
+    return m.kind() == .Dir;
+}
+
+// mkdir(2) of `c`, which may exist already as a directory: false when a
+// parent is missing.
+fn make_one(c: []u8, whole: str) bool ! io.IoError {
+    let r = unsafe { bhop_std_fs_mkdir(AT_CWD, c_of(c), 0o777) };
+    if (r == 0) {
+        return true;
+    }
+    if (-r == errno_of(E_EXIST) && is_dir(c)) {
+        return true;
+    }
+    if (-r == errno_of(E_NOENT)) {
+        return false;
+    }
+    fail io.IoError.os(-r, .CreateDir, whole);
+}
+
+fn make_dirs(dir: str, whole: str) void ! io.IoError {
+    let c = try c_path(dir, .CreateDir);
+    let made = try make_one(c, whole);
+    if (made) {
+        return;
+    }
+    let up = parent_dir(dir) ?? fail io.IoError.os(errno_of(E_NOENT), .CreateDir, whole);
+    try make_dirs(up, whole);
+    let again = try make_one(c, whole);
+    if (!again) {
+        fail io.IoError.os(errno_of(E_NOENT), .CreateDir, whole);
+    }
+}
+
+/// Creates a directory and every missing parent; succeeds when it exists
+/// already, and for `""`.
+pub fn create_dir_all(path: str) void ! io.IoError {
+    if (path.len() > 0) {
+        try make_dirs(path, path);
+    }
+}
+
+/// POSIX remove(3): a file, a symbolic link (not its target) or an empty
+/// directory.
+pub fn remove(path: str) void ! io.IoError {
+    let c = try c_path(path, .Remove);
+    let r = unsafe { bhop_std_fs_remove(c_of(c)) };
+    if (r < 0) {
+        fail io.IoError.os(-r, .Remove, path);
+    }
+}
+
+/// Gives `from` the name `to`, replacing what `to` names atomically.
+pub fn rename(from: str, to: str) void ! io.IoError {
+    let a = try c_path(from, .Rename);
+    let b = try c_path(to, .Rename);
+    let r = unsafe { bhop_std_fs_rename(AT_CWD, c_of(a), AT_CWD, c_of(b)) };
+    if (r < 0) {
+        fail io.IoError.os(-r, .Rename, from);
+    }
+}
+
+/// The absolute path without symbolic links, `.` or `..`.
+pub fn canonical(path: str) str ! io.IoError {
+    let c = try c_path(path, .Canonical);
+    var buf = List[u8].new();
+    buf.reserve(4096);
+    var r: isize = 0;
+    unsafe {
+        buf.fill_spare() do(mut room, mut n) {
+            r = unsafe { bhop_std_fs_realpath(c_of(c), room.ptr_mut(), room.len()) };
+            if (r > 0) {
+                n = r as usize;
+            }
+        };
+    }
+    if (r < 0) {
+        fail io.IoError.os((-r) as i32, .Canonical, path);
+    }
+    return try path_str(buf, .Canonical, path);
+}
+
+// An open directory stream; `drop` closes it.
+struct DirStream {
+    d: *DirHandle;
+}
+
+fn DirStream.drop(mut self) {
+    unsafe { bhop_std_fs_closedir(self.d); }
+}
+
+// The stream of the open directory `fd`, which it then owns (and closes
+// on failure).
+fn DirStream.of(fd: i32, op: io.IoOp, path: str) DirStream ! io.IoError {
+    var err: c_int = 0;
+    let d = unsafe { bhop_std_fs_opendir(fd, ptr_of(mut err)) } ?? fail io.IoError.os(err, op, path);
+    return DirStream{ d = d };
+}
+
+fn DirStream.fd(self) i32 {
+    return unsafe { bhop_std_fs_dirfd(self.d) };
+}
+
+// The next entry other than `.` and `..`, its name appended to `name`:
+// its kind (KIND_FILE and so on), or 0 at the end.
+fn DirStream.next(mut self, name: mut List[u8], op: io.IoOp, path: str) c_int ! io.IoError {
+    var p: ?*const u8 = null;
+    var n: usize = 0;
+    let k = unsafe { bhop_std_fs_readdir(self.d, ptr_of(mut p), ptr_of(mut n)) };
+    if (k < 0) {
+        fail io.IoError.os(-k, op, path);
+    }
+    if (k > 0) {
+        unsafe { push_all(mut name, raw_slice(p, n)); }
+    }
+    return k;
+}
+
+fn kind_of(k: c_int) FileKind {
+    if (k == KIND_FILE) {
+        return .File;
+    }
+    if (k == KIND_DIR) {
+        return .Dir;
+    }
+    if (k == KIND_SYMLINK) {
+        return .Symlink;
+    }
+    return .Other;
+}
+
+// Removes everything in the directory `c` (a name and a NUL) of the
+// directory `at`, then the directory, never following a link: each level
+// is opened relative to the one above it with O_NOFOLLOW, so a directory
+// renamed or replaced by a link meanwhile is never left.
+fn remove_tree(at: i32, c: []u8, top: str) void ! io.IoError {
+    let fd = unsafe { bhop_std_fs_open(at, c_of(c), OPEN_READ | OPEN_DIRECTORY | OPEN_NOFOLLOW) };
+    if (fd < 0) {
+        fail io.IoError.os(-fd, .Remove, top);
+    }
+    {
+        var ds = try DirStream.of(fd, .Remove, top);
+        let dfd = ds.fd();
+        while (true) {
+            var name = List[u8].new();
+            let k = try ds.next(mut name, .Remove, top);
+            if (k == 0) {
+                break;
+            }
+            name.push(0);
+            if (k == KIND_DIR) {
+                try remove_tree(dfd, name, top);
+            } else {
+                let r = unsafe { bhop_std_fs_unlink(dfd, c_of(name), 0) };
+                if (r < 0) {
+                    fail io.IoError.os(-r, .Remove, top);
+                }
+            }
+        }
+    }
+    let r = unsafe { bhop_std_fs_unlink(at, c_of(c), 1) };
+    if (r < 0) {
+        fail io.IoError.os(-r, .Remove, top);
+    }
+}
+
+// Removes `c` in `at`: a directory with everything in it, or a file or
+// symbolic link, never following a link.
+fn remove_all_at(at: i32, c: []u8, path: str) void ! io.IoError {
+    let m = try stat_at(at, c, false, .Remove, path);
+    if (m.kind() == .Dir) {
+        try remove_tree(at, c, path);
+        return;
+    }
+    let r = unsafe { bhop_std_fs_unlink(at, c_of(c), 0) };
+    if (r < 0) {
+        fail io.IoError.os(-r, .Remove, path);
+    }
+}
+
+/// Removes a directory and everything in it, without following symbolic
+/// links; when `path` is a symbolic link, it removes the link.
+pub fn remove_dir_all(path: str) void ! io.IoError {
+    let c = try c_path(path, .Remove);
+    try remove_all_at(AT_CWD, c, path);
+}
+
+// ---- Entries --------------------------------------------------------------------
+
+/// A name and kind from a directory listing. Does not keep the directory open.
+pub struct Entry {
+    dir: str; // the path listed, for errors
+    name_b: List[u8];
+    kind_v: FileKind;
+}
+
+/// The entry's name; `InvalidName` when it is not UTF-8.
+pub fn Entry.name(self) str ! io.IoError {
+    return str.from_utf8(self.name_b) catch fail io.IoError.of(.InvalidName, .ReadDir, self.dir);
+}
+
+/// A copy of the bytes of the entry's name.
+pub fn Entry.name_bytes(self) List[u8] {
+    var b = List[u8].new();
+    push_all(mut b, self.name_b);
+    return move b;
+}
+
+/// The kind of the entry itself, not of what a symbolic link names.
+pub fn Entry.kind(self) FileKind {
+    return self.kind_v;
+}
+
+// The next entry of a listing, or null at its end.
+fn next_entry(ds: mut DirStream, path: str) ?Entry ! io.IoError {
+    var name = List[u8].new();
+    let k = try ds.next(mut name, .ReadDir, path);
+    if (k == 0) {
+        return null;
+    }
+    return Entry{ dir = path, name_b = move name, kind_v = kind_of(k) };
+}
+
+// Runs `body` on each entry of the open directory `fd`, which it takes.
+fn each_entry(fd: i32, path: str, body: do(Entry)) void ! io.IoError {
+    var ds = try DirStream.of(fd, .ReadDir, path);
+    while (true) {
+        let next = try next_entry(mut ds, path);
+        let e = move next ?? return;
+        if (!body(e)) {
+            return;
+        }
+    }
+}
+
+// The entries of the open directory `fd`, which it takes.
+fn all_entries(fd: i32, path: str) List[Entry] ! io.IoError {
+    var ds = try DirStream.of(fd, .ReadDir, path);
+    var out = List[Entry].new();
+    while (true) {
+        let next = try next_entry(mut ds, path);
+        let e = move next ?? return move out;
+        out.push(move e);
+    }
+    return move out;
+}
+
+// Opens the directory `path` for listing.
+fn open_listing(path: str) i32 ! io.IoError {
+    let c = try c_path(path, .ReadDir);
+    let fd = unsafe { bhop_std_fs_open(AT_CWD, c_of(c), OPEN_READ | OPEN_DIRECTORY) };
+    if (fd < 0) {
+        fail io.IoError.os(-fd, .ReadDir, path);
+    }
+    return fd;
+}
+
+/// Runs `body` on each entry of the directory `path`, in no particular
+/// order, never `.` or `..`. An error while reading ends it, after the
+/// entries read before.
+pub fn read_dir(path: str, body: do(Entry)) void ! io.IoError {
+    let fd = try open_listing(path);
+    try each_entry(fd, path, body);
+}
+
+/// The entries of the directory `path`, in a list.
+pub fn list_dir(path: str) List[Entry] ! io.IoError {
+    let fd = try open_listing(path);
+    return try all_entries(fd, path);
+}
+
+// ---- Memory-mapped read-only files --------------------------------------------
+
+/// A read-only memory mapping of a file (`mmap` with `PROT_READ | MAP_PRIVATE`).
+/// Automatically unmaps when dropped. Slice views are scoped to `with_*` blocks
+/// so they can never outlive the mapping.
+pub struct Mmap {
+    ptr_v: ?*const u8;
+    len_v: usize;
+}
+
+/// Maps the entire file at `path` read-only into memory without copying its contents.
+pub fn Mmap.open(path: str) Mmap ! io.IoError {
+    let c = try c_path(path, .Open);
+    let fd = unsafe { bhop_std_fs_open(AT_CWD, c_of(c), OPEN_READ) };
+    if (fd < 0) {
+        fail io.IoError.os(-fd, .Open, path);
+    }
+    var st = Stat{ size = 0, mtime_ns = 0, mode = 0, pad = 0 };
+    let sr = unsafe { bhop_std_fs_fstat(fd, ptr_of(mut st)) };
+    if (sr < 0) {
+        close_fd(fd);
+        fail io.IoError.os(-sr, .Metadata, path);
+    }
+    let sz = st.size as usize;
+    var p: ?*const u8 = null;
+    let mr = unsafe { bhop_std_fs_mmap_ro(fd, sz, ptr_of(mut p)) };
+    close_fd(fd);
+    if (mr < 0) {
+        fail io.IoError.os(-mr, .Open, path);
+    }
+    return Mmap{ ptr_v = p, len_v = sz };
+}
+
+/// The byte length of the mapped file.
+pub pure fn Mmap.len(self) usize {
+    return self.len_v;
+}
+
+/// True when the mapped file is empty.
+pub pure fn Mmap.is_empty(self) bool {
+    return self.len_v == 0;
+}
+
+/// Raw base pointer of the read-only memory mapping (page-aligned).
+/// Caller must not write through this pointer or use it after the `Mmap` is dropped.
+pub unsafe fn Mmap.raw_ptr(self) ?*const u8{
+    return self.ptr_v;
+}
+
+/// Passes the mapped file's bytes as a zero-copy `[]u8` slice to `body`.
+pub fn Mmap.with_bytes(self, body: do([]u8)) {
+    if (self.len_v == 0) {
+        let empty = [0]u8{};
+        _ = body(empty[..]);
+        return;
+    }
+    if let (p = self.ptr_v) {
+        _ = body(unsafe { raw_slice(p, self.len_v) });
+    }
+}
+
+/// Passes a zero-copy `[]f32` view starting at `byte_off` (`count` elements) to `body`.
+/// Fails `InvalidInput` if out of range or not 4-byte aligned.
+pub fn Mmap.with_f32(self, byte_off: usize, count: usize, body: do([]f32)) void ! io.IoError {
+    let bytes = count * 4;
+    if (byte_off > self.len_v || bytes > self.len_v - byte_off || (byte_off & 3) != 0) {
+        fail io.IoError.of(.InvalidInput, .Read, "");
+    }
+    if (count == 0) {
+        let empty = [0]f32{};
+        _ = body(empty[..]);
+        return;
+    }
+    if let (p = self.ptr_v) {
+        let fp = unsafe { ptr_cast[f32](p + byte_off) };
+        _ = body(unsafe { raw_slice(fp, count) });
+    }
+}
+
+/// Passes a zero-copy `[]bf16` view starting at `byte_off` (`count` elements) to `body`.
+/// Fails `InvalidInput` if out of range or not 2-byte aligned.
+pub fn Mmap.with_bf16(self, byte_off: usize, count: usize, body: do([]bf16)) void ! io.IoError {
+    let bytes = count * 2;
+    if (byte_off > self.len_v || bytes > self.len_v - byte_off || (byte_off & 1) != 0) {
+        fail io.IoError.of(.InvalidInput, .Read, "");
+    }
+    if (count == 0) {
+        let empty = [0]bf16{};
+        _ = body(empty[..]);
+        return;
+    }
+    if let (p = self.ptr_v) {
+        let fp = unsafe { ptr_cast[bf16](p + byte_off) };
+        _ = body(unsafe { raw_slice(fp, count) });
+    }
+}
+
+/// Passes a zero-copy `[]f16` view starting at `byte_off` (`count` elements) to `body`.
+/// Fails `InvalidInput` if out of range or not 2-byte aligned.
+pub fn Mmap.with_f16(self, byte_off: usize, count: usize, body: do([]f16)) void ! io.IoError {
+    let bytes = count * 2;
+    if (byte_off > self.len_v || bytes > self.len_v - byte_off || (byte_off & 1) != 0) {
+        fail io.IoError.of(.InvalidInput, .Read, "");
+    }
+    if (count == 0) {
+        let empty = [0]f16{};
+        _ = body(empty[..]);
+        return;
+    }
+    if let (p = self.ptr_v) {
+        let fp = unsafe { ptr_cast[f16](p + byte_off) };
+        _ = body(unsafe { raw_slice(fp, count) });
+    }
+}
+
+/// Passes a zero-copy `[]u32` view starting at `byte_off` (`count` elements) to `body`.
+/// Fails `InvalidInput` if out of range or not 4-byte aligned.
+pub fn Mmap.with_u32(self, byte_off: usize, count: usize, body: do([]u32)) void ! io.IoError {
+    let bytes = count * 4;
+    if (byte_off > self.len_v || bytes > self.len_v - byte_off || (byte_off & 3) != 0) {
+        fail io.IoError.of(.InvalidInput, .Read, "");
+    }
+    if (count == 0) {
+        let empty = [0]u32{};
+        _ = body(empty[..]);
+        return;
+    }
+    if let (p = self.ptr_v) {
+        let up = unsafe { ptr_cast[u32](p + byte_off) };
+        _ = body(unsafe { raw_slice(up, count) });
+    }
+}
+
+pub fn Mmap.drop(mut self) {
+    if let (p = self.ptr_v) {
+        if (self.len_v > 0) {
+            unsafe { _ = bhop_std_fs_munmap(p, self.len_v); }
+        }
+        self.ptr_v = null;
+        self.len_v = 0;
+    }
+}

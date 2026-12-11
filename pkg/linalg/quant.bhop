@@ -1,0 +1,678 @@
+// pkg/linalg: OCP FP8 (E4M3, E5M2, UE8M0), OCP MXFP8, OCP MXFP4, and NVIDIA NVFP4.
+//
+// Follows:
+// - OCP Microscaling Formats (MX) v1.0 / v1.1:
+//     * E4M3 (1S/4E/3M, bias 7, max 448, no inf, NaN = 0x7F/0xFF)
+//     * E5M2 (1S/5E/2M, bias 15, max 57344, IEEE inf/NaN)
+//     * UE8M0 (8-bit unsigned power-of-two scale, bias 127, 0xFF = NaN)
+//     * E2M1 (4-bit FP4: 1S/2E/1M, bias 1, values ±{0, 0.5, 1, 1.5, 2, 3, 4, 6})
+//     * MxFp8Block: 32 x E4M3 + 1 x UE8M0 (33 bytes, 8.25 bits/element)
+//     * MxFp4Block: 32 x E2M1 (16 bytes packed) + 1 x UE8M0 (17 bytes, 4.25 bits/element)
+// - NVIDIA NVFP4 (Blackwell):
+//     * NvFp4Block: 16 x E2M1 (8 bytes packed) + 1 x E4M3 scale (9 bytes, 4.5 bits/element)
+//       paired with a tensor-level f32 scale.
+//
+// Includes both round-to-nearest-even (inference) and stochastic rounding (FP4 training),
+// plus block-quantized GEMM (`Y = A * W^T`) reusing the 4x8 f32x4 NEON BLIS microkernel.
+
+import "std/math";
+
+fn f32_to_bits(x: f32) u32 { return unsafe { bitcast[u32](x) }; }
+fn f32_from_bits(b: u32) f32 { return unsafe { bitcast[f32](b) }; }
+
+/// OCP FP8 E4M3 scalar (1 sign, 4 exponent, 3 mantissa, bias 7, max 448, no inf).
+pub type Fp8E4M3 = distinct u8;
+
+/// OCP FP8 E5M2 scalar (1 sign, 5 exponent, 2 mantissa, bias 15, IEEE inf/NaN).
+pub type Fp8E5M2 = distinct u8;
+
+/// OCP UE8M0 unsigned 8-bit power-of-two block scale (bias 127; 0xFF = NaN).
+pub type Ue8m0 = distinct u8;
+
+/// OCP MXFP4 block: 32 E2M1 elements packed (2 per byte, low nibble first) + shared UE8M0 scale.
+pub struct MxFp4Block {
+    pub scale: Ue8m0;
+    pub data: [16]u8;
+}
+
+/// NVIDIA NVFP4 micro-block: 16 E2M1 elements packed (2 per byte, low nibble first) + shared E4M3 scale.
+pub struct NvFp4Block {
+    pub scale: Fp8E4M3;
+    pub data: [8]u8;
+}
+
+/// OCP MXFP8 (E4M3) block: 32 E4M3 elements + shared UE8M0 scale.
+pub struct MxFp8Block {
+    pub scale: Ue8m0;
+    pub data: [32]Fp8E4M3;
+}
+
+// ============================================================================
+// Scalar E2M1 (4-bit FP4), UE8M0, FP8 E4M3, FP8 E5M2 conversions
+// ============================================================================
+
+const E2M1_LUT = [16]f32{
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+};
+
+/// Decodes a 4-bit E2M1 nibble (`0..15`) to `f32`.
+pub fn e2m1_to_f32(nibble: u8) f32 {
+    return E2M1_LUT[(nibble & 0xF) as usize];
+}
+
+/// Quantizes `x` to 4-bit E2M1 (`0..15`) using round-to-nearest-even (clamped to ±6.0).
+pub fn f32_to_e2m1(x: f32) u8 {
+    let bits = f32_to_bits(x);
+    let sign: u8 = ((bits >> 28) & 0x8) as u8;
+    let ax = math.abs[f32](x);
+    // Exact ties-to-even midpoints between {0, 0.5, 1, 1.5, 2, 3, 4, 6}:
+    // 0.25 -> 0 (even), 0.75 -> 1 (even), 1.25 -> 1 (even), 1.75 -> 2 (even),
+    // 2.5 -> 2 (even), 3.5 -> 4 (even), 5.0 -> 4 (even).
+    let mag: u8 = if (ax <= 0.25) 0
+    else if (ax < 0.75) 1
+    else if (ax <= 1.25) 2
+    else if (ax < 1.75) 3
+    else if (ax <= 2.5) 4
+    else if (ax < 3.5) 5
+    else if (ax <= 5.0) 6
+    else 7;
+    return sign | mag;
+}
+
+/// Quantizes `x` to 4-bit E2M1 (`0..15`) using unbiased **stochastic rounding**
+/// given 32 uniform random bits `rng_bits` (for FP4 training).
+pub fn f32_to_e2m1_sr(x: f32, rng_bits: u32) u8 {
+    let bits = f32_to_bits(x);
+    let sign: u8 = ((bits >> 28) & 0x8) as u8;
+    let ax = math.abs[f32](x);
+    if (ax >= 6.0) { return sign | 7; }
+    if (ax == 0.0) { return sign; }
+    // Map uniform 24-bit integer into [0, 1)
+    let u: f32 = ((rng_bits >> 8) as f32) * (1.0 / 16777216.0);
+    // Find bracketing E2M1 levels [lo_val, hi_val]
+    var lo_idx: u8 = 0;
+    var lo_val: f32 = 0.0;
+    var hi_val: f32 = 0.5;
+    if (ax < 0.5) { lo_idx = 0; lo_val = 0.0; hi_val = 0.5; }
+    else if (ax < 1.0) { lo_idx = 1; lo_val = 0.5; hi_val = 1.0; }
+    else if (ax < 1.5) { lo_idx = 2; lo_val = 1.0; hi_val = 1.5; }
+    else if (ax < 2.0) { lo_idx = 3; lo_val = 1.5; hi_val = 2.0; }
+    else if (ax < 3.0) { lo_idx = 4; lo_val = 2.0; hi_val = 3.0; }
+    else if (ax < 4.0) { lo_idx = 5; lo_val = 3.0; hi_val = 4.0; }
+    else { lo_idx = 6; lo_val = 4.0; hi_val = 6.0; }
+    let frac = (ax - lo_val) / (hi_val - lo_val);
+    let mag: u8 = if (u < frac) lo_idx + 1 else lo_idx;
+    return sign | mag;
+}
+
+/// Decodes an OCP UE8M0 scale byte to `f32` (`2^(bits - 127)`, or NaN for `0xFF`).
+pub fn ue8m0_to_f32(s: Ue8m0) f32 {
+    let b = s as u8;
+    if (b == 0xFF) { return f32_from_bits(0x7FC00000); }
+    if (b == 0) { return f32_from_bits(0x00400000); } // 2^-127 (f32 subnormal)
+    return f32_from_bits((b as u32) << 23);
+}
+
+/// Encodes a positive `f32` into the smallest power-of-two `Ue8m0` >= `x` (ceiling exponent).
+/// Returns `Ue8m0(0x7F)` (`1.0`) for `x <= 0.0` (e.g. all-zero blocks).
+pub fn f32_to_ue8m0(x: f32) Ue8m0 {
+    if (!(x > 0.0)) { return 127 as Ue8m0; }
+    let bits = f32_to_bits(x);
+    let exp = (bits >> 23) & 0xFF;
+    let mant = bits & 0x7FFFFF;
+    if (exp == 0xFF) { return 0xFE as Ue8m0; }
+    if (exp == 0) { return 0 as Ue8m0; }
+    // Ceiling to next power of two if mantissa != 0
+    let e = if (mant != 0 && exp < 0xFE) exp + 1 else exp;
+    return (e as u8) as Ue8m0;
+}
+
+/// Decodes an OCP FP8 E4M3 byte to `f32`.
+pub fn fp8_e4m3_to_f32(v: Fp8E4M3) f32 {
+    let b = v as u8;
+    let sign: u32 = ((b as u32) & 0x80) << 24;
+    let exp: u32 = ((b as u32) >> 3) & 0xF;
+    let mant: u32 = (b as u32) & 0x7;
+    if (exp == 15 && mant == 7) {
+        return f32_from_bits(sign | 0x7FC00000); // NaN
+    }
+    if (exp == 0) {
+        if (mant == 0) { return f32_from_bits(sign); } // ±0.0
+        // Subnormal: mant * 2^-9
+        let val: f32 = (mant as f32) * (1.0 / 512.0);
+        return if (sign != 0) - val else val;
+    }
+    // Normal: (1 + mant/8) * 2^(exp - 7) -> f32 exp = exp - 7 + 127 = exp + 120
+    let f32_bits: u32 = sign | ((exp + 120) << 23) | (mant << 20);
+    return f32_from_bits(f32_bits);
+}
+
+/// Quantizes `f32` to OCP FP8 E4M3 (round-to-nearest-even, clamped to ±448.0, NaN -> 0x7F).
+pub fn f32_to_fp8_e4m3(x: f32) Fp8E4M3 {
+    let bits = f32_to_bits(x);
+    let sign: u8 = ((bits >> 24) & 0x80) as u8;
+    let fexp: i32 = (((bits >> 23) & 0xFF) as i32) - 127;
+    let fmant: u32 = bits & 0x7FFFFF;
+    if (((bits >> 23) & 0xFF) == 0xFF) {
+        if (fmant != 0) { return (sign | 0x7F) as Fp8E4M3; } // NaN
+        return (sign | 0x7E) as Fp8E4M3; // Clamp inf to max finite 448.0
+    }
+    let ax = math.abs[f32](x);
+    if (ax >= 448.0) { return (sign | 0x7E) as Fp8E4M3; }
+    if (ax == 0.0) { return sign as Fp8E4M3; }
+
+    if (fexp < -6) {
+        // Subnormal range: representable as k * 2^-9 for k in 0..7
+        let scaled = ax * 512.0;
+        let fl = math.floor[f32](scaled);
+        let diff = scaled - fl;
+        var k: u32 = fl as u32;
+        if (diff > 0.5 || (diff == 0.5 && (k & 1) != 0)) { k += 1; }
+        if (k >= 8) { return (sign | 0x08) as Fp8E4M3; } // rounded up to min normal
+        return (sign | (k as u8)) as Fp8E4M3;
+    }
+
+    // Normal range: e4 = fexp + 7 in 1..15; round 23-bit mantissa to 3 bits (RNE)
+    var e4: u32 = (fexp + 7) as u32;
+    let top3: u32 = fmant >> 20;
+    let rem: u32 = fmant & 0xFFFFF;
+    var m3: u32 = top3;
+    if (rem > 0x80000 || (rem == 0x80000 && (top3 & 1) != 0)) {
+        m3 += 1;
+        if (m3 == 8) {
+            m3 = 0;
+            e4 += 1;
+        }
+    }
+    if (e4 > 15 || (e4 == 15 && m3 >= 7)) {
+        return (sign | 0x7E) as Fp8E4M3; // clamp to 448.0
+    }
+    return (sign | (((e4 << 3) | m3) as u8)) as Fp8E4M3;
+}
+
+/// Decodes an OCP FP8 E5M2 byte to `f32`.
+pub fn fp8_e5m2_to_f32(v: Fp8E5M2) f32 {
+    let b = v as u8;
+    let sign: u32 = ((b as u32) & 0x80) << 24;
+    let exp: u32 = ((b as u32) >> 2) & 0x1F;
+    let mant: u32 = (b as u32) & 0x3;
+    if (exp == 31) {
+        if (mant == 0) { return f32_from_bits(sign | 0x7F800000); } // ±inf
+        return f32_from_bits(sign | 0x7FC00000 | (mant << 21)); // NaN
+    }
+    if (exp == 0) {
+        if (mant == 0) { return f32_from_bits(sign); }
+        let val: f32 = (mant as f32) * (1.0 / 65536.0); // mant * 2^-16
+        return if (sign != 0) - val else val;
+    }
+    // Normal: f32 exp = exp - 15 + 127 = exp + 112
+    return f32_from_bits(sign | ((exp + 112) << 23) | (mant << 21));
+}
+
+/// Quantizes `f32` to OCP FP8 E5M2 (IEEE round-to-nearest-even with inf/NaN).
+pub fn f32_to_fp8_e5m2(x: f32) Fp8E5M2 {
+    let bits = f32_to_bits(x);
+    let sign: u8 = ((bits >> 24) & 0x80) as u8;
+    let fexp: i32 = (((bits >> 23) & 0xFF) as i32) - 127;
+    let fmant: u32 = bits & 0x7FFFFF;
+    if (((bits >> 23) & 0xFF) == 0xFF) {
+        if (fmant != 0) { return (sign | 0x7E) as Fp8E5M2; } // quiet NaN
+        return (sign | 0x7C) as Fp8E5M2; // ±inf
+    }
+    let ax = math.abs[f32](x);
+    if (ax == 0.0) { return sign as Fp8E5M2; }
+    if (fexp > 15) { return (sign | 0x7C) as Fp8E5M2; } // overflow to ±inf
+
+    if (fexp < -14) {
+        let scaled = ax * 65536.0;
+        let fl = math.floor[f32](scaled);
+        let diff = scaled - fl;
+        var k: u32 = fl as u32;
+        if (diff > 0.5 || (diff == 0.5 && (k & 1) != 0)) { k += 1; }
+        if (k >= 4) { return (sign | 0x04) as Fp8E5M2; }
+        return (sign | (k as u8)) as Fp8E5M2;
+    }
+
+    var e5: u32 = (fexp + 15) as u32;
+    let top2: u32 = fmant >> 21;
+    let rem: u32 = fmant & 0x1FFFFF;
+    var m2: u32 = top2;
+    if (rem > 0x100000 || (rem == 0x100000 && (top2 & 1) != 0)) {
+        m2 += 1;
+        if (m2 == 4) {
+            m2 = 0;
+            e5 += 1;
+        }
+    }
+    if (e5 >= 31) { return (sign | 0x7C) as Fp8E5M2; }
+    return (sign | (((e5 << 2) | m2) as u8)) as Fp8E5M2;
+}
+
+// ============================================================================
+// Block Quantization & Dequantization (MXFP4, NVFP4, MXFP8)
+// ============================================================================
+
+/// Quantizes `src` (`src.len() == blocks.len() * 32`) into OCP MXFP4 blocks (RNE).
+pub fn quantize_mxfp4(src: []f32, blocks: []mut MxFp4Block) void ! LinalgError {
+    if (src.len() != blocks.len() * 32) { fail .DimensionMismatch; }
+    for (bi in 0..blocks.len()) {
+        let base = bi * 32;
+        var amax: f32 = 0.0;
+        for (i in 0..32 as usize) {
+            let v = math.abs[f32](src[base + i]);
+            if (v > amax) { amax = v; }
+        }
+        // Choose UE8M0 scale = ceil_pow2(amax / 6.0)
+        let sc = f32_to_ue8m0(amax / 6.0);
+        let inv_sc = if (amax > 0.0) 1.0 / ue8m0_to_f32(sc) else 0.0;
+        var data = [16]u8{};
+        for (i in 0..16 as usize) {
+            let q0 = f32_to_e2m1(src[base + i * 2] * inv_sc);
+            let q1 = f32_to_e2m1(src[base + i * 2 + 1] * inv_sc);
+            data[i] = q0 | (q1 << 4);
+        }
+        blocks[bi] = MxFp4Block{ scale = sc, data = data };
+    }
+}
+
+/// Quantizes `src` into OCP MXFP4 blocks using unbiased **stochastic rounding**
+/// seeded by `seed` (splitmix64 stream, for FP4 training).
+pub fn quantize_mxfp4_sr(src: []f32, blocks: []mut MxFp4Block, seed: u64) void ! LinalgError {
+    if (src.len() != blocks.len() * 32) { fail .DimensionMismatch; }
+    var st = seed;
+    for (bi in 0..blocks.len()) {
+        let base = bi * 32;
+        var amax: f32 = 0.0;
+        for (i in 0..32 as usize) {
+            let v = math.abs[f32](src[base + i]);
+            if (v > amax) { amax = v; }
+        }
+        let sc = f32_to_ue8m0(amax / 6.0);
+        let inv_sc = if (amax > 0.0) 1.0 / ue8m0_to_f32(sc) else 0.0;
+        var data = [16]u8{};
+        for (i in 0..16 as usize) {
+            st = st +% 0x9E3779B97F4A7C15;
+            var z = st;
+            z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+            z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+            z = z ^ (z >> 31);
+            let r0 = (z & 0xFFFFFFFF) as u32;
+            let r1 = (z >> 32) as u32;
+            let q0 = f32_to_e2m1_sr(src[base + i * 2] * inv_sc, r0);
+            let q1 = f32_to_e2m1_sr(src[base + i * 2 + 1] * inv_sc, r1);
+            data[i] = q0 | (q1 << 4);
+        }
+        blocks[bi] = MxFp4Block{ scale = sc, data = data };
+    }
+}
+
+/// Dequantizes OCP MXFP4 blocks into `dst` (`dst.len() == blocks.len() * 32`).
+pub fn dequantize_mxfp4(blocks: []MxFp4Block, dst: []mut f32) void ! LinalgError {
+    if (dst.len() != blocks.len() * 32) { fail .DimensionMismatch; }
+    for (bi in 0..blocks.len()) {
+        let sc = ue8m0_to_f32(blocks[bi].scale);
+        let base = bi * 32;
+        for (i in 0..16 as usize) {
+            let byte = blocks[bi].data[i];
+            dst[base + i * 2] = sc * e2m1_to_f32(byte & 0xF);
+            dst[base + i * 2 + 1] = sc * e2m1_to_f32(byte >> 4);
+        }
+    }
+}
+
+/// Quantizes `src` (`src.len() == blocks.len() * 16`) into NVIDIA NVFP4 blocks (RNE)
+/// and returns the tensor-level `f32` scale factor.
+pub fn quantize_nvfp4(src: []f32, blocks: []mut NvFp4Block) f32 ! LinalgError {
+    if (src.len() != blocks.len() * 16) { fail .DimensionMismatch; }
+    var global_max: f32 = 0.0;
+    for (v in src) {
+        let av = math.abs[f32](v);
+        if (av > global_max) { global_max = av; }
+    }
+    // Tensor scale maps global_max into E4M3(448) * E2M1(6) = 2688.0
+    let tensor_scale: f32 = if (global_max > 0.0) global_max / (448.0 * 6.0) else 1.0;
+    let inv_tscale: f32 = 1.0 / tensor_scale;
+
+    for (bi in 0..blocks.len()) {
+        let base = bi * 16;
+        var amax: f32 = 0.0;
+        for (i in 0..16 as usize) {
+            let v = math.abs[f32](src[base + i]);
+            if (v > amax) { amax = v; }
+        }
+        let sc_fp8 = f32_to_fp8_e4m3((amax / 6.0) * inv_tscale);
+        let sc_val = fp8_e4m3_to_f32(sc_fp8) * tensor_scale;
+        let inv_sc = if (sc_val > 0.0) 1.0 / sc_val else 0.0;
+        var data = [8]u8{};
+        for (i in 0..8 as usize) {
+            let q0 = f32_to_e2m1(src[base + i * 2] * inv_sc);
+            let q1 = f32_to_e2m1(src[base + i * 2 + 1] * inv_sc);
+            data[i] = q0 | (q1 << 4);
+        }
+        blocks[bi] = NvFp4Block{ scale = sc_fp8, data = data };
+    }
+    return tensor_scale;
+}
+
+/// Dequantizes NVIDIA NVFP4 blocks with `tensor_scale` into `dst` (`dst.len() == blocks.len() * 16`).
+pub fn dequantize_nvfp4(blocks: []NvFp4Block, tensor_scale: f32, dst: []mut f32) void ! LinalgError {
+    if (dst.len() != blocks.len() * 16) { fail .DimensionMismatch; }
+    for (bi in 0..blocks.len()) {
+        let sc = fp8_e4m3_to_f32(blocks[bi].scale) * tensor_scale;
+        let base = bi * 16;
+        for (i in 0..8 as usize) {
+            let byte = blocks[bi].data[i];
+            dst[base + i * 2] = sc * e2m1_to_f32(byte & 0xF);
+            dst[base + i * 2 + 1] = sc * e2m1_to_f32(byte >> 4);
+        }
+    }
+}
+
+/// Quantizes `src` (`src.len() == blocks.len() * 32`) into OCP MXFP8 (E4M3) blocks.
+pub fn quantize_mxfp8(src: []f32, blocks: []mut MxFp8Block) void ! LinalgError {
+    if (src.len() != blocks.len() * 32) { fail .DimensionMismatch; }
+    for (bi in 0..blocks.len()) {
+        let base = bi * 32;
+        var amax: f32 = 0.0;
+        for (i in 0..32 as usize) {
+            let v = math.abs[f32](src[base + i]);
+            if (v > amax) { amax = v; }
+        }
+        let sc = f32_to_ue8m0(amax / 448.0);
+        let inv_sc = if (amax > 0.0) 1.0 / ue8m0_to_f32(sc) else 0.0;
+        var data = [32]Fp8E4M3{};
+        for (i in 0..32 as usize) {
+            data[i] = f32_to_fp8_e4m3(src[base + i] * inv_sc);
+        }
+        blocks[bi] = MxFp8Block{ scale = sc, data = data };
+    }
+}
+
+/// Dequantizes OCP MXFP8 (E4M3) blocks into `dst` (`dst.len() == blocks.len() * 32`).
+pub fn dequantize_mxfp8(blocks: []MxFp8Block, dst: []mut f32) void ! LinalgError {
+    if (dst.len() != blocks.len() * 32) { fail .DimensionMismatch; }
+    for (bi in 0..blocks.len()) {
+        let sc = ue8m0_to_f32(blocks[bi].scale);
+        let base = bi * 32;
+        for (i in 0..32 as usize) {
+            dst[base + i] = sc * fp8_e4m3_to_f32(blocks[bi].data[i]);
+        }
+    }
+}
+
+// ============================================================================
+// Block-Quantized GEMM: C = A * W^T (`A` is `m x k` f32, `W` is `n x k` quantized)
+// Reuses the 4x8 f32x4 NEON BLIS microkernel + parallel row dispatch!
+// ============================================================================
+
+fn pack_b_mxfp4_panel(
+    w_blocks: []MxFp4Block, blocks_per_row: usize,
+    p0: usize, j0: usize,
+    kc: usize, nc: usize,
+    bp: []mut f32
+) {
+    var jr: usize = 0;
+    var strip: usize = 0;
+    while (jr < nc) {
+        let nr = if (jr + 8 <= nc) 8 else (nc - jr);
+        let dst_base = strip * kc * 8;
+        var p: usize = 0;
+        while (p < kc) {
+            let col = p0 + p;
+            let b_idx = col / 32;
+            let in_blk = col % 32;
+            let byte_i = in_blk / 2;
+            let hi = (in_blk & 1) != 0;
+            let dst = dst_base + p * 8;
+            for (j in 0..nr) {
+                let blk = w_blocks[(j0 + jr + j) * blocks_per_row + b_idx];
+                let sc = ue8m0_to_f32(blk.scale);
+                let byte = blk.data[byte_i];
+                let nib = if (hi)(byte >> 4) else (byte & 0xF);
+                bp[dst + j] = sc * e2m1_to_f32(nib);
+            }
+            for (j in nr..8 as usize) { bp[dst + j] = 0.0; }
+            p += 1;
+        }
+        jr += 8;
+        strip += 1;
+    }
+}
+
+fn pack_b_nvfp4_panel(
+    w_blocks: []NvFp4Block, blocks_per_row: usize,
+    tensor_scale: f32,
+    p0: usize, j0: usize,
+    kc: usize, nc: usize,
+    bp: []mut f32
+) {
+    var jr: usize = 0;
+    var strip: usize = 0;
+    while (jr < nc) {
+        let nr = if (jr + 8 <= nc) 8 else (nc - jr);
+        let dst_base = strip * kc * 8;
+        var p: usize = 0;
+        while (p < kc) {
+            let col = p0 + p;
+            let b_idx = col / 16;
+            let in_blk = col % 16;
+            let byte_i = in_blk / 2;
+            let hi = (in_blk & 1) != 0;
+            let dst = dst_base + p * 8;
+            for (j in 0..nr) {
+                let blk = w_blocks[(j0 + jr + j) * blocks_per_row + b_idx];
+                let sc = fp8_e4m3_to_f32(blk.scale) * tensor_scale;
+                let byte = blk.data[byte_i];
+                let nib = if (hi)(byte >> 4) else (byte & 0xF);
+                bp[dst + j] = sc * e2m1_to_f32(nib);
+            }
+            for (j in nr..8 as usize) { bp[dst + j] = 0.0; }
+            p += 1;
+        }
+        jr += 8;
+        strip += 1;
+    }
+}
+
+fn pack_b_mxfp8_panel(
+    w_blocks: []MxFp8Block, blocks_per_row: usize,
+    p0: usize, j0: usize,
+    kc: usize, nc: usize,
+    bp: []mut f32
+) {
+    var jr: usize = 0;
+    var strip: usize = 0;
+    while (jr < nc) {
+        let nr = if (jr + 8 <= nc) 8 else (nc - jr);
+        let dst_base = strip * kc * 8;
+        var p: usize = 0;
+        while (p < kc) {
+            let col = p0 + p;
+            let b_idx = col / 32;
+            let in_blk = col % 32;
+            let dst = dst_base + p * 8;
+            for (j in 0..nr) {
+                let blk = w_blocks[(j0 + jr + j) * blocks_per_row + b_idx];
+                let sc = ue8m0_to_f32(blk.scale);
+                bp[dst + j] = sc * fp8_e4m3_to_f32(blk.data[in_blk]);
+            }
+            for (j in nr..8 as usize) { bp[dst + j] = 0.0; }
+            p += 1;
+        }
+        jr += 8;
+        strip += 1;
+    }
+}
+
+fn gemm_quant_dispatch_f32(
+    m: usize, n: usize, k: usize,
+    a: []f32, lda: usize,
+    bp_buf: []f32,
+    pc: usize, jc: usize, kc: usize, nc: usize,
+    use_par: bool,
+    c: []mut f32, ldc: usize
+) {
+    if (use_par) {
+        let row_chunk = GEMM_MC;
+        parallel (t, mut cc in c[0..m * ldc].chunks(row_chunk * ldc)) {
+            let i_base = t * row_chunk;
+            let m_cnt = cc.len() / ldc;
+            var ap = [1024]f32{};
+            var ir: usize = 0;
+            while (ir < m_cnt) {
+                let mr = if (ir + 4 <= m_cnt) 4 else (m_cnt - ir);
+                pack_a4_f32(false, a, lda, i_base + ir, pc, mr, kc, mut ap[..]);
+                var jr: usize = 0;
+                var strip: usize = 0;
+                while (jr < nc) {
+                    let nr = if (jr + 8 <= nc) 8 else (nc - jr);
+                    let bp_off = strip * kc * 8;
+                    let c_off = ir * ldc + jc + jr;
+                    if (mr == 4 && nr == 8) {
+                        gemm_ukernel_4x8_f32(kc, 1.0, ap[0..kc * 4], bp_buf[bp_off..bp_off + kc * 8], mut cc, ldc, c_off);
+                    } else {
+                        gemm_ukernel_edge_f32(mr, nr, kc, 1.0, ap[0..kc * 4], bp_buf[bp_off..bp_off + kc * 8], mut cc, ldc, c_off);
+                    }
+                    jr += 8;
+                    strip += 1;
+                }
+                ir += 4;
+            }
+        }
+    } else {
+        var ap = [1024]f32{};
+        var ir: usize = 0;
+        while (ir < m) {
+            let mr = if (ir + 4 <= m) 4 else (m - ir);
+            pack_a4_f32(false, a, lda, ir, pc, mr, kc, mut ap[..]);
+            var jr: usize = 0;
+            var strip: usize = 0;
+            while (jr < nc) {
+                let nr = if (jr + 8 <= nc) 8 else (nc - jr);
+                let bp_off = strip * kc * 8;
+                let c_off = ir * ldc + jc + jr;
+                if (mr == 4 && nr == 8) {
+                    gemm_ukernel_4x8_f32(kc, 1.0, ap[0..kc * 4], bp_buf[bp_off..bp_off + kc * 8], mut c, ldc, c_off);
+                } else {
+                    gemm_ukernel_edge_f32(mr, nr, kc, 1.0, ap[0..kc * 4], bp_buf[bp_off..bp_off + kc * 8], mut c, ldc, c_off);
+                }
+                jr += 8;
+                strip += 1;
+            }
+            ir += 4;
+        }
+    }
+}
+
+/// Computes `C = A * W^T` where `A` is `m x k` (`f32`) and `W` is `n x k` quantized
+/// in OCP MXFP4 blocks (`k` must be a multiple of 32; `w_blocks.len() == n * (k / 32)`).
+pub fn gemm_mxfp4_f32(
+    m: usize, n: usize, k: usize,
+    a: []f32, lda: usize,
+    w_blocks: []MxFp4Block,
+    c: []mut f32, ldc: usize
+) void ! LinalgError {
+    if ((k % 32) != 0) { fail .DimensionMismatch; }
+    let bpr = k / 32;
+    if (w_blocks.len() != n * bpr) { fail .DimensionMismatch; }
+    try check_mat_bounds(m, k, a.len(), lda);
+    try check_mat_bounds(m, n, c.len(), ldc);
+    if (m == 0 || n == 0) { return; }
+    gemm_scale_c_f32(m, n, 0.0, mut c, ldc);
+    if (k == 0) { return; }
+
+    let use_par = (m * n * k >= GEMM_PAR_MIN_OPS) && m >= 16 && c.len() >= m * ldc;
+    let nc_max = if (n < GEMM_NC_F32)((n + 7) / 8) * 8 else GEMM_NC_F32;
+    let kc_max = if (k < GEMM_KC) k else GEMM_KC;
+    var bp_buf = List[f32].with_capacity(kc_max * nc_max);
+    for (_ in 0..kc_max * nc_max) { bp_buf.push(0.0); }
+
+    var jc: usize = 0;
+    while (jc < n) {
+        let nc = if (jc + GEMM_NC_F32 <= n) GEMM_NC_F32 else (n - jc);
+        var pc: usize = 0;
+        while (pc < k) {
+            let kc = if (pc + GEMM_KC <= k) GEMM_KC else (k - pc);
+            pack_b_mxfp4_panel(w_blocks, bpr, pc, jc, kc, nc, mut bp_buf[..]);
+            gemm_quant_dispatch_f32(m, n, k, a, lda, bp_buf[..], pc, jc, kc, nc, use_par, mut c, ldc);
+            pc += GEMM_KC;
+        }
+        jc += GEMM_NC_F32;
+    }
+}
+
+/// Computes `C = A * W^T` where `A` is `m x k` (`f32`) and `W` is `n x k` quantized
+/// in NVIDIA NVFP4 blocks (`k` must be a multiple of 16; `w_blocks.len() == n * (k / 16)`).
+pub fn gemm_nvfp4_f32(
+    m: usize, n: usize, k: usize,
+    a: []f32, lda: usize,
+    w_blocks: []NvFp4Block,
+    tensor_scale: f32,
+    c: []mut f32, ldc: usize
+) void ! LinalgError {
+    if ((k % 16) != 0) { fail .DimensionMismatch; }
+    let bpr = k / 16;
+    if (w_blocks.len() != n * bpr) { fail .DimensionMismatch; }
+    try check_mat_bounds(m, k, a.len(), lda);
+    try check_mat_bounds(m, n, c.len(), ldc);
+    if (m == 0 || n == 0) { return; }
+    gemm_scale_c_f32(m, n, 0.0, mut c, ldc);
+    if (k == 0) { return; }
+
+    let use_par = (m * n * k >= GEMM_PAR_MIN_OPS) && m >= 16 && c.len() >= m * ldc;
+    let nc_max = if (n < GEMM_NC_F32)((n + 7) / 8) * 8 else GEMM_NC_F32;
+    let kc_max = if (k < GEMM_KC) k else GEMM_KC;
+    var bp_buf = List[f32].with_capacity(kc_max * nc_max);
+    for (_ in 0..kc_max * nc_max) { bp_buf.push(0.0); }
+
+    var jc: usize = 0;
+    while (jc < n) {
+        let nc = if (jc + GEMM_NC_F32 <= n) GEMM_NC_F32 else (n - jc);
+        var pc: usize = 0;
+        while (pc < k) {
+            let kc = if (pc + GEMM_KC <= k) GEMM_KC else (k - pc);
+            pack_b_nvfp4_panel(w_blocks, bpr, tensor_scale, pc, jc, kc, nc, mut bp_buf[..]);
+            gemm_quant_dispatch_f32(m, n, k, a, lda, bp_buf[..], pc, jc, kc, nc, use_par, mut c, ldc);
+            pc += GEMM_KC;
+        }
+        jc += GEMM_NC_F32;
+    }
+}
+
+/// Computes `C = A * W^T` where `A` is `m x k` (`f32`) and `W` is `n x k` quantized
+/// in OCP MXFP8 (E4M3) blocks (`k` must be a multiple of 32; `w_blocks.len() == n * (k / 32)`).
+pub fn gemm_mxfp8_f32(
+    m: usize, n: usize, k: usize,
+    a: []f32, lda: usize,
+    w_blocks: []MxFp8Block,
+    c: []mut f32, ldc: usize
+) void ! LinalgError {
+    if ((k % 32) != 0) { fail .DimensionMismatch; }
+    let bpr = k / 32;
+    if (w_blocks.len() != n * bpr) { fail .DimensionMismatch; }
+    try check_mat_bounds(m, k, a.len(), lda);
+    try check_mat_bounds(m, n, c.len(), ldc);
+    if (m == 0 || n == 0) { return; }
+    gemm_scale_c_f32(m, n, 0.0, mut c, ldc);
+    if (k == 0) { return; }
+
+    let use_par = (m * n * k >= GEMM_PAR_MIN_OPS) && m >= 16 && c.len() >= m * ldc;
+    let nc_max = if (n < GEMM_NC_F32)((n + 7) / 8) * 8 else GEMM_NC_F32;
+    let kc_max = if (k < GEMM_KC) k else GEMM_KC;
+    var bp_buf = List[f32].with_capacity(kc_max * nc_max);
+    for (_ in 0..kc_max * nc_max) { bp_buf.push(0.0); }
+
+    var jc: usize = 0;
+    while (jc < n) {
+        let nc = if (jc + GEMM_NC_F32 <= n) GEMM_NC_F32 else (n - jc);
+        var pc: usize = 0;
+        while (pc < k) {
+            let kc = if (pc + GEMM_KC <= k) GEMM_KC else (k - pc);
+            pack_b_mxfp8_panel(w_blocks, bpr, pc, jc, kc, nc, mut bp_buf[..]);
+            gemm_quant_dispatch_f32(m, n, k, a, lda, bp_buf[..], pc, jc, kc, nc, use_par, mut c, ldc);
+            pc += GEMM_KC;
+        }
+        jc += GEMM_NC_F32;
+    }
+}

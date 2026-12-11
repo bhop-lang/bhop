@@ -1,0 +1,542 @@
+// pkg/botpod: BotPod — self-contained, capability-scoped agent capsules.
+//
+// Each BotPod bundles into a single LZ4-compressed `.botpod` image file:
+//   - Virtual Filesystem (default 100 MiB quota, zero host FS exposure):
+//       /home/    persistent read-write workspace & /home/lib/ BunnyHopper Script utilities
+//       /inbox/   read-only incoming files delivered by the host
+//       /outbox/  read-write outgoing deliverables staged for host review
+//   - Conversation context (ordered turns persisted atomically with the VFS)
+//   - Snapshot & rollback (atomic rewind of VFS + conversation)
+//   - BunnyHopper Script execution via `pkg/bhopvm` (ARM64/x86-64 JIT or interpreter)
+//     with captured stdout (`print`), VFS capabilities, and `use "/home/lib/...";`
+
+import "std/fmt";
+import "std/fs";
+import "std/io";
+
+import "pkg/bhopvm";
+
+/// Default VFS storage quota: 100 MiB uncompressed.
+pub const DEFAULT_MAX_FS_BYTES: usize = 104857600;
+pub const DEFAULT_MAX_FILES: usize = 4096;
+pub const DEFAULT_FUEL_LIMIT: u64 = 10000000;
+pub const DEFAULT_MEM_LIMIT: usize = 33554432;
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1048576;
+
+/// Errors returned by BotPod operations.
+pub enum PodError: Format {
+    InvalidPath(str);
+    ReadOnlyPath(str);
+    QuotaExceeded(str);
+    NotFound(str);
+    CorruptImage(str);
+    Io(str);
+    UseError(str);
+    Vm(bhopvm.VmError);
+}
+
+pub fn PodError.format(self, f: mut Formatter) {
+    match (self) {
+        .InvalidPath(msg) => f.write(fmt.str("invalid pod path: {}", msg)),
+        .ReadOnlyPath(p) => f.write(fmt.str("path '{}' is read-only inside the pod", p)),
+        .QuotaExceeded(msg) => f.write(fmt.str("pod quota exceeded: {}", msg)),
+        .NotFound(p) => f.write(fmt.str("pod file not found: '{}'", p)),
+        .CorruptImage(msg) => f.write(fmt.str("corrupt .botpod image: {}", msg)),
+        .Io(msg) => f.write(fmt.str("pod I/O error: {}", msg)),
+        .UseError(msg) => f.write(fmt.str("use directive error: {}", msg)),
+        .Vm(ve) => f.write(fmt.str("{}", ve)),
+    }
+}
+
+/// Resource limits and identity for a `BotPod`.
+pub struct PodConfig {
+    pub name: str = "default";
+    pub max_fs_bytes: usize = DEFAULT_MAX_FS_BYTES;
+    pub max_files: usize = DEFAULT_MAX_FILES;
+    pub fuel_limit: u64 = DEFAULT_FUEL_LIMIT;
+    pub mem_limit: usize = DEFAULT_MEM_LIMIT;
+    pub max_output_bytes: usize = DEFAULT_MAX_OUTPUT_BYTES;
+    pub seed_stdlib: bool = true;
+}
+
+/// One file stored in the BotPod virtual filesystem.
+pub struct VfsFile {
+    pub path: str;
+    pub content: str;
+}
+
+/// One persisted conversation turn attached to the BotPod.
+pub struct Turn {
+    pub role: str;
+    pub content: str;
+    pub meta: str;
+}
+
+/// Immutable checkpoint of a BotPod's VFS and conversation context.
+pub struct PodSnapshot {
+    files: List[VfsFile];
+    fs_bytes: usize;
+    turns: List[Turn];
+}
+
+/// Result of running a BunnyHopper Script program inside a `BotPod`.
+pub struct RunOutput {
+    pub value: bhopvm.Value;
+    pub stdout: str;
+    pub stats: bhopvm.VmStats;
+}
+
+/// Self-contained agent pod holding VFS (`/home/`, `/inbox/`, `/outbox/`) and
+/// persisted conversation context.
+pub struct BotPod {
+    pub config: PodConfig;
+    files: List[VfsFile];
+    fs_bytes: usize;
+    turns: List[Turn];
+}
+
+// ---- Strict VFS path validation --------------------------------------------
+
+/// Validate and normalize a pod VFS path.
+/// Must start with `/home/`, `/inbox/`, or `/outbox/`, with no `..`, `.`, `//`, or NUL.
+pub fn normalize_pod_path(raw: str) str ! PodError {
+    if (raw.len() == 0 || raw.len() > 256) {
+        fail .InvalidPath("path must be 1..256 bytes");
+    }
+    if (!raw.starts_with("/home/") && !raw.starts_with("/inbox/") && !raw.starts_with("/outbox/")) {
+        fail .InvalidPath(fmt.str("'{}' must be under /home/, /inbox/, or /outbox/", raw));
+    }
+    if (raw.ends_with("/")) {
+        fail .InvalidPath(fmt.str("'{}' must name a file, not a directory", raw));
+    }
+    if (raw.contains("//")) {
+        fail .InvalidPath(fmt.str("'{}' contains empty path segment", raw));
+    }
+    for (i in 0..raw.len()) {
+        if (raw[i] == 0) { fail .InvalidPath("path contains NUL byte"); }
+    }
+    var bad_seg = false;
+    raw.split("/") do(seg) {
+        if (seg == "." || seg == "..") { bad_seg = true; }
+    };
+    if (bad_seg) {
+        fail .InvalidPath(fmt.str("'{}' contains '.' or '..' segment", raw));
+    }
+    return raw;
+}
+
+fn is_agent_writable(path: str) bool {
+    return path.starts_with("/home/") || path.starts_with("/outbox/");
+}
+
+// ---- BotPod lifecycle & VFS APIs -------------------------------------------
+
+/// Create a new empty `BotPod` (pre-seeding `/home/lib/` utilities when `seed_stdlib` is true).
+pub fn BotPod.new(config: PodConfig) BotPod {
+    var pod = BotPod{
+        config = config,
+        files = List[VfsFile].new(),
+        fs_bytes = 0,
+        turns = List[Turn].new(),
+    };
+    if (pod.config.seed_stdlib) {
+        _ = pod.vfs_write_internal("/home/lib/parse.ks", KS_LIB_PARSE) catch (_) {};
+        _ = pod.vfs_write_internal("/home/lib/csv.ks", KS_LIB_CSV) catch (_) {};
+        _ = pod.vfs_write_internal("/home/lib/stats.ks", KS_LIB_STATS) catch (_) {};
+        _ = pod.vfs_write_internal("/home/lib/sort.ks", KS_LIB_SORT) catch (_) {};
+        _ = pod.vfs_write_internal("/home/lib/json.ks", KS_LIB_JSON) catch (_) {};
+        _ = pod.vfs_write_internal("/home/lib/kv.ks", KS_LIB_KV) catch (_) {};
+        _ = pod.vfs_write_internal("/home/lib/table.ks", KS_LIB_TABLE) catch (_) {};
+        _ = pod.vfs_write_internal("/home/lib/re.ks", KS_LIB_RE) catch (_) {};
+    }
+    return move pod;
+}
+
+pub fn BotPod.default() BotPod {
+    return BotPod.new(PodConfig{});
+}
+
+/// Current uncompressed bytes used across `/home/`, `/inbox/`, and `/outbox/`.
+pub fn BotPod.used_bytes(self) usize {
+    return self.fs_bytes;
+}
+
+/// Number of files currently stored in the pod VFS.
+pub fn BotPod.file_count(self) usize {
+    return self.files.len();
+}
+
+fn BotPod.find_file_idx(self, norm_path: str) ?usize {
+    for (i, f in self.files) {
+        if (f.path == norm_path) { return i; }
+    }
+    return null;
+}
+
+fn BotPod.vfs_write_internal(mut self, raw_path: str, content: str) void ! PodError {
+    let norm = try normalize_pod_path(raw_path);
+    if let (idx = self.find_file_idx(norm)) {
+        let old_sz = self.files[idx].path.len() + self.files[idx].content.len();
+        let new_sz = norm.len() + content.len();
+        let next_total = self.fs_bytes - old_sz + new_sz;
+        if (next_total > self.config.max_fs_bytes) {
+            fail .QuotaExceeded(fmt.str("VFS limit {} bytes exceeded", self.config.max_fs_bytes));
+        }
+        self.files[idx].content = content;
+        self.fs_bytes = next_total;
+    } else {
+        if (self.files.len() >= self.config.max_files) {
+            fail .QuotaExceeded(fmt.str("VFS file count limit {} exceeded", self.config.max_files));
+        }
+        let add_sz = norm.len() + content.len();
+        if (self.fs_bytes + add_sz > self.config.max_fs_bytes) {
+            fail .QuotaExceeded(fmt.str("VFS limit {} bytes exceeded", self.config.max_fs_bytes));
+        }
+        self.files.push(VfsFile{ path = norm, content = content });
+        self.fs_bytes += add_sz;
+    }
+}
+
+fn BotPod.vfs_read_internal(self, raw_path: str) str ! PodError {
+    let norm = try normalize_pod_path(raw_path);
+    if let (idx = self.find_file_idx(norm)) {
+        return self.files[idx].content;
+    }
+    fail .NotFound(norm);
+}
+
+fn BotPod.vfs_remove_internal(mut self, raw_path: str) bool ! PodError {
+    let norm = try normalize_pod_path(raw_path);
+    if let (idx = self.find_file_idx(norm)) {
+        let old_sz = self.files[idx].path.len() + self.files[idx].content.len();
+        self.fs_bytes -= old_sz;
+        let last = self.files.len() - 1;
+        if (idx != last) {
+            self.files[idx] = VfsFile{ path = self.files[last].path, content = self.files[last].content };
+        }
+        _ = self.files.pop();
+        return true;
+    }
+    return false;
+}
+
+/// Host API: drop an incoming file into `/inbox/<name>`.
+pub fn BotPod.deliver(mut self, name: str, content: str) void ! PodError {
+    try self.vfs_write_internal(fmt.str("/inbox/{}", name), content);
+}
+
+/// Host API: remove all files currently in `/inbox/`.
+pub fn BotPod.clear_inbox(mut self) {
+    self.clear_prefix("/inbox/");
+}
+
+/// Host API: list all files currently staged in `/outbox/`.
+pub fn BotPod.outbox_list(self) List[str] {
+    return self.list_prefix("/outbox/");
+}
+
+/// Host API: read a file from `/outbox/<name>`.
+pub fn BotPod.outbox_read(self, name: str) ?str {
+    let p = fmt.str("/outbox/{}", name);
+    if let (idx = self.find_file_idx(p)) {
+        return self.files[idx].content;
+    }
+    return null;
+}
+
+/// Host API: remove all files currently in `/outbox/`.
+pub fn BotPod.clear_outbox(mut self) {
+    self.clear_prefix("/outbox/");
+}
+
+/// Host API: read any file from `/home/<rel>`.
+pub fn BotPod.home_read(self, rel: str) ?str {
+    let p = fmt.str("/home/{}", rel);
+    if let (idx = self.find_file_idx(p)) {
+        return self.files[idx].content;
+    }
+    return null;
+}
+
+/// Host API: write a file into `/home/<rel>`.
+pub fn BotPod.home_write(mut self, rel: str, content: str) void ! PodError {
+    try self.vfs_write_internal(fmt.str("/home/{}", rel), content);
+}
+
+/// List all VFS paths matching `prefix` (e.g. `"/home/"`, `"/inbox/"`, `"/outbox/"`, `""`).
+pub fn BotPod.list_prefix(self, prefix: str) List[str] {
+    var out = List[str].new();
+    for (f in self.files) {
+        if (prefix.len() == 0 || f.path.starts_with(prefix)) {
+            out.push(f.path);
+        }
+    }
+    return move out;
+}
+
+fn BotPod.clear_prefix(mut self, prefix: str) {
+    var kept = List[VfsFile].new();
+    var bytes: usize = 0;
+    for (f in self.files) {
+        if (!f.path.starts_with(prefix)) {
+            bytes += f.path.len() + f.content.len();
+            kept.push(VfsFile{ path = f.path, content = f.content });
+        }
+    }
+    self.files = move kept;
+    self.fs_bytes = bytes;
+}
+
+// ---- Conversation context APIs ---------------------------------------------
+
+/// Append a conversation turn to the pod's persisted context.
+pub fn BotPod.add_turn(mut self, role: str, content: str, meta: str) {
+    self.turns.push(Turn{ role = role, content = content, meta = meta });
+}
+
+/// Number of persisted conversation turns.
+pub fn BotPod.turn_count(self) usize {
+    return self.turns.len();
+}
+
+/// Read turn at index `idx`.
+pub fn BotPod.turn_at(self, idx: usize) ?Turn {
+    if (idx >= self.turns.len()) { return null; }
+    return Turn{
+        role = self.turns[idx].role,
+        content = self.turns[idx].content,
+        meta = self.turns[idx].meta,
+    };
+}
+
+// ---- Snapshots & atomic rollback -------------------------------------------
+
+/// Capture an in-memory snapshot of both VFS and conversation context.
+pub fn BotPod.snapshot(self) PodSnapshot {
+    var fc = List[VfsFile].with_capacity(self.files.len());
+    for (f in self.files) {
+        fc.push(VfsFile{ path = f.path, content = f.content });
+    }
+    var tc = List[Turn].with_capacity(self.turns.len());
+    for (t in self.turns) {
+        tc.push(Turn{ role = t.role, content = t.content, meta = t.meta });
+    }
+    return PodSnapshot{ files = move fc, fs_bytes = self.fs_bytes, turns = move tc };
+}
+
+/// Atomically restore both VFS and conversation context from `snap`.
+pub fn BotPod.restore(mut self, snap: PodSnapshot) {
+    var fc = List[VfsFile].with_capacity(snap.files.len());
+    for (f in snap.files) {
+        fc.push(VfsFile{ path = f.path, content = f.content });
+    }
+    var tc = List[Turn].with_capacity(snap.turns.len());
+    for (t in snap.turns) {
+        tc.push(Turn{ role = t.role, content = t.content, meta = t.meta });
+    }
+    self.files = move fc;
+    self.fs_bytes = snap.fs_bytes;
+    self.turns = move tc;
+}
+
+// ---- Disk persistence (LZ4-compressed atomic `.botpod` save/load) ----------
+
+/// Save this BotPod atomically to `path` as an LZ4-compressed `.botpod` image.
+/// Returns the compressed byte size written on disk.
+pub fn BotPod.save(self, path: str) usize ! PodError {
+    let encoded = encode_pod_image(self);
+    let tmp = fmt.str("{}.tmp", path);
+    fs.write(tmp, encoded[..]) catch (e) fail .Io(fmt.str("write '{}': {}", tmp, e));
+    fs.rename(tmp, path) catch (e) fail .Io(fmt.str("rename '{}' -> '{}': {}", tmp, path, e));
+    return encoded.len();
+}
+
+/// Load and integrity-check a `.botpod` image from disk.
+pub fn BotPod.load(path: str) BotPod ! PodError {
+    let raw = fs.read(path) catch (e) fail .Io(fmt.str("read '{}': {}", path, e));
+    return try decode_pod_image(raw[..]);
+}
+
+// ---- `use "/home/lib/...";` VFS module resolution --------------------------
+
+fn parse_use_path(line: str) ?str {
+    let t = line.trim();
+    if (!t.starts_with("use \"") || !t.ends_with("\";")) {
+        return null;
+    }
+    if let (pair = t.cut("use \"")) {
+        if let (inner_pair = pair.1 .cut("\";")) {
+            if (inner_pair.0 .len() > 0 && inner_pair.1 .len() == 0) {
+                return inner_pair.0;
+            }
+        }
+    }
+    return null;
+}
+
+fn resolve_uses_rec(
+    pod: BotPod,
+    src: str,
+    loaded: mut List[str],
+    out: mut StringBuilder,
+    depth: usize
+) void ! PodError {
+    if (depth > 16) {
+        fail .UseError("maximum use nesting depth (16) exceeded");
+    }
+    var use_paths = List[str].new();
+    var body = StringBuilder.new();
+    src.split("\n") do(line) {
+        if let (up = parse_use_path(line)) {
+            use_paths.push(up);
+        } else {
+            body.push(line);
+            body.push("\n");
+        }
+    };
+    for (up in use_paths) {
+        let norm = try normalize_pod_path(up);
+        var seen = false;
+        for (lp in loaded) {
+            if (lp == norm) { seen = true; break; }
+        }
+        if (seen) { continue; }
+        loaded.push(norm);
+        let mod_src = pod.vfs_read_internal(norm) catch (_) fail .UseError(fmt.str("cannot find module '{}'", norm));
+        try resolve_uses_rec(pod, mod_src, mut loaded, mut out, depth + 1);
+    }
+    out.push(body.finish());
+}
+
+fn resolve_script_uses(pod: BotPod, script: str) str ! PodError {
+    var loaded = List[str].new();
+    var out = StringBuilder.new();
+    try resolve_uses_rec(pod, script, mut loaded, mut out, 0);
+    return out.finish();
+}
+
+// ---- BunnyHopper Script execution inside the BotPod --------------------------------
+
+struct OutState {
+    buf: StringBuilder;
+    bytes: usize;
+    limit: usize;
+}
+
+fn BotPod.exec_script(mut self, script: str, use_jit: bool) RunOutput ! PodError {
+    let resolved = try resolve_script_uses(self, script);
+    var out_state = OutState{
+        buf = StringBuilder.new(),
+        bytes = 0,
+        limit = self.config.max_output_bytes,
+    };
+
+    let pod_addr = unsafe { bitcast[usize](ptr_of(mut self)) };
+    let out_addr = unsafe { bitcast[usize](ptr_of(mut out_state)) };
+
+    var vm = bhopvm.Vm.new(bhopvm.VmConfig{
+        fuel_limit = self.config.fuel_limit,
+        mem_limit = self.config.mem_limit,
+    });
+
+    // print(s: str) -> void
+    var p_print = List[bhopvm.ValType].new();
+    p_print.push(.Str);
+    vm.register_fn("print", move p_print, .Void, fn(args: List[bhopvm.Value]) bhopvm.Value ! str {
+        let s = match (args[0]) { .Str(v) => v, _ => "" };
+        let st = unsafe { bitcast[*OutState](out_addr) };
+        let add = s.len() + 1;
+        if (unsafe { (*st).bytes + add > (*st).limit }) {
+            fail "stdout output limit exceeded";
+        }
+        unsafe {
+            (*st).buf.push(s);
+            (*st).buf.push("\n");
+            (*st).bytes += add;
+        }
+        return .Void;
+    });
+
+    // fs_read(path: str) -> str
+    var p_read = List[bhopvm.ValType].new();
+    p_read.push(.Str);
+    vm.register_fn("fs_read", move p_read, .Str, fn(args: List[bhopvm.Value]) bhopvm.Value ! str {
+        let p = match (args[0]) { .Str(v) => v, _ => "" };
+        let pod = unsafe { bitcast[*BotPod](pod_addr) };
+        let content = unsafe { (*pod).vfs_read_internal(p) } catch (e) fail fmt.str("{}", e);
+        return .Str(content);
+    });
+
+    // fs_write(path: str, data: str) -> void
+    var p_write = List[bhopvm.ValType].new();
+    p_write.push(.Str);
+    p_write.push(.Str);
+    vm.register_fn("fs_write", move p_write, .Void, fn(args: List[bhopvm.Value]) bhopvm.Value ! str {
+        let p = match (args[0]) { .Str(v) => v, _ => "" };
+        let data = match (args[1]) { .Str(v) => v, _ => "" };
+        let norm = normalize_pod_path(p) catch (e) fail fmt.str("{}", e);
+        if (!is_agent_writable(norm)) {
+            fail fmt.str("path '{}' is read-only inside the pod", norm);
+        }
+        let pod = unsafe { bitcast[*BotPod](pod_addr) };
+        _ = unsafe { (*pod).vfs_write_internal(norm, data) } catch (e) fail fmt.str("{}", e);
+        return .Void;
+    });
+
+    // fs_exists(path: str) -> bool
+    var p_exists = List[bhopvm.ValType].new();
+    p_exists.push(.Str);
+    vm.register_fn("fs_exists", move p_exists, .Bool, fn(args: List[bhopvm.Value]) bhopvm.Value ! str {
+        let p = match (args[0]) { .Str(v) => v, _ => "" };
+        let norm = normalize_pod_path(p) catch (_) { return .Bool(false); };
+        let pod = unsafe { bitcast[*BotPod](pod_addr) };
+        if (unsafe { (*pod).find_file_idx(norm) } != null) {
+            return .Bool(true);
+        }
+        return .Bool(false);
+    });
+
+    // fs_list(prefix: str) -> List[str]
+    var p_list = List[bhopvm.ValType].new();
+    p_list.push(.Str);
+    vm.register_fn("fs_list", move p_list, bhopvm.ValType.List(.Str), fn(args: List[bhopvm.Value]) bhopvm.Value ! str {
+        let pref = match (args[0]) { .Str(v) => v, _ => "" };
+        let pod = unsafe { bitcast[*BotPod](pod_addr) };
+        let paths = unsafe { (*pod).list_prefix(pref) };
+        var vals = List[bhopvm.Value].with_capacity(paths.len());
+        for (p in paths) { vals.push(.Str(p)); }
+        return .List(move vals);
+    });
+
+    // fs_remove(path: str) -> bool
+    var p_rm = List[bhopvm.ValType].new();
+    p_rm.push(.Str);
+    vm.register_fn("fs_remove", move p_rm, .Bool, fn(args: List[bhopvm.Value]) bhopvm.Value ! str {
+        let p = match (args[0]) { .Str(v) => v, _ => "" };
+        let norm = normalize_pod_path(p) catch (e) fail fmt.str("{}", e);
+        if (!is_agent_writable(norm)) {
+            fail fmt.str("path '{}' is read-only inside the pod", norm);
+        }
+        let pod = unsafe { bitcast[*BotPod](pod_addr) };
+        let removed = unsafe { (*pod).vfs_remove_internal(norm) } catch (e) fail fmt.str("{}", e);
+        return .Bool(removed);
+    });
+
+    let res = if (use_jit) vm.eval_jit(resolved) catch (ve) fail .Vm(ve) else vm.eval(resolved) catch (ve) fail .Vm(ve);
+
+    return RunOutput{
+        value = move res.value,
+        stdout = out_state.buf.finish(),
+        stats = res.stats,
+    };
+}
+
+/// Compile, verify, and execute BunnyHopper Script inside this BotPod using the native JIT.
+pub fn BotPod.run(mut self, script: str) RunOutput ! PodError {
+    return try self.exec_script(script, true);
+}
+
+/// Compile, verify, and execute BunnyHopper Script inside this BotPod using the interpreter.
+pub fn BotPod.run_interp(mut self, script: str) RunOutput ! PodError {
+    return try self.exec_script(script, false);
+}

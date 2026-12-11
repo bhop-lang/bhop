@@ -1,0 +1,801 @@
+// Exact CPU reference forward pass for Qwen4 (`qwen4exp`, e.g. Qwen4-35B-A3B).
+
+import "std/math";
+
+import "pkg/gguf";
+import "pkg/llmserve/common" as cm;
+import "pkg/quant";
+
+@inline pure fn q4_silu(x: f32) f32 {
+    return x / (1.0 + math.exp[f32](-x));
+}
+
+@inline pure fn q4_softplus(x: f32) f32 {
+    if (x > 20.0) { return x; }
+    if (x < -20.0) { return math.exp[f32](x); }
+    return math.log[f32](1.0 + math.exp[f32](x));
+}
+
+fn q4_read_f32_slice(f: gguf.GgufFile, w: cm.WeightRef, dst: []mut f32) {
+    let n = dst.len();
+    if (w.ggml_type == .F32) {
+        f.with_bytes_range(w.byte_off, w.byte_len) do(wb) {
+            for (i in 0..n) {
+                let bits = (wb[i * 4] as u32) |
+                ((wb[i * 4 + 1] as u32) << 8) |
+                ((wb[i * 4 + 2] as u32) << 16) |
+                ((wb[i * 4 + 3] as u32) << 24);
+                dst[i] = unsafe { bitcast[f32](bits) };
+            }
+        };
+    } else {
+        f.with_bytes_range(w.byte_off, w.byte_len) do(wb) {
+            _ = quant.dequant_row(w.ggml_type, wb, mut dst) catch (_) {};
+        };
+    }
+}
+
+fn q4_matvec(f: gguf.GgufFile, w: cm.WeightRef, rows: usize, cols: usize, x: []f32, out: []mut f32) void ! cm.InklingError {
+    var err: ?cm.InklingError = cm.InklingError.InvalidModel;
+    f.with_bytes_range(w.byte_off, w.byte_len) do(wb) {
+        err = null;
+        quant.matvec(w.ggml_type, wb, rows, cols, x, mut out) catch (_) { err = cm.InklingError.InvalidModel; break; };
+    };
+    if let (e = err) { fail e; }
+}
+
+fn q4_matvec_expert(f: gguf.GgufFile, w: cm.WeightRef, exp_idx: usize, rows: usize, cols: usize, x: []f32, out: []mut f32) void ! cm.InklingError {
+    let rb = quant.row_bytes(w.ggml_type, cols);
+    let exp_bytes = rows * rb;
+    let exp_off = w.byte_off + exp_idx * exp_bytes;
+    var err: ?cm.InklingError = cm.InklingError.InvalidModel;
+    f.with_bytes_range(exp_off, exp_bytes) do(wb) {
+        err = null;
+        quant.matvec(w.ggml_type, wb, rows, cols, x, mut out) catch (_) { err = cm.InklingError.InvalidModel; break; };
+    };
+    if let (e = err) { fail e; }
+}
+
+fn q4_rms_norm(x: []f32, w: []f32, eps: f32, out: []mut f32) {
+    let n = x.len();
+    var ss: f32 = 0.0;
+    for (i in 0..n) { ss = ss + x[i] * x[i]; }
+    let inv = 1.0 / math.sqrt[f32](ss / (n as f32) + eps);
+    for (i in 0..n) { out[i] = x[i] * inv * w[i]; }
+}
+
+fn q4_grouped_rms_norm(x: []f32, w: []f32, d: usize, hc: usize, eps: f32, out: []mut f32) {
+    for (s in 0..hc) {
+        let base = s * d;
+        var ss: f32 = 0.0;
+        for (i in 0..d) {
+            let v = x[base + i];
+            ss = ss + v * v;
+        }
+        let inv = 1.0 / math.sqrt[f32](ss / (d as f32) + eps);
+        for (i in 0..d) {
+            out[base + i] = x[base + i] * inv * w[base + i];
+        }
+    }
+}
+
+fn q4_l2_norm_inplace(x: []mut f32, eps: f32) {
+    let n = x.len();
+    var ss: f32 = 0.0;
+    for (i in 0..n) { ss = ss + x[i] * x[i]; }
+    let inv = 1.0 / math.sqrt[f32](ss + eps);
+    for (i in 0..n) { x[i] = x[i] * inv; }
+}
+
+// NeoX half-split partial RoPE on the first `rope_dim` elements of a head.
+fn q4_apply_rope_neox(head: []mut f32, pos: usize, rope_dim: usize, freq_base: f32) {
+    let half = rope_dim / 2;
+    let p = pos as f32;
+    for (i in 0..half) {
+        let exponent = -((2 * i) as f32) / (rope_dim as f32);
+        let theta = p * math.pow[f32](freq_base, exponent);
+        let c = math.cos[f32](theta);
+        let s = math.sin[f32](theta);
+        let x0 = head[i];
+        let x1 = head[i + half];
+        head[i] = x0 * c - x1 * s;
+        head[i + half] = x0 * s + x1 * c;
+    }
+}
+
+/// Per-layer recurrent & KV cache state for `Qwen4Model`.
+pub struct Qwen4LayerState {
+    pub is_recr: bool;
+    pub is_ple: bool;
+    // GDN conv state: [(conv_kernel - 1) * conv_dim]
+    pub ssm_conv: List[f32];
+    // GDN recurrent state: [num_v_heads * head_v_dim * head_v_dim]
+    pub ssm_state: List[f32];
+    // Full-attention KV cache: [max_ctx * n_heads_kv * head_dim]
+    pub k_cache: List[f32];
+    pub v_cache: List[f32];
+    // QSA raw indexer keys: [max_ctx * idx_head_dim]
+    pub idx_k_raw: List[f32];
+    // PLE dilated conv history: [(ple_conv_kernel - 1) * ple_ngram_size * hc * d_model]
+    pub ple_conv: List[f32];
+}
+
+/// Mutable inference state for `Qwen4Model` CPU execution.
+pub struct Qwen4State {
+    pub pos: usize;
+    pub max_ctx: usize;
+    pub tok_history: List[u32];
+    pub layers: List[Qwen4LayerState];
+    pub res_hc: List[f32];
+    pub logits: List[f32];
+}
+
+fn q4_zeros(n: usize) List[f32] {
+    var out = List[f32].with_capacity(n);
+    for (_ in 0..n) { out.push(0.0); }
+    return move out;
+}
+
+/// Allocates zero-initialized inference state for `m` up to `max_ctx` tokens.
+pub fn Qwen4State.new(m: Qwen4Model, max_ctx: usize) Qwen4State {
+    let hc_dim = m.cfg.hc_count * m.cfg.d_model;
+    let conv_dim = m.cfg.ssm_state_size * m.cfg.ssm_n_group * 2 + m.cfg.ssm_state_size * m.cfg.ssm_dt_rank;
+    let kv_dim = m.cfg.n_heads_kv * m.cfg.head_dim;
+
+    var layers = List[Qwen4LayerState].with_capacity(m.cfg.n_layer);
+    for (il in 0..m.cfg.n_layer) {
+        let recr = m.cfg.is_recr[il];
+        let ple = m.cfg.has_ple && il == m.cfg.ple_layer;
+        var ssm_conv = List[f32].new();
+        var ssm_state = List[f32].new();
+        var k_cache = List[f32].new();
+        var v_cache = List[f32].new();
+        var idx_k_raw = List[f32].new();
+        var ple_conv = List[f32].new();
+        if (recr) {
+            ssm_conv = q4_zeros((m.cfg.ssm_conv_kernel - 1) * conv_dim);
+            ssm_state = q4_zeros(m.cfg.ssm_dt_rank * m.cfg.ssm_state_size * m.cfg.ssm_state_size);
+        } else {
+            k_cache = q4_zeros(max_ctx * kv_dim);
+            v_cache = q4_zeros(max_ctx * kv_dim);
+            if (m.cfg.idx_head_dim > 0) {
+                idx_k_raw = q4_zeros(max_ctx * m.cfg.idx_head_dim);
+            }
+        }
+        if (ple) {
+            let hist = (m.cfg.ple_conv_kernel - 1) * m.cfg.ple_ngram_size;
+            ple_conv = q4_zeros(hist * hc_dim);
+        }
+        layers.push(Qwen4LayerState{
+            is_recr = recr,
+            is_ple = ple,
+            ssm_conv = move ssm_conv,
+            ssm_state = move ssm_state,
+            k_cache = move k_cache,
+            v_cache = move v_cache,
+            idx_k_raw = move idx_k_raw,
+            ple_conv = move ple_conv,
+        });
+    }
+    return Qwen4State{
+        pos = 0,
+        max_ctx = max_ctx,
+        tok_history = List[u32].with_capacity(max_ctx),
+        layers = move layers,
+        res_hc = q4_zeros(hc_dim),
+        logits = q4_zeros(m.cfg.vocab_size),
+    };
+}
+
+/// Computes the PLE n-gram hash row indices for `tok` given `history` (previous tokens)
+/// and gathers + dequantizes the `ple_n_heads * ple_head_dim` embedding vector into `out`.
+pub fn qwen4_gather_ple(m: Qwen4Model, history: []u32, tok: u32, out: []mut f32) void ! cm.InklingError {
+    let n_gram = m.cfg.ple_ngram_size;
+    let per_gram = m.cfg.ple_heads_per_ngram;
+    let eos = m.cfg.ple_eos_token_id;
+    let hdim = m.cfg.ple_head_dim;
+
+    var ctx = [8]u64{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    ctx[0] = tok as u64;
+    var cut = false;
+    let hlen = history.len();
+    for (s in 1..n_gram) {
+        if (cut || s > hlen) {
+            cut = true;
+            ctx[s] = eos as u64;
+        } else {
+            let t = history[hlen - s];
+            if (t == eos) {
+                cut = true;
+                ctx[s] = eos as u64;
+            } else {
+                ctx[s] = t as u64;
+            }
+        }
+    }
+
+    var rows = [32]usize{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var ri: usize = 0;
+    for (n in 2..=n_gram) {
+        var mixed: u64 = ctx[0] *% m.cfg.ple_multipliers[0];
+        for (j in 1..n) {
+            mixed = mixed ^ (ctx[j] *% m.cfg.ple_multipliers[j]);
+        }
+        let base = (n - 2) * per_gram;
+        for (g in 0..per_gram) {
+            let hi = base + g;
+            let r = (mixed % m.cfg.ple_head_vocab_sizes[hi]) + m.cfg.ple_head_offsets[hi];
+            rows[ri] = r as usize;
+            ri += 1;
+        }
+    }
+
+    let w = m.per_layer_tok_embd;
+    let rb = quant.row_bytes(w.ggml_type, hdim);
+    var err: ?cm.InklingError = null;
+    for (h in 0..m.cfg.ple_n_heads) {
+        let off = w.byte_off + rows[h] * rb;
+        m.store.with_bytes_range(w, off, rb) do(rb_bytes) {
+            quant.dequant_row(w.ggml_type, rb_bytes, mut out[h * hdim..(h + 1) * hdim]) catch (_) {
+                err = cm.InklingError.InvalidModel;
+            };
+        };
+    }
+    if let (e = err) { fail e; }
+}
+
+fn q4_hc_mix(
+    m: Qwen4Model,
+    res_hc: []f32,
+    w_norm: cm.WeightRef,
+    w_di: cm.WeightRef,
+    w_down: cm.WeightRef,
+    w_inj: cm.WeightRef,
+    w_up: cm.WeightRef,
+    want_inject: bool,
+    mixed_out: []mut f32,
+    inject_out: []mut f32
+) void ! cm.InklingError {
+    let d = m.cfg.d_model;
+    let hc = m.cfg.hc_count;
+    let hc_dim = hc * d;
+    let lr = m.cfg.hc_low_rank;
+    let inv_hc: f32 = 1.0 / (hc as f32);
+
+    var norm_w = q4_zeros(hc_dim);
+    q4_read_f32_slice(m.store.files[0], w_norm, mut norm_w[..]);
+    var xn = q4_zeros(hc_dim);
+    q4_grouped_rms_norm(res_hc, norm_w[..], d, hc, m.cfg.rms_eps, mut xn[..]);
+
+    var lo = q4_zeros(lr);
+    if (w_di.valid) {
+        var lo_inj = q4_zeros(lr + hc);
+        try q4_matvec(m.store.files[0], w_di, lr + hc, hc_dim, xn[..], mut lo_inj[..]);
+        for (i in 0..lr) { lo[i] = q4_silu(lo_inj[i] * inv_hc); }
+        if (want_inject) {
+            for (s in 0..hc) { inject_out[s] = lo_inj[lr + s] * inv_hc; }
+        }
+    } else {
+        try q4_matvec(m.store.files[0], w_down, lr, hc_dim, xn[..], mut lo[..]);
+        for (i in 0..lr) { lo[i] = q4_silu(lo[i] * inv_hc); }
+        if (want_inject && w_inj.valid) {
+            try q4_matvec(m.store.files[0], w_inj, hc, hc_dim, xn[..], mut inject_out);
+            for (s in 0..hc) { inject_out[s] = inject_out[s] * inv_hc; }
+        }
+    }
+
+    var gate = q4_zeros(hc_dim);
+    try q4_matvec(m.store.files[0], w_up, hc_dim, lr, lo[..], mut gate[..]);
+
+    for (i in 0..d) {
+        var acc: f32 = 0.0;
+        for (s in 0..hc) {
+            let idx = s * d + i;
+            acc = acc + xn[idx] * cm.sigmoid_f32(gate[idx]);
+        }
+        mixed_out[i] = acc * inv_hc;
+    }
+}
+
+fn q4_hc_combine(res_hc: []mut f32, block_out: []f32, inject: []f32, d: usize, hc: usize) {
+    for (s in 0..hc) {
+        let w = 2.0 * cm.sigmoid_f32(inject[s]);
+        let base = s * d;
+        for (i in 0..d) {
+            res_hc[base + i] = res_hc[base + i] + block_out[i] * w;
+        }
+    }
+}
+
+fn q4_run_ple(m: Qwen4Model, lw: Qwen4LayerWeights, ls: mut Qwen4LayerState, ple_emb: []f32, res_hc: []mut f32) void ! cm.InklingError {
+    let d = m.cfg.d_model;
+    let hc = m.cfg.hc_count;
+    let hc_dim = hc * d;
+    let emb_dim = m.cfg.ple_n_heads * m.cfg.ple_head_dim;
+
+    var key = q4_zeros(hc_dim);
+    var val = q4_zeros(d);
+    try q4_matvec(m.store.files[0], lw.ple_key, hc_dim, emb_dim, ple_emb, mut key[..]);
+    try q4_matvec(m.store.files[0], lw.ple_value, d, emb_dim, ple_emb, mut val[..]);
+
+    var nk_w = q4_zeros(hc_dim);
+    var nq_w = q4_zeros(hc_dim);
+    var nc_w = q4_zeros(hc_dim);
+    q4_read_f32_slice(m.store.files[0], lw.ple_norm_key, mut nk_w[..]);
+    q4_read_f32_slice(m.store.files[0], lw.ple_norm_query, mut nq_w[..]);
+    q4_read_f32_slice(m.store.files[0], lw.ple_norm_conv, mut nc_w[..]);
+
+    var key_n = q4_zeros(hc_dim);
+    var qry_n = q4_zeros(hc_dim);
+    q4_grouped_rms_norm(key[..], nk_w[..], d, hc, m.cfg.rms_eps, mut key_n[..]);
+    q4_grouped_rms_norm(res_hc[..], nq_w[..], d, hc, m.cfg.rms_eps, mut qry_n[..]);
+
+    let inv_sqrt_d: f32 = 1.0 / math.sqrt[f32](d as f32);
+    var gated = q4_zeros(hc_dim);
+    for (s in 0..hc) {
+        let base = s * d;
+        var dot_s: f32 = 0.0;
+        for (i in 0..d) { dot_s = dot_s + key_n[base + i] * qry_n[base + i]; }
+        let sv = dot_s * inv_sqrt_d;
+        let abs_sv = if (sv < 0.0) - sv else sv;
+        let clamped = if (abs_sv < 1.0e-6) 1.0e-6 else abs_sv;
+        let mag = math.sqrt[f32](clamped);
+        let sgn: f32 = if (sv > 0.0) 1.0 else if (sv < 0.0) - 1.0 else 0.0;
+        let g = cm.sigmoid_f32(sgn * mag);
+        for (i in 0..d) { gated[base + i] = val[i] * g; }
+    }
+
+    var normed = q4_zeros(hc_dim);
+    q4_grouped_rms_norm(gated[..], nc_w[..], d, hc, m.cfg.rms_eps, mut normed[..]);
+
+    let kern = m.cfg.ple_conv_kernel;
+    let dil = m.cfg.ple_ngram_size;
+    let hist = (kern - 1) * dil;
+    var cw = q4_zeros(kern * hc_dim);
+    q4_read_f32_slice(m.store.files[0], lw.ple_conv1d, mut cw[..]);
+
+    var conv_out = q4_zeros(hc_dim);
+    for (ch in 0..hc_dim) {
+        var acc: f32 = cw[ch * kern + (kern - 1)] * normed[ch];
+        for (k in 0..kern - 1) {
+            let age = (kern - 1 - k) * dil;
+            let slot = hist - age;
+            acc = acc + cw[ch * kern + k] * ls.ple_conv[slot * hc_dim + ch];
+        }
+        conv_out[ch] = q4_silu(acc);
+    }
+
+    // Shift dilated conv history left by 1 frame and append `normed`.
+    for (f_i in 0..hist - 1) {
+        let dst_off = f_i * hc_dim;
+        let src_off = (f_i + 1) * hc_dim;
+        for (ch in 0..hc_dim) { ls.ple_conv[dst_off + ch] = ls.ple_conv[src_off + ch]; }
+    }
+    let last_off = (hist - 1) * hc_dim;
+    for (ch in 0..hc_dim) { ls.ple_conv[last_off + ch] = normed[ch]; }
+
+    for (i in 0..hc_dim) {
+        res_hc[i] = res_hc[i] + gated[i] + conv_out[i];
+    }
+}
+
+fn q4_run_gdn(m: Qwen4Model, lw: Qwen4LayerWeights, ls: mut Qwen4LayerState, cur: []f32, out: []mut f32) void ! cm.InklingError {
+    let d = m.cfg.d_model;
+    let hd = m.cfg.ssm_state_size;
+    let nk = m.cfg.ssm_n_group;
+    let nv = m.cfg.ssm_dt_rank;
+    let kdim = hd * nk;
+    let vdim = hd * nv;
+    let conv_dim = kdim * 2 + vdim;
+    let kern = m.cfg.ssm_conv_kernel;
+
+    var qkv = q4_zeros(conv_dim);
+    var z = q4_zeros(vdim);
+    if (lw.wqkv_z.valid) {
+        var qkvz = q4_zeros(conv_dim + vdim);
+        try q4_matvec(m.store.files[0], lw.wqkv_z, conv_dim + vdim, d, cur, mut qkvz[..]);
+        for (i in 0..conv_dim) { qkv[i] = qkvz[i]; }
+        for (i in 0..vdim) { z[i] = qkvz[conv_dim + i]; }
+    } else {
+        try q4_matvec(m.store.files[0], lw.wqkv, conv_dim, d, cur, mut qkv[..]);
+        try q4_matvec(m.store.files[0], lw.wqkv_gate, vdim, d, cur, mut z[..]);
+    }
+
+    var beta = q4_zeros(nv);
+    var alpha = q4_zeros(nv);
+    if (lw.ssm_beta_alpha.valid) {
+        var ba = q4_zeros(nv * 2);
+        try q4_matvec(m.store.files[0], lw.ssm_beta_alpha, nv * 2, d, cur, mut ba[..]);
+        for (h in 0..nv) { beta[h] = ba[h]; alpha[h] = ba[nv + h]; }
+    } else {
+        try q4_matvec(m.store.files[0], lw.ssm_beta, nv, d, cur, mut beta[..]);
+        try q4_matvec(m.store.files[0], lw.ssm_alpha, nv, d, cur, mut alpha[..]);
+    }
+
+    var dt_bias = q4_zeros(nv);
+    var ssm_a = q4_zeros(nv);
+    q4_read_f32_slice(m.store.files[0], lw.ssm_dt, mut dt_bias[..]);
+    q4_read_f32_slice(m.store.files[0], lw.ssm_a, mut ssm_a[..]);
+
+    var g = q4_zeros(nv);
+    for (h in 0..nv) {
+        beta[h] = cm.sigmoid_f32(beta[h]);
+        g[h] = ssm_a[h] * q4_softplus(alpha[h] + dt_bias[h]);
+    }
+
+    // Causal depthwise 1D conv + SiLU
+    var cw = q4_zeros(kern * conv_dim);
+    q4_read_f32_slice(m.store.files[0], lw.ssm_conv1d, mut cw[..]);
+    let hist = kern - 1;
+    var conv_out = q4_zeros(conv_dim);
+    for (ch in 0..conv_dim) {
+        var acc: f32 = cw[ch * kern + hist] * qkv[ch];
+        for (k in 0..hist) {
+            acc = acc + cw[ch * kern + k] * ls.ssm_conv[k * conv_dim + ch];
+        }
+        conv_out[ch] = q4_silu(acc);
+    }
+    for (k in 0..hist - 1) {
+        let dst_off = k * conv_dim;
+        let src_off = (k + 1) * conv_dim;
+        for (ch in 0..conv_dim) { ls.ssm_conv[dst_off + ch] = ls.ssm_conv[src_off + ch]; }
+    }
+    let last_off = (hist - 1) * conv_dim;
+    for (ch in 0..conv_dim) { ls.ssm_conv[last_off + ch] = qkv[ch]; }
+
+    // L2-norm Q and K per head
+    for (h in 0..nk) {
+        q4_l2_norm_inplace(mut conv_out[h * hd..(h + 1) * hd], m.cfg.rms_eps);
+        q4_l2_norm_inplace(mut conv_out[kdim + h * hd..kdim + (h + 1) * hd], m.cfg.rms_eps);
+    }
+
+    // Delta-rule recurrence per v-head (kh = h % nk)
+    let scale: f32 = 1.0 / math.sqrt[f32](hd as f32);
+    var rec_out = q4_zeros(vdim);
+    var delta = q4_zeros(hd);
+    for (h in 0..nv) {
+        let kh = h % nk;
+        let q_off = kh * hd;
+        let k_off = kdim + kh * hd;
+        let v_off = 2 * kdim + h * hd;
+        let s_off = h * hd * hd;
+        let decay = math.exp[f32](g[h]);
+        let bv = beta[h];
+
+        // S *= decay
+        for (idx in 0..hd * hd) { ls.ssm_state[s_off + idx] = ls.ssm_state[s_off + idx] * decay; }
+
+        // delta[j] = (v[j] - dot(S[j, :], k)) * beta
+        for (j in 0..hd) {
+            let row_off = s_off + j * hd;
+            var dot_sk: f32 = 0.0;
+            for (i in 0..hd) { dot_sk = dot_sk + ls.ssm_state[row_off + i] * conv_out[k_off + i]; }
+            delta[j] = (conv_out[v_off + j] - dot_sk) * bv;
+        }
+
+        // S[j, i] += delta[j] * k[i], and out[j] = dot(S[j, :], q) * scale
+        for (j in 0..hd) {
+            let row_off = s_off + j * hd;
+            let dj = delta[j];
+            var dot_sq: f32 = 0.0;
+            for (i in 0..hd) {
+                let nv_s = ls.ssm_state[row_off + i] + dj * conv_out[k_off + i];
+                ls.ssm_state[row_off + i] = nv_s;
+                dot_sq = dot_sq + nv_s * conv_out[q_off + i];
+            }
+            rec_out[h * hd + j] = dot_sq * scale;
+        }
+    }
+
+    // Gated RMSNorm: rms_norm(rec_out[h], ssm_norm) * sigmoid(z[h])
+    var ssm_nw = q4_zeros(hd);
+    q4_read_f32_slice(m.store.files[0], lw.ssm_norm, mut ssm_nw[..]);
+    var gated_out = q4_zeros(vdim);
+    for (h in 0..nv) {
+        let base = h * hd;
+        q4_rms_norm(rec_out[base..base + hd], ssm_nw[..], m.cfg.rms_eps, mut gated_out[base..base + hd]);
+        for (j in 0..hd) {
+            gated_out[base + j] = gated_out[base + j] * cm.sigmoid_f32(z[base + j]);
+        }
+    }
+
+    try q4_matvec(m.store.files[0], lw.ssm_out, d, vdim, gated_out[..], mut out);
+}
+
+fn q4_run_full_attn(m: Qwen4Model, lw: Qwen4LayerWeights, ls: mut Qwen4LayerState, pos: usize, cur: []f32, out: []mut f32) void ! cm.InklingError {
+    let d = m.cfg.d_model;
+    let nh = m.cfg.n_heads;
+    let nkv = m.cfg.n_heads_kv;
+    let hd = m.cfg.head_dim;
+    let q_dim = nh * hd;
+    let kv_dim = nkv * hd;
+
+    // wq outputs interleaved [q(hd) | gate(hd)] per head
+    var q_full = q4_zeros(q_dim * 2);
+    var k_cur = q4_zeros(kv_dim);
+    var v_cur = q4_zeros(kv_dim);
+    try q4_matvec(m.store.files[0], lw.wq, q_dim * 2, d, cur, mut q_full[..]);
+    try q4_matvec(m.store.files[0], lw.wk, kv_dim, d, cur, mut k_cur[..]);
+    try q4_matvec(m.store.files[0], lw.wv, kv_dim, d, cur, mut v_cur[..]);
+
+    var q_nw = q4_zeros(hd);
+    var k_nw = q4_zeros(hd);
+    q4_read_f32_slice(m.store.files[0], lw.attn_q_norm, mut q_nw[..]);
+    q4_read_f32_slice(m.store.files[0], lw.attn_k_norm, mut k_nw[..]);
+
+    var q_cur = q4_zeros(q_dim);
+    var gate = q4_zeros(q_dim);
+    for (h in 0..nh) {
+        let src_q = h * hd * 2;
+        let src_g = src_q + hd;
+        let dst = h * hd;
+        q4_rms_norm(q_full[src_q..src_q + hd], q_nw[..], m.cfg.rms_eps, mut q_cur[dst..dst + hd]);
+        q4_apply_rope_neox(mut q_cur[dst..dst + hd], pos, m.cfg.rope_dim, m.cfg.rope_freq_base);
+        for (j in 0..hd) { gate[dst + j] = q_full[src_g + j]; }
+    }
+    for (h in 0..nkv) {
+        let dst = h * hd;
+        var kn = q4_zeros(hd);
+        q4_rms_norm(k_cur[dst..dst + hd], k_nw[..], m.cfg.rms_eps, mut kn[..]);
+        q4_apply_rope_neox(mut kn[..], pos, m.cfg.rope_dim, m.cfg.rope_freq_base);
+        for (j in 0..hd) { ls.k_cache[pos * kv_dim + dst + j] = kn[j]; }
+        for (j in 0..hd) { ls.v_cache[pos * kv_dim + dst + j] = v_cur[dst + j]; }
+    }
+
+    // Store raw indexer key if QSA is configured
+    let seq_len = pos + 1;
+    var use_sparse = false;
+    var active_pos = List[usize].new();
+    if (m.cfg.idx_kpool > 0 && lw.idx_k_proj.valid) {
+        let idim = m.cfg.idx_head_dim;
+        try q4_matvec(m.store.files[0], lw.idx_k_proj, idim, d, cur, mut ls.idx_k_raw[pos * idim..(pos + 1) * idim]);
+        if (seq_len > m.cfg.idx_top_k) {
+            use_sparse = true;
+            let kpool = m.cfg.idx_kpool;
+            let n_pool = seq_len / kpool;
+            let n_idx_h = m.cfg.idx_n_head;
+            var iq = q4_zeros(n_idx_h * idim);
+            try q4_matvec(m.store.files[0], lw.idx_q_proj, n_idx_h * idim, d, cur, mut iq[..]);
+            var iq_nw = q4_zeros(idim);
+            var ik_nw = q4_zeros(idim);
+            q4_read_f32_slice(m.store.files[0], lw.idx_q_norm, mut iq_nw[..]);
+            q4_read_f32_slice(m.store.files[0], lw.idx_k_norm, mut ik_nw[..]);
+            for (h in 0..n_idx_h) {
+                var tmp = q4_zeros(idim);
+                q4_rms_norm(iq[h * idim..(h + 1) * idim], iq_nw[..], m.cfg.rms_eps, mut tmp[..]);
+                q4_apply_rope_neox(mut tmp[..], pos, m.cfg.rope_dim, m.cfg.rope_freq_base);
+                for (j in 0..idim) { iq[h * idim + j] = tmp[j]; }
+            }
+            let inv_kpool: f32 = 1.0 / (kpool as f32);
+            let idx_scale: f32 = 1.0 / math.sqrt[f32](idim as f32);
+            var pool_scores = q4_zeros(n_pool);
+            var pk = q4_zeros(idim);
+            var pkn = q4_zeros(idim);
+            for (p in 0..n_pool) {
+                for (j in 0..idim) { pk[j] = 0.0; }
+                for (m_i in 0..kpool) {
+                    let t_off = (p * kpool + m_i) * idim;
+                    for (j in 0..idim) { pk[j] = pk[j] + ls.idx_k_raw[t_off + j]; }
+                }
+                for (j in 0..idim) { pk[j] = pk[j] * inv_kpool; }
+                q4_rms_norm(pk[..], ik_nw[..], m.cfg.rms_eps, mut pkn[..]);
+                q4_apply_rope_neox(mut pkn[..], p * kpool, m.cfg.rope_dim, m.cfg.rope_freq_base);
+                var s_tot: f32 = 0.0;
+                for (h in 0..n_idx_h) {
+                    var dp: f32 = 0.0;
+                    for (j in 0..idim) { dp = dp + iq[h * idim + j] * pkn[j]; }
+                    if (dp > 0.0) { s_tot = s_tot + dp; }
+                }
+                pool_scores[p] = s_tot * idx_scale;
+            }
+            // Select top `n_top_pool` pools
+            let n_top = m.cfg.idx_top_k / kpool;
+            var picked = List[bool].with_capacity(n_pool);
+            for (_ in 0..n_pool) { picked.push(false); }
+            for (_ in 0..n_top) {
+                var best_p: usize = 0;
+                var best_s: f32 = -1.0e30;
+                for (p in 0..n_pool) {
+                    if (!picked[p] && pool_scores[p] > best_s) {
+                        best_s = pool_scores[p];
+                        best_p = p;
+                    }
+                }
+                picked[best_p] = true;
+                for (m_i in 0..kpool) { active_pos.push(best_p * kpool + m_i); }
+            }
+            for (t in n_pool * kpool..seq_len) { active_pos.push(t); }
+        }
+    }
+
+    let kq_scale: f32 = 1.0 / math.sqrt[f32](hd as f32);
+    let gqa = nh / nkv;
+    var attn_out = q4_zeros(q_dim);
+    let n_att = if (use_sparse) active_pos.len() else seq_len;
+    var scores = q4_zeros(n_att);
+
+    for (h in 0..nh) {
+        let kvh = h / gqa;
+        let q_off = h * hd;
+        var max_s: f32 = -1.0e30;
+        for (idx in 0..n_att) {
+            let t = if (use_sparse) active_pos[idx] else idx;
+            let k_off = t * kv_dim + kvh * hd;
+            var dp: f32 = 0.0;
+            for (j in 0..hd) { dp = dp + q_cur[q_off + j] * ls.k_cache[k_off + j]; }
+            let sc = dp * kq_scale;
+            scores[idx] = sc;
+            if (sc > max_s) { max_s = sc; }
+        }
+        var sum_e: f32 = 0.0;
+        for (idx in 0..n_att) {
+            let e = math.exp[f32](scores[idx] - max_s);
+            scores[idx] = e;
+            sum_e = sum_e + e;
+        }
+        let inv_e: f32 = 1.0 / sum_e;
+        for (j in 0..hd) { attn_out[q_off + j] = 0.0; }
+        for (idx in 0..n_att) {
+            let t = if (use_sparse) active_pos[idx] else idx;
+            let w_p = scores[idx] * inv_e;
+            let v_off = t * kv_dim + kvh * hd;
+            for (j in 0..hd) {
+                attn_out[q_off + j] = attn_out[q_off + j] + w_p * ls.v_cache[v_off + j];
+            }
+        }
+        for (j in 0..hd) {
+            attn_out[q_off + j] = attn_out[q_off + j] * cm.sigmoid_f32(gate[q_off + j]);
+        }
+    }
+
+    try q4_matvec(m.store.files[0], lw.wo, d, q_dim, attn_out[..], mut out);
+}
+
+fn q4_run_moe(m: Qwen4Model, lw: Qwen4LayerWeights, cur: []f32, out: []mut f32) void ! cm.InklingError {
+    let d = m.cfg.d_model;
+    let ne = m.cfg.n_experts;
+    let topk = m.cfg.n_experts_used;
+    let d_exp = m.cfg.d_ff_exp;
+    let d_sh = m.cfg.d_ff_shexp;
+
+    var router_logits = q4_zeros(ne);
+    try q4_matvec(m.store.files[0], lw.ffn_gate_inp, ne, d, cur, mut router_logits[..]);
+
+    // Softmax over all experts
+    var max_r: f32 = -1.0e30;
+    for (i in 0..ne) { if (router_logits[i] > max_r) { max_r = router_logits[i]; } }
+    var sum_r: f32 = 0.0;
+    for (i in 0..ne) {
+        let e = math.exp[f32](router_logits[i] - max_r);
+        router_logits[i] = e;
+        sum_r = sum_r + e;
+    }
+    let inv_r: f32 = 1.0 / sum_r;
+    for (i in 0..ne) { router_logits[i] = router_logits[i] * inv_r; }
+
+    // Top-k selection + renormalize
+    var top_ids = List[usize].with_capacity(topk);
+    var top_w = List[f32].with_capacity(topk);
+    var used = List[bool].with_capacity(ne);
+    for (_ in 0..ne) { used.push(false); }
+    var w_sum: f32 = 0.0;
+    for (_ in 0..topk) {
+        var best_i: usize = 0;
+        var best_v: f32 = -1.0;
+        for (i in 0..ne) {
+            if (!used[i] && router_logits[i] > best_v) {
+                best_v = router_logits[i];
+                best_i = i;
+            }
+        }
+        used[best_i] = true;
+        top_ids.push(best_i);
+        top_w.push(best_v);
+        w_sum = w_sum + best_v;
+    }
+    let w_scale = m.cfg.expert_weights_scale / w_sum;
+
+    for (i in 0..d) { out[i] = 0.0; }
+    var eg = q4_zeros(d_exp);
+    var eu = q4_zeros(d_exp);
+    var ed = q4_zeros(d);
+    for (k in 0..topk) {
+        let eid = top_ids[k];
+        let ew = top_w[k] * w_scale;
+        try q4_matvec_expert(m.store.files[0], lw.ffn_gate_exps, eid, d_exp, d, cur, mut eg[..]);
+        try q4_matvec_expert(m.store.files[0], lw.ffn_up_exps, eid, d_exp, d, cur, mut eu[..]);
+        for (j in 0..d_exp) { eg[j] = q4_silu(eg[j]) * eu[j]; }
+        try q4_matvec_expert(m.store.files[0], lw.ffn_down_exps, eid, d, d_exp, eg[..], mut ed[..]);
+        for (i in 0..d) { out[i] = out[i] + ew * ed[i]; }
+    }
+
+    // Gated shared expert
+    var sh_gate_w = q4_zeros(d);
+    q4_read_f32_slice(m.store.files[0], lw.ffn_gate_inp_shexp, mut sh_gate_w[..]);
+    var sh_dot: f32 = 0.0;
+    for (i in 0..d) { sh_dot = sh_dot + sh_gate_w[i] * cur[i]; }
+    let sh_g = cm.sigmoid_f32(sh_dot);
+
+    var sg = q4_zeros(d_sh);
+    var su = q4_zeros(d_sh);
+    var sd = q4_zeros(d);
+    try q4_matvec(m.store.files[0], lw.ffn_gate_shexp, d_sh, d, cur, mut sg[..]);
+    try q4_matvec(m.store.files[0], lw.ffn_up_shexp, d_sh, d, cur, mut su[..]);
+    for (j in 0..d_sh) { sg[j] = q4_silu(sg[j]) * su[j]; }
+    try q4_matvec(m.store.files[0], lw.ffn_down_shexp, d, d_sh, sg[..], mut sd[..]);
+    for (i in 0..d) { out[i] = out[i] + sh_g * sd[i]; }
+}
+
+/// Runs one token through the `Qwen4Model` on CPU, updating `st` and writing `st.logits`.
+pub fn qwen4_forward_token(m: Qwen4Model, st: mut Qwen4State, tok: u32) void ! cm.InklingError {
+    if (st.pos >= st.max_ctx) { fail .ContextFull; }
+    let d = m.cfg.d_model;
+    let hc = m.cfg.hc_count;
+
+    // 1. Token embedding -> replicate across `hc` residual streams
+    let rb = quant.row_bytes(m.tok_embd.ggml_type, d);
+    let emb_off = m.tok_embd.byte_off + (tok as usize) * rb;
+    var emb = q4_zeros(d);
+    var err: ?cm.InklingError = null;
+    m.store.files[0].with_bytes_range(emb_off, rb) do(eb) {
+        quant.dequant_row(m.tok_embd.ggml_type, eb, mut emb[..]) catch (_) {
+            err = cm.InklingError.InvalidModel;
+        };
+    };
+    if let (e = err) { fail e; }
+    for (s in 0..hc) {
+        let base = s * d;
+        for (i in 0..d) { st.res_hc[base + i] = emb[i]; }
+    }
+
+    // 2. Gather PLE n-gram embedding (if enabled)
+    var ple_emb = List[f32].new();
+    if (m.cfg.has_ple) {
+        ple_emb = q4_zeros(m.cfg.ple_n_heads * m.cfg.ple_head_dim);
+        try qwen4_gather_ple(m, st.tok_history[..], tok, mut ple_emb[..]);
+    }
+    st.tok_history.push(tok);
+
+    // 3. Trunk layers
+    var cur = q4_zeros(d);
+    var block_out = q4_zeros(d);
+    var inject = q4_zeros(hc);
+    for (il in 0..m.cfg.n_layer) {
+        let lw = m.layers[il];
+        if (lw.is_ple) {
+            try q4_run_ple(m, lw, mut st.layers[il], ple_emb[..], mut st.res_hc[..]);
+        }
+
+        // Pre-attention HC mix
+        try q4_hc_mix(
+            m, st.res_hc[..],
+            lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_down, lw.hc_attn_inject, lw.hc_attn_up,
+            true, mut cur[..], mut inject[..],
+        );
+
+        if (lw.is_recr) {
+            try q4_run_gdn(m, lw, mut st.layers[il], cur[..], mut block_out[..]);
+        } else {
+            try q4_run_full_attn(m, lw, mut st.layers[il], st.pos, cur[..], mut block_out[..]);
+        }
+        q4_hc_combine(mut st.res_hc[..], block_out[..], inject[..], d, hc);
+
+        // Pre-FFN HC mix
+        try q4_hc_mix(
+            m, st.res_hc[..],
+            lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_down, lw.hc_ffn_inject, lw.hc_ffn_up,
+            true, mut cur[..], mut inject[..],
+        );
+        try q4_run_moe(m, lw, cur[..], mut block_out[..]);
+        q4_hc_combine(mut st.res_hc[..], block_out[..], inject[..], d, hc);
+    }
+
+    // 4. Final HC head mixer + output projection
+    try q4_hc_mix(
+        m, st.res_hc[..],
+        m.hc_head_norm, cm.empty_weight(), m.hc_head_down, cm.empty_weight(), m.hc_head_up,
+        false, mut cur[..], mut inject[..],
+    );
+    try q4_matvec(m.store.files[0], m.output, m.cfg.vocab_size, d, cur[..], mut st.logits[..]);
+    st.pos = st.pos + 1;
+}

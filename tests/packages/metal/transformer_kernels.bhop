@@ -1,0 +1,436 @@
+// Test: Tier 2 Transformer GPU kernels written in 100% pure BunnyHopper `kernel fn`s
+// using threadgroup shared memory, barriers, and Apple Silicon hardware SIMD reductions:
+//   1. rmsnorm_f32     (threadgroup + simd_sum + shared memory + barrier)
+//   2. softmax_f32     (threadgroup + simd_max + simd_sum + shared memory + barrier)
+//   3. rope_f32        (rotary positional embedding)
+//   4. matmul_tiled    (16x16 threadgroup shared-memory tiled GEMM + barrier)
+//   5. mxfp4_gemv_f32  (4-bit OCP MXFP4 dequantizing GEMV using simd_sum)
+// expect-stdout:
+//   ok
+
+import "pkg/metal";
+import "std/io";
+import "std/math";
+
+// ---- 1. RMSNorm (1 threadgroup of 256 threads per row) ------------------------
+
+kernel fn rmsnorm_f32(
+    x: []f32,
+    w: []f32,
+    out: []mut f32,
+    cols: usize,
+    eps: f32
+) {
+    let row = workgroup.id_x();
+    let tid = workgroup.local_id_x();
+    let tgs = workgroup.size_x();
+    let base = row * cols;
+
+    var sum_sq: f32 = 0.0;
+    var i = tid;
+    while (i < cols) {
+        let v = x[base + i];
+        sum_sq = sum_sq + v * v;
+        i = i + tgs;
+    }
+
+    let total = workgroup.sum(sum_sq);
+    let scale = 1.0 / math.sqrt[f32](total / (cols as f32) + eps);
+    var j = tid;
+    while (j < cols) {
+        out[base + j] = x[base + j] * scale * w[j];
+        j = j + tgs;
+    }
+}
+
+// ---- 2. Numerically stable Softmax (1 threadgroup of 256 threads per row) -----
+
+kernel fn softmax_f32(
+    x: []f32,
+    out: []mut f32,
+    cols: usize
+) {
+    let row = workgroup.id_x();
+    let tid = workgroup.local_id_x();
+    let tgs = workgroup.size_x();
+    let base = row * cols;
+
+    // Pass 1: row maximum
+    var local_max: f32 = -1.0e30;
+    var i = tid;
+    while (i < cols) {
+        let v = x[base + i];
+        if (v > local_max) {
+            local_max = v;
+        }
+        i = i + tgs;
+    }
+    let max_val = workgroup.max(local_max);
+
+    // Pass 2: exp(x - max) sum
+    var local_sum: f32 = 0.0;
+    var j = tid;
+    while (j < cols) {
+        local_sum = local_sum + math.exp[f32](x[base + j] - max_val);
+        j = j + tgs;
+    }
+    let total_sum = workgroup.sum(local_sum);
+    let inv_sum = 1.0 / total_sum;
+
+    var k = tid;
+    while (k < cols) {
+        out[base + k] = math.exp[f32](x[base + k] - max_val) * inv_sum;
+        k = k + tgs;
+    }
+}
+
+// ---- 3. RoPE (Rotary Positional Embedding) ------------------------------------
+
+kernel fn rope_f32(
+    x: []f32,
+    out: []mut f32,
+    half_dim: usize,
+    pos: usize,
+    theta: f32,
+    gid: usize
+) {
+    if (gid < half_dim) {
+        let freq = 1.0 / math.pow[f32](theta, ((2 * gid) as f32) / ((2 * half_dim) as f32));
+        let angle = (pos as f32) * freq;
+        let c = math.cos[f32](angle);
+        let s = math.sin[f32](angle);
+        let x0 = x[2 * gid];
+        let x1 = x[2 * gid + 1];
+        out[2 * gid] = x0 * c - x1 * s;
+        out[2 * gid + 1] = x0 * s + x1 * c;
+    }
+}
+
+// ---- 4. 16x16 Shared-Memory Tiled GEMM ----------------------------------------
+
+kernel fn matmul_tiled_f32(
+    a: []f32,
+    b: []f32,
+    c: []mut f32,
+    m: usize,
+    n: usize,
+    k: usize
+) {
+    @workgroup var tile_a: [256]f32;
+    @workgroup var tile_b: [256]f32;
+    let bx = workgroup.id_x();
+    let by = workgroup.id_y();
+    let tx = workgroup.local_id_x();
+    let ty = workgroup.local_id_y();
+
+    let row = by * 16 + ty;
+    let col = bx * 16 + tx;
+    let num_tiles = (k + 15) / 16;
+
+    var acc: f32 = 0.0;
+    for (t in 0..num_tiles) {
+        let a_col = t * 16 + tx;
+        let b_row = t * 16 + ty;
+        let av: f32 = if (row < m && a_col < k) a[row * k + a_col] else 0.0;
+        let bv: f32 = if (b_row < k && col < n) b[b_row * n + col] else 0.0;
+        tile_a[ty * 16 + tx] = av;
+        tile_b[ty * 16 + tx] = bv;
+        workgroup.barrier();
+
+        for (p in 0..16 as usize) {
+            acc = acc + tile_a[ty * 16 + p] * tile_b[p * 16 + tx];
+        }
+        workgroup.barrier();
+    }
+
+    if (row < m && col < n) {
+        c[row * n + col] = acc;
+    }
+}
+
+// ---- 5. 4-bit OCP MXFP4 Dequantizing GEMV (1 SIMD-group per output row) -------
+// Each MXFP4 block = 17 bytes: byte 0 = UE8M0 shared exponent (scale = 2^(e-127)),
+// bytes 1..17 = 32 packed E2M1 4-bit values (lo nibble = even idx, hi nibble = odd idx).
+
+kernel fn e2m1_decode(nib: u32) f32 {
+    let mag = nib & 7;
+    let v: f32 = match (mag) {
+        0 => 0.0,
+        1 => 0.5,
+        2 => 1.0,
+        3 => 1.5,
+        4 => 2.0,
+        5 => 3.0,
+        6 => 4.0,
+        _ => 6.0
+    };
+    return if ((nib & 8) != 0) -v else v;
+}
+
+kernel fn mxfp4_gemv_f32(
+    w_bytes: []u8,
+    x: []f32,
+    y: []mut f32,
+    rows: usize,
+    blocks_per_row: usize
+) {
+    // 1 threadgroup = 4 SIMD-groups (128 threads), 1 SIMD-group per output row
+    let row = workgroup.id_x() * 4 + (subgroup.index() as usize);
+    let lane = subgroup.lane() as usize;
+    if (row >= rows) {
+        return;
+    }
+
+    let row_byte_base = row * blocks_per_row * 17;
+    var acc: f32 = 0.0;
+    for (blk in 0..blocks_per_row) {
+        let boff = row_byte_base + blk * 17;
+        let exp_u8 = w_bytes[boff] as u32;
+        // Scale = 2^(exp - 127) via exact IEEE-754 f32 exponent shift
+        let scale: f32 = if (exp_u8 == 0) 0.0 else math.pow[f32](2.0, (exp_u8 as f32) - 127.0);
+        // Each of the 32 lanes handles 1 element of the 32-element MXFP4 block!
+        let packed = w_bytes[boff + 1 + (lane >> 1)] as u32;
+        let nib = if ((lane & 1) == 0) (packed & 15) else ((packed >> 4) & 15);
+        let wv = e2m1_decode(nib) * scale;
+        acc = acc + wv * x[blk * 32 + lane];
+    }
+
+    acc = subgroup.sum(acc);
+    if (lane == 0) {
+        y[row] = acc;
+    }
+}
+
+// ---- Reference CPU checks -----------------------------------------------------
+
+pure fn abs_f32(x: f32) f32 {
+    return if (x < 0.0) -x else x;
+}
+
+fn test_rmsnorm(dev: metal.Device) void ! metal.MetalError {
+    let pipe = try dev.load_kernel("rmsnorm_f32");
+    let rows: usize = 8;
+    let cols: usize = 512;
+    let eps: f32 = 1e-5;
+
+    var x = try dev.alloc_f32(rows * cols);
+    var w = try dev.alloc_f32(cols);
+    var out = try dev.alloc_f32(rows * cols);
+
+    var x_cpu = List[f32].with_capacity(rows * cols);
+    var w_cpu = List[f32].with_capacity(cols);
+    for (i in 0..rows * cols) { x_cpu.push((((i * 13) % 29) as f32 - 14.0) * 0.1); }
+    for (j in 0..cols) { w_cpu.push(0.5 + ((j % 7) as f32) * 0.1); }
+
+    try x.with_f32_mut() do (mut s) { for (i in 0..rows * cols) { s[i] = x_cpu[i]; } };
+    try w.with_f32_mut() do (mut s) { for (j in 0..cols) { s[j] = w_cpu[j]; } };
+
+    var params = metal.Params.new();
+    params.push_usize(cols);
+    params.push_f32(eps);
+    let bufs = [3]metal.BufRef{ x.bind(), w.bind(), out.bind() };
+
+    var batch = try dev.batch();
+    try batch.dispatch_groups(pipe, bufs[..], params.buf[..], [3]u64{ rows as u64, 1, 1 }, [3]u64{ 256, 1, 1 });
+    _ = try batch.commit_and_wait();
+
+    try out.with_f32() do (got) {
+        for (r in 0..rows) {
+            var ss: f32 = 0.0;
+            for (c in 0..cols) {
+                let v = x_cpu[r * cols + c];
+                ss = ss + v * v;
+            }
+            let inv = 1.0 / math.sqrt[f32](ss / (cols as f32) + eps);
+            for (c in 0..cols) {
+                let exp_v = x_cpu[r * cols + c] * inv * w_cpu[c];
+                assert(abs_f32(got[r * cols + c] - exp_v) < 1e-4);
+            }
+        }
+    };
+}
+
+fn test_softmax(dev: metal.Device) void ! metal.MetalError {
+    let pipe = try dev.load_kernel("softmax_f32");
+    let rows: usize = 8;
+    let cols: usize = 512;
+
+    var x = try dev.alloc_f32(rows * cols);
+    var out = try dev.alloc_f32(rows * cols);
+    var x_cpu = List[f32].with_capacity(rows * cols);
+    for (i in 0..rows * cols) { x_cpu.push((((i * 17) % 31) as f32 - 15.0) * 0.25); }
+    try x.with_f32_mut() do (mut s) { for (i in 0..rows * cols) { s[i] = x_cpu[i]; } };
+
+    var params = metal.Params.new();
+    params.push_usize(cols);
+    let bufs = [2]metal.BufRef{ x.bind(), out.bind() };
+
+    var batch = try dev.batch();
+    try batch.dispatch_groups(pipe, bufs[..], params.buf[..], [3]u64{ rows as u64, 1, 1 }, [3]u64{ 256, 1, 1 });
+    _ = try batch.commit_and_wait();
+
+    try out.with_f32() do (got) {
+        for (r in 0..rows) {
+            var mx: f32 = -1.0e30;
+            for (c in 0..cols) {
+                if (x_cpu[r * cols + c] > mx) { mx = x_cpu[r * cols + c]; }
+            }
+            var sm: f32 = 0.0;
+            for (c in 0..cols) { sm = sm + math.exp[f32](x_cpu[r * cols + c] - mx); }
+            var row_sum: f32 = 0.0;
+            for (c in 0..cols) {
+                let exp_v = math.exp[f32](x_cpu[r * cols + c] - mx) / sm;
+                assert(abs_f32(got[r * cols + c] - exp_v) < 1e-5);
+                row_sum = row_sum + got[r * cols + c];
+            }
+            assert(abs_f32(row_sum - 1.0) < 1e-4);
+        }
+    };
+}
+
+fn test_rope(dev: metal.Device) void ! metal.MetalError {
+    let pipe = try dev.load_kernel("rope_f32");
+    let dim: usize = 128;
+    let half_dim = dim / 2;
+    let pos: usize = 7;
+    let theta: f32 = 10000.0;
+
+    var x = try dev.alloc_f32(dim);
+    var out_gpu = try dev.alloc_f32(dim);
+    var x_cpu = List[f32].with_capacity(dim);
+    var out_cpu = List[f32].with_capacity(dim);
+    for (i in 0..dim) {
+        x_cpu.push(((i as f32) - 64.0) * 0.05);
+        out_cpu.push(0.0);
+    }
+    try x.with_f32_mut() do (mut s) { for (i in 0..dim) { s[i] = x_cpu[i]; } };
+
+    var params = metal.Params.new();
+    params.push_usize(half_dim);
+    params.push_usize(pos);
+    params.push_f32(theta);
+    let bufs = [2]metal.BufRef{ x.bind(), out_gpu.bind() };
+
+    var batch = try dev.batch();
+    try batch.dispatch_1d(pipe, bufs[..], params.buf[..], half_dim as u64);
+    _ = try batch.commit_and_wait();
+
+    for (i in 0..half_dim) {
+        rope_f32(x_cpu[..], mut out_cpu[..], half_dim, pos, theta, i);
+    }
+    try out_gpu.with_f32() do (got) {
+        for (i in 0..dim) {
+            assert(abs_f32(got[i] - out_cpu[i]) < 1e-5);
+        }
+    };
+}
+
+fn test_matmul_tiled(dev: metal.Device) void ! metal.MetalError {
+    let pipe = try dev.load_kernel("matmul_tiled_f32");
+    let m: usize = 48;
+    let n: usize = 40;
+    let k: usize = 52;
+
+    var a = try dev.alloc_f32(m * k);
+    var b = try dev.alloc_f32(k * n);
+    var c = try dev.alloc_f32(m * n);
+
+    var a_cpu = List[f32].with_capacity(m * k);
+    var b_cpu = List[f32].with_capacity(k * n);
+    for (i in 0..m * k) { a_cpu.push((((i * 5) % 17) as f32 - 8.0) * 0.1); }
+    for (i in 0..k * n) { b_cpu.push((((i * 9) % 13) as f32 - 6.0) * 0.1); }
+    try a.with_f32_mut() do (mut s) { for (i in 0..m * k) { s[i] = a_cpu[i]; } };
+    try b.with_f32_mut() do (mut s) { for (i in 0..k * n) { s[i] = b_cpu[i]; } };
+
+    var params = metal.Params.new();
+    params.push_usize(m);
+    params.push_usize(n);
+    params.push_usize(k);
+    let bufs = [3]metal.BufRef{ a.bind(), b.bind(), c.bind() };
+
+    let gx = ((n + 15) / 16) as u64;
+    let gy = ((m + 15) / 16) as u64;
+    var batch = try dev.batch();
+    try batch.dispatch_groups(pipe, bufs[..], params.buf[..], [3]u64{ gx, gy, 1 }, [3]u64{ 16, 16, 1 });
+    _ = try batch.commit_and_wait();
+
+    try c.with_f32() do (got) {
+        for (r in 0..m) {
+            for (col in 0..n) {
+                var acc: f32 = 0.0;
+                for (p in 0..k) {
+                    acc = acc + a_cpu[r * k + p] * b_cpu[p * n + col];
+                }
+                assert(abs_f32(got[r * n + col] - acc) < 1e-3);
+            }
+        }
+    };
+}
+
+fn test_mxfp4_gemv(dev: metal.Device) void ! metal.MetalError {
+    let pipe = try dev.load_kernel("mxfp4_gemv_f32");
+    let rows: usize = 16;
+    let blocks_per_row: usize = 4; // cols = 128
+    let cols = blocks_per_row * 32;
+
+    var w = try dev.alloc(rows * blocks_per_row * 17);
+    var x = try dev.alloc_f32(cols);
+    var y = try dev.alloc_f32(rows);
+
+    // Fill weights: exp = 127 (scale = 1.0), alternating nibbles 2 (+1.0) and 4 (+2.0)
+    // Wait: nib 2 = +1.0, nib 4 = +2.0 => packed byte = (4 << 4) | 2 = 0x42.
+    // With x[j] = 1.0, each 32-element block contributes 16*1.0 + 16*2.0 = 48.0.
+    // Multiply by row-dependent scale 2^((row % 3)) -> exp = 127 + (row % 3).
+    w.with_bytes_mut() do (mut bs) {
+        for (r in 0..rows) {
+            let exp_b = (127 + (r % 3)) as u8;
+            for (blk in 0..blocks_per_row) {
+                let off = (r * blocks_per_row + blk) * 17;
+                bs[off] = exp_b;
+                for (k in 0..16 as usize) {
+                    bs[off + 1 + k] = 0x42;
+                }
+            }
+        }
+    };
+    try x.with_f32_mut() do (mut s) {
+        for (j in 0..cols) { s[j] = 1.0; }
+    };
+
+    var params = metal.Params.new();
+    params.push_usize(rows);
+    params.push_usize(blocks_per_row);
+    let bufs = [3]metal.BufRef{ w.bind(), x.bind(), y.bind() };
+
+    let groups = ((rows + 3) / 4) as u64;
+    var batch = try dev.batch();
+    try batch.dispatch_groups(pipe, bufs[..], params.buf[..], [3]u64{ groups, 1, 1 }, [3]u64{ 128, 1, 1 });
+    _ = try batch.commit_and_wait();
+
+    try y.with_f32() do (got) {
+        for (r in 0..rows) {
+            let sc: f32 = if ((r % 3) == 0) 1.0 else if ((r % 3) == 1) 2.0 else 4.0;
+            let expected = (blocks_per_row as f32) * 48.0 * sc;
+            assert(abs_f32(got[r] - expected) < 1e-3);
+        }
+    };
+}
+
+pub fn main() void ! metal.MetalError {
+    let dev = metal.Device.default() catch (e) {
+        match (e) {
+            .Unavailable => {
+                io.print("ok\n");
+                return;
+            },
+            _ => { fail e; }
+        }
+    };
+    try test_rmsnorm(dev);
+    try test_softmax(dev);
+    try test_rope(dev);
+    try test_matmul_tiled(dev);
+    try test_mxfp4_gemv(dev);
+
+    io.print("ok\n");
+}

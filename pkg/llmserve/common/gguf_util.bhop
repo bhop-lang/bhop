@@ -1,0 +1,205 @@
+// Shared GGUF metadata, tensor descriptor, and error types for `pkg/llmserve`.
+
+import "std/fmt";
+import "std/math";
+
+import "pkg/gguf";
+@when(target.OS == .Macos)
+import "pkg/metal" as gpu;
+@when(target.OS != .Macos)
+import "pkg/ptx" as gpu;
+import "pkg/quant";
+
+/// Scalar logistic sigmoid `1 / (1 + exp(-x))`.
+@inline pub pure fn sigmoid_f32(x: f32) f32 {
+    return 1.0 / (1.0 + math.exp[f32](-x));
+}
+
+/// Error returned by `pkg/llmserve` operations.
+pub enum InklingError {
+    Gguf(gguf.GgufError);
+    Quant(quant.QuantError);
+    InvalidModel;
+    MissingTensor;
+    ContextFull;
+    Ptx(gpu.GpuError);
+}
+
+/// Compact descriptor for one GGUF weight tensor (absolute byte offset into its shard mmap).
+pub struct WeightRef {
+    pub ggml_type: gguf.GgmlType;
+    pub byte_off: usize;
+    pub byte_len: usize;
+    pub shard: u32 = 0;
+    pub valid: bool;
+}
+
+pub pure fn empty_weight() WeightRef {
+    return WeightRef{ ggml_type = .Unknown, byte_off = 0, byte_len = 0, shard = 0, valid = false };
+}
+
+/// Unified multi-shard GGUF weight bundle (single-file, 2-shard, or N-shard `-00001-of-NNNNN.gguf`).
+pub struct WeightStore {
+    pub files: List[gguf.GgufFile];
+}
+
+fn format_shard_num(n: usize) str {
+    let d4 = (n / 10000) % 10;
+    let d3 = (n / 1000) % 10;
+    let d2 = (n / 100) % 10;
+    let d1 = (n / 10) % 10;
+    let d0 = n % 10;
+    return fmt.str("{}{}{}{}{}", d4, d3, d2, d1, d0);
+}
+
+fn parse_split_prefix(path: str)(?str, usize) {
+    // Matches `...-00001-of-NNNNN.gguf` (20 bytes suffix: `-00001-of-` (10) + `NNNNN` (5) + `.gguf` (5)).
+    if (!path.ends_with(".gguf") || path.len() <= 20) { return (null, 1); }
+    let base_end = path.len() - 20;
+    let tag = path[base_end..base_end + 10];
+    if (tag != "-00001-of-") { return (null, 1); }
+    let cnt_str = path[base_end + 10..base_end + 15];
+    var cnt: usize = 0;
+    for (b in cnt_str.bytes()) {
+        if (b < b'0' || b > b'9') { return (null, 1); }
+        cnt = cnt * 10 + ((b - b'0') as usize);
+    }
+    if (cnt < 2) { return (null, 1); }
+    return (path[0..base_end], cnt);
+}
+
+pub fn WeightStore.open(path: str) WeightStore ! InklingError {
+    let f0 = gguf.GgufFile.open(path) catch (e) { fail .Gguf(e); };
+    var files = List[gguf.GgufFile].new();
+    let (prefix_opt, path_count) = parse_split_prefix(path);
+    var split_count = path_count;
+    if (f0.has_key("split.count")) {
+        let sc = (f0.get_u32("split.count") catch (_) 1) as usize;
+        if (sc > split_count) { split_count = sc; }
+    }
+    files.push(move f0);
+    if (split_count > 1) {
+        if let (prefix = prefix_opt) {
+            let total_s = format_shard_num(split_count);
+            for (si in 2..split_count + 1) {
+                let spath = fmt.str("{}-{}-of-{}.gguf", prefix, format_shard_num(si), total_s);
+                let fi = gguf.GgufFile.open(spath) catch (e) { fail .Gguf(e); };
+                files.push(move fi);
+            }
+        }
+    }
+    return WeightStore{ files = move files };
+}
+
+pub fn WeightStore.with_bytes_range(self, w: WeightRef, off: usize, len: usize, body: do([]u8)) {
+    self.files[w.shard as usize].with_bytes_range(off, len) do(bs) {
+        _ = body(bs);
+    };
+}
+
+pub fn WeightStore.tensor_info(self, name: str) ?gguf.TensorInfo {
+    for (i in 0..self.files.len()) {
+        let opt = self.files[i].tensor_info(name);
+        if (opt != null) { return opt; }
+    }
+    return null;
+}
+
+pub fn WeightStore.opt_weight(self, name: str) WeightRef {
+    for (i in 0..self.files.len()) {
+        let opt = self.files[i].tensor_info(name);
+        if (opt != null) {
+            let ti = opt ?? gguf.TensorInfo{
+                name = "", n_dims = 0, dims = [4]usize{ 0, 0, 0, 0 },
+                ggml_type = .Unknown, raw_type = 0, offset = 0, n_bytes = 0,
+            };
+            return WeightRef{
+                ggml_type = ti.ggml_type,
+                byte_off = self.files[i].data_offset + ti.offset,
+                byte_len = ti.n_bytes,
+                shard = i as u32,
+                valid = true,
+            };
+        }
+    }
+    return empty_weight();
+}
+
+pub fn WeightStore.req_weight(self, name: str) WeightRef ! InklingError {
+    let w = self.opt_weight(name);
+    if (!w.valid) { fail .MissingTensor; }
+    return w;
+}
+
+pub pure fn ggml_type_name(t: gguf.GgmlType) str {
+    match (t) {
+        .F32 => return "F32",
+        .F16 => return "F16",
+        .BF16 => return "BF16",
+        .Q4_0 => return "Q4_0",
+        .Q8_0 => return "Q8_0",
+        .Q4_K => return "Q4_K",
+        .Q5_K => return "Q5_K",
+        .Q6_K => return "Q6_K",
+        .IQ4_NL => return "IQ4_NL",
+        .IQ4_XS => return "IQ4_XS",
+        _ => return "Unknown",
+    }
+}
+
+pub pure fn is_supported_dense_type(t: gguf.GgmlType) bool {
+    return t == .Q8_0 || t == .Q4_K || t == .Q5_K || t == .Q6_K || t == .BF16 || t == .F32;
+}
+
+pub pure fn is_supported_moe_type(t: gguf.GgmlType) bool {
+    return t == .Q8_0 || t == .Q4_K || t == .Q5_K || t == .Q6_K;
+}
+
+pub fn req_weight(f: gguf.GgufFile, name: str) WeightRef ! InklingError {
+    let opt = f.tensor_info(name);
+    if (opt == null) { fail .MissingTensor; }
+    let ti = opt ?? gguf.TensorInfo{
+        name = "", n_dims = 0, dims = [4]usize{ 0, 0, 0, 0 },
+        ggml_type = .Unknown, raw_type = 0, offset = 0, n_bytes = 0,
+    };
+    return WeightRef{
+        ggml_type = ti.ggml_type,
+        byte_off = f.data_offset + ti.offset,
+        byte_len = ti.n_bytes,
+        valid = true,
+    };
+}
+
+pub fn opt_weight(f: gguf.GgufFile, name: str) WeightRef {
+    let opt = f.tensor_info(name);
+    if (opt == null) { return empty_weight(); }
+    let ti = opt ?? gguf.TensorInfo{
+        name = "", n_dims = 0, dims = [4]usize{ 0, 0, 0, 0 },
+        ggml_type = .Unknown, raw_type = 0, offset = 0, n_bytes = 0,
+    };
+    return WeightRef{
+        ggml_type = ti.ggml_type,
+        byte_off = f.data_offset + ti.offset,
+        byte_len = ti.n_bytes,
+        valid = true,
+    };
+}
+
+pub fn gg_u32(f: gguf.GgufFile, k: str) usize ! InklingError {
+    let v = f.get_u32(k) catch (e) { fail .Gguf(e); };
+    return v as usize;
+}
+
+pub fn gg_f32(f: gguf.GgufFile, k: str) f32 ! InklingError {
+    return f.get_f32(k) catch (e) { fail .Gguf(e); };
+}
+
+pub fn gguf_shard2_path(path: str) ?str {
+    let suffix = "-00001-of-00002.gguf";
+    let plen = path.len();
+    let slen = suffix.len();
+    if (plen <= slen) { return null; }
+    let tail = path[plen - slen..plen];
+    if (tail != suffix) { return null; }
+    return fmt.str("{}-00002-of-00002.gguf", path[0..plen - slen]);
+}

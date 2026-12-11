@@ -1,0 +1,1124 @@
+// Fast, strict HTTP/1.1 server over `pkg/net.TcpConn` or in-memory buffers.
+//
+// Features:
+// - Keep-alive connection reuse with a single reusable read/write buffer pair
+//   per connection (1 write syscall per buffered response on the hot path).
+// - Strict RFC 9112 request-line and header framing (`Content-Length` and
+//   `Transfer-Encoding: chunked`, rejecting ambiguous `CL + TE`).
+// - Streaming request body (`ctx.read`) and streaming chunked / SSE responses
+//   (`ctx.write_head_chunked`, `ctx.write_chunk`, `ctx.sse_event`).
+// - Structured concurrency via `Server.serve` (cancels cleanly with its scope).
+
+import "std/encoding";
+import "std/fmt";
+import "std/io";
+
+import "pkg/json";
+import "pkg/net";
+
+const MAX_REQ_HEAD_BYTES: usize = 65536;
+const MAX_REQ_HEADERS: usize = 128;
+const MAX_DRAIN_BYTES: u64 = 65536;
+
+/// In-memory byte wire for unit testing HTTP handlers without sockets.
+pub struct MemWire {
+    pub input: List[u8];
+    pub pos: usize;
+    pub output: List[u8];
+}
+
+pub fn MemWire.new(req_bytes: []u8) MemWire {
+    var inp = List[u8].new();
+    push_bytes(mut inp, req_bytes);
+    return MemWire{ input = move inp, pos = 0, output = List[u8].new() };
+}
+
+enum ServerWire {
+    Tcp(net.TcpConn);
+    Mem(MemWire);
+}
+
+fn wire_raw_fd(wire: ServerWire) i32 {
+    match (wire) {
+        Tcp(conn) => return conn.raw_fd(),
+        Mem(_) => return -1,
+    }
+}
+
+fn mem_fill(m: mut MemWire, dst: mut List[u8]) usize {
+    if (m.pos >= m.input.len()) { return 0; }
+    let avail = m.input.len() - m.pos;
+    var got: usize = 0;
+    unsafe {
+        dst.fill_spare() do(mut spare, mut written) {
+            let take_n = if (avail < spare.len()) avail else spare.len();
+            for (i in 0..take_n) { spare[i] = m.input[m.pos + i]; }
+            m.pos += take_n;
+            got = take_n;
+            written = take_n;
+        };
+    }
+    return got;
+}
+
+fn wire_try_fill(wire: mut ServerWire, dst: mut List[u8]) ?usize ! io.IoError {
+    match (mut wire) {
+        Tcp(conn) => {
+            var got: usize = 0;
+            var would_block = false;
+            var failure: ?io.IoError = null;
+            unsafe {
+                dst.fill_spare() do(mut spare, mut written) {
+                    match (conn.try_read(mut spare)) {
+                        ok(k) => { got = k; written = k; },
+                        ok(null) => { would_block = true; },
+                        err(e) => { failure = e; },
+                    }
+                };
+            }
+            if let (e = failure) { fail e; }
+            if (would_block) { return null; }
+            return got;
+        },
+        Mem(m) => {
+            return mem_fill(mut m, mut dst);
+        },
+    }
+}
+
+fn wire_fill(wire: mut ServerWire, dst: mut List[u8]) usize ! io.IoError {
+    match (mut wire) {
+        Tcp(conn) => return try conn.fill(mut dst),
+        Mem(m) => return mem_fill(mut m, mut dst),
+    }
+}
+
+fn wire_write_all(wire: mut ServerWire, bytes: []u8) void ! io.IoError {
+    match (mut wire) {
+        Tcp(conn) => {
+            var pos: usize = 0;
+            while (pos < bytes.len()) {
+                let n = try conn.write(bytes[pos..]);
+                if (n == 0) { fail io.IoError.of(.BrokenPipe, .Write, null); }
+                pos += n;
+            }
+        },
+        Mem(m) => {
+            push_bytes(mut m.output, bytes);
+        },
+    }
+}
+
+enum ReqBodyMode { Done; Fixed; ChunkSize; ChunkBytes; ChunkEnd; }
+
+struct ReqReader {
+    buf: List[u8];
+    start: usize;
+    mode: ReqBodyMode;
+    left: u64;
+}
+
+fn ReqReader.new() ReqReader {
+    return ReqReader{ buf = List[u8].new(), start = 0, mode = .Done, left = 0 };
+}
+
+fn ReqReader.fill(mut self, wire: mut ServerWire) bool ! io.IoError {
+    if (self.start == self.buf.len()) {
+        self.buf.clear();
+        self.start = 0;
+        if (self.buf.capacity() == 0) { self.buf.reserve(8192); }
+        let n = try wire_fill(mut wire, mut self.buf);
+        if (n == 0) { return false; }
+    }
+    return self.start < self.buf.len();
+}
+
+fn ReqReader.byte(mut self, wire: mut ServerWire) u8 ! io.IoError {
+    if (!(try self.fill(mut wire))) { fail truncated(); }
+    let b = self.buf[self.start];
+    self.start += 1;
+    return b;
+}
+
+fn ReqReader.buffered_line_end(self) ?usize ! io.IoError {
+    let end = self.buf.len();
+    for (i in self.start..end) {
+        let b = self.buf[i];
+        if (b == 13) {
+            if (i + 1 == end) { return null; }
+            if (self.buf[i + 1] != 10) { fail invalid(); }
+            return i;
+        }
+        if (!line_byte(b)) { fail invalid(); }
+    }
+    return null;
+}
+
+fn ReqReader.read_line_into(mut self, wire: mut ServerWire, dst: mut List[u8], max_len: usize) usize ! io.IoError {
+    if (try self.fill(mut wire)) {
+        if let (end = try self.buffered_line_end()) {
+            let n = end - self.start;
+            if (n > max_len) { fail too_large(); }
+            push_bytes(mut dst, self.buf[self.start..end]);
+            self.start = end + 2;
+            return n;
+        }
+    }
+    var n: usize = 0;
+    while (true) {
+        let b = try self.byte(mut wire);
+        if (b == 13) {
+            if ((try self.byte(mut wire)) != 10) { fail invalid(); }
+            return n;
+        }
+        if (!line_byte(b)) { fail invalid(); }
+        if (n >= max_len) { fail too_large(); }
+        dst.push(b);
+        n += 1;
+    }
+}
+
+fn ReqReader.read_line(mut self, wire: mut ServerWire, max_len: usize) List[u8] ! io.IoError {
+    var line = List[u8].new();
+    _ = try self.read_line_into(mut wire, mut line, max_len);
+    return move line;
+}
+
+fn ReqReader.has_complete_head(self) bool {
+    let end = self.buf.len();
+    if (self.start >= end) { return false; }
+    if (self.buf[self.start] == 13) { return true; }
+    if (end - self.start < 4) { return false; }
+    var i = self.start + 1;
+    let limit = end - 3;
+    while (i < limit) {
+        if (self.buf[i] == 13 && self.buf[i + 1] == 10 &&
+        self.buf[i + 2] == 13 && self.buf[i + 3] == 10) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn ReqReader.compact(mut self) {
+    if (self.start == 0) { return; }
+    if (self.start >= self.buf.len()) {
+        self.buf.clear();
+        self.start = 0;
+    } else {
+        self.buf.drain_front(self.start);
+        self.start = 0;
+    }
+}
+
+// Read an entire HTTP/1.1 request head (request-line + headers, each ending in
+// `\r\n`, excluding the final blank `\r\n`) into reusable `dst`.
+// Returns `false` on clean EOF before any request bytes.
+fn ReqReader.read_head(mut self, wire: mut ServerWire, dst: mut List[u8]) bool ! io.IoError {
+    dst.clear();
+    if (!(try self.fill(mut wire))) { return false; }
+
+    // Fast path: entire request head is already buffered in `self.buf`.
+    let end = self.buf.len();
+    if (self.buf[self.start] != 13 && end - self.start >= 4) {
+        var i = self.start + 1;
+        let limit = end - 3;
+        while (i < limit) {
+            if (self.buf[i] == 13 && self.buf[i + 1] == 10 &&
+            self.buf[i + 2] == 13 && self.buf[i + 3] == 10) {
+                let head_total = (i + 4) - self.start;
+                if (head_total > MAX_REQ_HEAD_BYTES) { fail too_large(); }
+                push_bytes(mut dst, self.buf[self.start..(i + 2)]);
+                self.start = i + 4;
+                return true;
+            }
+            i += 1;
+        }
+    }
+
+    // Slow path: head spans multiple reads or starts with CR.
+    var head_bytes: usize = 0;
+    let rl_len = try self.read_line_into(mut wire, mut dst, 8192);
+    head_bytes += rl_len + 2;
+    if (rl_len == 0) { fail invalid(); }
+    push_bytes(mut dst, b"\r\n");
+
+    while (true) {
+        let n = try self.read_line_into(mut wire, mut dst, 16384);
+        head_bytes += n + 2;
+        if (head_bytes > MAX_REQ_HEAD_BYTES) { fail too_large(); }
+        if (n == 0) { break; }
+        push_bytes(mut dst, b"\r\n");
+    }
+    return true;
+}
+
+fn ReqReader.read_body(mut self, wire: mut ServerWire, dst: []mut u8) usize ! io.IoError {
+    if (dst.len() == 0) { return 0; }
+    while (true) {
+        match (self.mode) {
+            .Done => return 0,
+            .Fixed => {
+                if (self.left == 0) { self.mode = .Done; return 0; }
+                if (!(try self.fill(mut wire))) { fail truncated(); }
+                let avail = self.buf.len() - self.start;
+                var n = if (avail < dst.len()) avail else dst.len();
+                if ((n as u64) > self.left) { n = self.left as usize; }
+                for (i in 0..n) { dst[i] = self.buf[self.start + i]; }
+                self.start += n;
+                self.left -= n as u64;
+                if (self.left == 0) { self.mode = .Done; }
+                return n;
+            },
+            .ChunkSize => {
+                let raw = try self.read_line(mut wire, 4096);
+                let sz = try parse_chunk_size(raw[..]);
+                if (sz == 0) {
+                    // Consume optional trailer lines until blank line.
+                    while (true) {
+                        let tr = try self.read_line(mut wire, 8192);
+                        if (tr.len() == 0) { break; }
+                    }
+                    self.mode = .Done;
+                    return 0;
+                }
+                self.left = sz;
+                self.mode = .ChunkBytes;
+            },
+            .ChunkBytes => {
+                if (self.left == 0) { self.mode = .ChunkEnd; continue; }
+                if (!(try self.fill(mut wire))) { fail truncated(); }
+                let avail = self.buf.len() - self.start;
+                var n = if (avail < dst.len()) avail else dst.len();
+                if ((n as u64) > self.left) { n = self.left as usize; }
+                for (i in 0..n) { dst[i] = self.buf[self.start + i]; }
+                self.start += n;
+                self.left -= n as u64;
+                if (self.left == 0) { self.mode = .ChunkEnd; }
+                return n;
+            },
+            .ChunkEnd => {
+                if ((try self.byte(mut wire)) != 13 || (try self.byte(mut wire)) != 10) { fail invalid(); }
+                self.mode = .ChunkSize;
+            },
+        }
+    }
+}
+
+fn parse_chunk_size(line: []u8) u64 ! io.IoError {
+    if (line.len() == 0) { fail invalid(); }
+    var n: u64 = 0;
+    var digits: usize = 0;
+    for (b in line) {
+        if (b == b';' || b == b' ' || b == b'\t') { break; }
+        var d: u64 = 0;
+        if (b >= b'0' && b <= b'9') { d = (b - b'0') as u64; }
+        else if (b >= b'a' && b <= b'f') { d = (b - b'a' + 10) as u64; }
+        else if (b >= b'A' && b <= b'F') { d = (b - b'A' + 10) as u64; }
+        else { fail invalid(); }
+        if (n > (u64.MAX - d) / 16) { fail too_large(); }
+        n = n * 16 + d;
+        digits += 1;
+    }
+    if (digits == 0) { fail invalid(); }
+    return n;
+}
+
+fn parse_u64_strict(bytes: []u8) u64 ! io.IoError {
+    if (bytes.len() == 0) { fail invalid(); }
+    var n: u64 = 0;
+    for (b in bytes) {
+        if (b < b'0' || b > b'9') { fail invalid(); }
+        let d = (b - b'0') as u64;
+        if (n > (u64.MAX - d) / 10) { fail too_large(); }
+        n = n * 10 + d;
+    }
+    return n;
+}
+
+fn trim_ows(bytes: []u8)(usize, usize) {
+    var lo: usize = 0;
+    var hi = bytes.len();
+    while (lo < hi && (bytes[lo] == b' ' || bytes[lo] == b'\t')) { lo += 1; }
+    while (hi > lo && (bytes[hi - 1] == b' ' || bytes[hi - 1] == b'\t')) { hi -= 1; }
+    return (lo, hi);
+}
+
+fn has_token_ci(bytes: []u8, token: str) bool {
+    var i: usize = 0;
+    while (i < bytes.len()) {
+        while (i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b',')) { i += 1; }
+        let start = i;
+        while (i < bytes.len() && bytes[i] != b',') { i += 1; }
+        var end = i;
+        while (end > start && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t')) { end -= 1; }
+        if (end - start == token.len()) {
+            var eq = true;
+            for (k in 0..token.len()) {
+                var a = bytes[start + k];
+                var b = token[k];
+                if (a >= b'A' && a <= b'Z') { a += 32; }
+                if (b >= b'A' && b <= b'Z') { b += 32; }
+                if (a != b) { eq = false; break; }
+            }
+            if (eq) { return true; }
+        }
+    }
+    return false;
+}
+
+fn push_uint(out: mut List[u8], v: u64) {
+    if (v == 0) { out.push(b'0'); return; }
+    var tmp = [20]u8{};
+    var n: usize = 0;
+    var cur = v;
+    while (cur > 0) {
+        tmp[n] = (b'0' as u64 + (cur % 10)) as u8;
+        cur = cur / 10;
+        n += 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        out.push(tmp[n]);
+    }
+}
+
+fn push_hex(out: mut List[u8], v: usize) {
+    if (v == 0) { out.push(b'0'); return; }
+    let hex = "0123456789abcdef";
+    var tmp = [16]u8{};
+    var n: usize = 0;
+    var cur = v;
+    while (cur > 0) {
+        tmp[n] = hex[cur & 15];
+        cur = cur >> 4;
+        n += 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        out.push(tmp[n]);
+    }
+}
+
+fn status_reason(code: u16) str {
+    match (code) {
+        200 => return "OK",
+        201 => return "Created",
+        202 => return "Accepted",
+        204 => return "No Content",
+        301 => return "Moved Permanently",
+        302 => return "Found",
+        304 => return "Not Modified",
+        307 => return "Temporary Redirect",
+        308 => return "Permanent Redirect",
+        400 => return "Bad Request",
+        401 => return "Unauthorized",
+        403 => return "Forbidden",
+        404 => return "Not Found",
+        405 => return "Method Not Allowed",
+        409 => return "Conflict",
+        413 => return "Payload Too Large",
+        429 => return "Too Many Requests",
+        500 => return "Internal Server Error",
+        502 => return "Bad Gateway",
+        503 => return "Service Unavailable",
+        504 => return "Gateway Timeout",
+        _ => return "OK",
+    }
+}
+
+fn bytes_eq(a: []u8, b: []u8) bool {
+    if (a.len() != b.len()) { return false; }
+    for (i in 0..a.len()) {
+        if (a[i] != b[i]) { return false; }
+    }
+    return true;
+}
+
+fn bytes_eq_str(a: []u8, s: str) bool {
+    if (a.len() != s.len()) { return false; }
+    for (i in 0..a.len()) {
+        if (a[i] != s[i]) { return false; }
+    }
+    return true;
+}
+
+fn equal_field_bytes(a: []u8, b: str) bool {
+    if (a.len() != b.len()) { return false; }
+    for (i in 0..a.len()) {
+        if (lower(a[i]) != lower(b[i])) { return false; }
+    }
+    return true;
+}
+
+fn validate_utf8_bytes(b: []u8) void ! io.IoError {
+    for (c in b) {
+        if (c >= 128) {
+            _ = str.from_utf8(b) catch fail invalid();
+            return;
+        }
+    }
+}
+
+fn intern_method(b: []u8) str ! io.IoError {
+    if (b.len() == 3 && b[0] == b'G' && b[1] == b'E' && b[2] == b'T') { return "GET"; }
+    if (b.len() == 4 && b[0] == b'P' && b[1] == b'O' && b[2] == b'S' && b[3] == b'T') { return "POST"; }
+    if (b.len() == 3 && b[0] == b'P' && b[1] == b'U' && b[2] == b'T') { return "PUT"; }
+    if (b.len() == 6 && bytes_eq(b, b"DELETE")) { return "DELETE"; }
+    if (b.len() == 4 && bytes_eq(b, b"HEAD")) { return "HEAD"; }
+    if (b.len() == 5 && bytes_eq(b, b"PATCH")) { return "PATCH"; }
+    if (b.len() == 7 && bytes_eq(b, b"OPTIONS")) { return "OPTIONS"; }
+    return str.from_utf8(b) catch fail invalid();
+}
+
+fn next_head_line(buf: []u8, pos: usize)(usize, usize) ! io.IoError {
+    let end = buf.len();
+    for (i in pos..end) {
+        let b = buf[i];
+        if (b == 13) {
+            if (i + 1 >= end || buf[i + 1] != 10) { fail invalid(); }
+            return (i, i + 2);
+        }
+        if (!line_byte(b)) { fail invalid(); }
+    }
+    fail invalid();
+}
+
+struct HeaderSpan {
+    name_lo: usize;
+    name_hi: usize;
+    val_lo: usize;
+    val_hi: usize;
+}
+
+/// Request and response context passed to HTTP handlers.
+///
+/// Supports both buffered convenience replies (`text`, `bytes`, `json_reply`)
+/// and streaming chunked / SSE replies (`write_head_chunked`, `write_chunk`,
+/// `sse_head`, `sse_event`, `finish_chunked`), as well as streaming request
+/// body reads (`read`, `body_bytes`, `body_str`, `json`).
+pub struct Context {
+    wire: ServerWire;
+    reader: ReqReader;
+    head_buf: List[u8];
+    out: List[u8];
+
+    req_method: str;
+    req_target_lo: usize;
+    req_target_hi: usize;
+    req_path_hi: usize;
+    req_query_lo: usize;
+    req_headers: List[HeaderSpan];
+    req_params: List[Param];
+    keep_alive: bool;
+
+    resp_headers: List[Header];
+    responded: bool;
+    chunked_open: bool;
+}
+
+pub fn Context.method(self) str { return self.req_method; }
+
+pub fn Context.target(self) str {
+    return str.from_utf8(self.head_buf[self.req_target_lo..self.req_target_hi]) catch "";
+}
+
+pub fn Context.path(self) str {
+    return str.from_utf8(self.head_buf[self.req_target_lo..self.req_path_hi]) catch "";
+}
+
+pub fn Context.query(self) str {
+    if (self.req_query_lo >= self.req_target_hi) { return ""; }
+    return str.from_utf8(self.head_buf[self.req_query_lo..self.req_target_hi]) catch "";
+}
+
+fn Context.path_eq(self, pattern: str) bool {
+    return bytes_eq_str(self.head_buf[self.req_target_lo..self.req_path_hi], pattern);
+}
+
+/// First request header matching `name` (case-insensitive) if valid UTF-8.
+pub fn Context.header(self, name: str) ?str {
+    for (h in self.req_headers) {
+        if (equal_field_bytes(self.head_buf[h.name_lo..h.name_hi], name)) {
+            return str.from_utf8(self.head_buf[h.val_lo..h.val_hi]) catch return null;
+        }
+    }
+    return null;
+}
+
+/// Visits every valid UTF-8 request header `(name, value)` in arrival order.
+pub fn Context.each_header(self, body: do(str, str)) {
+    for (h in self.req_headers) {
+        let name = str.from_utf8(self.head_buf[h.name_lo..h.name_hi]) catch continue;
+        let val = str.from_utf8(self.head_buf[h.val_lo..h.val_hi]) catch continue;
+        if (!body(name, val)) { return; }
+    }
+}
+
+/// Captured path parameter from `Router` (for example, `id` in `/users/:id`).
+pub fn Context.param(self, name: str) ?str {
+    for (p in self.req_params) {
+        if (p.name == name) { return p.value; }
+    }
+    return null;
+}
+
+/// Looks up a key in the URL query string (`a=1&b=2`).
+pub fn Context.query_param(self, name: str) ?str {
+    var i = self.req_query_lo;
+    let qend = self.req_target_hi;
+    while (i < qend) {
+        let start = i;
+        while (i < qend && self.head_buf[i] != b'&') { i += 1; }
+        let end = i;
+        var eq_pos = end;
+        for (k in start..end) {
+            if (self.head_buf[k] == b'=') { eq_pos = k; break; }
+        }
+        if (bytes_eq_str(self.head_buf[start..eq_pos], name)) {
+            if (eq_pos < end) {
+                return str.from_utf8(self.head_buf[(eq_pos + 1)..end]) catch return null;
+            }
+            return "";
+        }
+        if (i < qend) { i += 1; }
+    }
+    return null;
+}
+
+/// Streams decoded request body bytes into `dst`; returns 0 at end of body.
+pub fn Context.read(mut self, dst: []mut u8) usize ! io.IoError {
+    return try self.reader.read_body(mut self.wire, mut dst);
+}
+
+/// Reads the full request body up to `limit` bytes.
+pub fn Context.body_bytes(mut self, limit: usize) List[u8] ! io.IoError {
+    if (self.reader.mode is .Done) { return List[u8].new(); }
+    if (self.reader.mode is .Fixed) {
+        if (self.reader.left > (limit as u64)) { fail too_large(); }
+        let total = self.reader.left as usize;
+        var out = List[u8].new();
+        out.reserve(total);
+        while (self.reader.left > 0) {
+            if (!(try self.reader.fill(mut self.wire))) { fail truncated(); }
+            let avail = self.reader.buf.len() - self.reader.start;
+            var n = avail;
+            if ((n as u64) > self.reader.left) { n = self.reader.left as usize; }
+            push_bytes(mut out, self.reader.buf[self.reader.start..(self.reader.start + n)]);
+            self.reader.start += n;
+            self.reader.left -= n as u64;
+        }
+        self.reader.mode = .Done;
+        return move out;
+    }
+    var out = List[u8].new();
+    var chunk = [4096]u8{};
+    while (true) {
+        let n = try self.read(mut chunk[..]);
+        if (n == 0) { return move out; }
+        if (out.len() + n > limit) { fail too_large(); }
+        push_bytes(mut out, chunk[..n]);
+    }
+}
+
+/// Reads the full request body up to `limit` bytes as UTF-8 text.
+pub fn Context.body_str(mut self, limit: usize) str ! io.IoError {
+    if (self.reader.mode is .Done) { return ""; }
+    if (self.reader.mode is .Fixed) {
+        if (self.reader.left > (limit as u64)) { fail too_large(); }
+        let total = self.reader.left as usize;
+        let avail = self.reader.buf.len() - self.reader.start;
+        if (avail >= total) {
+            let start = self.reader.start;
+            self.reader.start = start + total;
+            self.reader.left = 0;
+            self.reader.mode = .Done;
+            return str.from_utf8(self.reader.buf[start..(start + total)]) catch fail invalid();
+        }
+    }
+    let b = try self.body_bytes(limit);
+    return str.from_utf8(b[..]) catch fail invalid();
+}
+
+/// Reads and decodes a JSON request body into `T`.
+pub fn Context.json[T: Decode](mut self, limit: usize) T ! io.IoError {
+    let b = try self.body_bytes(limit);
+    return json.decode_bytes[T](move b, json.Options{}) catch fail invalid();
+}
+
+/// Reads and decodes a JSON request body into a dynamic `json.Value`.
+pub fn Context.json_value(mut self, limit: usize) json.Value ! io.IoError {
+    let text = try self.body_str(limit);
+    return json.decode_value(text, json.Options{}) catch fail invalid();
+}
+
+/// Adds a response header (sent on the next response write).
+pub fn Context.set_header(mut self, name: str, value: str) {
+    var vb = List[u8].new();
+    push_bytes(mut vb, value.bytes());
+    self.resp_headers.push(Header{ name = name, value = move vb });
+}
+
+fn Context.write_status_and_headers(mut self, status: u16, content_type: str, content_len: ?u64, chunked: bool) {
+    self.out.clear();
+    push_bytes(mut self.out, b"HTTP/1.1 ");
+    push_uint(mut self.out, status as u64);
+    self.out.push(b' ');
+    push_bytes(mut self.out, status_reason(status).bytes());
+    push_bytes(mut self.out, b"\r\n");
+
+    if (content_type.len() > 0) {
+        push_bytes(mut self.out, b"Content-Type: ");
+        push_bytes(mut self.out, content_type.bytes());
+        push_bytes(mut self.out, b"\r\n");
+    }
+    if (chunked) {
+        push_bytes(mut self.out, b"Transfer-Encoding: chunked\r\n");
+    } else if let (n = content_len) {
+        push_bytes(mut self.out, b"Content-Length: ");
+        push_uint(mut self.out, n);
+        push_bytes(mut self.out, b"\r\n");
+    }
+    if (self.keep_alive) {
+        push_bytes(mut self.out, b"Connection: keep-alive\r\n");
+    } else {
+        push_bytes(mut self.out, b"Connection: close\r\n");
+    }
+    for (h in self.resp_headers) {
+        push_bytes(mut self.out, h.name.bytes());
+        push_bytes(mut self.out, b": ");
+        push_bytes(mut self.out, h.value[..]);
+        push_bytes(mut self.out, b"\r\n");
+    }
+    push_bytes(mut self.out, b"\r\n");
+}
+
+/// Sends a complete buffered response in a single write syscall.
+pub fn Context.bytes(mut self, status: u16, content_type: str, body: []u8) void ! io.IoError {
+    self.write_status_and_headers(status, content_type, body.len() as u64, false);
+    if (self.req_method != "HEAD" && body.len() > 0) {
+        push_bytes(mut self.out, body);
+    }
+    try wire_write_all(mut self.wire, self.out[..]);
+    self.responded = true;
+}
+
+/// Sends a UTF-8 plain-text response.
+pub fn Context.text(mut self, status: u16, body: str) void ! io.IoError {
+    try self.bytes(status, "text/plain; charset=utf-8", body.bytes());
+}
+
+/// Encodes `value` as JSON and sends it with `application/json`.
+pub fn Context.json_reply[T: Encode](mut self, status: u16, value: T) void ! io.IoError {
+    let encoded = json.encode[T](value, json.Options{}) catch fail invalid();
+    try self.bytes(status, "application/json", encoded.bytes());
+}
+
+/// Encodes a dynamic `json.Value` and sends it with `application/json`.
+pub fn Context.json_value_reply(mut self, status: u16, value: json.Value) void ! io.IoError {
+    let encoded = json.encode_value(value, json.Options{}) catch fail invalid();
+    try self.bytes(status, "application/json", encoded.bytes());
+}
+
+/// Sends a pre-formatted JSON string with `application/json`.
+pub fn Context.json_str(mut self, status: u16, body: str) void ! io.IoError {
+    try self.bytes(status, "application/json", body.bytes());
+}
+
+/// Sends a `204 No Content` response.
+pub fn Context.no_content(mut self) void ! io.IoError {
+    self.write_status_and_headers(204, "", 0 as u64, false);
+    try wire_write_all(mut self.wire, self.out[..]);
+    self.responded = true;
+}
+
+/// Sends an HTTP redirect (`301`, `302`, `307`, `308`) to `location`.
+pub fn Context.redirect(mut self, status: u16, location: str) void ! io.IoError {
+    self.set_header("Location", location);
+    try self.bytes(status, "", b"");
+}
+
+/// Starts a streaming chunked response. Follow with zero or more
+/// `write_chunk` calls and `finish_chunked` (called automatically if omitted).
+pub fn Context.write_head_chunked(mut self, status: u16, content_type: str) void ! io.IoError {
+    self.write_status_and_headers(status, content_type, null, true);
+    try wire_write_all(mut self.wire, self.out[..]);
+    self.responded = true;
+    self.chunked_open = true;
+}
+
+/// Writes one HTTP/1.1 chunk on an open chunked response.
+pub fn Context.write_chunk(mut self, data: []u8) void ! io.IoError {
+    if (data.len() == 0 || self.req_method == "HEAD") { return; }
+    self.out.clear();
+    push_hex(mut self.out, data.len());
+    push_bytes(mut self.out, b"\r\n");
+    push_bytes(mut self.out, data);
+    push_bytes(mut self.out, b"\r\n");
+    try wire_write_all(mut self.wire, self.out[..]);
+}
+
+/// Starts a `text/event-stream` SSE response.
+pub fn Context.sse_head(mut self) void ! io.IoError {
+    self.set_header("Cache-Control", "no-cache");
+    try self.write_head_chunked(200, "text/event-stream");
+}
+
+/// Writes one Server-Sent Event frame (`event:` + `data:`).
+pub fn Context.sse_event(mut self, kind: str, data: str) void ! io.IoError {
+    var frame = List[u8].new();
+    if (kind.len() > 0) {
+        push_bytes(mut frame, b"event: ");
+        push_bytes(mut frame, kind.bytes());
+        frame.push(b'\n');
+    }
+    push_bytes(mut frame, b"data: ");
+    push_bytes(mut frame, data.bytes());
+    push_bytes(mut frame, b"\n\n");
+    try self.write_chunk(frame[..]);
+}
+
+/// Terminates an open chunked response with the final `0\r\n\r\n`.
+pub fn Context.finish_chunked(mut self) void ! io.IoError {
+    if (!self.chunked_open) { return; }
+    self.chunked_open = false;
+    if (self.req_method != "HEAD") {
+        try wire_write_all(mut self.wire, b"0\r\n\r\n");
+    }
+}
+
+/// Streams all bytes from `src` as HTTP/1.1 chunks into an open chunked
+/// response (call `write_head_chunked` first) and returns total bytes written.
+pub fn Context.copy_from(mut self, src: mut dyn io.Source) u64 ! io.IoError {
+    var total: u64 = 0;
+    var chunk = List[u8].with_capacity(8192);
+    while (true) {
+        chunk.clear();
+        let n = try src.fill(mut chunk);
+        if (n == 0) { return total; }
+        try self.write_chunk(chunk[..]);
+        total += n as u64;
+    }
+}
+
+/// Forwards the current request to `upstream_base` (for example
+/// `"http://127.0.0.1:9000"`) using `client` and streams the upstream
+/// response back chunk-by-chunk. Responds with `502 Bad Gateway` on dial/send
+/// failure.
+pub fn Context.proxy_to_with(mut self, upstream_base: str, client: mut Client) void ! io.IoError {
+    let url = fmt.str("{}{}", upstream_base, self.target());
+    var out_req = try Request.new(self.method(), url);
+    self.each_header() do(name, val) {
+        out_req.set(name, val) catch {};
+    };
+    let req_body = try self.body_bytes(16 * 1024 * 1024);
+    if (req_body.len() > 0) {
+        out_req.body(move req_body);
+    }
+    var up_res = client.send(move out_req) catch {
+        try self.text(502, "bad gateway\n");
+        return;
+    };
+    let ct = up_res.header("content-type") ?? "application/octet-stream";
+    try self.write_head_chunked(up_res.status(), ct);
+    _ = try self.copy_from(mut up_res);
+    try self.finish_chunked();
+    _ = client.release(move up_res);
+}
+
+/// Convenience streaming reverse proxy using a fresh `Client`.
+pub fn Context.proxy_to(mut self, upstream_base: str) void ! io.IoError {
+    var client = Client.new();
+    try self.proxy_to_with(upstream_base, mut client);
+}
+
+// Parse one HTTP/1.1 request head from `ctx.reader` into `ctx.head_buf`.
+// Returns `false` on clean EOF before the request line.
+fn Context.read_request(mut self) bool ! io.IoError {
+    if (!(try self.reader.read_head(mut self.wire, mut self.head_buf))) { return false; }
+
+    let (rl_end, mut_pos0) = try next_head_line(self.head_buf[..], 0);
+    if (rl_end == 0) { fail invalid(); }
+    if (rl_end > 8192) { fail too_large(); }
+
+    // Request-line: METHOD SP request-target SP HTTP/1.x
+    var sp1 = rl_end;
+    for (i in 0..rl_end) {
+        if (self.head_buf[i] == b' ') { sp1 = i; break; }
+    }
+    if (sp1 == 0 || sp1 >= rl_end) { fail invalid(); }
+    var sp2 = rl_end;
+    for (i in (sp1 + 1)..rl_end) {
+        if (self.head_buf[i] == b' ') { sp2 = i; break; }
+    }
+    if (sp2 <= sp1 + 1 || sp2 >= rl_end) { fail invalid(); }
+
+    let method = try intern_method(self.head_buf[0..sp1]);
+    try validate_utf8_bytes(self.head_buf[(sp1 + 1)..sp2]);
+    let ver_lo = sp2 + 1;
+    var keep_alive = false;
+    var is_http10 = false;
+    if (bytes_eq(self.head_buf[ver_lo..rl_end], b"HTTP/1.1")) {
+        keep_alive = true;
+    } else if (bytes_eq(self.head_buf[ver_lo..rl_end], b"HTTP/1.0")) {
+        keep_alive = false;
+        is_http10 = true;
+    } else {
+        fail invalid();
+    }
+
+    // Split target into path and query spans inside `head_buf`.
+    let target_lo = sp1 + 1;
+    let target_hi = sp2;
+    var qpos = target_hi;
+    for (i in target_lo..target_hi) {
+        if (self.head_buf[i] == b'?') { qpos = i; break; }
+    }
+    let query_lo = if (qpos < target_hi) qpos + 1 else target_hi;
+
+    // Headers (parsed in-place as spans into `self.head_buf`).
+    self.req_headers.clear();
+    var has_cl = false;
+    var cl: u64 = 0;
+    var has_chunked = false;
+    var header_count: usize = 0;
+    var pos = mut_pos0;
+    let head_len = self.head_buf.len();
+
+    while (pos < head_len) {
+        let (lend, next_pos) = try next_head_line(self.head_buf[..], pos);
+        if (lend - pos > 16384) { fail too_large(); }
+        header_count += 1;
+        if (header_count > MAX_REQ_HEADERS) { fail too_large(); }
+
+        var colon = lend;
+        for (i in pos..lend) {
+            if (self.head_buf[i] == b':') { colon = i; break; }
+        }
+        if (colon == pos || colon >= lend) { fail invalid(); }
+        try validate_utf8_bytes(self.head_buf[pos..colon]);
+        let (vlo, vhi) = trim_ows(self.head_buf[(colon + 1)..lend]);
+        let val_lo = colon + 1 + vlo;
+        let val_hi = colon + 1 + vhi;
+
+        if (equal_field_bytes(self.head_buf[pos..colon], "content-length")) {
+            let parsed = try parse_u64_strict(self.head_buf[val_lo..val_hi]);
+            if (has_cl && cl != parsed) { fail invalid(); }
+            has_cl = true;
+            cl = parsed;
+        } else if (equal_field_bytes(self.head_buf[pos..colon], "transfer-encoding")) {
+            if (has_token_ci(self.head_buf[val_lo..val_hi], "chunked")) { has_chunked = true; }
+        } else if (equal_field_bytes(self.head_buf[pos..colon], "connection")) {
+            if (has_token_ci(self.head_buf[val_lo..val_hi], "close")) { keep_alive = false; }
+            else if (is_http10 && has_token_ci(self.head_buf[val_lo..val_hi], "keep-alive")) { keep_alive = true; }
+        }
+        self.req_headers.push(HeaderSpan{
+            name_lo = pos,
+            name_hi = colon,
+            val_lo = val_lo,
+            val_hi = val_hi,
+        });
+        pos = next_pos;
+    }
+
+    if (has_cl && has_chunked) { fail invalid(); }
+
+    self.req_method = method;
+    self.req_target_lo = target_lo;
+    self.req_target_hi = target_hi;
+    self.req_path_hi = qpos;
+    self.req_query_lo = query_lo;
+    self.req_params.clear();
+    self.resp_headers.clear();
+    self.keep_alive = keep_alive;
+    self.responded = false;
+    self.chunked_open = false;
+
+    if (has_chunked) {
+        self.reader.mode = .ChunkSize;
+        self.reader.left = 0;
+    } else if (has_cl && cl > 0) {
+        self.reader.mode = .Fixed;
+        self.reader.left = cl;
+    } else {
+        self.reader.mode = .Done;
+        self.reader.left = 0;
+    }
+    return true;
+}
+
+fn Context.drain_body(mut self) bool {
+    if (self.reader.mode is .Done) { return true; }
+    var scratch = [1024]u8{};
+    var drained: u64 = 0;
+    while (true) {
+        let n = self.read(mut scratch[..]) catch return false;
+        if (n == 0) { return true; }
+        drained += n as u64;
+        if (drained > MAX_DRAIN_BYTES) { return false; }
+    }
+}
+
+fn Context.new_wire(wire: move ServerWire) Context {
+    return Context{
+        wire = move wire,
+        reader = ReqReader.new(),
+        head_buf = List[u8].new(),
+        out = List[u8].new(),
+        req_method = "",
+        req_target_lo = 0,
+        req_target_hi = 0,
+        req_path_hi = 0,
+        req_query_lo = 0,
+        req_headers = List[HeaderSpan].new(),
+        req_params = List[Param].new(),
+        keep_alive = true,
+        resp_headers = List[Header].new(),
+        responded = false,
+        chunked_open = false,
+    };
+}
+
+fn Context.new_tcp(conn: move net.TcpConn) Context {
+    return Context.new_wire(ServerWire.Tcp(move conn));
+}
+
+fn serve_wire(wire: move ServerWire, router: shared Router) ServerWire {
+    var ctx = Context.new_wire(move wire);
+
+    while (true) {
+        let got = ctx.read_request() catch (err) {
+            ctx.keep_alive = false;
+            let code: u16 = if (err.kind == .TooLarge) 413 else 400;
+            ctx.text(code, "bad request\n") catch {};
+            break;
+        };
+        if (!got) { break; }
+
+        (*router).dispatch(mut ctx) catch {
+            if (!ctx.responded) {
+                ctx.keep_alive = false;
+                ctx.text(500, "internal server error\n") catch {};
+            }
+            break;
+        };
+
+        if (ctx.chunked_open) {
+            ctx.finish_chunked() catch break;
+        } else if (!ctx.responded) {
+            ctx.no_content() catch break;
+        }
+
+        if (!ctx.keep_alive) { break; }
+        if (!ctx.drain_body()) { break; }
+    }
+    return move ctx.wire;
+}
+
+/// Runs `router` against raw HTTP/1.1 request bytes in memory (no sockets)
+/// and returns the raw HTTP/1.1 response bytes.
+pub fn serve_mem(request_bytes: []u8, router: shared Router) List[u8] {
+    let w = serve_wire(ServerWire.Mem(MemWire.new(request_bytes)), router);
+    match (move w) {
+        Mem(m) => return move m.output,
+        Tcp(_) => return List[u8].new(),
+    }
+}
+
+/// Serves one accepted TCP connection with HTTP/1.1 keep-alive until the
+/// client closes, sends `Connection: close`, or the scope is cancelled.
+pub fn serve_conn(conn: move net.TcpConn, router: shared Router) {
+    let c = move conn;
+    c.set_nodelay(true) catch {};
+    let w = serve_wire(ServerWire.Tcp(move c), router);
+    match (move w) {
+        Tcp(tc) => { tc.close() catch {}; },
+        Mem(_) => {},
+    }
+}
+
+/// An HTTP/1.1 server bound to a `net.TcpListener`.
+pub struct Server {
+    listener: net.TcpListener;
+}
+
+/// Binds a new HTTP/1.1 server to `addr`.
+pub fn Server.listen(addr: net.SocketAddr) Server ! io.IoError {
+    let l = try net.listen(addr);
+    return Server{ listener = move l };
+}
+
+/// The bound local address (useful when listening on port `0`).
+pub fn Server.local_addr(self) net.SocketAddr {
+    return self.listener.local_addr();
+}
+
+/// Serves connections using a multi-worker `std/poll.Queue` (`kqueue`/`epoll`)
+/// reactor until the enclosing scope is cancelled or an I/O error occurs.
+pub fn Server.serve(self, router: move Router) void ! io.IoError {
+    let shared_router = share(move router);
+    try self.serve_shared(shared_router);
+}
+
+/// Same as `Server.serve`, taking an already-shared `Router`.
+pub fn Server.serve_shared(self, router: shared Router) void ! io.IoError {
+    try self.serve_workers(router, REACTOR_DEFAULT_WORKERS);
+}
+
+/// Runs `workers` `std/poll.Queue` reactor loops sharing `self.listener`.
+/// Each worker owns its accepted connections in a private `Slab` with zero
+/// cross-worker synchronization; `workers == 1` runs inline on the caller task.
+pub fn Server.serve_workers(self, router: shared Router, workers: usize) void ! io.IoError {
+    let count = if (workers == 0) 1 else workers;
+    if (count == 1) {
+        try run_reactor_worker(self.listener, router, 64);
+        return;
+    }
+    scope {
+        for (_ in 0..count) {
+            let _ = spawn run_reactor_worker_bg(self.listener, router, 1);
+        }
+    }
+}
+
+fn run_reactor_worker_bg(listener: net.TcpListener, router: shared Router, max_accepts: usize) {
+    run_reactor_worker(listener, router, max_accepts) catch {};
+}
+
+/// Accepts connections in a structured `scope` and spawns one task per
+/// connection until the enclosing scope is cancelled or accept fails.
+/// Useful when handlers block indefinitely on external I/O.
+pub fn Server.serve_threaded(self, router: shared Router) void ! io.IoError {
+    scope {
+        while (true) {
+            let conn = self.listener.accept() catch (err) {
+                if (err.kind == .Cancelled) { return; }
+                fail err;
+            };
+            let _ = spawn serve_conn(move conn, router);
+        }
+    }
+}
+
+/// Spawns this server as a background task inside `s`, shutting down cleanly
+/// when `s` is cancelled.
+pub fn Server.spawn_in(move self, s: Scope, router: move Router) Task[void] {
+    let shared_router = share(move router);
+    return spawn (s) run_server_bg(move self, shared_router);
+}
+
+/// Spawns this server with an already-shared `Router` inside `s`.
+pub fn Server.spawn_shared_in(move self, s: Scope, router: shared Router) Task[void] {
+    return spawn (s) run_server_bg(move self, router);
+}
+
+fn run_server_bg(srv: move Server, router: shared Router) {
+    srv.serve_shared(router) catch {};
+}
+
+/// Accepts and serves a single TCP connection (useful in tests and simple tools).
+pub fn Server.serve_one(self, router: shared Router) void ! io.IoError {
+    let conn = try self.listener.accept();
+    serve_conn(move conn, router);
+}

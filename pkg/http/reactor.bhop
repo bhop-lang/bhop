@@ -1,0 +1,208 @@
+// Multi-worker `std/poll.Queue` (`kqueue`/`epoll`) HTTP/1.1 keep-alive reactor.
+//
+// Keeps idle keep-alive connections registered in a kernel poll queue inside a
+// `collections.Slab` instead of parking one OS thread per connection. Active
+// requests are read nonblockingly (`try_read`) and dispatched with zero extra
+// `EAGAIN`/`wait_ready` round-trips.
+
+import "std/io";
+import "std/poll";
+import "std/runtime";
+
+import "pkg/collections";
+import "pkg/net";
+
+const REACTOR_LISTENER_TOKEN: usize = usize.MAX;
+const REACTOR_DEFAULT_WORKERS: usize = 4;
+
+struct ReactorConn {
+    ctx: Context;
+    closed: bool;
+}
+
+fn ReactorConn.new(conn: move net.TcpConn) ReactorConn {
+    return ReactorConn{
+        ctx = Context.new_tcp(move conn),
+        closed = false,
+    };
+}
+
+// Nonblocking read of currently buffered socket bytes into `ctx.reader.buf`.
+// Returns `false` on clean EOF or socket error; `true` if connection stays open.
+fn reactor_read_available(ctx: mut Context) bool {
+    while (true) {
+        if (ctx.reader.buf.capacity() - ctx.reader.buf.len() < 4096) {
+            ctx.reader.buf.reserve(4096);
+        }
+        let spare_before = ctx.reader.buf.capacity() - ctx.reader.buf.len();
+        let res = wire_try_fill(mut ctx.wire, mut ctx.reader.buf);
+        match (res) {
+            ok(null) => return true,
+            ok(n) => {
+                if (n == 0) { return false; }
+                // Avoid an extra EAGAIN recv() when the kernel already gave a short read.
+                if (n < spare_before) { return true; }
+                if (ctx.reader.buf.len() - ctx.reader.start > MAX_REQ_HEAD_BYTES &&
+                !ctx.reader.has_complete_head()) {
+                    return true;
+                }
+            },
+            err(_) => return false,
+        }
+    }
+}
+
+fn reactor_process_conn(c: mut ReactorConn, router: shared Router) {
+    let eof_or_err = !reactor_read_available(mut c.ctx);
+
+    // Process all complete requests currently buffered (supports HTTP/1.1 pipelining).
+    while (!c.closed && c.ctx.reader.start < c.ctx.reader.buf.len()) {
+        if (!c.ctx.reader.has_complete_head()) {
+            let pending = c.ctx.reader.buf.len() - c.ctx.reader.start;
+            if (pending > MAX_REQ_HEAD_BYTES) {
+                c.ctx.keep_alive = false;
+                c.ctx.text(413, "bad request\n") catch {};
+                c.closed = true;
+            } else if (eof_or_err) {
+                c.closed = true;
+            }
+            break;
+        }
+
+        let got = c.ctx.read_request() catch (err) {
+            c.ctx.keep_alive = false;
+            let code: u16 = if (err.kind == .TooLarge) 413 else 400;
+            c.ctx.text(code, "bad request\n") catch {};
+            c.closed = true;
+            break;
+        };
+        if (!got) {
+            c.closed = true;
+            break;
+        }
+
+        (*router).dispatch(mut c.ctx) catch {
+            if (!c.ctx.responded) {
+                c.ctx.keep_alive = false;
+                c.ctx.text(500, "internal server error\n") catch {};
+            }
+            c.closed = true;
+            break;
+        };
+
+        if (c.ctx.chunked_open) {
+            c.ctx.finish_chunked() catch {
+                c.closed = true;
+                break;
+            };
+        } else if (!c.ctx.responded) {
+            c.ctx.no_content() catch {
+                c.closed = true;
+                break;
+            };
+        }
+
+        if (!c.ctx.keep_alive) {
+            c.closed = true;
+            break;
+        }
+        if (!c.ctx.drain_body()) {
+            c.closed = true;
+            break;
+        }
+    }
+
+    if (eof_or_err && c.ctx.reader.start >= c.ctx.reader.buf.len()) {
+        c.closed = true;
+    }
+    if (!c.closed) {
+        c.ctx.reader.compact();
+    }
+}
+
+fn reactor_accept_batch(listener: net.TcpListener, conns: mut collections.Slab[ReactorConn], queue: mut poll.Queue, max_accepts: usize) {
+    var accepted: usize = 0;
+    while (accepted < max_accepts) {
+        let maybe_conn = listener.try_accept() catch { break; };
+        if let (conn = move maybe_conn) {
+            conn.set_nodelay(true) catch {};
+            let fd = conn.raw_fd();
+            let key = conns.insert(ReactorConn.new(move conn));
+            let tok = key.to_u64() as usize;
+            let r = unsafe { queue.add_readable(fd, tok) };
+            if (r < 0) {
+                _ = conns.remove(key);
+            }
+            accepted += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn run_reactor_worker(listener: net.TcpListener, router: shared Router, max_accepts: usize) void ! io.IoError {
+    var queue = poll.Queue.new();
+    var conns = collections.Slab[ReactorConn].new();
+
+    let lfd = listener.raw_fd();
+    let arm0 = unsafe { queue.add_readable(lfd, REACTOR_LISTENER_TOKEN) };
+    if (arm0 < 0) {
+        fail io.IoError.os(-arm0, .Open, null);
+    }
+
+    var tokens: [64]usize = [64]{};
+    var errors: [64]i32 = [64]{};
+
+    while (!runtime.is_cancelled()) {
+        let n = queue.wait_until(mut tokens, mut errors, null) catch {
+            // Scope cancelled: exit gracefully; Slab drops all open sockets.
+            return;
+        };
+        if (n < 0) {
+            fail io.IoError.os(-n, .Read, null);
+        }
+        if (n == 0) { continue; }
+
+        let count = n as usize;
+        for (i in 0..count) {
+            let tok = tokens[i];
+            let ev_err = errors[i];
+            if (tok == REACTOR_LISTENER_TOKEN) {
+                reactor_accept_batch(listener, mut conns, mut queue, max_accepts);
+                let rearm = unsafe { queue.add_readable(lfd, REACTOR_LISTENER_TOKEN) };
+                if (rearm < 0) {
+                    fail io.IoError.os(-rearm, .Open, null);
+                }
+            } else {
+                let key = collections.Key.from_u64(tok as u64);
+                var should_remove = false;
+                var fd: i32 = -1;
+
+                let live = conns.try_update(key) do(mut c) {
+                    fd = wire_raw_fd(c.ctx.wire);
+                    if (ev_err != 0) {
+                        c.closed = true;
+                        should_remove = true;
+                        break;
+                    }
+                    reactor_process_conn(mut c, router);
+                    if (c.closed) {
+                        should_remove = true;
+                    }
+                };
+
+                if (!live) { continue; }
+                if (should_remove) {
+                    if (fd >= 0) { _ = queue.remove(fd); }
+                    _ = conns.remove(key);
+                } else if (fd >= 0) {
+                    let r = unsafe { queue.add_readable(fd, tok) };
+                    if (r < 0) {
+                        _ = queue.remove(fd);
+                        _ = conns.remove(key);
+                    }
+                }
+            }
+        }
+    }
+}

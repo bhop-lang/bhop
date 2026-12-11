@@ -1,0 +1,353 @@
+// Railgun MCP (Model Context Protocol 2024-11-05) stdio client.
+//
+// Spawns external MCP servers (such as `botpod-mcp`), performs the JSON-RPC 2.0
+// handshake (`initialize` -> `notifications/initialized` -> `tools/list`), and
+// exposes discovered tools to Railgun's LLM tool-calling loop.
+
+import "std/encoding";
+import "std/fmt";
+import "std/io";
+import "std/os";
+
+import "pkg/json";
+import "pkg/llm";
+
+/// Live connection to a single MCP stdio server subprocess.
+pub struct McpClient {
+    pub server_name: str;
+    pub tools: List[llm.ToolDef];
+    child: os.Child;
+    next_id: u64;
+    read_buf: List[u8];
+}
+
+fn pipe_write_all(p: mut os.Pipe, bytes: []u8) void ! str {
+    var off: usize = 0;
+    while (off < bytes.len()) {
+        let n = p.drain(bytes[off..bytes.len()], bytes[0..0], 0) catch (e) fail fmt.str("mcp write failed: {}", e);
+        if (n == 0) { fail "mcp write returned 0 bytes"; }
+        off += n;
+    }
+    p.flush() catch (e) fail fmt.str("mcp flush failed: {}", e);
+}
+
+fn McpClient.write_line(mut self, line: str) void ! str {
+    var buf = List[u8].with_capacity(line.len() + 1);
+    for (i in 0..line.len()) { buf.push(line[i]); }
+    buf.push(10); // '\n'
+    match (mut self.child.stdin) {
+        null => fail "mcp stdin pipe is closed",
+        pin => {
+            try pipe_write_all(mut pin, buf[..]);
+            return;
+        },
+    }
+}
+
+fn McpClient.read_line(mut self) str ! str {
+    var chunk = List[u8].with_capacity(4096);
+    while (true) {
+        // Check if read_buf already contains a newline
+        for (i in 0..self.read_buf.len()) {
+            if (self.read_buf[i] == 10) {
+                var end = i;
+                if (end > 0 && self.read_buf[end - 1] == 13) { end -= 1; }
+                let line = str.from_utf8(self.read_buf[0..end]) catch (_) "";
+                var rest = List[u8].with_capacity(self.read_buf.len() - i - 1);
+                for (k in (i + 1)..self.read_buf.len()) {
+                    rest.push(self.read_buf[k]);
+                }
+                self.read_buf = move rest;
+                return line;
+            }
+        }
+        chunk.clear();
+        var n: usize = 0;
+        match (mut self.child.stdout) {
+            null => fail "mcp stdout pipe is closed",
+            pout => {
+                n = pout.fill(mut chunk) catch (e) fail fmt.str("mcp read failed: {}", e);
+            },
+        }
+        if (n == 0) {
+            fail "mcp server closed stdout unexpectedly";
+        }
+        for (k in 0..n) {
+            self.read_buf.push(chunk[k]);
+        }
+    }
+}
+
+fn McpClient.rpc(mut self, method: str, params_raw: str) str ! str {
+    let id = self.next_id;
+    self.next_id += 1;
+    let emethod = json.encode(method, json.Options{}) catch (_) "\"\"";
+    let req = fmt.str("{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":{},\"params\":{}}}", id, emethod, params_raw);
+    try self.write_line(req);
+    // Read lines until we get a JSON-RPC response (skipping any notifications without id)
+    for (_ in 0..64) {
+        let line = try self.read_line();
+        if (line.trim().len() == 0) { continue; }
+        let val = json.decode_value(line, json.Options{}) catch (_) continue;
+        if let (.Object(obj) = val) {
+            if (obj.contains("id")) {
+                return line;
+            }
+        }
+    }
+    fail fmt.str("mcp server sent no response for '{}'", method);
+}
+
+/// Parse a `tools/list` JSON-RPC response into OpenAI-compatible `llm.ToolDef`s.
+pub fn parse_mcp_tools_list(resp_json: str) List[llm.ToolDef] ! str {
+    let val = json.decode_value(resp_json, json.Options{}) catch (e) fail fmt.str("invalid tools/list JSON: {}", e);
+    var out = List[llm.ToolDef].new();
+    var err_msg: ?str = null;
+
+    if let (.Object(root) = val) {
+        root.with("error") do(ev) {
+            if let (.Object(eobj) = ev) {
+                err_msg = json_str_field(eobj, "message") ?? "MCP error";
+            }
+        };
+        if let (em = err_msg) { fail em; }
+
+        root.with("result") do(rv) {
+            if let (.Object(robj) = rv) {
+                robj.with("tools") do(tv) {
+                    if let (.Array(arr) = tv) {
+                        for (item in arr) {
+                            if let (.Object(tobj) = item) {
+                                let name = json_str_field(tobj, "name") ?? "";
+                                if (name.len() == 0) { continue; }
+                                let desc = json_str_field(tobj, "description") ?? "";
+                                var schema_json = "{\"type\":\"object\",\"properties\":{}}";
+                                tobj.with("inputSchema") do(sv) {
+                                    schema_json = json.encode_value(sv, json.Options{}) catch (_) schema_json;
+                                };
+                                out.push(llm.ToolDef{
+                                    name = name,
+                                    description = desc,
+                                    parameters_json = schema_json,
+                                });
+                            }
+                        }
+                    }
+                };
+            }
+        };
+    }
+    return move out;
+}
+
+/// Parse a `tools/call` JSON-RPC response into a Railgun `ToolExecResult`.
+pub fn parse_mcp_tool_result(tool_name: str, resp_json: str) ToolExecResult {
+    let val = json.decode_value(resp_json, json.Options{}) catch (e) {
+        return ToolExecResult{
+            ok = false,
+            reason = fmt.str("mcp {}", tool_name),
+            target = tool_name,
+            output = fmt.str("error: invalid MCP response JSON: {}", e),
+        };
+    };
+
+    var is_err = false;
+    var text_sb = StringBuilder.new();
+    var had_text = false;
+
+    if let (.Object(root) = val) {
+        root.with("error") do(ev) {
+            is_err = true;
+            if let (.Object(eobj) = ev) {
+                let msg = json_str_field(eobj, "message") ?? "MCP RPC error";
+                text_sb.push(fmt.str("error: {}", msg));
+                had_text = true;
+            }
+        };
+        if (!is_err) {
+            root.with("result") do(rv) {
+                if let (.Object(robj) = rv) {
+                    robj.with("isError") do(iev) {
+                        if let (.Bool(b) = iev) { is_err = b; }
+                    };
+                    robj.with("content") do(cv) {
+                        if let (.Array(arr) = cv) {
+                            for (item in arr) {
+                                if let (.Object(cobj) = item) {
+                                    if let (t = json_str_field(cobj, "text")) {
+                                        if (had_text) { text_sb.push("\n"); }
+                                        text_sb.push(t);
+                                        had_text = true;
+                                    }
+                                }
+                            }
+                        }
+                    };
+                }
+            };
+        }
+    }
+
+    let out = if (had_text) text_sb.finish() else resp_json;
+    return ToolExecResult{
+        ok = !is_err,
+        reason = fmt.str("mcp {}", tool_name),
+        target = tool_name,
+        output = out,
+    };
+}
+
+/// Spawn an MCP stdio server from `cmdline` (whitespace-separated program + args)
+/// and complete the `initialize` + `tools/list` handshake.
+pub fn McpClient.connect(cmdline: str) McpClient ! str {
+    let parts = cmdline.fields_list();
+    if (parts.len() == 0) { fail "empty MCP server command"; }
+
+    var cmd = os.Command.new(parts[0]);
+    for (i in 1..parts.len()) {
+        cmd.arg(parts[i]);
+    }
+    cmd.stdin(.Pipe);
+    cmd.stdout(.Pipe);
+    cmd.stderr(.Null);
+
+    let child = cmd.start() catch (e) fail fmt.str("failed to start MCP server '{}': {}", parts[0], e);
+
+    var client = McpClient{
+        server_name = parts[0],
+        tools = List[llm.ToolDef].new(),
+        child = move child,
+        next_id = 1,
+        read_buf = List[u8].new(),
+    };
+
+    // 1. initialize
+    let init_resp = try client.rpc(
+        "initialize",
+        "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"railgun\",\"version\":\"0.1.0\"}}"
+    );
+    let init_val = json.decode_value(init_resp, json.Options{}) catch (_) json.Value.Null;
+    if let (.Object(root) = init_val) {
+        root.with("result") do(rv) {
+            if let (.Object(robj) = rv) {
+                robj.with("serverInfo") do(siv) {
+                    if let (.Object(siobj) = siv) {
+                        if let (sn = json_str_field(siobj, "name")) {
+                            if (sn.len() > 0) { client.server_name = sn; }
+                        }
+                    }
+                };
+            }
+        };
+    }
+
+    // 2. notifications/initialized
+    try client.write_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+
+    // 3. tools/list
+    let tools_resp = try client.rpc("tools/list", "{}");
+    client.tools = try parse_mcp_tools_list(tools_resp);
+
+    return move client;
+}
+
+/// Invoke an MCP tool by name with raw JSON object `args_json`.
+pub fn McpClient.call_tool(mut self, name: str, args_json: str) ToolExecResult {
+    let ename = json.encode(name, json.Options{}) catch (_) "\"\"";
+    let safe_args = if (args_json.trim().len() > 0) args_json else "{}";
+    let params = fmt.str("{{\"name\":{},\"arguments\":{}}}", ename, safe_args);
+    let resp = self.rpc("tools/call", params) catch (e) {
+        return ToolExecResult{
+            ok = false,
+            reason = fmt.str("mcp {}", name),
+            target = name,
+            output = fmt.str("error: {}", e),
+        };
+    };
+    return parse_mcp_tool_result(name, resp);
+}
+
+/// Shut down the MCP server subprocess cleanly.
+pub fn McpClient.close(mut self) {
+    self.child.stdin = null;
+    match (self.child.kill()) { ok(_) => {}, err(_) => {} }
+    match (self.child.wait()) { ok(_) => {}, err(_) => {} }
+}
+
+/// Collection of connected MCP servers for a Railgun agent session.
+pub struct McpHub {
+    clients: List[McpClient];
+}
+
+pub fn McpHub.empty() McpHub {
+    return McpHub{ clients = List[McpClient].new() };
+}
+
+/// Connect all newline-separated MCP server command lines in `spec`.
+/// Returns `(hub, warnings)` so failed servers report notices without crashing.
+pub fn McpHub.connect_all(spec: str)(McpHub, List[str]) {
+    var hub = McpHub.empty();
+    var warnings = List[str].new();
+    for (raw in spec.lines_list()) {
+        let line = raw.trim();
+        if (line.len() == 0) { continue; }
+        let c = McpClient.connect(line) catch (e) {
+            warnings.push(fmt.str("MCP connect '{}' failed: {}", line, e));
+            continue;
+        };
+        hub.clients.push(move c);
+    }
+    return (move hub, move warnings);
+}
+
+/// Collect all discovered MCP tool definitions across connected servers.
+pub fn McpHub.tool_defs(self) List[llm.ToolDef] {
+    var out = List[llm.ToolDef].new();
+    for (c in self.clients) {
+        for (t in c.tools) {
+            out.push(llm.ToolDef{
+                name = t.name,
+                description = t.description,
+                parameters_json = t.parameters_json,
+            });
+        }
+    }
+    return move out;
+}
+
+/// True if any connected MCP server exposes `name`.
+pub fn McpHub.has_tool(self, name: str) bool {
+    for (c in self.clients) {
+        for (t in c.tools) {
+            if (t.name == name) { return true; }
+        }
+    }
+    return false;
+}
+
+/// Execute `name` on whichever connected MCP server owns it.
+pub fn McpHub.execute_tool(mut self, name: str, args_json: str) ToolExecResult {
+    for (i in 0..self.clients.len()) {
+        var owns = false;
+        for (t in self.clients[i].tools) {
+            if (t.name == name) { owns = true; break; }
+        }
+        if (owns) {
+            return self.clients[i].call_tool(name, args_json);
+        }
+    }
+    return ToolExecResult{
+        ok = false,
+        reason = fmt.str("mcp {}", name),
+        target = name,
+        output = fmt.str("error: unknown MCP tool '{}'", name),
+    };
+}
+
+/// Close all connected MCP server subprocesses.
+pub fn McpHub.close(mut self) {
+    for (i in 0..self.clients.len()) {
+        self.clients[i].close();
+    }
+    self.clients.clear();
+}

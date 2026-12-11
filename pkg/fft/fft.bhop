@@ -1,0 +1,689 @@
+// pkg/fft: GPU-ready Stockham mixed radix-8 / radix-4 / radix-2 Fast Fourier Transform
+// with zero-allocation multi-core 4-step Cooley-Tukey parallelization (`parallel`).
+//
+// Separates immutable precomputed `Plan`s from allocation-free `kernel fn` stage
+// execution with explicit caller-provided scratch buffers. Supports both split
+// SoA slices (`re`, `im`) for zero-copy NEON/GPU workflows and interleaved
+// `[]mut c32` / `[]mut c64` convenience methods.
+//
+// For N >= PAR_MIN_N, `transform_split` uses a zero-allocation 4-step Cooley-Tukey
+// decomposition (N = N1 * N2) built on BunnyHopper's `parallel` statement (11.6):
+//   Round 1: parallel column gather + L1D-resident length-N1 FFTs + SIMD twiddles -> scratch
+//   Round 2: parallel row gather + L1D-resident length-N2 FFTs (+ inverse scale) -> re/im
+//   Round 3: parallel tiled transpose (re/im -> scratch) + parallel copy (scratch -> re/im)
+
+import "std/math";
+
+const PAR_MIN_N: usize = 32768;
+
+pub enum FftError {
+    InvalidLength;
+    LengthMismatch;
+}
+
+pure fn is_pow2(n: usize) bool {
+    return n > 0 && (n & (n - 1)) == 0;
+}
+
+pure fn log2_pow2(n: usize) usize {
+    var k: usize = 0;
+    var v = n;
+    while (v > 1) {
+        v >>= 1;
+        k += 1;
+    }
+    return k;
+}
+
+fn make_twiddles_f32(n: usize)(List[f32], List[f32]) {
+    var tw_re = List[f32].with_capacity(n);
+    var tw_im = List[f32].with_capacity(n);
+    let step = math.TAU / (n as f64);
+    for (k in 0..n) {
+        let angle = step * (k as f64);
+        tw_re.push(math.cos[f64](angle) as f32);
+        tw_im.push(math.sin[f64](angle) as f32);
+    }
+    return (move tw_re, move tw_im);
+}
+
+fn make_twiddles_f64(n: usize)(List[f64], List[f64]) {
+    var tw_re = List[f64].with_capacity(n);
+    var tw_im = List[f64].with_capacity(n);
+    let step = math.TAU / (n as f64);
+    for (k in 0..n) {
+        let angle = step * (k as f64);
+        tw_re.push(math.cos[f64](angle));
+        tw_im.push(math.sin[f64](angle));
+    }
+    return (move tw_re, move tw_im);
+}
+
+fn stockham_direct_f32(
+    re: []mut f32, im: []mut f32,
+    scratch_re: []mut f32, scratch_im: []mut f32,
+    tw_re: []f32, tw_im: []f32,
+    n: usize, sign: f32
+) {
+    if (n <= 1) { return; }
+    var m: usize = 1;
+    var in_primary = true;
+    while (m < n) {
+        let rem = n / m;
+        // Radix-8 cuts memory passes by 20-33% when qm * 4 < 16 KB (fits in 8-way L1D without 16-way set conflicts).
+        if (n <= 32768 && (rem == 8 || (rem >= 32 && rem != 16)) && (m >= 4 || rem == 4096 || rem == 64 || rem == 8)) {
+            if (in_primary) {
+                stockham_r8_f32(re, im, mut scratch_re, mut scratch_im, tw_re, tw_im, n, m, sign);
+            } else {
+                stockham_r8_f32(scratch_re, scratch_im, mut re, mut im, tw_re, tw_im, n, m, sign);
+            }
+            m *= 8;
+        } else if (m * 4 <= n) {
+            if (in_primary) {
+                stockham_r4_f32(re, im, mut scratch_re, mut scratch_im, tw_re, tw_im, n, m, sign);
+            } else {
+                stockham_r4_f32(scratch_re, scratch_im, mut re, mut im, tw_re, tw_im, n, m, sign);
+            }
+            m *= 4;
+        } else {
+            if (in_primary) {
+                stockham_r2_f32(re, im, mut scratch_re, mut scratch_im, tw_re, tw_im, n, m, sign);
+            } else {
+                stockham_r2_f32(scratch_re, scratch_im, mut re, mut im, tw_re, tw_im, n, m, sign);
+            }
+            m *= 2;
+        }
+        in_primary = !in_primary;
+    }
+    if (!in_primary) {
+        copy_f32(mut re, scratch_re);
+        copy_f32(mut im, scratch_im);
+    }
+}
+
+fn stockham_direct_f64(
+    re: []mut f64, im: []mut f64,
+    scratch_re: []mut f64, scratch_im: []mut f64,
+    tw_re: []f64, tw_im: []f64,
+    n: usize, sign: f64
+) {
+    if (n <= 1) { return; }
+    var m: usize = 1;
+    var in_primary = true;
+    while (m < n) {
+        if (m * 4 <= n) {
+            if (in_primary) {
+                stockham_r4_f64(re, im, mut scratch_re, mut scratch_im, tw_re, tw_im, n, m, sign);
+            } else {
+                stockham_r4_f64(scratch_re, scratch_im, mut re, mut im, tw_re, tw_im, n, m, sign);
+            }
+            m *= 4;
+        } else {
+            if (in_primary) {
+                stockham_r2_f64(re, im, mut scratch_re, mut scratch_im, tw_re, tw_im, n, m, sign);
+            } else {
+                stockham_r2_f64(scratch_re, scratch_im, mut re, mut im, tw_re, tw_im, n, m, sign);
+            }
+            m *= 2;
+        }
+        in_primary = !in_primary;
+    }
+    if (!in_primary) {
+        copy_f64(mut re, scratch_re);
+        copy_f64(mut im, scratch_im);
+    }
+}
+
+/// Reusable, immutable FFT plan for power-of-two `f32` transforms.
+pub struct PlanF32 {
+    n: usize;
+    n1: usize;
+    n2: usize;
+    tw_re: List[f32];
+    tw_im: List[f32];
+    tw2_re: List[f32];
+    tw2_im: List[f32];
+}
+
+/// Reusable, immutable FFT plan for power-of-two `f64` transforms.
+pub struct PlanF64 {
+    n: usize;
+    n1: usize;
+    n2: usize;
+    tw_re: List[f64];
+    tw_im: List[f64];
+    tw2_re: List[f64];
+    tw2_im: List[f64];
+}
+
+pub fn PlanF32.new(n: usize) PlanF32 ! FftError {
+    if (!is_pow2(n)) { fail .InvalidLength; }
+    if (n >= PAR_MIN_N) {
+        let lg = log2_pow2(n);
+        let lg1 = lg / 2;
+        let lg2 = lg - lg1;
+        let n1 = (1 as usize) << lg1;
+        let n2 = (1 as usize) << lg2;
+        if (n1 <= 1024 && n2 <= 1024) {
+            let (tw1_re, tw1_im) = make_twiddles_f32(n1);
+            let (tw2_re, tw2_im) = make_twiddles_f32(n2);
+            return PlanF32{
+                n = n, n1 = n1, n2 = n2,
+                tw_re = move tw1_re, tw_im = move tw1_im,
+                tw2_re = move tw2_re, tw2_im = move tw2_im
+            };
+        }
+    }
+    let (tw_re, tw_im) = make_twiddles_f32(n);
+    return PlanF32{
+        n = n, n1 = 0, n2 = 0,
+        tw_re = move tw_re, tw_im = move tw_im,
+        tw2_re = List[f32].new(), tw2_im = List[f32].new()
+    };
+}
+
+pub fn PlanF32.len(self) usize { return self.n; }
+
+/// Runs 4-wide batched Stockham FFT starting in `re, im` using `scratch_re, scratch_im`.
+/// Returns `true` if the final output is in `re, im`, `false` if in `scratch_re, scratch_im`.
+fn stockham_batch4_stages_f32(
+    re: []mut f32, im: []mut f32,
+    scratch_re: []mut f32, scratch_im: []mut f32,
+    tw_re: []f32, tw_im: []f32,
+    n: usize, sign: f32
+) bool {
+    var m: usize = 1;
+    var in_primary = true;
+    while (m < n) {
+        if (m * 4 <= n) {
+            if (in_primary) {
+                stockham_batch4_r4_f32(re, im, mut scratch_re, mut scratch_im, tw_re, tw_im, n, m, sign);
+            } else {
+                stockham_batch4_r4_f32(scratch_re, scratch_im, mut re, mut im, tw_re, tw_im, n, m, sign);
+            }
+            m *= 4;
+        } else {
+            if (in_primary) {
+                stockham_batch4_r2_f32(re, im, mut scratch_re, mut scratch_im, tw_re, tw_im, n, m, sign);
+            } else {
+                stockham_batch4_r2_f32(scratch_re, scratch_im, mut re, mut im, tw_re, tw_im, n, m, sign);
+            }
+            m *= 2;
+        }
+        in_primary = !in_primary;
+    }
+    return in_primary;
+}
+
+pure fn stages_r4_odd(n: usize) bool {
+    var m: usize = 1;
+    var odd = false;
+    while (m < n) {
+        if (m * 4 <= n) { m *= 4; } else { m *= 2; }
+        odd = !odd;
+    }
+    return odd;
+}
+
+fn PlanF32.transform_par_out_split(
+    self,
+    in_re: []f32, in_im: []f32,
+    out_re: []mut f32, out_im: []mut f32,
+    scratch_re: []mut f32, scratch_im: []mut f32,
+    sign: f32, scale: f32
+) {
+    let n1 = self.n1;
+    let n2 = self.n2;
+    let n1_4 = n1 * 4;
+    let n2_4 = n2 * 4;
+    let odd2 = stages_r4_odd(n2);
+
+    // Round 1: in -> out (batch4 col FFTs + fused twiddle write, ZERO odd-stage copy!).
+    parallel (t, mut zre in out_re.chunks(16 * n1), mut zim in out_im.chunks(16 * n1)) {
+        let c_base = t * 16;
+        gather4x_batch4_f32(in_re, in_im, mut zre, mut zim, n1, n2, c_base);
+        var scr_re = [4096]f32{};
+        var scr_im = [4096]f32{};
+        for (b in 0..4 as usize) {
+            let off = b * n1_4;
+            let c0 = c_base + b * 4;
+            let in_z = stockham_batch4_stages_f32(
+                mut zre[off..off + n1_4], mut zim[off..off + n1_4],
+                mut scr_re[0..n1_4], mut scr_im[0..n1_4],
+                self.tw_re[..], self.tw_im[..], n1, sign
+            );
+            if (in_z) {
+                twiddle_batch4_inplace_f32(mut zre[off..off + n1_4], mut zim[off..off + n1_4], n1, n2, c0, sign);
+            } else {
+                twiddle_batch4_copy_f32(
+                    scr_re[0..n1_4], scr_im[0..n1_4],
+                    mut zre[off..off + n1_4], mut zim[off..off + n1_4],
+                    n1, n2, c0, sign
+                );
+            }
+        }
+    }
+
+    // Round 2: out -> scratch (256B cache-line gather for even stages, ZERO odd-stage copy!).
+    parallel (t, mut yre in scratch_re.chunks(16 * n2), mut yim in scratch_im.chunks(16 * n2)) {
+        var scr_re = [4096]f32{};
+        var scr_im = [4096]f32{};
+        let r_base = t * 16;
+        if (!odd2) {
+            gather4x_rows_from_batch4_f32(out_re, out_im, mut yre, mut yim, n1, n2, r_base);
+            for (b in 0..4 as usize) {
+                let off = b * n2_4;
+                _ = stockham_batch4_stages_f32(
+                    mut yre[off..off + n2_4], mut yim[off..off + n2_4],
+                    mut scr_re[0..n2_4], mut scr_im[0..n2_4],
+                    self.tw2_re[..], self.tw2_im[..], n2, sign
+                );
+            }
+        } else {
+            for (b in 0..4 as usize) {
+                let off = b * n2_4;
+                gather_rows_from_batch4_f32(out_re, out_im, mut scr_re[0..n2_4], mut scr_im[0..n2_4], n1, n2, r_base + b * 4);
+                _ = stockham_batch4_stages_f32(
+                    mut scr_re[0..n2_4], mut scr_im[0..n2_4],
+                    mut yre[off..off + n2_4], mut yim[off..off + n2_4],
+                    self.tw2_re[..], self.tw2_im[..], n2, sign
+                );
+            }
+        }
+        if (scale != 1.0) {
+            scale_f32(mut yre, scale);
+            scale_f32(mut yim, scale);
+        }
+    }
+
+    // Round 3: cache-line-blocked f32x4 unpack scratch -> out directly (ZERO Round-3b copy!).
+    let strip: usize = 16;
+    parallel (t, mut tre in out_re.chunks(strip * n1), mut tim in out_im.chunks(strip * n1)) {
+        unpack_batch4_strip_f32(scratch_re, scratch_im, mut tre, mut tim, n1, n2, t * strip, strip);
+    }
+}
+
+fn PlanF32.transform_par_split(
+    self,
+    re: []mut f32, im: []mut f32,
+    scratch_re: []mut f32, scratch_im: []mut f32,
+    sign: f32, scale: f32
+) {
+    let n1 = self.n1;
+    let n2 = self.n2;
+    let n1_4 = n1 * 4;
+    let n2_4 = n2 * 4;
+    let odd2 = stages_r4_odd(n2);
+
+    // Round 1: re -> scratch (ZERO odd-stage copy!).
+    parallel (t, mut zre in scratch_re.chunks(16 * n1), mut zim in scratch_im.chunks(16 * n1)) {
+        let c_base = t * 16;
+        gather4x_batch4_f32(re, im, mut zre, mut zim, n1, n2, c_base);
+        var scr_re = [4096]f32{};
+        var scr_im = [4096]f32{};
+        for (b in 0..4 as usize) {
+            let off = b * n1_4;
+            let c0 = c_base + b * 4;
+            let in_z = stockham_batch4_stages_f32(
+                mut zre[off..off + n1_4], mut zim[off..off + n1_4],
+                mut scr_re[0..n1_4], mut scr_im[0..n1_4],
+                self.tw_re[..], self.tw_im[..], n1, sign
+            );
+            if (in_z) {
+                twiddle_batch4_inplace_f32(mut zre[off..off + n1_4], mut zim[off..off + n1_4], n1, n2, c0, sign);
+            } else {
+                twiddle_batch4_copy_f32(
+                    scr_re[0..n1_4], scr_im[0..n1_4],
+                    mut zre[off..off + n1_4], mut zim[off..off + n1_4],
+                    n1, n2, c0, sign
+                );
+            }
+        }
+    }
+
+    // Round 2: scratch -> re (ZERO odd-stage copy!).
+    parallel (t, mut yre in re.chunks(16 * n2), mut yim in im.chunks(16 * n2)) {
+        var scr_re = [4096]f32{};
+        var scr_im = [4096]f32{};
+        if (!odd2) {
+            gather4x_rows_from_batch4_f32(scratch_re, scratch_im, mut yre, mut yim, n1, n2, t * 16);
+            for (b in 0..4 as usize) {
+                let off = b * n2_4;
+                _ = stockham_batch4_stages_f32(
+                    mut yre[off..off + n2_4], mut yim[off..off + n2_4],
+                    mut scr_re[0..n2_4], mut scr_im[0..n2_4],
+                    self.tw2_re[..], self.tw2_im[..], n2, sign
+                );
+            }
+        } else {
+            for (b in 0..4 as usize) {
+                let off = b * n2_4;
+                let r0 = t * 16 + b * 4;
+                gather_rows_from_batch4_f32(scratch_re, scratch_im, mut scr_re[0..n2_4], mut scr_im[0..n2_4], n1, n2, r0);
+                _ = stockham_batch4_stages_f32(
+                    mut scr_re[0..n2_4], mut scr_im[0..n2_4],
+                    mut yre[off..off + n2_4], mut yim[off..off + n2_4],
+                    self.tw2_re[..], self.tw2_im[..], n2, sign
+                );
+            }
+        }
+        if (scale != 1.0) {
+            scale_f32(mut yre, scale);
+            scale_f32(mut yim, scale);
+        }
+    }
+
+    // Round 3: cache-line-blocked f32x4 unpack re -> scratch + parallel copy back to re/im.
+    let strip: usize = 16;
+    parallel (t, mut tre in scratch_re.chunks(strip * n1), mut tim in scratch_im.chunks(strip * n1)) {
+        unpack_batch4_strip_f32(re, im, mut tre, mut tim, n1, n2, t * strip, strip);
+    }
+    let copy_chunk = self.n / 16;
+    parallel (t, mut dre in re.chunks(copy_chunk), mut dim in im.chunks(copy_chunk)) {
+        let off = t * copy_chunk;
+        copy_f32(mut dre, scratch_re[off..off + dre.len()]);
+        copy_f32(mut dim, scratch_im[off..off + dim.len()]);
+    }
+}
+
+/// Out-of-place forward FFT on split `re`/`im` buffers (preserves input, eliminates final copy).
+pub fn PlanF32.forward_split_out(
+    self,
+    in_re: []f32, in_im: []f32,
+    out_re: []mut f32, out_im: []mut f32,
+    scratch_re: []mut f32, scratch_im: []mut f32
+) void ! FftError {
+    let n = self.n;
+    if (in_re.len() != n || in_im.len() != n || out_re.len() != n || out_im.len() != n
+    || scratch_re.len() != n || scratch_im.len() != n) {
+        fail .LengthMismatch;
+    }
+    if (n <= 1) {
+        if (n == 1) { out_re[0] = in_re[0]; out_im[0] = in_im[0]; }
+        return;
+    }
+    if (self.n1 > 0) {
+        self.transform_par_out_split(in_re, in_im, mut out_re, mut out_im, mut scratch_re, mut scratch_im, -1.0, 1.0);
+        return;
+    }
+    copy_f32(mut out_re, in_re);
+    copy_f32(mut out_im, in_im);
+    stockham_direct_f32(mut out_re, mut out_im, mut scratch_re, mut scratch_im, self.tw_re[..], self.tw_im[..], n, -1.0);
+}
+
+/// Out-of-place normalized inverse FFT on split `re`/`im` buffers (preserves input, eliminates final copy).
+pub fn PlanF32.inverse_split_out(
+    self,
+    in_re: []f32, in_im: []f32,
+    out_re: []mut f32, out_im: []mut f32,
+    scratch_re: []mut f32, scratch_im: []mut f32
+) void ! FftError {
+    let n = self.n;
+    if (in_re.len() != n || in_im.len() != n || out_re.len() != n || out_im.len() != n
+    || scratch_re.len() != n || scratch_im.len() != n) {
+        fail .LengthMismatch;
+    }
+    if (n <= 1) {
+        if (n == 1) { out_re[0] = in_re[0]; out_im[0] = in_im[0]; }
+        return;
+    }
+    let scale = 1.0 / (n as f32);
+    if (self.n1 > 0) {
+        self.transform_par_out_split(in_re, in_im, mut out_re, mut out_im, mut scratch_re, mut scratch_im, 1.0, scale);
+        return;
+    }
+    copy_f32(mut out_re, in_re);
+    copy_f32(mut out_im, in_im);
+    stockham_direct_f32(mut out_re, mut out_im, mut scratch_re, mut scratch_im, self.tw_re[..], self.tw_im[..], n, 1.0);
+    scale_f32(mut out_re, scale);
+    scale_f32(mut out_im, scale);
+}
+
+fn PlanF32.transform_split(
+    self,
+    re: []mut f32, im: []mut f32,
+    scratch_re: []mut f32, scratch_im: []mut f32,
+    sign: f32, scale: f32
+) void ! FftError {
+    let n = self.n;
+    if (re.len() != n || im.len() != n || scratch_re.len() != n || scratch_im.len() != n) {
+        fail .LengthMismatch;
+    }
+    if (n <= 1) { return; }
+    if (self.n1 > 0) {
+        self.transform_par_split(mut re, mut im, mut scratch_re, mut scratch_im, sign, scale);
+        return;
+    }
+    stockham_direct_f32(mut re, mut im, mut scratch_re, mut scratch_im, self.tw_re[..], self.tw_im[..], n, sign);
+    if (scale != 1.0) {
+        scale_f32(mut re, scale);
+        scale_f32(mut im, scale);
+    }
+}
+
+/// Forward FFT in place on split `re`/`im` buffers using caller scratch.
+pub fn PlanF32.forward_split(
+    self,
+    re: []mut f32, im: []mut f32,
+    scratch_re: []mut f32, scratch_im: []mut f32
+) void ! FftError {
+    try self.transform_split(mut re, mut im, mut scratch_re, mut scratch_im, -1.0, 1.0);
+}
+
+/// Normalized inverse FFT in place on split `re`/`im` buffers using caller scratch.
+pub fn PlanF32.inverse_split(
+    self,
+    re: []mut f32, im: []mut f32,
+    scratch_re: []mut f32, scratch_im: []mut f32
+) void ! FftError {
+    let scale = if (self.n > 1) 1.0 / (self.n as f32) else 1.0;
+    try self.transform_split(mut re, mut im, mut scratch_re, mut scratch_im, 1.0, scale);
+}
+
+/// Forward FFT in place on interleaved `[]mut c32`.
+pub fn PlanF32.forward(self, data: []mut c32) void ! FftError {
+    let n = self.n;
+    if (data.len() != n) { fail .LengthMismatch; }
+    if (n <= 1) { return; }
+    var re = List[f32].with_capacity(n);
+    var im = List[f32].with_capacity(n);
+    var sre = List[f32].with_capacity(n);
+    var sim = List[f32].with_capacity(n);
+    for (i in 0..n) {
+        re.push(data[i].re);
+        im.push(data[i].im);
+        sre.push(0.0);
+        sim.push(0.0);
+    }
+    try self.forward_split(mut re[..], mut im[..], mut sre[..], mut sim[..]);
+    for (i in 0..n) {
+        data[i] = c32{ re = re[i], im = im[i] };
+    }
+}
+
+/// Normalized inverse FFT in place on interleaved `[]mut c32`.
+pub fn PlanF32.inverse(self, data: []mut c32) void ! FftError {
+    let n = self.n;
+    if (data.len() != n) { fail .LengthMismatch; }
+    if (n <= 1) { return; }
+    var re = List[f32].with_capacity(n);
+    var im = List[f32].with_capacity(n);
+    var sre = List[f32].with_capacity(n);
+    var sim = List[f32].with_capacity(n);
+    for (i in 0..n) {
+        re.push(data[i].re);
+        im.push(data[i].im);
+        sre.push(0.0);
+        sim.push(0.0);
+    }
+    try self.inverse_split(mut re[..], mut im[..], mut sre[..], mut sim[..]);
+    for (i in 0..n) {
+        data[i] = c32{ re = re[i], im = im[i] };
+    }
+}
+
+pub fn PlanF64.new(n: usize) PlanF64 ! FftError {
+    if (!is_pow2(n)) { fail .InvalidLength; }
+    if (n >= PAR_MIN_N) {
+        let lg = log2_pow2(n);
+        let lg1 = lg / 2;
+        let lg2 = lg - lg1;
+        let n1 = (1 as usize) << lg1;
+        let n2 = (1 as usize) << lg2;
+        if (n1 <= 1024 && n2 <= 1024) {
+            let (tw1_re, tw1_im) = make_twiddles_f64(n1);
+            let (tw2_re, tw2_im) = make_twiddles_f64(n2);
+            return PlanF64{
+                n = n, n1 = n1, n2 = n2,
+                tw_re = move tw1_re, tw_im = move tw1_im,
+                tw2_re = move tw2_re, tw2_im = move tw2_im
+            };
+        }
+    }
+    let (tw_re, tw_im) = make_twiddles_f64(n);
+    return PlanF64{
+        n = n, n1 = 0, n2 = 0,
+        tw_re = move tw_re, tw_im = move tw_im,
+        tw2_re = List[f64].new(), tw2_im = List[f64].new()
+    };
+}
+
+pub fn PlanF64.len(self) usize { return self.n; }
+
+fn fft_tile_f64(
+    zre: []mut f64, zim: []mut f64,
+    tw_re: []f64, tw_im: []f64,
+    n: usize, tile: usize, sign: f64
+) {
+    var scr_re = [1024]f64{};
+    var scr_im = [1024]f64{};
+    for (p in 0..tile) {
+        let off = p * n;
+        stockham_direct_f64(
+            mut zre[off..off + n], mut zim[off..off + n],
+            mut scr_re[0..n], mut scr_im[0..n],
+            tw_re, tw_im, n, sign
+        );
+    }
+}
+
+fn PlanF64.transform_par_split(
+    self,
+    re: []mut f64, im: []mut f64,
+    scratch_re: []mut f64, scratch_im: []mut f64,
+    sign: f64, scale: f64
+) {
+    let n1 = self.n1;
+    let n2 = self.n2;
+    let tile: usize = 8;
+
+    parallel (t, mut zre in scratch_re.chunks(tile * n1), mut zim in scratch_im.chunks(tile * n1)) {
+        let c0 = t * tile;
+        gather8_cols_f64(re, im, mut zre, mut zim, n1, n2, c0);
+        fft_tile_f64(mut zre, mut zim, self.tw_re[..], self.tw_im[..], n1, tile, sign);
+        twiddle_cols_inplace_f64(mut zre, mut zim, n1, n2, c0, tile, sign);
+    }
+
+    parallel (t, mut yre in re.chunks(tile * n2), mut yim in im.chunks(tile * n2)) {
+        let r0 = t * tile;
+        transpose_strip_f64(scratch_re, scratch_im, mut yre, mut yim, n2, n1, r0, tile);
+        fft_tile_f64(mut yre, mut yim, self.tw2_re[..], self.tw2_im[..], n2, tile, sign);
+        if (scale != 1.0) {
+            scale_f64(mut yre, scale);
+            scale_f64(mut yim, scale);
+        }
+    }
+
+    parallel (t, mut tre in scratch_re.chunks(tile * n1), mut tim in scratch_im.chunks(tile * n1)) {
+        transpose_strip_f64(re, im, mut tre, mut tim, n1, n2, t * tile, tile);
+    }
+    let copy_chunk = self.n / 16;
+    parallel (t, mut dre in re.chunks(copy_chunk), mut dim in im.chunks(copy_chunk)) {
+        let off = t * copy_chunk;
+        copy_f64(mut dre, scratch_re[off..off + dre.len()]);
+        copy_f64(mut dim, scratch_im[off..off + dim.len()]);
+    }
+}
+
+fn PlanF64.transform_split(
+    self,
+    re: []mut f64, im: []mut f64,
+    scratch_re: []mut f64, scratch_im: []mut f64,
+    sign: f64, scale: f64
+) void ! FftError {
+    let n = self.n;
+    if (re.len() != n || im.len() != n || scratch_re.len() != n || scratch_im.len() != n) {
+        fail .LengthMismatch;
+    }
+    if (n <= 1) { return; }
+    if (self.n1 > 0) {
+        self.transform_par_split(mut re, mut im, mut scratch_re, mut scratch_im, sign, scale);
+        return;
+    }
+    stockham_direct_f64(mut re, mut im, mut scratch_re, mut scratch_im, self.tw_re[..], self.tw_im[..], n, sign);
+    if (scale != 1.0) {
+        scale_f64(mut re, scale);
+        scale_f64(mut im, scale);
+    }
+}
+
+/// Forward FFT in place on split `re`/`im` buffers using caller scratch.
+pub fn PlanF64.forward_split(
+    self,
+    re: []mut f64, im: []mut f64,
+    scratch_re: []mut f64, scratch_im: []mut f64
+) void ! FftError {
+    try self.transform_split(mut re, mut im, mut scratch_re, mut scratch_im, -1.0, 1.0);
+}
+
+/// Normalized inverse FFT in place on split `re`/`im` buffers using caller scratch.
+pub fn PlanF64.inverse_split(
+    self,
+    re: []mut f64, im: []mut f64,
+    scratch_re: []mut f64, scratch_im: []mut f64
+) void ! FftError {
+    let scale = if (self.n > 1) 1.0 / (self.n as f64) else 1.0;
+    try self.transform_split(mut re, mut im, mut scratch_re, mut scratch_im, 1.0, scale);
+}
+
+/// Forward FFT in place on interleaved `[]mut c64`.
+pub fn PlanF64.forward(self, data: []mut c64) void ! FftError {
+    let n = self.n;
+    if (data.len() != n) { fail .LengthMismatch; }
+    if (n <= 1) { return; }
+    var re = List[f64].with_capacity(n);
+    var im = List[f64].with_capacity(n);
+    var sre = List[f64].with_capacity(n);
+    var sim = List[f64].with_capacity(n);
+    for (i in 0..n) {
+        re.push(data[i].re);
+        im.push(data[i].im);
+        sre.push(0.0);
+        sim.push(0.0);
+    }
+    try self.forward_split(mut re[..], mut im[..], mut sre[..], mut sim[..]);
+    for (i in 0..n) {
+        data[i] = c64{ re = re[i], im = im[i] };
+    }
+}
+
+/// Normalized inverse FFT in place on interleaved `[]mut c64`.
+pub fn PlanF64.inverse(self, data: []mut c64) void ! FftError {
+    let n = self.n;
+    if (data.len() != n) { fail .LengthMismatch; }
+    if (n <= 1) { return; }
+    var re = List[f64].with_capacity(n);
+    var im = List[f64].with_capacity(n);
+    var sre = List[f64].with_capacity(n);
+    var sim = List[f64].with_capacity(n);
+    for (i in 0..n) {
+        re.push(data[i].re);
+        im.push(data[i].im);
+        sre.push(0.0);
+        sim.push(0.0);
+    }
+    try self.inverse_split(mut re[..], mut im[..], mut sre[..], mut sim[..]);
+    for (i in 0..n) {
+        data[i] = c64{ re = re[i], im = im[i] };
+    }
+}

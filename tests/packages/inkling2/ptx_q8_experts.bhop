@@ -1,0 +1,214 @@
+// Exercises the embedded Inkling kernels without requiring a model file.
+import "pkg/llmserve" as inkling2;
+import "pkg/quant";
+import "pkg/ptx";
+import "std/io";
+import "std/math";
+
+struct Nvfp4Words: Plain { scales: [4]u8; quants: [8]u32; }
+struct PackedQ8: Plain { scale: f32; quants: [8]u32; }
+
+// Use the original GGUF byte layout for the scalar reference.
+struct Q8Weight: Plain { scale: f16; values: [32]i8; }
+
+// Exercise complete groups of four blocks per warp and incomplete final groups.
+fn check_q8_dot_tails(session: ptx.Session) void ! ptx.PtxError {
+    var weights = [130]Q8Weight{};
+    var x = [65]PackedQ8{};
+    for (i in 0..weights.len()) {
+        weights[i].scale = 0.5;
+        for (k in 0..32 as usize) { weights[i].values[k] = (((i + k) % 7) as i32 - 3) as i8; }
+    }
+    for (b in 0..x.len()) {
+        x[b].scale = 2.0;
+        for (k in 0..8 as usize) { x[b].quants[k] = ((b + k + 1) as u32) * 0x01010101; }
+    }
+    for (blocks in [9]usize{1, 13, 15, 16, 17, 31, 32, 33, 65}) {
+        var out = [2]f32{};
+        var batch = ptx.Batch.new();
+        unsafe {
+            batch.add[usize]("inkling_q8_dot", [4]ptx.Transfer{ptx.input[Q8Weight](weights[0..2*blocks]),
+                ptx.input[PackedQ8](x[0..blocks]), ptx.output[f32](mut out[..]), ptx.input[usize]([0]usize{}[..])}[..],
+                [2]usize{blocks, 2}[..], [3]u32{64, 1, 1});
+            try batch.run(session);
+        }
+        var pair_inputs = [130]PackedQ8{};
+        for (i in 0..blocks) {
+            pair_inputs[i] = x[i];
+            pair_inputs[blocks + i] = x[i];
+            pair_inputs[blocks + i].scale = -x[i].scale;
+        }
+        var left = [2]f32{};
+        var right = [4]f32{};
+        var pair_batch = ptx.Batch.new();
+        unsafe {
+            pair_batch.add[usize]("inkling_q8_projection_pair", [5]ptx.Transfer{
+                ptx.input[Q8Weight](weights[blocks..2*blocks]), ptx.input[Q8Weight](weights[0..2*blocks]),
+                ptx.input[PackedQ8](pair_inputs[0..2*blocks]), ptx.output[f32](mut left[..]), ptx.output[f32](mut right[..])}[..],
+                [3]usize{blocks, 1, 2}[..], [3]u32{96, 2, 1});
+            try pair_batch.run(session);
+        }
+        assert(left[0] == out[1] && left[1] == -out[1]);
+        assert(right[0] == out[0] && right[1] == out[1] && right[2] == -out[0] && right[3] == -out[1]);
+        for (row in 0..2 as usize) {
+            var sum: i32 = 0;
+            for (b in 0..blocks) {
+                for (k in 0..32 as usize) {
+                    sum += (weights[row*blocks+b].values[k] as i32) * ((b + k/4 + 1) as i32);
+                }
+            }
+            assert(out[row] == sum as f32);
+        }
+    }
+}
+
+fn check_q8_weights(session: ptx.Session, x: []f32, q: []PackedQ8, ints: []i32, routes: []usize,
+                    desc: []usize, grouped: bool) void ! ptx.PtxError {
+    var weights = [256]Q8Weight{};
+    for (i in 0..weights.len()) {
+        weights[i].scale = (((i % 7 + 1) as f32) / 16.0) as f16;
+        for (k in 0..32 as usize) {
+            weights[i].values[k] = (((17 * i + 41 * k) % 256) as i32 - 128) as i8;
+        }
+    }
+    let slots: usize = if (grouped) 16 else 13;
+    let grid_y: u32 = if (grouped) 2 else 1;
+    let selected = if (grouped) routes.len() else 0 as usize;
+    let tiles = if (grouped) desc.len() else 0 as usize;
+    var direct = [512]f32{};
+    var matrix = [512]f32{};
+    let dims = [24]u8{4,0,0,0,0,0,0,0,32,0,0,0,0,0,0,0,slots as u8,0,0,0,0,0,0,0};
+    let dot = [4]ptx.Transfer{ptx.input[Q8Weight](weights[..]), ptx.input[PackedQ8](q),
+                              ptx.output[f32](mut direct[..]), ptx.input[usize](routes[0..selected])};
+    unsafe { try session.launch_grid("inkling_q8_dot", dot[..], dims[0..16], [3]u32{1024,slots as u32,1}); }
+    let sm = session.compute_capability();
+    if (sm >= 80) {
+        let mma = [5]ptx.Transfer{ptx.input[Q8Weight](weights[..]), ptx.input[PackedQ8](q),
+            ptx.output[f32](mut matrix[..]), ptx.input[usize](routes[0..selected]), ptx.input[usize](desc[0..tiles])};
+        unsafe { try session.launch_grid("inkling_q8_imma", mma[..], dims[..], [3]u32{128,grid_y,1}); }
+    }
+    if (!grouped && sm >= 80) {
+        // The last input tile has three tokens and the last row group has one warp.
+        // Repeat the reference rows so every output in both groups can be checked.
+        let n: usize = 35;
+        var prompt = [4480]f32{};
+        var dense_weights = [320]Q8Weight{};
+        for (i in 0..dense_weights.len()) { dense_weights[i] = weights[i % 128]; }
+        var dense = [2800]f32{};
+        for (i in 0..prompt.len()) { prompt[i] = x[i % (slots * 128)]; }
+        var batch = ptx.Batch.new();
+        let size = n * 4 * sizeof(PackedQ8);
+        unsafe {
+            batch.add[usize]("inkling_quantize_q8_columns", [2]ptx.Transfer{ptx.input[f32](prompt[..]), ptx.workspace(0, size)}[..],
+                             [2]usize{4, n}[..], [3]u32{128, n as u32, 1});
+            batch.add[usize]("inkling_q8_dense_imma", [3]ptx.Transfer{ptx.input[Q8Weight](dense_weights[..]), ptx.workspace(0, size),
+                             ptx.output[f32](mut dense[..])}[..], [3]usize{4, 80, n}[..], [3]u32{256, 2, 1});
+            try batch.run(session);
+        }
+        for (t in 0..n) {
+            for (row in 0..80 as usize) { assert(dense[t * 80 + row] == matrix[(t % slots) * 32 + row % 32]); }
+        }
+    }
+    for (slot in 0..slots) {
+        let input = if (grouped) routes[2 * slot] else slot;
+        let expert = if (grouped) routes[2 * slot + 1] else 0 as usize;
+        for (row in 0..32 as usize) {
+            var sum: f32 = 0.0;
+            var magnitude: f32 = 0.0;
+            for (b in 0..4 as usize) {
+                let w = weights[(expert * 32 + row) * 4 + b];
+                let scale = (w.scale as f32) * q[input * 4 + b].scale;
+                var partial: i32 = 0;
+                for (k in 0..32 as usize) {
+                    let product = (w.values[k] as i32) * ints[input * 128 + b * 32 + k];
+                    partial += product;
+                    magnitude += math.abs[f32]((product as f32) * scale);
+                }
+                sum += (partial as f32) * scale;
+            }
+            assert(math.abs[f32](direct[slot * 32 + row] - sum) <= 0.000001 * (1.0 + magnitude));
+            if (sm >= 80) { assert(math.abs[f32](matrix[slot * 32 + row] - sum) <= 0.000001 * (1.0 + magnitude)); }
+        }
+    }
+}
+
+pub fn main() void ! ptx.PtxError {
+    let session = try ptx.Session.open();
+    try check_q8_dot_tails(session);
+    var x = [2048]f32{};
+    for (i in 0..x.len()) {
+        x[i] = if (i < 32) 0.0 else ((((i * 331 + i / 37) % 491) as i32 - 245) as f32) / 17.0;
+    }
+    var q = [64]PackedQ8{};
+    let qa = [2]ptx.Transfer{ptx.input[f32](x[..]),ptx.output[PackedQ8](mut q[..])};
+    unsafe { try session.launch("inkling_quantize_q8", qa[..], [0]u8{}[..], x.len() as u32); }
+    var ints = [2048]i32{};
+    for (g in 0..64 as usize) {
+        var peak: f32 = 0.0;
+        for (k in 0..32 as usize) { peak = math.max[f32](peak, math.abs[f32](x[g * 32 + k])); }
+        let inv: f32 = if (peak == 0.0) 0.0 else 127.0 / peak;
+        for (k in 0..32 as usize) {
+            let v = x[g * 32 + k] * inv;
+            let integer = (v + (if (v < 0.0) -0.5 else 0.5)) as i32;
+            ints[g*32+k] = integer;
+            assert(((q[g].quants[k/4] >> (8*(k%4))) & 255) == (integer & 255) as u32);
+        }
+        assert(q[g].scale == (if (peak == 0.0) 0.0 else 1.0 / inv));
+    }
+    var weights = [128]Nvfp4Words{};
+    for (i in 0..weights.len()) {
+        for (j in 0..4 as usize) { weights[i].scales[j] = ((i + 19 * j) % 100) as u8; }
+        for (j in 0..8 as usize) { weights[i].quants[j] = 0x82736451 as u32 *% ((i * 31 + j + 1) as u32); }
+    }
+    var desc = [37]usize{};
+    var routes = [32]usize{};
+    desc[0] = 2; desc[1] = 0; desc[2] = 7; desc[19] = 1; desc[20] = 9;
+    for (i in 0..16 as usize) {
+        desc[3+i] = i % 7; desc[21+i] = 7 + i % 9;
+        routes[2*i] = (i * 3 + 1) % 16;
+        routes[2*i+1] = if (i < 7) 0 else 1;
+    }
+    var out = [512]f32{};
+    var direct = [512]f32{};
+    let shape = [16]u8{2,0,0,0,0,0,0,0,32,0,0,0,0,0,0,0};
+    let sm = session.compute_capability();
+    if (sm >= 80) {
+        var batch = ptx.Batch.new();
+        let size = 2 * 16 * 4 * sizeof(PackedQ8);
+        unsafe {
+            batch.add[usize]("inkling_pack_q8_routes", [4]ptx.Transfer{ptx.input[PackedQ8](q[..]), ptx.workspace(0, size),
+                    ptx.input[usize](routes[..]), ptx.input[usize](desc[..])}[..], [1]usize{4}[..], [3]u32{32,16,3});
+            batch.add[usize]("inkling_nvfp4_imma", [5]ptx.Transfer{ptx.input[Nvfp4Words](weights[..]), ptx.workspace(0, size),
+                    ptx.output[f32](mut out[..]), ptx.input[usize](desc[..]), ptx.input[f32](quant.UE4M3_LUT[..])}[..],
+                    [2]usize{2,32}[..], [3]u32{384,1,1});
+            try batch.run(session);
+        }
+    }
+    let dot = [5]ptx.Transfer{ptx.input[Nvfp4Words](weights[..]), ptx.input[PackedQ8](q[..]),
+        ptx.output[f32](mut direct[..]), ptx.input[usize](routes[..]), ptx.input[f32](quant.UE4M3_LUT[..])};
+    unsafe { try session.launch_grid("inkling_nvfp4_dot", dot[..], shape[..], [3]u32{1024,16,1}); }
+    for (slot in 0..16 as usize) {
+        let input = routes[slot*2];
+        for (row in 0..32 as usize) {
+            var sum: f32 = 0.0;
+            for (b in 0..2 as usize) {
+                let w = weights[(if (slot >= 7) 64 else 0 as usize) + 2 * row + b];
+                for (sub in 0..4 as usize) {
+                    var partial: i32 = 0;
+                    for (k in 0..16 as usize) {
+                        let shift = (k % 4) * 8 + (k / 8) * 4;
+                        let code = (w.quants[sub * 2 + (k % 8) / 4] >> shift) & 15;
+                        partial += (quant.KVALUES_FP4[code as usize] as i32) * ints[input*128+b*64+sub*16+k];
+                    }
+                    sum += (partial as f32) * (quant.UE4M3_LUT[w.scales[sub] as usize] * q[input*4+b*2+sub/2].scale);
+                }
+            }
+            let tolerance = 0.00001 * (1.0 + math.abs[f32](sum));
+            if (sm >= 80) { assert(math.abs[f32](sum - out[slot * 32 + row]) <= tolerance); }
+            assert(math.abs[f32](sum - direct[slot * 32 + row]) <= tolerance);
+        }
+    }
+    try check_q8_weights(session, x[..], q[..], ints[..], routes[..], desc[..], false);
+    try check_q8_weights(session, x[..], q[..], ints[..], routes[..], desc[..], true);
+    io.print("ok\n");
+}

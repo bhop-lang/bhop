@@ -1,0 +1,336 @@
+// Thompson NFA compiler: compiles HIR into a flat instruction list with
+// both anchored and UTF-8-scalar-aligned unanchored entry points.
+
+struct ByteTrans: Plain {
+    lo: u8;
+    hi: u8;
+    next: usize;
+}
+
+enum Inst: Plain {
+    Match;
+    Byte{ lo: u8; hi: u8; next: usize; }
+    Sparse{ start: usize; len: usize; }
+    Split{ a: usize; b: usize; }
+    Look{ kind: LookKind; next: usize; }
+    Capture{ slot: usize; next: usize; }
+    Goto(usize);
+}
+
+struct Nfa {
+    insts: List[Inst];
+    trans: List[ByteTrans];
+    start_anchored: usize;
+    start_unanchored: usize;
+    rev_insts: List[Inst];
+    rev_trans: List[ByteTrans];
+    rev_start: usize;
+    capture_count: usize;
+    capture_names: shared List[?str];
+    always_anchored: bool;
+    has_look: bool;
+    prefilter: Prefilter;
+}
+
+const MAX_NFA_INSTS: usize = 65536;
+
+struct Patch {
+    start: usize;
+    end: usize; // placeholder Goto/Byte/Look/Capture to patch, or SENTINEL
+}
+
+struct Compiler {
+    insts: List[Inst];
+    trans: List[ByteTrans];
+}
+
+fn Compiler.emit(mut self, inst: Inst) usize ! Error {
+    if (self.insts.len() >= MAX_NFA_INSTS) {
+        fail parse_err(.TooLarge, 0, "compiled NFA exceeds size limit");
+    }
+    let id = self.insts.len();
+    self.insts.push(inst);
+    return id;
+}
+
+// Compile `hir` so that it transitions to `next` upon matching.
+fn Compiler.compile(mut self, hir: Hir, next: usize) usize ! Error {
+    match (hir) {
+        Empty => return next,
+        Byte(b) => return try self.emit(.Byte{ lo = b, hi = b, next = next }),
+        Look(k) => return try self.emit(.Look{ kind = k, next = next }),
+        Class(ranges) => {
+            let seqs = compile_utf8_ranges(ranges[..]);
+            if (seqs.len() == 0) {
+                // Empty class cannot match: emit empty Sparse transition.
+                return try self.emit(.Sparse{ start = self.trans.len(), len = 0 });
+            }
+            if (seqs.len() == 1) {
+                return try self.compile_seq(seqs[0], next);
+            }
+            // Group single-byte sequences into one Sparse instruction when all are 1-byte.
+            var all_single = true;
+            for (s in seqs) {
+                if (s.len != 1) { all_single = false; break; }
+            }
+            if (all_single) {
+                let t_start = self.trans.len();
+                for (s in seqs) {
+                    self.trans.push(ByteTrans{ lo = s.r0.lo, hi = s.r0.hi, next = next });
+                }
+                return try self.emit(.Sparse{ start = t_start, len = seqs.len() });
+            }
+            // Multi-byte UTF-8 sequences: chain Splits in order.
+            var cur = try self.compile_seq(seqs[seqs.len() - 1], next);
+            var i = seqs.len() - 1;
+            while (i > 0) {
+                i -= 1;
+                let branch = try self.compile_seq(seqs[i], next);
+                cur = try self.emit(.Split{ a = branch, b = cur });
+            }
+            return cur;
+        },
+        Capture(cap) => {
+            let close = try self.emit(.Capture{ slot = cap.index * 2 + 1, next = next });
+            let body = try self.compile(cap.inner, close);
+            return try self.emit(.Capture{ slot = cap.index * 2, next = body });
+        },
+        Concat(items) => {
+            var cur = next;
+            var i = items.len();
+            while (i > 0) {
+                i -= 1;
+                cur = try self.compile(items[i], cur);
+            }
+            return cur;
+        },
+        Alt(branches) => {
+            if (branches.len() == 0) { return next; }
+            var cur = try self.compile(branches[branches.len() - 1], next);
+            var i = branches.len() - 1;
+            while (i > 0) {
+                i -= 1;
+                let lhs = try self.compile(branches[i], next);
+                cur = try self.emit(.Split{ a = lhs, b = cur });
+            }
+            return cur;
+        },
+        Repeat(rep) => {
+            return try self.compile_repeat(rep.inner, rep.min, rep.max, rep.greedy, next);
+        },
+    }
+}
+
+fn Compiler.compile_seq(mut self, seq: ByteSeq, next: usize) usize ! Error {
+    var cur = next;
+    var i = seq.len;
+    while (i > 0) {
+        i -= 1;
+        let r = seq.at(i);
+        cur = try self.emit(.Byte{ lo = r.lo, hi = r.hi, next = cur });
+    }
+    return cur;
+}
+
+fn Compiler.compile_repeat(mut self, inner: Hir, min: usize, max: ?usize, greedy: bool, next: usize) usize ! Error {
+    var tail = next;
+    if let (hi = max) {
+        // Compile (hi - min) optional copies from right to left.
+        let opt_count = hi - min;
+        for (_ in (0 as usize)..opt_count) {
+            let body = try self.compile(inner, tail);
+            tail = if (greedy)
+            try self.emit(.Split{ a = body, b = tail })
+            else
+            try self.emit(.Split{ a = tail, b = body });
+        }
+        // Compile `min` mandatory copies before `tail`.
+        for (_ in (0 as usize)..min) {
+            tail = try self.compile(inner, tail);
+        }
+        return tail;
+    }
+    // Unbounded repetition: compile as (min-1) mandatory copies + one-or-more loop
+    // (or Split(one-or-more, tail) when min == 0). Having the loop split *after*
+    // the body ensures nullable bodies like `(a*)*` or `(?:|a)*` execute once
+    // and can exit to `tail` before cycle detection stops re-entering `body`.
+    let loop_split = try self.emit(.Goto(0));
+    let body = try self.compile(inner, loop_split);
+    self.insts[loop_split] = if (greedy)
+    .Split { a = body, b = tail }
+    else
+    .Split { a = tail, b = body };
+    if (min == 0) {
+        return if (greedy)
+        try self.emit(.Split{ a = body, b = tail })
+        else
+        try self.emit(.Split{ a = tail, b = body });
+    }
+    var cur = body;
+    for (_ in (1 as usize)..min) {
+        cur = try self.compile(inner, cur);
+    }
+    return cur;
+}
+
+fn hir_always_anchored(hir: Hir) bool {
+    match (hir) {
+        Look(k) => return k == .StartText,
+        Capture(cap) => return hir_always_anchored(cap.inner),
+        Concat(items) => {
+            if (items.len() == 0) { return false; }
+            return hir_always_anchored(items[0]);
+        },
+        Alt(branches) => {
+            if (branches.len() == 0) { return false; }
+            for (b in branches) {
+                if (!hir_always_anchored(b)) { return false; }
+            }
+            return true;
+        },
+        Repeat(rep) => return rep.min > 0 && hir_always_anchored(rep.inner),
+        _ => return false,
+    }
+}
+
+fn Compiler.compile_seq_rev(mut self, seq: ByteSeq, next: usize) usize ! Error {
+    var cur = next;
+    for (i in (0 as usize)..seq.len) {
+        let r = seq.at(i);
+        cur = try self.emit(.Byte{ lo = r.lo, hi = r.hi, next = cur });
+    }
+    return cur;
+}
+
+// Compile `hir` in reverse byte order (no captures, no look-around) for the
+// reverse anchored Lazy DFA that locates match `start` from `end`.
+fn Compiler.compile_rev(mut self, hir: Hir, next: usize) usize ! Error {
+    match (hir) {
+        Empty => return next,
+        Byte(b) => return try self.emit(.Byte{ lo = b, hi = b, next = next }),
+        Look(_) => return next,
+        Class(ranges) => {
+            let seqs = compile_utf8_ranges(ranges[..]);
+            if (seqs.len() == 0) {
+                return try self.emit(.Sparse{ start = self.trans.len(), len = 0 });
+            }
+            if (seqs.len() == 1) {
+                return try self.compile_seq_rev(seqs[0], next);
+            }
+            var all_single = true;
+            for (s in seqs) {
+                if (s.len != 1) { all_single = false; break; }
+            }
+            if (all_single) {
+                let t_start = self.trans.len();
+                for (s in seqs) {
+                    self.trans.push(ByteTrans{ lo = s.r0.lo, hi = s.r0.hi, next = next });
+                }
+                return try self.emit(.Sparse{ start = t_start, len = seqs.len() });
+            }
+            var cur = try self.compile_seq_rev(seqs[seqs.len() - 1], next);
+            var i = seqs.len() - 1;
+            while (i > 0) {
+                i -= 1;
+                let branch = try self.compile_seq_rev(seqs[i], next);
+                cur = try self.emit(.Split{ a = branch, b = cur });
+            }
+            return cur;
+        },
+        Capture(cap) => return try self.compile_rev(cap.inner, next),
+        Concat(items) => {
+            // Reversed order: items[0] transitions to `next`, items[last] runs first.
+            var cur = next;
+            for (item in items) {
+                cur = try self.compile_rev(item, cur);
+            }
+            return cur;
+        },
+        Alt(branches) => {
+            if (branches.len() == 0) { return next; }
+            var cur = try self.compile_rev(branches[branches.len() - 1], next);
+            var i = branches.len() - 1;
+            while (i > 0) {
+                i -= 1;
+                let lhs = try self.compile_rev(branches[i], next);
+                cur = try self.emit(.Split{ a = lhs, b = cur });
+            }
+            return cur;
+        },
+        Repeat(rep) => {
+            var tail = next;
+            if let (hi = rep.max) {
+                let opt_count = hi - rep.min;
+                for (_ in (0 as usize)..opt_count) {
+                    let body = try self.compile_rev(rep.inner, tail);
+                    tail = try self.emit(.Split{ a = body, b = tail });
+                }
+                for (_ in (0 as usize)..rep.min) {
+                    tail = try self.compile_rev(rep.inner, tail);
+                }
+                return tail;
+            }
+            let loop_split = try self.emit(.Goto(0));
+            let body = try self.compile_rev(rep.inner, loop_split);
+            self.insts[loop_split] = .Split{ a = body, b = tail };
+            if (rep.min == 0) {
+                return try self.emit(.Split{ a = body, b = tail });
+            }
+            var cur = body;
+            for (_ in (1 as usize)..rep.min) {
+                cur = try self.compile_rev(rep.inner, cur);
+            }
+            return cur;
+        },
+    }
+}
+
+fn compile_nfa(pattern: str) Nfa ! Error {
+    let (hir, cap_count, cap_names) = try parse_pattern(pattern);
+    let anchored = hir_always_anchored(hir);
+    let prefilter = build_prefilter(hir);
+    var c = Compiler{ insts = List[Inst].new(), trans = List[ByteTrans].new() };
+    let m_id = try c.emit(.Match);
+    // Group 0 wraps the entire pattern.
+    let close0 = try c.emit(.Capture{ slot = 1, next = m_id });
+    let body = try c.compile(hir, close0);
+    let start_anchored = try c.emit(.Capture{ slot = 0, next = body });
+
+    var has_look = false;
+    for (inst in c.insts) {
+        if (inst is .Look) { has_look = true; break; }
+    }
+
+    var rev_c = Compiler{ insts = List[Inst].new(), trans = List[ByteTrans].new() };
+    var rev_start: usize = 0;
+    if (!has_look) {
+        let rev_m = try rev_c.emit(.Match);
+        rev_start = try rev_c.compile_rev(hir, rev_m);
+    }
+
+    // Unanchored entry: lazy UTF-8 scalar loop (?s:.)*? followed by start_anchored.
+    // Stepping by valid UTF-8 scalars guarantees empty matches never land mid-codepoint.
+    var start_unanchored = start_anchored;
+    if (!anchored) {
+        let loop_split = try c.emit(.Goto(0));
+        var any_scalar = List[CharRange].new();
+        push_valid_scalars(mut any_scalar, 0, 0x10FFFF);
+        let step = try c.compile(.Class(move any_scalar), loop_split);
+        c.insts[loop_split] = .Split{ a = start_anchored, b = step };
+        start_unanchored = loop_split;
+    }
+    return Nfa{
+        insts = move c.insts,
+        trans = move c.trans,
+        start_anchored = start_anchored,
+        start_unanchored = start_unanchored,
+        rev_insts = move rev_c.insts,
+        rev_trans = move rev_c.trans,
+        rev_start = rev_start,
+        capture_count = cap_count,
+        capture_names = share(move cap_names),
+        always_anchored = anchored,
+        has_look = has_look,
+        prefilter = move prefilter,
+    };
+}

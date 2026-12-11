@@ -1,0 +1,779 @@
+// pkg/log: levelled, structured logging (docs/std.md 10).
+//
+// A controller owns its Logger and backends. Immutable Context snapshots contain
+// only record-building data; workers return owned Records, never push to a sink.
+// Backend delivery runs as cleanup code so cancellation does not suppress it.
+// Record/Field/Value clone and format support is in log_derived.bhop.
+
+import "std/encoding";
+import "std/fmt" as formatting;
+import "std/hash";
+import "std/io";
+import "std/time";
+
+import "pkg/datetime";
+import "pkg/json/text" as jtext;
+
+// ---- Levels ---------------------------------------------------------------------------
+
+/// The level of a record, from the least to the most severe.
+pub enum Level: u8, Eq, Ord, Hash, Format { Trace; Debug; Info; Warn; Error; }
+
+pub pure fn Level.eq(self, other: Level) bool {
+    return self == other;
+}
+
+pub pure fn Level.cmp(self, other: Level) Ordering {
+    return (self as u8).cmp(other as u8);
+}
+
+pub hermetic fn Level.hash(self, h: mut hash.Hasher) {
+    h.write_u64(self as u64);
+}
+
+/// Prints the variant's name: `Info`.
+pub fn Level.format(self, f: mut Formatter) {
+    f.write(match (self) {
+        .Trace => "Trace",
+        .Debug => "Debug",
+        .Info => "Info",
+        .Warn => "Warn",
+        .Error => "Error",
+    });
+}
+
+/// The level named `s`, in any case (`"info"`, `"WARN"`), or null.
+pub fn Level.parse(s: str) ?Level {
+    if (same_word(s, "trace")) { return .Trace; }
+    if (same_word(s, "debug")) { return .Debug; }
+    if (same_word(s, "info")) { return .Info; }
+    if (same_word(s, "warn")) { return .Warn; }
+    if (same_word(s, "error")) { return .Error; }
+    return null;
+}
+
+// Whether `s` is `lower` in any case; `lower` is lower-case ASCII.
+fn same_word(s: str, lower: str) bool {
+    return same_bytes(s.bytes(), lower.bytes());
+}
+
+// Whether `a` is `b` in any case; `b` is lower-case ASCII.
+fn same_bytes(a: []u8, b: []u8) bool {
+    if (a.len() != b.len()) {
+        return false;
+    }
+    for (i, x in a) {
+        let y = if (x >= b'A' && x <= b'Z') x + 32 else x;
+        if (y != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The level's name in lower case, as `JsonLines` writes it.
+fn lower_name(l: Level) str {
+    return match (l) {
+        .Trace => "trace",
+        .Debug => "debug",
+        .Info => "info",
+        .Warn => "warn",
+        .Error => "error",
+    };
+}
+
+// The level's name in capitals, as `Text` writes it.
+fn upper_name(l: Level) str {
+    return match (l) {
+        .Trace => "TRACE",
+        .Debug => "DEBUG",
+        .Info => "INFO",
+        .Warn => "WARN",
+        .Error => "ERROR",
+    };
+}
+
+// ---- Records --------------------------------------------------------------------------
+
+/// What a backend receives for each record.
+pub struct Record: Clone, Format {
+    pub level: Level;
+    pub time: time.Timestamp; // time.wall() when the call was made
+    pub logger: str; // the logger's name
+    pub message: str; // the formatted message
+    pub fields: List[Field]; // the logger's fields, then the event's, in order
+}
+
+/// One field of a record.
+pub struct Field: Clone, Format { pub key: str; pub value: Value; }
+
+/// A field's value, encoded when the field was added.
+pub enum Value: Clone, Format {
+    Null;
+    Bool{ value: bool; }
+    Int{ value: i64; }
+    Uint{ value: u64; }
+    Float{ value: f64; }
+    Str{ value: str; }
+    List{ items: List[Value]; }
+    Map{ entries: List[(Value, Value)]; }
+}
+
+// ---- Encoding values --------------------------------------------------------------------
+
+// An open sequence, map, record or variant of a `ValueEncoder`.
+struct Frame {
+    kind: u8; // 0 root, 1 sequence, 2 map, 3 record, 4 variant
+    items: List[Value]; // a map's and a record's alternate keys and values
+    schema: ?encoding.Record; // a record's
+    name: str; // a variant's
+}
+
+// An `Encoder` that builds a `Value`: a record becomes a `Map` from its
+// field names, a unit variant its name, and a variant with a payload a
+// `Map` from its name to the payload.
+struct ValueEncoder: encoding.Encoder { stack: List[Frame]; }
+
+// A record's value follows its field's name: the record counts its
+// fields (docs/std.md 9.2). A call out of order is `Unsupported`.
+fn ValueEncoder.put(mut self, v: move Value) void ! encoding.EncodeError {
+    let n = self.stack.len();
+    let kind = self.stack[n - 1].kind;
+    if (kind == 3) {
+        let at = self.stack[n - 1].items.len() / 2;
+        if (at >= (*self.stack[n - 1].schema!).fields.len()) { fail out_of_order(); }
+        let name = (*self.stack[n - 1].schema!).fields[at].name;
+        self.stack[n - 1].items.push(Value.Str{ value = name });
+    } else if ((kind == 0 || kind == 4) && self.stack[n - 1].items.len() != 0) {
+        fail out_of_order();
+    }
+    self.stack[n - 1].items.push(move v);
+}
+
+fn out_of_order() encoding.EncodeError {
+    return encoding.EncodeError{ kind = .Unsupported, detail = "encoder calls out of order", io = null };
+}
+
+fn ValueEncoder.open(mut self, kind: u8, schema: ?encoding.Record, name: str) {
+    self.stack.push(Frame{ kind = kind, items = List[Value].new(), schema = schema, name = name });
+}
+
+// The pairs of a map's or a record's items.
+fn pairs(items: move List[Value]) List[(Value, Value)] {
+    var out = List[(Value, Value)].new();
+    var it = move items;
+    // Pop from the back, then restore the order.
+    while (it.len() >= 2) {
+        let v = it.pop() ?? Value.Null;
+        let k = it.pop() ?? Value.Null;
+        out.push((move k, move v));
+    }
+    var ordered = List[(Value, Value)].new();
+    while (out.len() > 0) {
+        let p = out.pop() ?? (Value.Null, Value.Null);
+        ordered.push(move p);
+    }
+    return move ordered;
+}
+
+// Closes the innermost frame, which must be of this kind and complete,
+// into its value.
+fn ValueEncoder.close(mut self, kind: u8) void ! encoding.EncodeError {
+    let n = self.stack.len();
+    if (n < 2 || self.stack[n - 1].kind != kind) { fail out_of_order(); }
+    if (kind == 2 && self.stack[n - 1].items.len() % 2 != 0) { fail out_of_order(); }
+    if (kind == 3 && self.stack[n - 1].items.len() / 2 != (*self.stack[n - 1].schema!).fields.len()) {
+        fail out_of_order();
+    }
+    var f = self.stack.pop()!;
+    let items = take(mut f.items);
+    if (f.kind == 1) {
+        try self.put(Value.List{ items = move items });
+    } else if (f.kind == 2 || f.kind == 3) {
+        try self.put(Value.Map{ entries = pairs(move items) });
+    } else if (f.kind == 4) {
+        var payload = move items;
+        if (payload.len() == 0) {
+            try self.put(Value.Str{ value = f.name });
+            return;
+        }
+        let inner = payload.pop() ?? Value.Null;
+        var one = List[(Value, Value)].new();
+        one.push((Value.Str{ value = f.name }, move inner));
+        try self.put(Value.Map{ entries = move one });
+    }
+}
+
+fn ValueEncoder.none(mut self) void ! encoding.EncodeError { try self.put(Value.Null); }
+fn ValueEncoder.bool(mut self, v: bool) void ! encoding.EncodeError { try self.put(Value.Bool{ value = v }); }
+fn ValueEncoder.int(mut self, v: i64) void ! encoding.EncodeError { try self.put(Value.Int{ value = v }); }
+fn ValueEncoder.uint(mut self, v: u64) void ! encoding.EncodeError { try self.put(Value.Uint{ value = v }); }
+
+fn ValueEncoder.int128(mut self, v: i128) void ! encoding.EncodeError {
+    if (v >= -9223372036854775808 && v <= 9223372036854775807) {
+        try self.put(Value.Int{ value = v as i64 });
+    } else if (v > 0 && v <= 18446744073709551615) {
+        try self.put(Value.Uint{ value = v as u64 });
+    } else {
+        var sb = StringBuilder.new();
+        sb.print("{}", v);
+        try self.put(Value.Str{ value = sb.finish() });
+    }
+}
+
+fn ValueEncoder.uint128(mut self, v: u128) void ! encoding.EncodeError {
+    if (v <= 18446744073709551615) {
+        try self.put(Value.Uint{ value = v as u64 });
+    } else {
+        var sb = StringBuilder.new();
+        sb.print("{}", v);
+        try self.put(Value.Str{ value = sb.finish() });
+    }
+}
+
+fn ValueEncoder.float(mut self, v: f64) void ! encoding.EncodeError { try self.put(Value.Float{ value = v }); }
+fn ValueEncoder.float32(mut self, v: f32) void ! encoding.EncodeError { try self.put(Value.Float{ value = v as f64 }); }
+fn ValueEncoder.float16(mut self, v: f16) void ! encoding.EncodeError { try self.put(Value.Float{ value = v as f64 }); }
+fn ValueEncoder.bfloat16(mut self, v: bf16) void ! encoding.EncodeError { try self.put(Value.Float{ value = v as f64 }); }
+
+// Canonical decimal digits and a power of ten, for exact comparisons. Exponents
+// are capped relative to the input length: beyond that cap, no nonzero value
+// can fit even a binary64. This avoids overflow and exponent-sized allocation.
+struct Decimal { negative: bool; digits: str; exponent: i128; }
+
+fn decimal_digit(c: u8) bool { return c >= b'0' && c <= b'9'; }
+
+fn decimal(text: str) ?Decimal {
+    return decimal_in(text, text.bytes());
+}
+
+// `decimal(text)`, given `bytes`, the bytes of `text`.
+fn decimal_in(text: str, bytes: []u8) ?Decimal {
+    let n = bytes.len();
+    if (n == 0) { return null; }
+    var at: usize = 0;
+    let negative = bytes[at] == b'-';
+    if (negative) { at += 1; }
+    if (at == n) { return null; }
+    let start = at;
+    if (bytes[at] == b'0') {
+        at += 1;
+    } else {
+        if (bytes[at] < b'1' || bytes[at] > b'9') { return null; }
+        while (at < n && decimal_digit(bytes[at])) { at += 1; }
+    }
+    var digits = StringBuilder.new();
+    digits.push(text[start..at]);
+    var fraction: usize = 0;
+    if (at < n && bytes[at] == b'.') {
+        at += 1;
+        let begin = at;
+        while (at < n && decimal_digit(bytes[at])) { at += 1; }
+        fraction = at - begin;
+        if (fraction == 0) { return null; }
+        digits.push(text[begin..at]);
+    }
+    var exponent: i128 = 0;
+    let cap = n as i128 + 2048;
+    var too_big = false;
+    if (at < n && (bytes[at] == b'e' || bytes[at] == b'E')) {
+        at += 1;
+        var minus = false;
+        if (at < n && (bytes[at] == b'+' || bytes[at] == b'-')) {
+            minus = bytes[at] == b'-';
+            at += 1;
+        }
+        let begin = at;
+        while (at < n && decimal_digit(bytes[at])) {
+            if (exponent <= cap) { exponent = exponent * 10 + (bytes[at] - b'0') as i128; }
+            if (exponent > cap) { too_big = true; }
+            at += 1;
+        }
+        if (at == begin) { return null; }
+        if (minus) { exponent = -exponent; }
+    }
+    if (at != n) { return null; }
+    let all = digits.finish();
+    var first: usize = 0;
+    var last = all.len();
+    while (first < last && all[first] == b'0') { first += 1; }
+    // Zero is exact regardless of the exponent's size; keep its sign.
+    if (first == last) { return Decimal{ negative = negative, digits = "0", exponent = 0 }; }
+    if (too_big) { return null; }
+    while (last > first && all[last - 1] == b'0') { last -= 1; }
+    exponent += (all.len() - last) as i128 - fraction as i128;
+    return Decimal{ negative = negative, digits = all[first..last], exponent = exponent };
+}
+
+fn number_error() encoding.EncodeError {
+    return encoding.EncodeError{ kind = .Unsupported,
+    detail = "log.Value cannot represent this decimal exactly", io = null };
+}
+
+fn number_value(text: str) Value ! encoding.EncodeError {
+    let value = decimal(text) ?? fail number_error();
+    if (value.digits == "0" && value.negative) { return Value.Float{ value = -0.0 }; }
+    // An integral decimal can have a fraction or exponent in its spelling.
+    if (value.exponent >= 0 && value.digits.len() as i128 + value.exponent <= 20) {
+        var sb = StringBuilder.new();
+        if (value.negative) { sb.push("-"); }
+        sb.push(value.digits);
+        for (_ in 0..value.exponent as usize) { sb.push("0"); }
+        let integral = sb.finish();
+        let signed: ?i64 = parse_int[i64](integral.bytes(), 10) catch null;
+        if let (v = signed) { return Value.Int{ value = v }; }
+        let unsigned: ?u64 = parse_int[u64](integral.bytes(), 10) catch null;
+        if let (v = unsigned) { return Value.Uint{ value = v }; }
+    }
+    let f = parse_float[f64](text.bytes()) catch fail number_error();
+    if (f - f != 0.0) { fail number_error(); } // infinities and NaN
+    // Every finite binary64 has an exact fixed decimal with at most 1074
+    // fractional places. Shortest round-trip formatting would incorrectly
+    // accept inexact decimals such as 0.1, or integers rounded to 2^64.
+    var exact = StringBuilder.new();
+    exact.print("{:.1074}", f);
+    let represented = decimal(exact.finish()) ?? fail number_error();
+    if (value.negative != represented.negative || value.digits != represented.digits ||
+    value.exponent != represented.exponent) { fail number_error(); }
+    return Value.Float{ value = f };
+}
+
+fn ValueEncoder.number(mut self, n: encoding.Number) void ! encoding.EncodeError {
+    match (n) {
+        .Int(i) => try self.put(Value.Int{ value = i }),
+        .Text(t) => {
+            let v = try number_value(t);
+            try self.put(move v);
+        },
+    }
+}
+
+// The owned logging tree accepts no pre-encoded formats, even for JsonLines.
+// Declining without adding a value lets Raw encode its decoded Value instead.
+fn ValueEncoder.encoded_value(mut self, format_id: str, text: []u8) bool ! encoding.EncodeError { return false; }
+
+fn ValueEncoder.string(mut self, v: str) void ! encoding.EncodeError { try self.put(Value.Str{ value = v }); }
+
+fn ValueEncoder.bytes(mut self, v: []u8) void ! encoding.EncodeError {
+    var items = List[Value].new();
+    for (b in v) {
+        items.push(Value.Uint{ value = b as u64 });
+    }
+    try self.put(Value.List{ items = move items });
+}
+
+fn ValueEncoder.begin_seq(mut self, len: ?usize) void ! encoding.EncodeError { self.open(1, null, ""); }
+fn ValueEncoder.end_seq(mut self) void ! encoding.EncodeError { try self.close(1); }
+fn ValueEncoder.begin_map(mut self, len: ?usize) void ! encoding.EncodeError { self.open(2, null, ""); }
+fn ValueEncoder.end_map(mut self) void ! encoding.EncodeError { try self.close(2); }
+
+fn ValueEncoder.model_none(mut self) void ! encoding.EncodeError { try self.none(); }
+fn ValueEncoder.model_bool(mut self, value: bool) void ! encoding.EncodeError { try self.bool(value); }
+fn ValueEncoder.model_number(mut self, value: encoding.Number) void ! encoding.EncodeError { try self.number(value); }
+fn ValueEncoder.model_string(mut self, value: str) void ! encoding.EncodeError { try self.string(value); }
+fn ValueEncoder.model_bytes(mut self, value: []u8) void ! encoding.EncodeError { try self.bytes(value); }
+fn ValueEncoder.model_seq[V: encoding.Model](mut self, values: []V) void ! encoding.EncodeError {
+    if (self.stack.len() > 4096) {
+        fail encoding.EncodeError{ kind = .TooDeep, detail = null, io = null };
+    }
+    try encoding.emit_model_seq[V, ValueEncoder](values, mut self);
+}
+fn ValueEncoder.model_map[V: encoding.Model](mut self, values: encoding.Object[V]) void ! encoding.EncodeError {
+    if (self.stack.len() > 4096) {
+        fail encoding.EncodeError{ kind = .TooDeep, detail = null, io = null };
+    }
+    try encoding.emit_model_map[V, ValueEncoder](values, mut self);
+}
+
+fn ValueEncoder.value[V: encoding.Model](mut self, value: V) void ! encoding.EncodeError {
+    try encoding.emit_model[V, ValueEncoder](value, mut self);
+}
+
+fn ValueEncoder.begin_record(mut self, schema: encoding.Record) void ! encoding.EncodeError {
+    self.open(3, schema, "");
+}
+
+fn ValueEncoder.record_layout[T, L: encoding.RecordLayout[T]](mut self, schema: encoding.Record, value: T) void ! encoding.EncodeError {
+    try encoding.write_record_layout[ValueEncoder, T, L](mut self, schema, value);
+}
+
+fn ValueEncoder.record_field[T, W: encoding.FieldWriter[T]](mut self, field: encoding.RecordField, value: T) void ! encoding.EncodeError {
+    try W.write_field[ValueEncoder](value, mut self);
+}
+
+fn ValueEncoder.end_record(mut self) void ! encoding.EncodeError { try self.close(3); }
+
+fn ValueEncoder.variant(mut self, schema: encoding.Variants, index: usize) void ! encoding.EncodeError {
+    self.open(4, null, (*schema).variants[index].name);
+}
+
+fn ValueEncoder.end_variant(mut self) void ! encoding.EncodeError { try self.close(4); }
+
+// The value `v` encodes into; `Null` if its encoding fails.
+fn to_value[T: Encode](v: T) Value {
+    var enc = ValueEncoder{ stack = List[Frame].new() };
+    enc.open(0, null, "");
+    v.encode[ValueEncoder](mut enc) catch return Value.Null;
+    var root = enc.stack.pop() ?? return Value.Null;
+    var items = take(mut root.items);
+    return items.pop() ?? Value.Null;
+}
+
+// ---- Backends ------------------------------------------------------------------------------
+
+/// A controller-owned sink. Calls require mutable access and run sequentially;
+/// neither method fails its caller.
+pub interface Backend {
+    fn write(mut self, r: Record);
+    fn flush(mut self);
+}
+
+/// The options of the `Text` and `JsonLines` backends.
+pub struct Options { pub time: bool = true; }
+
+/// One line per record: `2026-10-28T09:14:03.127Z INFO api: slow: 1200 ms
+/// request_id="r-17"`.
+pub struct Text[S: io.Sink]: Backend {
+    sink: S;
+    opts: Options;
+}
+
+/// A `Text` backend writing to `sink`.
+pub fn Text[S].new(sink: move S, opts: Options) Text[S] {
+    return Text[S]{ sink = move sink, opts = opts };
+}
+
+/// Writes one line, with one `drain` of the sink.
+pub fn Text[S].write(mut self, r: Record) {
+    var sb = StringBuilder.new();
+    if (self.opts.time) {
+        stamp(mut sb, r.time);
+        sb.push(" ");
+    }
+    sb.push(upper_name(r.level));
+    sb.push(" ");
+    if (r.logger.len() > 0) {
+        sb.push(r.logger);
+        sb.push(": ");
+    }
+    sb.push(r.message);
+    for (f in r.fields) {
+        sb.push(" ");
+        sb.push(f.key);
+        sb.push("=");
+        text_value(mut sb, f.value);
+    }
+    sb.push("\n");
+    let line = sb.finish();
+    drain_line[S](mut self.sink, line.bytes());
+}
+
+/// Flushes the sink.
+pub fn Text[S].flush(mut self) {
+    self.sink.flush() catch return;
+}
+
+/// One JSON object per line:
+/// `{"time":"...","level":"warn","logger":"api","msg":"...","fields":{...}}`.
+pub struct JsonLines[S: io.Sink]: Backend {
+    sink: S;
+    opts: Options;
+}
+
+/// A `JsonLines` backend writing to `sink`.
+pub fn JsonLines[S].new(sink: move S, opts: Options) JsonLines[S] {
+    return JsonLines[S]{ sink = move sink, opts = opts };
+}
+
+/// Writes one line, with one `drain` of the sink.
+pub fn JsonLines[S].write(mut self, r: Record) {
+    var sb = StringBuilder.new();
+    sb.push("{");
+    if (self.opts.time) {
+        sb.push("\"time\":\"");
+        stamp(mut sb, r.time);
+        sb.push("\",");
+    }
+    sb.push("\"level\":\"");
+    sb.push(lower_name(r.level));
+    sb.push("\",\"logger\":");
+    jtext.append_string(mut sb, r.logger);
+    sb.push(",\"msg\":");
+    jtext.append_string(mut sb, r.message);
+    if (r.fields.len() > 0) {
+        sb.push(",\"fields\":{");
+        for (i, f in r.fields) {
+            if (i > 0) {
+                sb.push(",");
+            }
+            jtext.append_string(mut sb, f.key);
+            sb.push(":");
+            json_value(mut sb, f.value);
+        }
+        sb.push("}");
+    }
+    sb.push("}\n");
+    let line = sb.finish();
+    drain_line[S](mut self.sink, line.bytes());
+}
+
+/// Flushes the sink.
+pub fn JsonLines[S].flush(mut self) {
+    self.sink.flush() catch return;
+}
+
+/// A backend that writes nothing.
+pub struct Discard: Backend {}
+
+pub fn Discard.write(mut self, r: Record) {}
+pub fn Discard.flush(mut self) {}
+
+// Writes `line` to `s`: in one `drain` unless the sink takes only a
+// prefix. A failed write is dropped (std.md 10: logging never fails).
+fn drain_line[S: io.Sink](s: mut S, b: []u8) {
+    var done: usize = 0;
+    while (done < b.len()) {
+        let n = s.drain(b[done..], b[0..0], 0) catch return;
+        if (n == 0) {
+            return;
+        }
+        done += n;
+    }
+}
+
+// Record keeps primitive Timestamp data; presentation selects the package profile.
+pub fn Record.format(self, f: mut Formatter) {
+    f.write("Record{ level = ");
+    self.level.format(mut f);
+    f.write(", time = ");
+    datetime.Rfc3339Timestamp.new(self.time).format(mut f);
+    f.write(", logger = ");
+    self.logger.format(mut f);
+    f.write(", message = ");
+    self.message.format(mut f);
+    f.write(", fields = ");
+    formatting.write_seq[Field](mut f, self.fields);
+    f.write(" }");
+}
+
+// `2026-10-28T09:14:03.127Z`: RFC 3339 in UTC with milliseconds.
+fn stamp(sb: mut StringBuilder, t: time.Timestamp) {
+    let ns = t.nanos();
+    var frac = ns % 1_000_000_000;
+    if (frac < 0) {
+        frac += 1_000_000_000;
+    }
+    let whole = datetime.to_rfc3339(time.Timestamp.from_nanos(ns - frac));
+    sb.push(whole[..whole.len() - 1]);
+    sb.print(".{:03}Z", frac / 1_000_000);
+}
+
+// A value as `Text` writes it.
+fn text_value(sb: mut StringBuilder, v: Value) {
+    match (v) {
+        .Null => sb.push("null"),
+        .Bool(b) => sb.print("{}", b.value),
+        .Int(i) => sb.print("{}", i.value),
+        .Uint(u) => sb.print("{}", u.value),
+        .Float(x) => sb.print("{}", x.value),
+        .Str(s) => sb.print("{:?}", s.value),
+        .List(l) => {
+            sb.push("[");
+            for (i, x in l.items) {
+                if (i > 0) {
+                    sb.push(", ");
+                }
+                text_value(mut sb, x);
+            }
+            sb.push("]");
+        },
+        .Map(m) => {
+            sb.push("{");
+            for (i, kv in m.entries) {
+                if (i > 0) {
+                    sb.push(", ");
+                }
+                text_value(mut sb, kv.0);
+                sb.push(": ");
+                text_value(mut sb, kv.1);
+            }
+            sb.push("}");
+        },
+    }
+}
+
+// A value as `JsonLines` writes it.
+fn json_value(sb: mut StringBuilder, v: Value) {
+    match (v) {
+        .Null => sb.push("null"),
+        .Bool(b) => sb.print("{}", b.value),
+        .Int(i) => jtext.append_integer[i64](mut sb, i.value),
+        .Uint(u) => jtext.append_integer[u64](mut sb, u.value),
+        .Float(x) => {
+            // Logging never fails: NaN and the infinities, which have no
+            // JSON number, are the strings Go's zap writes for them.
+            let f = x.value;
+            if (!jtext.append_float[f64](mut sb, f)) {
+                sb.push(if (f != f) "\"NaN\"" else if (f > 0.0) "\"+Inf\"" else "\"-Inf\"");
+            }
+        },
+        .Str(s) => jtext.append_string(mut sb, s.value),
+        .List(l) => {
+            sb.push("[");
+            for (i, x in l.items) {
+                if (i > 0) {
+                    sb.push(",");
+                }
+                json_value(mut sb, x);
+            }
+            sb.push("]");
+        },
+        .Map(m) => {
+            sb.push("{");
+            for (i, kv in m.entries) {
+                if (i > 0) {
+                    sb.push(",");
+                }
+                if let (.Str(k) = kv.0) {
+                    jtext.append_string(mut sb, k.value);
+                } else {
+                    var key = StringBuilder.new();
+                    text_value(mut key, kv.0);
+                    jtext.append_string(mut sb, key.finish());
+                }
+                sb.push(":");
+                json_value(mut sb, kv.1);
+            }
+            sb.push("}");
+        },
+    }
+}
+
+// ---- Immutable context and privately built records -----------------------------------
+
+/// A snapshot of record-building data, with no backend or controller authority.
+pub struct Context {
+    name: str;
+    fields: List[Field];
+    minimum: Level;
+}
+
+pub fn Context.new(name: str, level: Level) Context {
+    return Context{ name = name, fields = List[Field].new(), minimum = level };
+}
+
+pub fn Context.enabled(self, level: Level) bool { return level as u8 >= self.minimum as u8; }
+pub fn Context.level(self) Level { return self.minimum; }
+
+// Clones fields in order, preserving duplicate keys.
+fn clone_fields(fields: []Field) List[Field] {
+    var out = List[Field].with_capacity(fields.len());
+    for (f in fields) { out.push(f.clone()); }
+    return move out;
+}
+
+pub fn Context.with[T: Encode](self, key: str, value: T) Context {
+    var fields = clone_fields(self.fields);
+    fields.push(Field{ key = key, value = to_value[T](value) });
+    return Context{ name = self.name, fields = move fields, minimum = self.minimum };
+}
+
+pub fn Context.named(self, name: str) Context {
+    return Context{ name = name, fields = clone_fields(self.fields), minimum = self.minimum };
+}
+
+/// A record under construction. It cannot send or write to any backend.
+pub struct Event {
+    level: Level;
+    name: str;
+    fields: List[Field];
+}
+
+pub fn Context.at(self, level: Level) ?Event {
+    if (!self.enabled(level)) { return null; }
+    return Event{ level = level, name = self.name, fields = clone_fields(self.fields) };
+}
+
+pub fn Event.field[T: Encode](move self, key: str, value: T) Event {
+    self.fields.push(Field{ key = key, value = to_value[T](value) });
+    return move self;
+}
+
+/// Formats an owned record; returning it is separate from controller delivery.
+pub fn Event.record(move self, fmt: str, args: ..dyn Format) Record {
+    return Record{ level = self.level, time = time.wall(), logger = self.name,
+    message = formatting.str(fmt, ..args), fields = take(mut self.fields) };
+}
+
+// ---- Controller-owned output -----------------------------------------------------------
+
+/// An owned route; its backend cannot be shared for concurrent mutation.
+pub struct Route {
+    pub backend: Box[dyn Backend];
+    pub min: Level = .Trace;
+}
+
+/// A mutable output domain, owned by one controlling task.
+pub struct Logger {
+    metadata: Context;
+    routes: List[Route];
+}
+
+pub fn Logger.new(name: str, level: Level, backend: move Box[dyn Backend]) Logger {
+    var routes = List[Route].new();
+    routes.push(Route{ backend = move backend });
+    return Logger.multi(name, level, move routes);
+}
+
+pub fn Logger.multi(name: str, level: Level, routes: move List[Route]) Logger {
+    return Logger{ metadata = Context.new(name, level), routes = move routes };
+}
+
+pub fn Logger.enabled(self, level: Level) bool { return self.metadata.enabled(level); }
+pub fn Logger.level(self) Level { return self.metadata.level(); }
+pub fn Logger.set_level(mut self, level: Level) { self.metadata.minimum = level; }
+
+pub fn Logger.context(self) Context {
+    return Context{ name = self.metadata.name, fields = clone_fields(self.metadata.fields),
+    minimum = self.metadata.minimum };
+}
+
+pub fn Logger.at(self, level: Level) ?Event { return self.metadata.at(level); }
+
+// Backend calls run in cleanup code even when submit's caller is cancelled.
+fn Logger.write_routes(mut self, record: Record) {
+    for (mut route in self.routes) {
+        if (record.level as u8 >= route.min as u8) { (*route.backend).write(record); }
+    }
+}
+
+pub fn Logger.submit(mut self, record: move Record) {
+    if (!self.enabled(record.level)) { return; }
+    defer self.write_routes(record);
+}
+
+fn Logger.flush_routes(mut self) {
+    for (mut route in self.routes) { (*route.backend).flush(); }
+}
+
+pub fn Logger.flush(mut self) { defer self.flush_routes(); }
+
+pub fn Logger.trace(mut self, fmt: str, args: ..dyn Format) {
+    if let (event = self.at(.Trace)) { self.submit(event.record(fmt, ..args)); }
+}
+
+pub fn Logger.debug(mut self, fmt: str, args: ..dyn Format) {
+    if let (event = self.at(.Debug)) { self.submit(event.record(fmt, ..args)); }
+}
+
+pub fn Logger.info(mut self, fmt: str, args: ..dyn Format) {
+    if let (event = self.at(.Info)) { self.submit(event.record(fmt, ..args)); }
+}
+
+pub fn Logger.warn(mut self, fmt: str, args: ..dyn Format) {
+    if let (event = self.at(.Warn)) { self.submit(event.record(fmt, ..args)); }
+}
+
+pub fn Logger.error(mut self, fmt: str, args: ..dyn Format) {
+    if let (event = self.at(.Error)) { self.submit(event.record(fmt, ..args)); }
+}

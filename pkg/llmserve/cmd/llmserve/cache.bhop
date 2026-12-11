@@ -1,0 +1,646 @@
+import "std/fmt";
+import "std/fs";
+
+import "pkg/json";
+import "pkg/llmserve" as inkling2;
+
+struct VramCacheEntry {
+    response_id: str = "";
+    tokens: List[u32];
+    state: inkling2.ServedState;
+    last_used: u64;
+}
+
+struct RamCacheEntry {
+    response_id: str = "";
+    tokens: List[u32];
+    snap: inkling2.PrefixSnapshot;
+    last_used: u64;
+}
+
+pub struct StoredResponse {
+    pub id: str;
+    pub parent_id: str = "";
+    pub incomplete: bool = false;
+    pub messages: List[PromptMessage];
+    pub tools: List[ToolDef];
+    pub reasoning_effort: str;
+    pub response_json: str;
+}
+
+pub struct CacheStats: Plain, Send {
+    pub vram_entries: usize;
+    pub ram_entries: usize;
+    pub ram_used_bytes: usize;
+    pub ram_budget_bytes: usize;
+    pub vram_hits: u64;
+    pub ram_hits: u64;
+    pub disk_hits: u64;
+    pub disk_saves: u64;
+    pub misses: u64;
+    pub cached_tokens_total: u64;
+}
+
+fn clone_u32_list(src: []u32) List[u32] {
+    var out = List[u32].with_capacity(src.len());
+    for (x in src) { out.push(x); }
+    return move out;
+}
+
+fn clone_tools(src: []ToolDef) List[ToolDef] {
+    var out = List[ToolDef].with_capacity(src.len());
+    for (t in src) {
+        out.push(ToolDef{ name = t.name, description = t.description, parameters_json = t.parameters_json });
+    }
+    return move out;
+}
+
+fn clone_tool_calls(src: []ToolCallItem) List[ToolCallItem] {
+    var out = List[ToolCallItem].with_capacity(src.len());
+    for (tc in src) {
+        out.push(ToolCallItem{ call_id = tc.call_id, name = tc.name, arguments_json = tc.arguments_json });
+    }
+    return move out;
+}
+
+pub fn clone_messages(src: []PromptMessage) List[PromptMessage] {
+    var out = List[PromptMessage].with_capacity(src.len());
+    for (m in src) {
+        out.push(PromptMessage{
+            role = m.role,
+            content = m.content,
+            reasoning = m.reasoning,
+            tool_name = m.tool_name,
+            tool_call_id = m.tool_call_id,
+            tool_calls = clone_tool_calls(m.tool_calls[..]),
+        });
+    }
+    return move out;
+}
+
+fn is_strict_prefix(prefix: []u32, full: []u32) bool {
+    if (prefix.len() == 0 || prefix.len() >= full.len()) { return false; }
+    for (i in 0..prefix.len()) {
+        if (prefix[i] != full[i]) { return false; }
+    }
+    return true;
+}
+
+fn tokens_equal(a: []u32, b: []u32) bool {
+    if (a.len() != b.len()) { return false; }
+    for (i in 0..a.len()) {
+        if (a[i] != b[i]) { return false; }
+    }
+    return true;
+}
+
+fn safe_response_id(id: str) bool {
+    if (id.len() == 0 || id.len() > 128) { return false; }
+    for (b in id.bytes()) {
+        let ok_ch = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') ||
+        (b >= b'0' && b <= b'9') || b == b'_' || b == b'-';
+        if (!ok_ch) { return false; }
+    }
+    return true;
+}
+
+fn parse_resp_num(id: str) u64 {
+    if (id.len() <= 5) { return 0; }
+    if (id[0] != b'r' || id[1] != b'e' || id[2] != b's' || id[3] != b'p' || id[4] != b'_') {
+        return 0;
+    }
+    var v: u64 = 0;
+    for (i in 5..id.len()) {
+        let b = id[i];
+        if (b < b'0' || b > b'9') { return 0; }
+        v = v * 10 + ((b - b'0') as u64);
+    }
+    return v;
+}
+
+fn ends_with(s: str, suffix: str) bool {
+    if (s.len() < suffix.len()) { return false; }
+    let off = s.len() - suffix.len();
+    for (i in 0..suffix.len()) {
+        if (s[off + i] != suffix[i]) { return false; }
+    }
+    return true;
+}
+
+fn serialize_stored_response(resp: StoredResponse) str {
+    var sb = StringBuilder.new();
+    sb.push("{\"id\":");
+    sb.push(json_escape_str(resp.id));
+    sb.push(",\"parent_id\":");
+    sb.push(json_escape_str(resp.parent_id));
+    sb.push(",\"incomplete\":");
+    sb.push(if (resp.incomplete) "true" else "false");
+    sb.push(",\"reasoning_effort\":");
+    sb.push(json_escape_str(resp.reasoning_effort));
+    sb.push(",\"response_json\":");
+    sb.push(json_escape_str(resp.response_json));
+    sb.push(",\"tools\":[");
+    for (i in 0..resp.tools.len()) {
+        if (i > 0) { sb.push(","); }
+        sb.push("{\"name\":");
+        sb.push(json_escape_str(resp.tools[i].name));
+        sb.push(",\"description\":");
+        sb.push(json_escape_str(resp.tools[i].description));
+        sb.push(",\"parameters_json\":");
+        sb.push(json_escape_str(resp.tools[i].parameters_json));
+        sb.push("}");
+    }
+    sb.push("],\"messages\":[");
+    var mi: usize = 0;
+    for (m in resp.messages) {
+        if (mi > 0) { sb.push(","); }
+        mi += 1;
+        sb.push("{\"role\":");
+        sb.push(json_escape_str(m.role));
+        sb.push(",\"content\":");
+        sb.push(json_escape_str(m.content));
+        sb.push(",\"reasoning\":");
+        sb.push(json_escape_str(m.reasoning));
+        sb.push(",\"tool_name\":");
+        sb.push(json_escape_str(m.tool_name));
+        sb.push(",\"tool_call_id\":");
+        sb.push(json_escape_str(m.tool_call_id));
+        sb.push(",\"tool_calls\":[");
+        var ti: usize = 0;
+        for (tc in m.tool_calls) {
+            if (ti > 0) { sb.push(","); }
+            ti += 1;
+            sb.push("{\"call_id\":");
+            sb.push(json_escape_str(tc.call_id));
+            sb.push(",\"name\":");
+            sb.push(json_escape_str(tc.name));
+            sb.push(",\"arguments_json\":");
+            sb.push(json_escape_str(tc.arguments_json));
+            sb.push("}");
+        }
+        sb.push("]}");
+    }
+    sb.push("]}");
+    return sb.finish();
+}
+
+fn parse_stored_response(raw: str) ?StoredResponse {
+    let doc = json.decode_value(raw, json.Options{}) catch { return null; };
+    var id = "";
+    var parent_id = "";
+    var incomplete = false;
+    var effort = "high";
+    var resp_json = "";
+    var tools = List[ToolDef].new();
+    var messages = List[PromptMessage].new();
+
+    if let (Object(root) = doc) {
+        root.with("id") do(v) { if let (String(s) = v) { id = s; } };
+        root.with("parent_id") do(v) { if let (String(s) = v) { parent_id = s; } };
+        root.with("incomplete") do(v) { if let (Bool(b) = v) { incomplete = b; } };
+        root.with("reasoning_effort") do(v) { if let (String(s) = v) { effort = s; } };
+        root.with("response_json") do(v) { if let (String(s) = v) { resp_json = s; } };
+        root.with("tools") do(v) {
+            if let (Array(arr) = v) {
+                for (item in arr) {
+                    if let (Object(tobj) = item) {
+                        var tname = "";
+                        var tdesc = "";
+                        var tparams = "{}";
+                        tobj.with("name") do(x) { if let (String(s) = x) { tname = s; } };
+                        tobj.with("description") do(x) { if let (String(s) = x) { tdesc = s; } };
+                        tobj.with("parameters_json") do(x) { if let (String(s) = x) { tparams = s; } };
+                        if (tname.len() > 0) {
+                            tools.push(ToolDef{ name = tname, description = tdesc, parameters_json = tparams });
+                        }
+                    }
+                }
+            }
+        };
+        root.with("messages") do(v) {
+            if let (Array(arr) = v) {
+                for (item in arr) {
+                    if let (Object(mobj) = item) {
+                        var role = "";
+                        var content = "";
+                        var reasoning = "";
+                        var tool_name = "";
+                        var tool_call_id = "";
+                        var tcs = List[ToolCallItem].new();
+                        mobj.with("role") do(x) { if let (String(s) = x) { role = s; } };
+                        mobj.with("content") do(x) { if let (String(s) = x) { content = s; } };
+                        mobj.with("reasoning") do(x) { if let (String(s) = x) { reasoning = s; } };
+                        mobj.with("tool_name") do(x) { if let (String(s) = x) { tool_name = s; } };
+                        mobj.with("tool_call_id") do(x) { if let (String(s) = x) { tool_call_id = s; } };
+                        mobj.with("tool_calls") do(x) {
+                            if let (Array(tcarr) = x) {
+                                for (tcitem in tcarr) {
+                                    if let (Object(tcobj) = tcitem) {
+                                        var cid = "";
+                                        var nm = "";
+                                        var args = "{}";
+                                        tcobj.with("call_id") do(y) { if let (String(s) = y) { cid = s; } };
+                                        tcobj.with("name") do(y) { if let (String(s) = y) { nm = s; } };
+                                        tcobj.with("arguments_json") do(y) { if let (String(s) = y) { args = s; } };
+                                        tcs.push(ToolCallItem{ call_id = cid, name = nm, arguments_json = args });
+                                    }
+                                }
+                            }
+                        };
+                        if (role.len() > 0) {
+                            messages.push(PromptMessage{
+                                role = role,
+                                content = content,
+                                reasoning = reasoning,
+                                tool_name = tool_name,
+                                tool_call_id = tool_call_id,
+                                tool_calls = move tcs,
+                            });
+                        }
+                    }
+                }
+            }
+        };
+    } else {
+        return null;
+    }
+
+    if (id.len() == 0) { return null; }
+    return StoredResponse{
+        id = id,
+        parent_id = parent_id,
+        incomplete = incomplete,
+        messages = move messages,
+        tools = move tools,
+        reasoning_effort = effort,
+        response_json = resp_json,
+    };
+}
+
+/// Three-tier VRAM + host RAM + optional NVMe disk (`--state-dir`) memory store
+/// and stored-response table.
+pub struct PrefixCache {
+    vram_cap: usize;
+    ram_budget_bytes: usize;
+    ram_used_bytes: usize = 0;
+    max_context: usize;
+    state_dir: str = "";
+    model_fingerprint: u64 = 0;
+    keep_checkpoints: usize = 4;
+    tick: u64 = 0;
+    vram: List[VramCacheEntry] = List[VramCacheEntry].new();
+    ram: List[RamCacheEntry] = List[RamCacheEntry].new();
+    responses: List[StoredResponse] = List[StoredResponse].new();
+    vram_hits: u64 = 0;
+    ram_hits: u64 = 0;
+    disk_hits: u64 = 0;
+    disk_saves: u64 = 0;
+    misses: u64 = 0;
+    cached_tokens_total: u64 = 0;
+}
+
+pub fn PrefixCache.new(vram_cap: usize, ram_budget_bytes: usize, max_context: usize) PrefixCache {
+    return PrefixCache{
+        vram_cap = vram_cap,
+        ram_budget_bytes = ram_budget_bytes,
+        max_context = max_context,
+    };
+}
+
+/// Enables persistent NVMe backing in `state_dir`, reloads any existing
+/// `<id>.json` metadata records, and returns the highest `resp_<N>` number
+/// found on disk so new response IDs never collide across restarts.
+pub fn PrefixCache.enable_persistence(mut self, state_dir: str, model_fingerprint: u64,
+keep_checkpoints: usize) u64 {
+    if (state_dir.len() == 0) { return 0; }
+    fs.create_dir_all(state_dir) catch { return 0; };
+    self.state_dir = state_dir;
+    self.model_fingerprint = model_fingerprint;
+    self.keep_checkpoints = keep_checkpoints;
+
+    var max_num: u64 = 0;
+    let entries = fs.list_dir(state_dir) catch { return 0; };
+    for (ent in entries) {
+        let name = ent.name() catch { continue; };
+        if (!ends_with(name, ".json")) { continue; }
+        let full_path = fmt.str("{}/{}", state_dir, name);
+        let raw = fs.read_to_str(full_path) catch { continue; };
+        if let (sr = parse_stored_response(raw)) {
+            let n = parse_resp_num(sr.id);
+            if (n > max_num) { max_num = n; }
+            self.responses.push(move sr);
+        }
+    }
+    return max_num;
+}
+
+pub fn PrefixCache.stats(self) CacheStats {
+    return CacheStats{
+        vram_entries = self.vram.len(),
+        ram_entries = self.ram.len(),
+        ram_used_bytes = self.ram_used_bytes,
+        ram_budget_bytes = self.ram_budget_bytes,
+        vram_hits = self.vram_hits,
+        ram_hits = self.ram_hits,
+        disk_hits = self.disk_hits,
+        disk_saves = self.disk_saves,
+        misses = self.misses,
+        cached_tokens_total = self.cached_tokens_total,
+    };
+}
+
+fn PrefixCache.kv_path(self, id: str) str {
+    return fmt.str("{}/{}.kv", self.state_dir, id);
+}
+
+fn PrefixCache.json_path(self, id: str) str {
+    return fmt.str("{}/{}.json", self.state_dir, id);
+}
+
+pub fn PrefixCache.store_response(mut self, resp: move StoredResponse) {
+    if (self.state_dir.len() > 0 && safe_response_id(resp.id)) {
+        let jpath = self.json_path(resp.id);
+        let tmp_path = fmt.str("{}.tmp", jpath);
+        let serialized = serialize_stored_response(resp);
+        var raw_bytes = List[u8].with_capacity(serialized.len());
+        for (b in serialized.bytes()) { raw_bytes.push(b); }
+        fs.write(tmp_path, raw_bytes[..]) catch {};
+        fs.rename(tmp_path, jpath) catch {
+            _ = fs.remove(tmp_path) catch {};
+        };
+    }
+    let max_in_mem: usize = if (self.state_dir.len() > 0) 4096 else 256;
+    if (self.responses.len() >= max_in_mem) {
+        _ = self.responses.remove(0);
+    }
+    self.responses.push(move resp);
+}
+
+pub fn PrefixCache.find_response_json(self, id: str) ?str {
+    for (r in self.responses) {
+        if (r.id == id) { return r.response_json; }
+    }
+    if (self.state_dir.len() > 0 && safe_response_id(id)) {
+        let raw = fs.read_to_str(self.json_path(id)) catch { return null; };
+        if let (sr = parse_stored_response(raw)) {
+            return sr.response_json;
+        }
+    }
+    return null;
+}
+
+pub fn PrefixCache.load_prev_conversation(self, prev_id: str) ?(List[PromptMessage], List[ToolDef], str, bool) {
+    for (r in self.responses) {
+        if (r.id == prev_id) {
+            return (clone_messages(r.messages[..]), clone_tools(r.tools[..]), r.reasoning_effort, r.incomplete);
+        }
+    }
+    if (self.state_dir.len() > 0 && safe_response_id(prev_id)) {
+        let raw = fs.read_to_str(self.json_path(prev_id)) catch { return null; };
+        if let (sr = parse_stored_response(raw)) {
+            return (clone_messages(sr.messages[..]), clone_tools(sr.tools[..]), sr.reasoning_effort, sr.incomplete);
+        }
+    }
+    return null;
+}
+
+fn PrefixCache.find_parent_id(self, id: str) str {
+    for (r in self.responses) {
+        if (r.id == id) { return r.parent_id; }
+    }
+    if (self.state_dir.len() > 0 && safe_response_id(id)) {
+        let raw = fs.read_to_str(self.json_path(id)) catch { return ""; };
+        if let (sr = parse_stored_response(raw)) {
+            return sr.parent_id;
+        }
+    }
+    return "";
+}
+
+/// Prunes superseded ancestor `.kv` files beyond `keep_checkpoints` steps back
+/// along the conversation chain, while keeping all `.json` transcripts intact.
+fn PrefixCache.prune_ancestor_checkpoints(mut self, start_parent_id: str) {
+    if (self.state_dir.len() == 0 || self.keep_checkpoints == 0 || start_parent_id.len() == 0) {
+        return;
+    }
+    var cur = start_parent_id;
+    var depth: usize = 1; // new response itself is checkpoint #1
+    var steps: usize = 0;
+    while (cur.len() > 0 && steps < 64) {
+        steps += 1;
+        if (depth >= self.keep_checkpoints && safe_response_id(cur)) {
+            _ = fs.remove(self.kv_path(cur)) catch {};
+        }
+        cur = self.find_parent_id(cur);
+        depth += 1;
+    }
+}
+
+/// Directly restores the exact GPU resident state associated with `response_id`
+/// across VRAM -> host RAM -> NVMe disk (`--state-dir`).
+/// Returns the restored logical token position on hit, or `null` on miss.
+pub fn PrefixCache.restore_by_response_id(mut self, model: inkling2.ServedModel, dst: mut inkling2.ServedState,
+response_id: str) ?usize ! inkling2.InklingError {
+    if (response_id.len() == 0) { return null; }
+    self.tick += 1;
+
+    // Tier 0: VRAM hot cache
+    for (i in 0..self.vram.len()) {
+        if (self.vram[i].response_id == response_id) {
+            try model.copy_state(mut dst, self.vram[i].state);
+            self.vram[i].last_used = self.tick;
+            self.vram_hits += 1;
+            let pos = dst.pos_len();
+            self.cached_tokens_total += pos as u64;
+            return pos;
+        }
+    }
+
+    // Tier 1: Host RAM snapshot cache
+    for (i in 0..self.ram.len()) {
+        if (self.ram[i].response_id == response_id) {
+            try model.restore_state(mut dst, self.ram[i].snap);
+            self.ram[i].last_used = self.tick;
+            self.ram_hits += 1;
+            let pos = dst.pos_len();
+            self.cached_tokens_total += pos as u64;
+            return pos;
+        }
+    }
+
+    // Tier 2: NVMe disk persistence (--state-dir)
+    if (self.state_dir.len() > 0 && safe_response_id(response_id)) {
+        let kvp = self.kv_path(response_id);
+        if let (ok(snap) = inkling2.PrefixSnapshot.load_from_file(kvp, self.model_fingerprint)) {
+            try model.restore_state(mut dst, snap);
+            let pos = dst.pos_len();
+            self.disk_hits += 1;
+            self.cached_tokens_total += pos as u64;
+            self.insert_ram_snapshot(response_id, List[u32].new(), move snap);
+            return pos;
+        }
+    }
+
+    return null;
+}
+
+/// Restores the longest cached prefix of `tokens` into `dst` (preferring VRAM
+/// over RAM on equal length). Returns the number of cached tokens restored.
+pub fn PrefixCache.restore_best(mut self, model: inkling2.ServedModel, dst: mut inkling2.ServedState,
+tokens: []u32) usize ! inkling2.InklingError {
+    self.tick += 1;
+    var best_vram: ?usize = null;
+    var best_vram_len: usize = 0;
+    for (i in 0..self.vram.len()) {
+        if (is_strict_prefix(self.vram[i].tokens[..], tokens) && self.vram[i].tokens.len() > best_vram_len) {
+            best_vram = i;
+            best_vram_len = self.vram[i].tokens.len();
+        }
+    }
+    var best_ram: ?usize = null;
+    var best_ram_len: usize = 0;
+    for (i in 0..self.ram.len()) {
+        if (is_strict_prefix(self.ram[i].tokens[..], tokens) && self.ram[i].tokens.len() > best_ram_len) {
+            best_ram = i;
+            best_ram_len = self.ram[i].tokens.len();
+        }
+    }
+
+    if (best_vram_len > 0 && best_vram_len >= best_ram_len) {
+        if let (idx = best_vram) {
+            try model.copy_state(mut dst, self.vram[idx].state);
+            self.vram[idx].last_used = self.tick;
+            self.vram_hits += 1;
+            self.cached_tokens_total += best_vram_len as u64;
+            return best_vram_len;
+        }
+    }
+    if (best_ram_len > 0) {
+        if let (idx = best_ram) {
+            try model.restore_state(mut dst, self.ram[idx].snap);
+            self.ram[idx].last_used = self.tick;
+            self.ram_hits += 1;
+            self.cached_tokens_total += best_ram_len as u64;
+            return best_ram_len;
+        }
+    }
+    try dst.reset();
+    self.misses += 1;
+    return 0;
+}
+
+fn PrefixCache.insert_ram_snapshot(mut self, response_id: str, tokens: move List[u32], snap: move inkling2.PrefixSnapshot) {
+    let sz = snap.byte_size();
+    if (self.ram_budget_bytes == 0 || sz > self.ram_budget_bytes) { return; }
+    for (i in 0..self.ram.len()) {
+        let same_id = response_id.len() > 0 && self.ram[i].response_id == response_id;
+        let same_toks = tokens.len() > 0 && tokens_equal(self.ram[i].tokens[..], tokens[..]);
+        if (same_id || same_toks) {
+            self.ram[i].last_used = self.tick;
+            if (response_id.len() > 0) { self.ram[i].response_id = response_id; }
+            return;
+        }
+    }
+    while (self.ram.len() > 0 && self.ram_used_bytes + sz > self.ram_budget_bytes) {
+        var victim: usize = 0;
+        var oldest = self.ram[0].last_used;
+        for (i in 1..self.ram.len()) {
+            if (self.ram[i].last_used < oldest) {
+                oldest = self.ram[i].last_used;
+                victim = i;
+            }
+        }
+        let removed = self.ram.remove(victim);
+        self.ram_used_bytes -= removed.snap.byte_size();
+    }
+    self.ram_used_bytes += sz;
+    self.ram.push(RamCacheEntry{ response_id = response_id, tokens = move tokens, snap = move snap, last_used = self.tick });
+}
+
+/// Caches `st` (tagged by `response_id` and/or `tokens`) in VRAM/RAM and, when
+/// `--state-dir` is enabled, persists `<response_id>.kv` to disk and prunes
+/// superseded ancestor checkpoints beyond `keep_checkpoints`.
+pub fn PrefixCache.save_response_state(mut self, model: inkling2.ServedModel, response_id: str,
+parent_id: str, st: inkling2.ServedState, tokens: []u32) {
+    if (st.pos_len() == 0) { return; }
+    self.tick += 1;
+
+    // Persist to NVMe disk when enabled and this is a named response_id.
+    var disk_snap: ?inkling2.PrefixSnapshot = null;
+    if (self.state_dir.len() > 0 && safe_response_id(response_id)) {
+        if let (ok(snap) = model.snapshot_state(st)) {
+            let kvp = self.kv_path(response_id);
+            var saved_ok = true;
+            snap.save_to_file(kvp, self.model_fingerprint) catch { saved_ok = false; };
+            if (saved_ok) {
+                self.disk_saves += 1;
+                self.prune_ancestor_checkpoints(parent_id);
+            }
+            disk_snap = move snap;
+        }
+    }
+
+    for (i in 0..self.vram.len()) {
+        let same_id = response_id.len() > 0 && self.vram[i].response_id == response_id;
+        let same_toks = tokens.len() > 0 && tokens_equal(self.vram[i].tokens[..], tokens);
+        if (same_id || same_toks) {
+            self.vram[i].last_used = self.tick;
+            if (response_id.len() > 0) { self.vram[i].response_id = response_id; }
+            return;
+        }
+    }
+    if (self.vram_cap > 0) {
+        if (self.vram.len() < self.vram_cap) {
+            var slot_st = model.resident_state(self.max_context) catch {
+                if let (s = take(mut disk_snap)) {
+                    self.insert_ram_snapshot(response_id, clone_u32_list(tokens), move s);
+                } else if let (ok(snap) = model.snapshot_state(st)) {
+                    self.insert_ram_snapshot(response_id, clone_u32_list(tokens), move snap);
+                }
+                return;
+            };
+            model.copy_state(mut slot_st, st) catch { return; };
+            self.vram.push(VramCacheEntry{
+                response_id = response_id,
+                tokens = clone_u32_list(tokens),
+                state = move slot_st,
+                last_used = self.tick,
+            });
+            return;
+        }
+        // Evict LRU VRAM entry -> demote to host RAM, then reuse its VRAM buffer.
+        var victim: usize = 0;
+        var oldest = self.vram[0].last_used;
+        for (i in 1..self.vram.len()) {
+            if (self.vram[i].last_used < oldest) {
+                oldest = self.vram[i].last_used;
+                victim = i;
+            }
+        }
+        if (self.ram_budget_bytes > 0) {
+            if let (ok(snap) = model.snapshot_state(self.vram[victim].state)) {
+                let old_id = self.vram[victim].response_id;
+                let old_tokens = clone_u32_list(self.vram[victim].tokens[..]);
+                self.insert_ram_snapshot(old_id, move old_tokens, move snap);
+            }
+        }
+        model.copy_state(mut self.vram[victim].state, st) catch { return; };
+        self.vram[victim].response_id = response_id;
+        self.vram[victim].tokens = clone_u32_list(tokens);
+        self.vram[victim].last_used = self.tick;
+        return;
+    }
+    if (self.ram_budget_bytes > 0) {
+        if let (s = take(mut disk_snap)) {
+            self.insert_ram_snapshot(response_id, clone_u32_list(tokens), move s);
+        } else if let (ok(snap) = model.snapshot_state(st)) {
+            self.insert_ram_snapshot(response_id, clone_u32_list(tokens), move snap);
+        }
+    }
+}
+
+/// Legacy prefix-only cache entry point (used for intermediate prompt checkpoints).
+pub fn PrefixCache.save_prefix(mut self, model: inkling2.ServedModel, st: inkling2.ServedState, tokens: []u32) {
+    if (tokens.len() == 0 || st.pos_len() != tokens.len()) { return; }
+    self.save_response_state(model, "", "", st, tokens);
+}

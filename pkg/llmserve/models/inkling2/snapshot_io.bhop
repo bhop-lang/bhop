@@ -1,0 +1,216 @@
+// Binary disk persistence for `PrefixSnapshot` (PTX and Metal resident KV states).
+//
+// Format ("BHOPKV01", 104-byte little-endian header followed by raw history/conv
+// and KV cache byte streams):
+//   [0..8)    magic = "BHOPKV01"
+//   [8..16)   backend: 1 = PTX, 2 = Metal
+//   [16..24)  model_fingerprint (u64 FNV-1a of model dims + KV layout)
+//   [24..32)  pos
+//   [32..40)  local_start (PTX) / n_slots (Metal)
+//   [40..48)  flags (PTX: bit0=mixed, bit1=kv4) / kv_dim (Metal)
+//   [48..56)  max_seq
+//   [56..64)  ring_cap
+//   [64..72)  cold4_len
+//   [72..80)  compact_cursor
+//   [80..88)  compact_count
+//   [88..96)  part1_len (PTX: history.len(), Metal: conv_data.len())
+//   [96..104) part2_len (PTX: cache.len(), Metal: kv_data.len())
+//   [104..)   part1 bytes, then part2 bytes
+
+import "std/fmt";
+import "std/fs";
+import "pkg/llmserve/common" as cm;
+
+let KV_HEADER_BYTES: usize = 104;
+let KV_BACKEND_PTX: u64 = 1;
+let KV_BACKEND_METAL: u64 = 2;
+
+fn fnv1a_u64(h: u64, v: u64) u64 {
+    var x = h;
+    for (i in 0..8 as usize) {
+        let b = (v >> ((i * 8) as u64)) & 0xff;
+        x = (x ^ b) * 1099511628211;
+    }
+    return x;
+}
+
+fn put_u64_le(dst: []mut u8, off: usize, v: u64) {
+    for (i in 0..8 as usize) {
+        dst[off + i] = ((v >> ((i * 8) as u64)) & 0xff) as u8;
+    }
+}
+
+fn get_u64_le(src: []u8, off: usize) u64 {
+    var v: u64 = 0;
+    for (i in 0..8 as usize) {
+        v = v | ((src[off + i] as u64) << ((i * 8) as u64));
+    }
+    return v;
+}
+
+fn read_exact_list(f: mut fs.File, len: usize) ?List[u8] {
+    var out = List[u8].with_capacity(len);
+    while (out.len() < len) {
+        let n = f.fill(mut out) catch { return null; };
+        if (n == 0) { return null; }
+    }
+    return move out;
+}
+
+/// Computes a 64-bit fingerprint binding persisted KV snapshots to this exact
+/// model file size, architecture dimensions, and active KV cache layout.
+pub fn Model.state_fingerprint(self) u64 {
+    var h: u64 = 14695981039346656037;
+    h = fnv1a_u64(h, self.file.file_len() as u64);
+    h = fnv1a_u64(h, self.cfg.n_phys as u64);
+    h = fnv1a_u64(h, self.cfg.n_slots as u64);
+    h = fnv1a_u64(h, self.cfg.d_model as u64);
+    h = fnv1a_u64(h, self.cfg.n_heads as u64);
+    h = fnv1a_u64(h, self.cfg.n_heads_kv as u64);
+    h = fnv1a_u64(h, self.cfg.head_dim as u64);
+    h = fnv1a_u64(h, self.cfg.conv_len as u64);
+    h = fnv1a_u64(h, self.cfg.swa_window as u64);
+    h = fnv1a_u64(h, self.cfg.vocab_padded as u64);
+    if let (g = self.gpu_ptx) {
+        h = fnv1a_u64(h, KV_BACKEND_PTX);
+        h = fnv1a_u64(h, if (g.cache_tables != null) 1 else 0);
+        h = fnv1a_u64(h, g.kv_fp4_after as u64);
+        h = fnv1a_u64(h, g.kv_compact_limit as u64);
+        h = fnv1a_u64(h, g.kv_pin_prefix as u64);
+    }
+    return h;
+}
+
+/// Returns the logical sequence position stored in `self`.
+pub fn PrefixSnapshot.pos_len(self) usize {
+    match (self) {
+        .Ptx(s) => return s.pos,
+    }
+}
+
+/// Atomically writes `self` to `path` (via `<path>.tmp` + rename) without
+/// duplicating the large KV cache payload in memory.
+pub fn PrefixSnapshot.save_to_file(self, path: str, fingerprint: u64) void ! cm.InklingError {
+    var hdr = [104]u8{};
+    let magic = b"BHOPKV01";
+    for (i in 0..8 as usize) { hdr[i] = magic[i]; }
+    put_u64_le(mut hdr[..], 16, fingerprint);
+
+    let tmp_path = fmt.str("{}.tmp", path);
+    var f = fs.open(tmp_path, fs.Options{ write = true, create = true, truncate = true }) catch {
+        fail .InvalidModel;
+    };
+
+    var write_ok = true;
+    match (self) {
+        .Ptx(s) => {
+            let flags: u64 = (if (s.mixed) 1 as u64 else 0 as u64) | (if (s.kv4) 2 as u64 else 0 as u64);
+            put_u64_le(mut hdr[..], 8, KV_BACKEND_PTX);
+            put_u64_le(mut hdr[..], 24, s.pos as u64);
+            put_u64_le(mut hdr[..], 32, s.local_start as u64);
+            put_u64_le(mut hdr[..], 40, flags);
+            put_u64_le(mut hdr[..], 48, s.max_seq as u64);
+            put_u64_le(mut hdr[..], 56, s.ring_cap as u64);
+            put_u64_le(mut hdr[..], 64, s.cold4_len as u64);
+            put_u64_le(mut hdr[..], 72, s.compact_cursor as u64);
+            put_u64_le(mut hdr[..], 80, s.compact_count as u64);
+            put_u64_le(mut hdr[..], 88, s.history.len() as u64);
+            put_u64_le(mut hdr[..], 96, s.cache.len() as u64);
+            f.write_all(hdr[..]) catch { write_ok = false; };
+            if (write_ok && s.history.len() > 0) {
+                f.write_all(s.history[..]) catch { write_ok = false; };
+            }
+            if (write_ok && s.cache.len() > 0) {
+                f.write_all(s.cache[..]) catch { write_ok = false; };
+            }
+        },
+    }
+
+    if (!write_ok) {
+        _ = f.close() catch {};
+        _ = fs.remove(tmp_path) catch {};
+        fail .InvalidModel;
+    }
+    f.close() catch {
+        _ = fs.remove(tmp_path) catch {};
+        fail .InvalidModel;
+    };
+    fs.rename(tmp_path, path) catch {
+        _ = fs.remove(tmp_path) catch {};
+        fail .InvalidModel;
+    };
+}
+
+/// Loads a `PrefixSnapshot` from `path`, validating the binary header and
+/// `expected_fingerprint` (when non-zero).
+pub fn PrefixSnapshot.load_from_file(path: str, expected_fingerprint: u64) PrefixSnapshot ! cm.InklingError {
+    var f = fs.open(path, fs.Options{ read = true }) catch { fail .InvalidModel; };
+    var hdr = List[u8].new();
+    if let (h = read_exact_list(mut f, KV_HEADER_BYTES)) {
+        hdr = move h;
+    } else {
+        _ = f.close() catch {};
+        fail .InvalidModel;
+    }
+    let magic = b"BHOPKV01";
+    for (i in 0..8 as usize) {
+        if (hdr[i] != magic[i]) {
+            _ = f.close() catch {};
+            fail .InvalidModel;
+        }
+    }
+    let backend = get_u64_le(hdr[..], 8);
+    let fp = get_u64_le(hdr[..], 16);
+    if (expected_fingerprint != 0 && fp != expected_fingerprint) {
+        _ = f.close() catch {};
+        fail .InvalidModel;
+    }
+    let pos = get_u64_le(hdr[..], 24) as usize;
+    let f32_a = get_u64_le(hdr[..], 32) as usize;
+    let f40_b = get_u64_le(hdr[..], 40);
+    let max_seq = get_u64_le(hdr[..], 48) as usize;
+    let ring_cap = get_u64_le(hdr[..], 56) as usize;
+    let cold4_len = get_u64_le(hdr[..], 64) as usize;
+    let compact_cursor = get_u64_le(hdr[..], 72) as usize;
+    let compact_count = get_u64_le(hdr[..], 80) as usize;
+    let part1_len = get_u64_le(hdr[..], 88) as usize;
+    let part2_len = get_u64_le(hdr[..], 96) as usize;
+
+    var part1 = List[u8].new();
+    if (part1_len > 0) {
+        if let (p1 = read_exact_list(mut f, part1_len)) {
+            part1 = move p1;
+        } else {
+            _ = f.close() catch {};
+            fail .InvalidModel;
+        }
+    }
+
+    var part2 = List[u8].new();
+    if (part2_len > 0) {
+        if let (p2 = read_exact_list(mut f, part2_len)) {
+            part2 = move p2;
+        } else {
+            _ = f.close() catch {};
+            fail .InvalidModel;
+        }
+    }
+    _ = f.close() catch {};
+
+    if (backend == KV_BACKEND_PTX) {
+        return PrefixSnapshot.Ptx(PtxPrefixSnapshot{
+            pos = pos,
+            local_start = f32_a,
+            mixed = (f40_b & 1) != 0,
+            kv4 = (f40_b & 2) != 0,
+            max_seq = max_seq,
+            ring_cap = ring_cap,
+            cold4_len = cold4_len,
+            compact_cursor = compact_cursor,
+            compact_count = compact_count,
+            history = move part1,
+            cache = move part2,
+        });
+    }
+    fail .InvalidModel;
+}

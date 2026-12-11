@@ -1,0 +1,319 @@
+// Strict HTTP/1.1 response framing, independent of the transport.
+import "std/io";
+
+/// Response fields in wire order with optional whitespace removed.
+/// Values are bytes because HTTP field values need not be UTF-8.
+pub struct Header {
+    pub name: str;
+    pub value: List[u8];
+}
+
+pub struct Head {
+    pub status: u16;
+    pub closes: bool;
+    pub headers: List[Header];
+}
+
+pub fn Head.header_count(self) usize { return self.headers.len(); }
+
+/// The first value of a case-insensitive field name, if it is valid UTF-8.
+pub fn Head.header(self, name: str) ?str {
+    for (h in self.headers) {
+        if (equal_field(h.name, name)) { return str.from_utf8(h.value[..]) catch return null; }
+    }
+    return null;
+}
+
+enum Body { Done; Fixed; ChunkSize; ChunkBytes; ChunkEnd; UntilEof; }
+
+pub struct Decoder {
+    buf: List[u8];
+    start: usize;
+    body: Body;
+    left: u64;
+}
+
+pub fn Decoder.new() Decoder {
+    var buf = List[u8].new();
+    buf.reserve(4096);
+    return Decoder{ buf = move buf, start = 0, body = .Done, left = 0 };
+}
+
+fn invalid() io.IoError { return io.IoError.of(.InvalidData, .Read, null); }
+fn truncated() io.IoError { return io.IoError.of(.UnexpectedEof, .Read, null); }
+fn too_large() io.IoError { return io.IoError.of(.TooLarge, .Read, null); }
+
+fn push_bytes(out: mut List[u8], src: []u8) {
+    if (src.len() == 0) { return; }
+    out.reserve(src.len());
+    unsafe {
+        out.fill_spare() do(mut spare, mut written) {
+            for (i, b in src) { spare[i] = b; }
+            written = src.len();
+        };
+    }
+}
+
+fn Decoder.fill(mut self, src: mut dyn io.Source) bool ! io.IoError {
+    if (self.start == self.buf.len()) {
+        self.buf.clear();
+        self.start = 0;
+        if (self.buf.capacity() == 0) { self.buf.reserve(4096); }
+        let n = try src.fill(mut self.buf);
+        if (self.buf.len() != n) { fail invalid(); }
+    }
+    return self.start < self.buf.len();
+}
+
+fn Decoder.byte(mut self, src: mut dyn io.Source) u8 ! io.IoError {
+    if (!(try self.fill(mut src))) { fail truncated(); }
+    let b = self.buf[self.start];
+    self.start += 1;
+    return b;
+}
+
+fn line_byte(b: u8) bool { return (b >= 32 || b == 9) && b != 127; }
+
+// Return the offset of CR only when the whole line is buffered. Leave any
+// partial line untouched for the reader that handles refills.
+fn Decoder.buffered_line_end(self) ?usize ! io.IoError {
+    let end = self.buf.len();
+    for (i in self.start..end) {
+        let b = self.buf[i];
+        if (b == 13) {
+            if (i + 1 == end) { return null; }
+            if (self.buf[i + 1] != 10) { fail invalid(); }
+            return i;
+        }
+        if (!line_byte(b)) { fail invalid(); }
+    }
+    return null;
+}
+
+fn Decoder.line(mut self, src: mut dyn io.Source) List[u8] ! io.IoError {
+    var line = List[u8].new();
+    while (true) {
+        let b = try self.byte(mut src);
+        if (b == 13) {
+            if ((try self.byte(mut src)) != 10) { fail invalid(); }
+            return move line;
+        }
+        if (!line_byte(b)) { fail invalid(); }
+        if (line.len() == 8192) { fail too_large(); }
+        line.push(b);
+    }
+}
+
+fn lower(b: u8) u8 { return if (b >= 65 && b <= 90) b + 32 else b; }
+
+fn is_name(actual: []u8, expected: []u8) bool {
+    if (actual.len() != expected.len()) { return false; }
+    for (i in 0..actual.len()) {
+        if (lower(actual[i]) != expected[i]) { return false; }
+    }
+    return true;
+}
+
+fn token(b: u8) bool {
+    let c = lower(b);
+    if ((c >= 97 && c <= 122) || (c >= 48 && c <= 57)) { return true; }
+    for (p in b"!#$%&'*+-.^_`|~") { if (p == b) { return true; } }
+    return false;
+}
+
+fn colon(line: []u8) usize ! io.IoError {
+    for (i in 0..line.len()) {
+        if (line[i] == 58 && i != 0) { return i; }
+        if (!token(line[i])) { fail invalid(); }
+    }
+    fail invalid();
+}
+
+fn ws(b: u8) bool { return b == 32 || b == 9; }
+
+fn decimal(b: u8) bool { return b >= 48 && b <= 57; }
+
+fn number(value: []u8, base: u64) u64 ! io.IoError {
+    if (value.len() == 0) { fail invalid(); }
+    var result: u64 = 0;
+    for (b in value) {
+        let c = lower(b);
+        var digit: u64 = 0;
+        if (decimal(c)) { digit = (c - 48) as u64; }
+        else if (base == 16 && c >= 97 && c <= 102) { digit = (c - 97) as u64 + 10; }
+        else { fail invalid(); }
+        if (result > (u64.MAX - digit) / base) { fail invalid(); }
+        result = result * base + digit;
+    }
+    return result;
+}
+
+fn status(line: []u8, budget: mut usize) u16 ! io.IoError {
+    let used = line.len() + 2;
+    if (used > budget) { fail too_large(); }
+    budget -= used;
+    if (line.len() < 13 || line[12] != 32) { fail invalid(); }
+    // Unlike header names, the HTTP version prefix is case-sensitive.
+    for (i in 0..9 as usize) { if (line[i] != b"HTTP/1.1 " [i]) { fail invalid(); } }
+    let code = try number(line[9..12], 10);
+    if (code < 100 || code > 599) { fail invalid(); }
+    return code as u16;
+}
+
+fn Decoder.status_line(mut self, src: mut dyn io.Source, budget: mut usize) u16 ! io.IoError {
+    if (!(try self.fill(mut src))) { fail truncated(); }
+    let end = try self.buffered_line_end();
+    if let (last = end) {
+        let first = self.start;
+        self.start = last + 2;
+        return try status(self.buf[first..last], mut budget);
+    }
+    let line = try self.line(mut src);
+    return try status(line[..], mut budget);
+}
+
+// This client accepts bare chunk sizes only.
+fn Decoder.chunk_size(mut self, src: mut dyn io.Source) u64 ! io.IoError {
+    if (!(try self.fill(mut src))) { fail truncated(); }
+    let end = try self.buffered_line_end();
+    if let (last = end) {
+        let first = self.start;
+        self.start = last + 2;
+        return try number(self.buf[first..last], 16);
+    }
+    let line = try self.line(mut src);
+    return try number(line[..], 16);
+}
+
+fn close_token(value: []u8) bool ! io.IoError {
+    var i: usize = 0;
+    var closes = false;
+    while (i < value.len()) {
+        while (i < value.len() && (ws(value[i]) || value[i] == 44)) { i += 1; }
+        if (i == value.len()) { break; }
+        let start = i;
+        while (i < value.len() && token(value[i])) { i += 1; }
+        if (i == start) { fail invalid(); }
+        if (is_name(value[start..i], b"close")) { closes = true; }
+        while (i < value.len() && ws(value[i])) { i += 1; }
+        if (i < value.len() && value[i] != 44) { fail invalid(); }
+    }
+    return closes;
+}
+
+struct Fields {
+    length: ?u64 = null;
+    chunked: bool = false;
+    closes: bool = false;
+    headers: List[Header];
+}
+
+fn Decoder.fields(mut self, src: mut dyn io.Source, budget: mut usize, trailers: bool) Fields ! io.IoError {
+    var fields = Fields{ headers = List[Header].new() };
+    for (i in 0..101) {
+        let line = try self.line(mut src);
+        let used = line.len() + 2;
+        if (used > budget) { fail too_large(); }
+        budget -= used;
+        if (line.len() == 0) { return move fields; }
+        if (i == 100) { fail too_large(); }
+        let split = try colon(line[..]);
+        var left = split + 1;
+        var right = line.len();
+        while (left < right && ws(line[left])) { left += 1; }
+        while (left < right && ws(line[right - 1])) { right -= 1; }
+        if (is_name(line[..split], b"content-length")) {
+            if (trailers || fields.length != null || fields.chunked) { fail invalid(); }
+            fields.length = try number(line[left..right], 10);
+        } else if (is_name(line[..split], b"transfer-encoding")) {
+            if (trailers || fields.chunked || fields.length != null || !is_name(line[left..right], b"chunked")) { fail invalid(); }
+            fields.chunked = true;
+        } else if (is_name(line[..split], b"connection")) {
+            if (trailers) { fail invalid(); }
+            let closes = try close_token(line[left..right]);
+            fields.closes = fields.closes || closes;
+        }
+        if (!trailers) {
+            let name = str.from_utf8(line[..split]) catch fail invalid();
+            var value = List[u8].new();
+            push_bytes(mut value, line[left..right]);
+            fields.headers.push(Header{ name = name, value = move value });
+        }
+    }
+    fail too_large();
+}
+
+// Call only at a message boundary. On any error the caller discards the stream.
+pub fn Decoder.head(mut self, src: mut dyn io.Source, is_head: bool) Head ! io.IoError {
+    if (self.body != .Done) { fail invalid(); }
+    var budget: usize = 32768;
+    var closes = false;
+    for (_ in 0..9) {
+        let code = try self.status_line(mut src, mut budget);
+        let fields = try self.fields(mut src, mut budget, false);
+        closes = closes || fields.closes;
+        if (code < 200 || code == 204) {
+            if (fields.length != null || fields.chunked || code == 101) { fail invalid(); }
+            if (code < 200) { continue; }
+            return Head{ status = code, closes = closes, headers = move fields.headers };
+        }
+        if (!is_head && code != 304) {
+            if (fields.chunked) {
+                self.body = .ChunkSize;
+            } else if let (len = fields.length) {
+                self.left = len;
+                if (len != 0) { self.body = .Fixed; }
+            } else {
+                self.body = .UntilEof;
+                closes = true;
+            }
+        }
+        return Head{ status = code, closes = closes, headers = move fields.headers };
+    }
+    fail too_large();
+}
+
+// This client never pipelines. Unsolicited bytes after a complete message
+// invalidate a connection rather than becoming the next response.
+fn Decoder.reusable(self) bool { return self.body == .Done && self.start == self.buf.len(); }
+
+// A nonempty destination yields some body bytes, or zero at the message end.
+// Unconsumed transport bytes stay in the decoder, including across exchanges.
+pub fn Decoder.read(mut self, src: mut dyn io.Source, dst: []mut u8) usize ! io.IoError {
+    if (dst.len() == 0) { return 0; }
+    while (true) {
+        match (self.body) {
+            Done => return 0,
+            ChunkSize => {
+                self.left = try self.chunk_size(mut src);
+                if (self.left == 0) {
+                    var budget: usize = 32768;
+                    _ = try self.fields(mut src, mut budget, true);
+                    self.body = .Done;
+                } else { self.body = .ChunkBytes; }
+                continue;
+            },
+            ChunkEnd => {
+                if ((try self.byte(mut src)) != 13 || (try self.byte(mut src)) != 10) { fail invalid(); }
+                self.body = .ChunkSize;
+                continue;
+            },
+            _ => {},
+        }
+        if (!(try self.fill(mut src))) {
+            if (self.body != .UntilEof) { fail truncated(); }
+            self.body = .Done;
+            return 0;
+        }
+        var n = self.buf.len() - self.start;
+        if (dst.len() < n) { n = dst.len(); }
+        if (self.body != .UntilEof && self.left < n as u64) { n = self.left as usize; }
+        for (i in 0..n) { dst[i] = self.buf[self.start + i]; }
+        self.start += n;
+        if (self.body != .UntilEof) {
+            self.left -= n as u64;
+            if (self.left == 0) { self.body = if (self.body == .Fixed).Done else .ChunkEnd; }
+        }
+        return n;
+    }
+}

@@ -1,0 +1,614 @@
+// pkg/kv: single-threaded nonblocking RESP2 event-loop server over std/poll.Queue.
+
+import "std/io";
+import "std/poll";
+import "std/runtime";
+import "std/seq";
+import "std/time";
+
+import "pkg/collections";
+import "pkg/net";
+
+// Reserved poll token for the listening socket. Slab.insert panics at 2^32 - 1,
+// so no live Slab Key ever encodes to usize.MAX.
+const LISTENER_TOKEN: usize = usize.MAX;
+const DEFAULT_MAX_BUF: usize = 16 * 1024 * 1024;
+const READ_CHUNK: usize = 16 * 1024;
+
+struct Client {
+    conn: net.TcpConn;
+    read_buf: List[u8];
+    read_pos: usize;
+    write_buf: List[u8];
+    write_pos: usize;
+    args: List[Span];
+    closed: bool;
+}
+
+fn Client.new(conn: move net.TcpConn) Client {
+    return Client{
+        conn = move conn,
+        read_buf = List[u8].with_capacity(4096),
+        read_pos = 0,
+        write_buf = List[u8].with_capacity(4096),
+        write_pos = 0,
+        args = List[Span].with_capacity(8),
+        closed = false,
+    };
+}
+
+fn compact_buf(buf: mut List[u8], pos: mut usize) {
+    if (pos == 0) { return; }
+    let len = buf.len();
+    if (pos >= len) {
+        buf.clear();
+        pos = 0;
+        return;
+    }
+    if (pos >= 4096 && pos * 2 >= len) {
+        buf.drain_front(pos);
+        pos = 0;
+    }
+}
+
+/// Configuration for `Server`.
+pub struct ServerConfig: Plain {
+    pub max_read_buf: usize = DEFAULT_MAX_BUF;
+    pub max_write_buf: usize = DEFAULT_MAX_BUF;
+}
+
+/// Single-threaded event-loop RESP2 server owning a `Store` and all client
+/// connections inside a `collections.Slab`.
+pub struct Server {
+    listener: net.TcpListener;
+    store: Store;
+    clients: collections.Slab[Client];
+    queue: poll.Queue;
+    config: ServerConfig;
+}
+
+/// Binds a TCP listener at `addr` and returns a ready `Server`.
+pub fn Server.bind(addr: net.SocketAddr) Server ! io.IoError {
+    return try Server.bind_with(addr, ServerConfig{});
+}
+
+/// Binds a TCP listener at `addr` with custom `ServerConfig`.
+pub fn Server.bind_with(addr: net.SocketAddr, config: ServerConfig) Server ! io.IoError {
+    let listener = try net.listen(addr);
+    return Server{
+        listener = move listener,
+        store = Store.new(),
+        clients = collections.Slab[Client].new(),
+        queue = poll.Queue.new(),
+        config = config,
+    };
+}
+
+/// The bound socket address (including the OS-assigned port if bound to port 0).
+pub fn Server.local_addr(self) net.SocketAddr {
+    return self.listener.local_addr();
+}
+
+/// Number of currently connected clients.
+pub pure fn Server.client_count(self) usize {
+    return self.clients.len();
+}
+
+/// Runs the RESP2 event loop until the enclosing scope is cancelled or an
+/// unrecoverable queue error occurs.
+pub fn Server.serve(mut self) void ! io.IoError {
+    let lfd = self.listener.raw_fd();
+    let arm0 = unsafe { self.queue.add_readable(lfd, LISTENER_TOKEN) };
+    if (arm0 < 0) {
+        fail io.IoError.os(-arm0, .Open, null);
+    }
+
+    var tokens: [64]usize = [64]{};
+    var errors: [64]i32 = [64]{};
+
+    while (!runtime.is_cancelled()) {
+        let next_exp = self.store.next_expiry();
+        let n = self.queue.wait_until(mut tokens, mut errors, next_exp) catch {
+            // Scope cancelled: exit gracefully.
+            return;
+        };
+        if (n < 0) {
+            fail io.IoError.os(-n, .Read, null);
+        }
+        let batch_now = time.now();
+        if (next_exp != null) {
+            _ = self.store.evict_expired(batch_now);
+        }
+        if (n == 0) {
+            continue;
+        }
+
+        var i: usize = 0;
+        let count = n as usize;
+        while (i < count) {
+            let tok = tokens[i];
+            let ev_err = errors[i];
+            if (tok == LISTENER_TOKEN) {
+                self.accept_all();
+                let rearm = unsafe { self.queue.add_readable(lfd, LISTENER_TOKEN) };
+                if (rearm < 0) {
+                    fail io.IoError.os(-rearm, .Open, null);
+                }
+            } else {
+                let key = collections.Key.from_u64(tok as u64);
+                self.handle_client(key, tok, ev_err, batch_now);
+            }
+            i += 1;
+        }
+    }
+}
+
+fn Server.accept_all(mut self) {
+    while (true) {
+        let maybe_conn = self.listener.try_accept() catch { break; };
+        if let (conn = move maybe_conn) {
+            conn.set_nodelay(true) catch {};
+            let fd = conn.raw_fd();
+            let key = self.clients.insert(Client.new(move conn));
+            let tok = key.to_u64() as usize;
+            let r = unsafe { self.queue.add_readable(fd, tok) };
+            if (r < 0) {
+                _ = self.clients.remove(key);
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn flush_client_writes(c: mut Client) {
+    while (c.write_pos < c.write_buf.len()) {
+        match (c.conn.try_write(c.write_buf[c.write_pos..])) {
+            ok(written) => {
+                if (written == 0) {
+                    c.closed = true;
+                    return;
+                }
+                c.write_pos += written;
+            },
+            ok(null) => {
+                // Would block; caller will arm writable.
+                break;
+            },
+            err(_) => {
+                c.closed = true;
+                c.write_buf.clear();
+                c.write_pos = 0;
+                return;
+            },
+        }
+    }
+    compact_buf(mut c.write_buf, mut c.write_pos);
+}
+
+fn drain_client_reads(c: mut Client, max_read_buf: usize) {
+    while (!c.closed) {
+        let pending = c.read_buf.len() - c.read_pos;
+        if (pending >= max_read_buf) {
+            write_error(mut c.write_buf, b"ERR input buffer limit exceeded");
+            c.closed = true;
+            return;
+        }
+        c.read_buf.reserve(READ_CHUNK);
+        var got: usize = 0;
+        var would_block = false;
+        var had_err = false;
+        unsafe {
+            c.read_buf.fill_spare() do(mut room, mut n) {
+                match (c.conn.try_read(mut room)) {
+                    ok(k) => {
+                        got = k;
+                        n = k;
+                    },
+                    ok(null) => {
+                        would_block = true;
+                    },
+                    err(_) => {
+                        had_err = true;
+                    },
+                }
+            };
+        }
+        if (had_err || (!would_block && got == 0)) {
+            c.closed = true;
+            return;
+        }
+        if (would_block) {
+            return;
+        }
+    }
+}
+
+fn Server.handle_client(mut self, key: collections.Key, tok: usize, ev_err: i32, now: time.Instant) {
+    var should_remove = false;
+    var fd: i32 = -1;
+    var want_write = false;
+
+    let live = self.clients.try_update(key) do(mut c) {
+        fd = c.conn.raw_fd();
+        if (ev_err != 0) {
+            c.closed = true;
+            should_remove = true;
+            break;
+        }
+
+        // 1. Flush any buffered output first.
+        flush_client_writes(mut c);
+
+        // 2. Drain available input if still open.
+        if (!c.closed) {
+            drain_client_reads(mut c, self.config.max_read_buf);
+        }
+
+        // 3. Parse and execute all complete commands in read_buf.
+        while (c.read_pos < c.read_buf.len()) {
+            let res = parse_command(c.read_buf[..], c.read_pos, mut c.args);
+            if (res.status == .Incomplete) {
+                break;
+            }
+            if (res.status == .Invalid) {
+                write_error(mut c.write_buf, b"ERR protocol error");
+                c.closed = true;
+                break;
+            }
+            c.read_pos = res.next_pos;
+            if (c.args.len() > 0) {
+                let quit = dispatch_command(mut self.store, c.read_buf[..], c.args[..], mut c.write_buf, now);
+                if (quit) {
+                    c.closed = true;
+                    break;
+                }
+            }
+            if (c.write_buf.len() - c.write_pos > self.config.max_write_buf) {
+                c.closed = true;
+                break;
+            }
+        }
+        compact_buf(mut c.read_buf, mut c.read_pos);
+
+        // 4. Flush newly queued replies immediately.
+        flush_client_writes(mut c);
+
+        want_write = c.write_pos < c.write_buf.len();
+        if (c.closed && !want_write) {
+            should_remove = true;
+        }
+    };
+
+    if (!live) { return; }
+
+    if (should_remove) {
+        _ = self.queue.remove(fd);
+        _ = self.clients.remove(key);
+        return;
+    }
+
+    var r: i32 = 0;
+    if (want_write) {
+        r = unsafe { self.queue.add_read_write(fd, tok) };
+    } else {
+        r = unsafe { self.queue.add_readable(fd, tok) };
+    }
+    if (r < 0) {
+        _ = self.queue.remove(fd);
+        _ = self.clients.remove(key);
+    }
+}
+
+fn parse_key_utf8(buf: []u8, sp: Span, out: mut List[u8]) ?str {
+    return str.from_utf8(buf[sp.start..sp.end]) catch {
+        write_error(mut out, b"ERR invalid UTF-8 key");
+        return null;
+    };
+}
+
+fn parse_int_arg(buf: []u8, sp: Span, out: mut List[u8]) ?i64 {
+    if let (n = parse_i64_strict(buf[sp.start..sp.end])) {
+        return n;
+    }
+    write_error(mut out, b"ERR value is not an integer or out of range");
+    return null;
+}
+
+// Dispatches a parsed RESP2 command against `store`, appending the reply to `out`.
+// Returns `true` if the client requested `QUIT`.
+fn dispatch_command(store: mut Store, buf: []u8, args: []Span, out: mut List[u8], now: time.Instant) bool {
+    let cmd_sp = args[0];
+    let cmd = &buf[cmd_sp.start..cmd_sp.end];
+    let argc = args.len();
+
+    // Fast path for the hottest commands: GET, SET, INCR, MGET, DEL.
+    if (ascii_eq_upper(cmd, b"GET")) {
+        if (argc != 2) {
+            write_error(mut out, b"ERR wrong number of arguments for 'get' command");
+            return false;
+        }
+        let k_sp = args[1];
+        let found = store.with_get_bytes_at(buf[k_sp.start..k_sp.end], now) do(v) {
+            match (v) {
+                Bytes(bs) => write_bulk(mut out, bs[..]),
+                Int(n) => write_bulk_int(mut out, n),
+            }
+        };
+        if (!found) {
+            write_null_bulk(mut out);
+        }
+        return false;
+    }
+
+    if (ascii_eq_upper(cmd, b"SET")) {
+        if (argc < 3) {
+            write_error(mut out, b"ERR wrong number of arguments for 'set' command");
+            return false;
+        }
+        let k_sp = args[1];
+        let val_sp = args[2];
+        var opts = SetOpts{};
+        var idx: usize = 3;
+        while (idx < argc) {
+            let opt_sp = args[idx];
+            let opt = &buf[opt_sp.start..opt_sp.end];
+            if (ascii_eq_upper(opt, b"EX")) {
+                if (idx + 1 >= argc) {
+                    write_error(mut out, b"ERR syntax error");
+                    return false;
+                }
+                let secs = parse_int_arg(buf, args[idx + 1], mut out) ?? return false;
+                opts.ttl = time.Duration.seconds(secs);
+                idx += 2;
+            } else if (ascii_eq_upper(opt, b"PX")) {
+                if (idx + 1 >= argc) {
+                    write_error(mut out, b"ERR syntax error");
+                    return false;
+                }
+                let ms = parse_int_arg(buf, args[idx + 1], mut out) ?? return false;
+                opts.ttl = time.Duration.millis(ms);
+                idx += 2;
+            } else if (ascii_eq_upper(opt, b"NX")) {
+                opts.only_if_absent = true;
+                idx += 1;
+            } else if (ascii_eq_upper(opt, b"XX")) {
+                opts.only_if_present = true;
+                idx += 1;
+            } else {
+                write_error(mut out, b"ERR syntax error");
+                return false;
+            }
+        }
+        match (store.set_raw_at(buf[k_sp.start..k_sp.end], buf[val_sp.start..val_sp.end], opts, now)) {
+            ok(applied) => {
+                if (applied) {
+                    write_simple(mut out, b"OK");
+                } else {
+                    write_null_bulk(mut out);
+                }
+            },
+            err(_) => write_error(mut out, b"ERR invalid UTF-8 key"),
+        }
+        return false;
+    }
+
+    if (ascii_eq_upper(cmd, b"INCR") || ascii_eq_upper(cmd, b"DECR")) {
+        if (argc != 2) {
+            write_error(mut out, b"ERR wrong number of arguments");
+            return false;
+        }
+        let k_sp = args[1];
+        let delta: i64 = if (ascii_eq_upper(cmd, b"INCR")) 1 else -1;
+        match (store.incr_by_bytes_at(buf[k_sp.start..k_sp.end], delta, now)) {
+            ok(v) => write_int(mut out, v),
+            ok(null) => write_error(mut out, b"ERR invalid UTF-8 key"),
+            err(e) => {
+                match (e) {
+                    NotAnInteger => write_error(mut out, b"ERR value is not an integer or out of range"),
+                    Overflow => write_error(mut out, b"ERR increment or decrement would overflow"),
+                    InvalidPattern => write_error(mut out, b"ERR invalid pattern"),
+                }
+            },
+        }
+        return false;
+    }
+
+    if (ascii_eq_upper(cmd, b"INCRBY") || ascii_eq_upper(cmd, b"DECRBY")) {
+        if (argc != 3) {
+            write_error(mut out, b"ERR wrong number of arguments");
+            return false;
+        }
+        let k_sp = args[1];
+        var delta = parse_int_arg(buf, args[2], mut out) ?? return false;
+        if (ascii_eq_upper(cmd, b"DECRBY")) {
+            if (delta == i64.MIN) {
+                write_error(mut out, b"ERR increment or decrement would overflow");
+                return false;
+            }
+            delta = -delta;
+        }
+        match (store.incr_by_bytes_at(buf[k_sp.start..k_sp.end], delta, now)) {
+            ok(v) => write_int(mut out, v),
+            ok(null) => write_error(mut out, b"ERR invalid UTF-8 key"),
+            err(e) => {
+                match (e) {
+                    NotAnInteger => write_error(mut out, b"ERR value is not an integer or out of range"),
+                    Overflow => write_error(mut out, b"ERR increment or decrement would overflow"),
+                    InvalidPattern => write_error(mut out, b"ERR invalid pattern"),
+                }
+            },
+        }
+        return false;
+    }
+
+    if (ascii_eq_upper(cmd, b"MGET")) {
+        if (argc < 2) {
+            write_error(mut out, b"ERR wrong number of arguments for 'mget' command");
+            return false;
+        }
+        write_array_header(mut out, argc - 1);
+        var k: usize = 1;
+        while (k < argc) {
+            let sp = args[k];
+            let found = store.with_get_bytes_at(buf[sp.start..sp.end], now) do(v) {
+                match (v) {
+                    Bytes(bs) => write_bulk(mut out, bs[..]),
+                    Int(n) => write_bulk_int(mut out, n),
+                }
+            };
+            if (!found) { write_null_bulk(mut out); }
+            k += 1;
+        }
+        return false;
+    }
+
+    if (ascii_eq_upper(cmd, b"MSET")) {
+        if (argc < 3 || (argc - 1) % 2 != 0) {
+            write_error(mut out, b"ERR wrong number of arguments for 'mset' command");
+            return false;
+        }
+        var k: usize = 1;
+        while (k < argc) {
+            let k_sp = args[k];
+            let v_sp = args[k + 1];
+            match (store.set_raw_at(buf[k_sp.start..k_sp.end], buf[v_sp.start..v_sp.end], SetOpts{}, now)) {
+                ok(_) => {},
+                err(_) => {
+                    write_error(mut out, b"ERR invalid UTF-8 key");
+                    return false;
+                },
+            }
+            k += 2;
+        }
+        write_simple(mut out, b"OK");
+        return false;
+    }
+
+    if (ascii_eq_upper(cmd, b"DEL")) {
+        if (argc < 2) {
+            write_error(mut out, b"ERR wrong number of arguments for 'del' command");
+            return false;
+        }
+        var removed: i64 = 0;
+        var k: usize = 1;
+        while (k < argc) {
+            let sp = args[k];
+            if (store.del_bytes(buf[sp.start..sp.end])) { removed += 1; }
+            k += 1;
+        }
+        write_int(mut out, removed);
+        return false;
+    }
+
+    if (ascii_eq_upper(cmd, b"EXISTS")) {
+        if (argc < 2) {
+            write_error(mut out, b"ERR wrong number of arguments for 'exists' command");
+            return false;
+        }
+        var count: i64 = 0;
+        var k: usize = 1;
+        while (k < argc) {
+            let sp = args[k];
+            if (store.exists_bytes_at(buf[sp.start..sp.end], now)) { count += 1; }
+            k += 1;
+        }
+        write_int(mut out, count);
+        return false;
+    }
+
+    if (ascii_eq_upper(cmd, b"EXPIRE") || ascii_eq_upper(cmd, b"PEXPIRE")) {
+        if (argc != 3) {
+            write_error(mut out, b"ERR wrong number of arguments");
+            return false;
+        }
+        let key = parse_key_utf8(buf, args[1], mut out) ?? return false;
+        let amount = parse_int_arg(buf, args[2], mut out) ?? return false;
+        let dur = if (ascii_eq_upper(cmd, b"EXPIRE")) time.Duration.seconds(amount) else time.Duration.millis(amount);
+        let ok = store.expire_at(key, dur, now);
+        write_int(mut out, if (ok) 1 else 0);
+        return false;
+    }
+
+    if (ascii_eq_upper(cmd, b"PERSIST")) {
+        if (argc != 2) {
+            write_error(mut out, b"ERR wrong number of arguments for 'persist' command");
+            return false;
+        }
+        let key = parse_key_utf8(buf, args[1], mut out) ?? return false;
+        write_int(mut out, if (store.persist_at(key, now)) 1 else 0);
+        return false;
+    }
+
+    if (ascii_eq_upper(cmd, b"TTL") || ascii_eq_upper(cmd, b"PTTL")) {
+        if (argc != 2) {
+            write_error(mut out, b"ERR wrong number of arguments");
+            return false;
+        }
+        let key = parse_key_utf8(buf, args[1], mut out) ?? return false;
+        let ms = store.ttl_ms_at(key, now);
+        if (ms < 0 || ascii_eq_upper(cmd, b"PTTL")) {
+            write_int(mut out, ms);
+        } else {
+            write_int(mut out, (ms + 500) / 1000);
+        }
+        return false;
+    }
+
+    if (ascii_eq_upper(cmd, b"KEYS")) {
+        if (argc != 2) {
+            write_error(mut out, b"ERR wrong number of arguments for 'keys' command");
+            return false;
+        }
+        let pat = parse_key_utf8(buf, args[1], mut out) ?? return false;
+        match (store.keys_at(pat, now)) {
+            ok(keys) => {
+                write_array_header(mut out, keys.len());
+                for (k in keys) {
+                    write_bulk(mut out, k.bytes());
+                }
+            },
+            err(_) => write_error(mut out, b"ERR invalid pattern"),
+        }
+        return false;
+    }
+
+    if (ascii_eq_upper(cmd, b"DBSIZE")) {
+        write_int(mut out, store.dbsize_at(now) as i64);
+        return false;
+    }
+
+    if (ascii_eq_upper(cmd, b"FLUSHDB") || ascii_eq_upper(cmd, b"FLUSHALL")) {
+        store.flush();
+        write_simple(mut out, b"OK");
+        return false;
+    }
+
+    if (ascii_eq_upper(cmd, b"PING")) {
+        if (argc == 1) {
+            write_simple(mut out, b"PONG");
+        } else {
+            let m_sp = args[1];
+            write_bulk(mut out, buf[m_sp.start..m_sp.end]);
+        }
+        return false;
+    }
+
+    if (ascii_eq_upper(cmd, b"ECHO")) {
+        if (argc != 2) {
+            write_error(mut out, b"ERR wrong number of arguments for 'echo' command");
+            return false;
+        }
+        let m_sp = args[1];
+        write_bulk(mut out, buf[m_sp.start..m_sp.end]);
+        return false;
+    }
+
+    if (ascii_eq_upper(cmd, b"QUIT")) {
+        write_simple(mut out, b"OK");
+        return true;
+    }
+
+    write_error(mut out, b"ERR unknown command");
+    return false;
+}

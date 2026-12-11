@@ -1,0 +1,292 @@
+// pkg/kv: zero-allocation streaming RESP2 parser and response encoder.
+
+import "std/seq";
+
+extern fn memcpy(dst: *u8, src: *const u8, n: c_size_t) * u8;
+
+/// A byte range `[start..end)` inside a connection's read buffer.
+pub struct Span: Plain, Eq {
+    pub start: usize;
+    pub end: usize;
+}
+
+pub pure fn Span.eq(self, other: Span) bool {
+    return self.start == other.start && self.end == other.end;
+}
+
+pub pure fn Span.len(self) usize {
+    return self.end - self.start;
+}
+
+/// Result of attempting to parse one RESP2 or inline command from a buffer.
+pub enum ParseStatus: Plain, Eq {
+    Ok;
+    Incomplete;
+    Invalid;
+}
+
+pub struct ParseResult: Plain {
+    pub status: ParseStatus;
+    pub next_pos: usize;
+}
+
+// Maximum arguments in a single command (guards against hostile `*999999999`).
+const MAX_ARGS: usize = 1_048_576;
+// Maximum bulk string payload (64 MiB).
+const MAX_BULK_LEN: usize = 64 * 1024 * 1024;
+
+// Finds the index of `\r` in `\r\n` starting at `pos`, or `null` if not present.
+pure fn find_crlf(buf: []u8, pos: usize) ?usize {
+    var i = pos;
+    let n = buf.len();
+    while (i + 1 < n) {
+        if (buf[i] == b'\r' && buf[i + 1] == b'\n') {
+            return i;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+// Parses a non-negative integer in `buf[start..end]`, or `-1` if `buf[start..end]` is `"-1"`.
+pure fn parse_resp_len(buf: []u8, start: usize, end: usize) ?i64 {
+    if (start >= end) { return null; }
+    if (end - start == 2 && buf[start] == b'-' && buf[start + 1] == b'1') {
+        return -1;
+    }
+    var acc: i64 = 0;
+    var i = start;
+    while (i < end) {
+        let b = buf[i];
+        if (b < b'0' || b > b'9') { return null; }
+        let d = (b - b'0') as i64;
+        if (acc > (i64.MAX - d) / 10) { return null; }
+        acc = acc * 10 + d;
+        i += 1;
+    }
+    return acc;
+}
+
+/// Parses one RESP2 array command (`*N\r\n$L\r\n...\r\n`) or inline command
+/// (`PING\r\n`) starting at `pos` in `buf`.
+///
+/// Reuses `out_args` (clearing it first) so pipelined commands allocate zero
+/// heap memory. On `Incomplete`, `next_pos` equals `pos`.
+pub fn parse_command(buf: []u8, pos: usize, out_args: mut List[Span]) ParseResult {
+    out_args.clear();
+    let n = buf.len();
+    if (pos >= n) {
+        return ParseResult{ status = .Incomplete, next_pos = pos };
+    }
+    if (buf[pos] == b'*') {
+        let crlf = find_crlf(buf, pos + 1) ?? return ParseResult{ status = .Incomplete, next_pos = pos };
+        let count_i = parse_resp_len(buf, pos + 1, crlf) ?? return ParseResult{ status = .Invalid, next_pos = pos };
+        if (count_i <= 0) {
+            return ParseResult{ status = .Ok, next_pos = crlf + 2 };
+        }
+        let count = count_i as usize;
+        if (count > MAX_ARGS) {
+            return ParseResult{ status = .Invalid, next_pos = pos };
+        }
+        var cur = crlf + 2;
+        var k: usize = 0;
+        while (k < count) {
+            if (cur >= n) {
+                return ParseResult{ status = .Incomplete, next_pos = pos };
+            }
+            if (buf[cur] != b'$') {
+                return ParseResult{ status = .Invalid, next_pos = pos };
+            }
+            let len_end = find_crlf(buf, cur + 1) ?? return ParseResult{ status = .Incomplete, next_pos = pos };
+            let blen_i = parse_resp_len(buf, cur + 1, len_end) ?? return ParseResult{ status = .Invalid, next_pos = pos };
+            if (blen_i < 0) {
+                return ParseResult{ status = .Invalid, next_pos = pos };
+            }
+            let blen = blen_i as usize;
+            if (blen > MAX_BULK_LEN) {
+                return ParseResult{ status = .Invalid, next_pos = pos };
+            }
+            let data_start = len_end + 2;
+            let data_end = data_start + blen;
+            if (data_end + 2 > n) {
+                return ParseResult{ status = .Incomplete, next_pos = pos };
+            }
+            if (buf[data_end] != b'\r' || buf[data_end + 1] != b'\n') {
+                return ParseResult{ status = .Invalid, next_pos = pos };
+            }
+            out_args.push(Span{ start = data_start, end = data_end });
+            cur = data_end + 2;
+            k += 1;
+        }
+        return ParseResult{ status = .Ok, next_pos = cur };
+    }
+
+    // Inline command: whitespace-separated tokens terminated by `\n` (optional `\r`).
+    var lf = pos;
+    while (lf < n && buf[lf] != b'\n') { lf += 1; }
+    if (lf >= n) {
+        return ParseResult{ status = .Incomplete, next_pos = pos };
+    }
+    var line_end = lf;
+    if (line_end > pos && buf[line_end - 1] == b'\r') {
+        line_end -= 1;
+    }
+    var i = pos;
+    while (i < line_end) {
+        while (i < line_end && (buf[i] == b' ' || buf[i] == b'\t')) { i += 1; }
+        if (i >= line_end) { break; }
+        let start = i;
+        while (i < line_end && buf[i] != b' ' && buf[i] != b'\t') { i += 1; }
+        out_args.push(Span{ start = start, end = i });
+    }
+    return ParseResult{ status = .Ok, next_pos = lf + 1 };
+}
+
+/// Formats `v` as ASCII decimal into `out`.
+pub fn write_u64_ascii(out: mut List[u8], v: u64) {
+    if (v < 10) {
+        out.push((b'0' as u64 + v) as u8);
+        return;
+    }
+    var tmp: [20]u8 = [20]{};
+    var pos: usize = 20;
+    var x = v;
+    while (x > 0) {
+        pos -= 1;
+        tmp[pos] = (b'0' as u64 + (x % 10)) as u8;
+        x /= 10;
+    }
+    seq.extend[u8](mut out, tmp[pos..20]);
+}
+
+/// Formats `v` as signed ASCII decimal into `out`.
+pub fn write_i64_ascii(out: mut List[u8], v: i64) {
+    if (v >= 0) {
+        write_u64_ascii(mut out, v as u64);
+        return;
+    }
+    out.push(b'-');
+    if (v == i64.MIN) {
+        seq.extend[u8](mut out, b"9223372036854775808");
+        return;
+    }
+    write_u64_ascii(mut out, (-v) as u64);
+}
+
+/// Appends `+<s>\r\n`.
+pub fn write_simple(out: mut List[u8], s: []u8) {
+    out.push(b'+');
+    seq.extend[u8](mut out, s);
+    seq.extend[u8](mut out, b"\r\n");
+}
+
+/// Appends `-<msg>\r\n`.
+pub fn write_error(out: mut List[u8], msg: []u8) {
+    out.push(b'-');
+    seq.extend[u8](mut out, msg);
+    seq.extend[u8](mut out, b"\r\n");
+}
+
+/// Appends `:<n>\r\n`.
+pub fn write_int(out: mut List[u8], n: i64) {
+    out.push(b':');
+    write_i64_ascii(mut out, n);
+    seq.extend[u8](mut out, b"\r\n");
+}
+
+/// Appends `$-1\r\n`.
+pub fn write_null_bulk(out: mut List[u8]) {
+    seq.extend[u8](mut out, b"$-1\r\n");
+}
+
+/// Appends `$<len>\r\n<data>\r\n` in a single buffer reservation.
+pub fn write_bulk(out: mut List[u8], data: []u8) {
+    var hdr: [24]u8 = [24]{};
+    var pos: usize = 22;
+    hdr[22] = b'\r';
+    hdr[23] = b'\n';
+    let dlen = data.len();
+    var x = dlen as u64;
+    if (x == 0) {
+        pos -= 1;
+        hdr[pos] = b'0';
+    } else {
+        while (x > 0) {
+            pos -= 1;
+            hdr[pos] = (b'0' as u64 + (x % 10)) as u8;
+            x /= 10;
+        }
+    }
+    pos -= 1;
+    hdr[pos] = b'$';
+    let hlen = 24 - pos;
+    let total = hlen + dlen + 2;
+    out.reserve(total);
+    unsafe {
+        out.fill_spare() do(mut dst, mut written) {
+            _ = memcpy(dst.ptr_mut(), ptr_of(hdr[pos]), hlen as c_size_t);
+            if (dlen > 0) {
+                _ = memcpy(ptr_of(mut dst[hlen]), data.ptr(), dlen as c_size_t);
+            }
+            dst[hlen + dlen] = b'\r';
+            dst[hlen + dlen + 1] = b'\n';
+            written = total;
+        };
+    }
+}
+
+/// Appends a bulk string representing integer `n` without heap allocation.
+pub fn write_bulk_int(out: mut List[u8], n: i64) {
+    var tmp: [24]u8 = [24]{};
+    var pos: usize = 24;
+    let neg = n < 0;
+    var mag: u64 = 0;
+    if (neg) {
+        mag = if (n == i64.MIN) 9223372036854775808 else (-n) as u64;
+    } else {
+        mag = n as u64;
+    }
+    if (mag == 0) {
+        pos -= 1;
+        tmp[pos] = b'0';
+    } else {
+        while (mag > 0) {
+            pos -= 1;
+            tmp[pos] = (b'0' as u64 + (mag % 10)) as u8;
+            mag /= 10;
+        }
+    }
+    if (neg) {
+        pos -= 1;
+        tmp[pos] = b'-';
+    }
+    write_bulk(mut out, tmp[pos..24]);
+}
+
+/// Appends `*<len>\r\n`.
+pub fn write_array_header(out: mut List[u8], len: usize) {
+    out.push(b'*');
+    write_u64_ascii(mut out, len as u64);
+    seq.extend[u8](mut out, b"\r\n");
+}
+
+/// Encodes a RESP2 command from a slice of string arguments (convenient for clients/tests).
+pub fn encode_command(out: mut List[u8], args: []str) {
+    write_array_header(mut out, args.len());
+    for (a in args) {
+        write_bulk(mut out, a.bytes());
+    }
+}
+
+/// ASCII case-insensitive equality against an uppercase literal like `b"GET"`.
+pub pure fn ascii_eq_upper(a: []u8, upper: []u8) bool {
+    if (a.len() != upper.len()) { return false; }
+    var i: usize = 0;
+    while (i < a.len()) {
+        var b = a[i];
+        if (b >= b'a' && b <= b'z') { b -= 32; }
+        if (b != upper[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}

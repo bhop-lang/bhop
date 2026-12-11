@@ -1,0 +1,973 @@
+import "std/math";
+
+@when(target.OS == .Macos)
+import "pkg/metal" as gpu;
+@when(target.OS != .Macos)
+import "pkg/ptx" as gpu;
+import "pkg/quant";
+import "pkg/llmserve/common" as cm;
+
+// E4M3FN has a signed zero, subnormals spaced 2^-9 apart and a largest
+// finite magnitude of 448. Eviction rounds the already stored binary16 value.
+fn cache_fp8_code(bits: u16) u8 {
+    let sign = (bits >> 8) & 128;
+    let mag = bits & 32767;
+    if (mag > 31744) { return (sign + 127) as u8; }
+    if (mag >= 24320) { return (sign + 126) as u8; }
+    let exponent = mag >> 10;
+    if (exponent < 5) { return sign as u8; }
+    let shift = if (exponent < 9) 16 - exponent else 7 as u16;
+    let sig = 1024 + (mag & 1023);
+    let whole = sig >> shift;
+    let rem = sig - (whole << shift);
+    let half = (1 as u16) << (shift - 1);
+    let bias = if (exponent >= 9)(exponent - 9) * 8 else 0 as u16;
+    let up = if (rem > half || (rem == half && (whole & 1) != 0)) 1 as u16 else 0 as u16;
+    return (sign + bias + whole + up) as u8;
+}
+
+struct CacheTables { encode: gpu.StaticBuffer; decode: gpu.StaticBuffer; levels4: gpu.StaticBuffer; bytes: gpu.StaticBuffer; }
+fn cache_tables(session: gpu.Session) CacheTables ! cm.InklingError {
+    var codes = List[u8].with_capacity(65536);
+    for (i in 0..65536 as usize) { codes.push(cache_fp8_code(i as u16)); }
+    var levels = [256]f32{};
+    for (i in 0..127 as usize) {
+        let v = 2.0 * quant.UE4M3_LUT[i];
+        levels[i] = v; levels[128 + i] = -v;
+    }
+    levels[127] = unsafe { bitcast[f32](0x7fc00000 as u32) };
+    levels[255] = levels[127];
+    let nf4 = [16]f32{
+        -1.0, -0.6961928, -0.52507305, -0.39491749,
+        -0.28444138, -0.18477343, -0.09105004, 0.0,
+        0.07958030, 0.16093020, 0.24611230, 0.33791524,
+        0.44070983, 0.56261700, 0.72295684, 1.0,
+    };
+    var id_bytes = [256]u8{};
+    for (i in 0..256 as usize) { id_bytes[i] = i as u8; }
+    return CacheTables{ encode = session.upload_static[u8](codes[..]) catch (e) { fail .Ptx(e); },
+    decode = session.upload_static[f32](levels[..]) catch (e) { fail .Ptx(e); },
+    levels4 = session.upload_static[f32](nf4[..]) catch (e) { fail .Ptx(e); },
+    bytes = session.upload_static[u8](id_bytes[..]) catch (e) { fail .Ptx(e); } };
+}
+
+const CACHE_RECENT: usize = 1024;
+const CACHE_RING_MAX: usize = 2048;
+
+fn cache_min(a: usize, b: usize) usize { return if (a < b) a else b; }
+fn cache_older(end: usize) usize { return end - cache_min(end, CACHE_RECENT); }
+
+// Power-of-two ring capacity (up to 2048) ensures a batch of up to 1024 new
+// tokens never overwrites any of the 1024 recent FP16 rows visible to earlier
+// queries in the same batch.
+fn cache_ring_cap(max_seq: usize) usize {
+    let want = cache_min(max_seq, CACHE_RING_MAX);
+    var cap: usize = 1;
+    while (cap < want) { cap *= 2; }
+    return cap;
+}
+
+fn cache_plane(capacity: usize, ring_cap: usize, kv: usize) usize {
+    let ring_bytes = ring_cap * kv * 2;
+    let archive_bytes = if (capacity > CACHE_RECENT) capacity * kv else 0 as usize;
+    return ring_bytes + archive_bytes;
+}
+
+kernel fn inkling_cache_write_ring(src: []f32, ring: []mut f16, kv: usize, pos: usize,
+ring_mask: usize, grid: (usize, usize)) {
+    let (col, i) = grid;
+    let slot = (pos + i) & ring_mask;
+    ring[slot * kv + col] = src[i * kv + col] as f16;
+}
+
+kernel fn inkling_cache_age_ring(ring: []u16, older: []mut u8, table: []u8, kv: usize,
+age_start: usize, ring_mask: usize, grid: (usize, usize)) {
+    let (col, i) = grid;
+    let key = age_start + i;
+    let slot = key & ring_mask;
+    older[key * kv + col] = table[(ring[slot * kv + col] as u32) as usize];
+}
+
+struct MixedPlane { recent: gpu.Transfer; older: gpu.Transfer; }
+
+fn cache_slice(mem: gpu.DeviceBuffer, off: usize, size: usize) gpu.Transfer ! cm.InklingError {
+    return mem.slice(off, size) catch (e) { fail .Ptx(e); };
+}
+
+// O(n) ring-buffer append: ages only the rows crossing the 1024-token boundary
+// and writes the n new FP16 rows directly into their ring slots.
+fn cache_append(b: mut gpu.Batch, tables: CacheTables, mem: gpu.DeviceBuffer, base: usize,
+capacity: usize, ring_cap: usize, kv: usize, pos: usize, n: usize,
+src: cm.GpuView) MixedPlane ! cm.InklingError {
+    let ring_bytes = ring_cap * kv * 2;
+    let ring_mask = ring_cap - 1;
+    let archive = base + ring_bytes;
+    let age_start = cache_older(pos);
+    let age_end = cache_older(pos + n);
+    let aged = age_end - age_start;
+    if (aged > 0 && capacity > CACHE_RECENT) {
+        cm.record(mut b, "inkling_cache_age_ring", [3]gpu.Transfer{
+            try cache_slice(mem, base, ring_bytes),
+            try cache_slice(mem, archive, age_end * kv),
+            tables.encode.bind()
+        } [..],
+        [3]usize{ kv, age_start, ring_mask } [..], [0]f32{} [..], cm.dims(kv, aged, 1));
+    }
+    cm.record(mut b, "inkling_cache_write_ring", [2]gpu.Transfer{
+        src.buf(n * kv), try cache_slice(mem, base, ring_bytes)
+    } [..],
+    [3]usize{ kv, pos, ring_mask } [..], [0]f32{} [..], cm.dims(kv, n, 1));
+    // A two-byte placeholder keeps u16 slice bindings valid before the first eviction.
+    let cold = if (capacity > CACHE_RECENT && age_end > 0) try cache_slice(mem, archive, age_end * kv)
+    else try cache_slice(mem, base, 2);
+    return MixedPlane{ recent = try cache_slice(mem, base, ring_bytes), older = move cold };
+}
+
+@inline kernel fn cache_read(recent: []f16, older: []u8, levels: []f32, cold: bool, key: usize, col: usize,
+kv: usize, ring_mask: usize, cold_end: usize, end: usize) f32 {
+    if (cold) {
+        if (key >= cold_end) { return 0.0; }
+        return levels[older[key * kv + col] as usize];
+    }
+    if (key >= end) { return 0.0; }
+    return recent[(key & ring_mask) * kv + col] as f32;
+}
+
+@inline kernel fn cache_accept(cold: bool, pos: usize, key: usize) bool {
+    return cold == (pos >= key + 1024);
+}
+
+@inline kernel fn scale_o_tile(o: f32x4, a0: f32, a1: f32) f32x4 {
+    return f32x4{ o.x * a0, o.y * a0, o.z * a1, o.w * a1 };
+}
+
+@inline kernel fn rel_dot(r: []f32, relative: []f32, r_base: usize, dist: usize, rel: usize, extent: usize) f32 {
+    var bias: f32 = 0.0;
+    if (dist < extent) {
+        var j: usize = 0;
+        while (j < rel) {
+            bias += r[r_base + j] * relative[dist * rel + j];
+            j += 1;
+        }
+    }
+    return bias;
+}
+
+@inline kernel fn v_mma_hot(o: f32x4, recent: []f16, p0: f32, p1: f32, p2: f32, p3: f32,
+col: usize, hd: usize, col_base: usize, row: usize,
+row0: usize, row1: usize, v0_ok: bool, v1_ok: bool) f32x4 {
+    if (col >= hd) { return o; }
+    let v_col = col_base + col + row;
+    let b0 = if (v0_ok) recent[row0 + v_col] as f32 else 0.0;
+    let b1 = if (v1_ok) recent[row1 + v_col] as f32 else 0.0;
+    return cm.warp_mma_f16(p0, p1, p2, p3, b0, b1, o);
+}
+
+@inline kernel fn v_mma_cold(o: f32x4, older: []u8, levels: []f32, p0: f32, p1: f32, p2: f32, p3: f32,
+col: usize, hd: usize, col_base: usize, row: usize,
+row0: usize, row1: usize, v0_ok: bool, v1_ok: bool) f32x4 {
+    if (col >= hd) { return o; }
+    let v_col = col_base + col + row;
+    let b0 = if (v0_ok) levels[older[row0 + v_col] as usize] else 0.0;
+    let b1 = if (v1_ok) levels[older[row1 + v_col] as usize] else 0.0;
+    return cm.warp_mma_f16(p0, p1, p2, p3, b0, b1, o);
+}
+
+@inline kernel fn store_o_tile(out: []mut f32, gates: []f32, o: f32x4,
+col: usize, hd: usize, pair: usize,
+tok0: usize, tok1: usize, h: usize, heads: usize, n: usize,
+inv0: f32, inv1: f32) {
+    if (col >= hd) { return; }
+    let j = col + pair;
+    gated_attention_output(mut out, gates, tok0, h, j, heads, hd, n, o.x * inv0);
+    gated_attention_output(mut out, gates, tok0, h, j + 1, heads, hd, n, o.y * inv0);
+    gated_attention_output(mut out, gates, tok1, h, j, heads, hd, n, o.z * inv1);
+    gated_attention_output(mut out, gates, tok1, h, j + 1, heads, hd, n, o.w * inv1);
+}
+
+// Fused warp-level FlashAttention-2 prefill for the mixed FP16-ring / FP8-archive
+// KV cache. Each warp owns 16 queries and 64 head_dim columns (o0..o7 = 32 FP32
+// registers -> zero register spilling, 2x warp occupancy), streaming K and V in
+// 8-key tiles with online softmax and never materializing scores in HBM.
+kernel fn inkling_cache_flash_prefill(query: []f32, recent_k: []f16, older_k: []u8,
+recent_v: []f16, older_v: []u8, levels: []f32,
+relative: []f32, group: []usize, r: []f32, sink: []f32,
+gates: []f32, out: []mut f32,
+heads: usize, hd: usize, kv: usize, rel: usize,
+width: usize, past: usize, window: usize, extent: usize,
+origin: usize, ring_mask: usize, cold_end: usize,
+scale: f32, grid: (usize, usize, usize)) {
+    let (id, h, col_half) = grid;
+    let lane = id & 31;
+    let tile = id >> 5;
+    let row = lane >> 2;
+    let pair = (lane & 3) * 2;
+    let col0 = col_half * 64;
+    if (col0 >= hd) { return; }
+    let tok0 = tile * 16 + row;
+    let tok1 = tok0 + 8;
+    let n = width - past;
+    let ptok0 = cm.padded_token(tok0, n);
+    let ptok1 = cm.padded_token(tok1, n);
+    let q0 = (ptok0 * heads + h) * hd;
+    let q1 = (ptok1 * heads + h) * hd;
+    let r0 = (ptok0 * heads + h) * rel;
+    let r1 = (ptok1 * heads + h) * rel;
+    let z0 = sink[ptok0 * heads + h];
+    let z1 = sink[ptok1 * heads + h];
+    let col_base = group[h] * hd;
+    let end_pos = origin + width;
+
+    // Cache Q[16, hd] as f16x2 fragments in registers once per query tile so
+    // the inner K/V loop never reloads or reconverts Q.
+    let zf: f32 = 0.0;
+    let qa0 = f16x2{ (if (pair < hd) query[q0 + pair] else zf) as f16, (if (pair + 1 < hd) query[q0 + pair + 1] else zf) as f16 };
+    let qb0 = f16x2{ (if (pair < hd) query[q1 + pair] else zf) as f16, (if (pair + 1 < hd) query[q1 + pair + 1] else zf) as f16 };
+    let qa1 = f16x2{ (if (8 + pair < hd) query[q0 + 8 + pair] else zf) as f16, (if (9 + pair < hd) query[q0 + 9 + pair] else zf) as f16 };
+    let qb1 = f16x2{ (if (8 + pair < hd) query[q1 + 8 + pair] else zf) as f16, (if (9 + pair < hd) query[q1 + 9 + pair] else zf) as f16 };
+    let qa2 = f16x2{ (if (16 + pair < hd) query[q0 + 16 + pair] else zf) as f16, (if (17 + pair < hd) query[q0 + 17 + pair] else zf) as f16 };
+    let qb2 = f16x2{ (if (16 + pair < hd) query[q1 + 16 + pair] else zf) as f16, (if (17 + pair < hd) query[q1 + 17 + pair] else zf) as f16 };
+    let qa3 = f16x2{ (if (24 + pair < hd) query[q0 + 24 + pair] else zf) as f16, (if (25 + pair < hd) query[q0 + 25 + pair] else zf) as f16 };
+    let qb3 = f16x2{ (if (24 + pair < hd) query[q1 + 24 + pair] else zf) as f16, (if (25 + pair < hd) query[q1 + 25 + pair] else zf) as f16 };
+    let qa4 = f16x2{ (if (32 + pair < hd) query[q0 + 32 + pair] else zf) as f16, (if (33 + pair < hd) query[q0 + 33 + pair] else zf) as f16 };
+    let qb4 = f16x2{ (if (32 + pair < hd) query[q1 + 32 + pair] else zf) as f16, (if (33 + pair < hd) query[q1 + 33 + pair] else zf) as f16 };
+    let qa5 = f16x2{ (if (40 + pair < hd) query[q0 + 40 + pair] else zf) as f16, (if (41 + pair < hd) query[q0 + 41 + pair] else zf) as f16 };
+    let qb5 = f16x2{ (if (40 + pair < hd) query[q1 + 40 + pair] else zf) as f16, (if (41 + pair < hd) query[q1 + 41 + pair] else zf) as f16 };
+    let qa6 = f16x2{ (if (48 + pair < hd) query[q0 + 48 + pair] else zf) as f16, (if (49 + pair < hd) query[q0 + 49 + pair] else zf) as f16 };
+    let qb6 = f16x2{ (if (48 + pair < hd) query[q1 + 48 + pair] else zf) as f16, (if (49 + pair < hd) query[q1 + 49 + pair] else zf) as f16 };
+    let qa7 = f16x2{ (if (56 + pair < hd) query[q0 + 56 + pair] else zf) as f16, (if (57 + pair < hd) query[q0 + 57 + pair] else zf) as f16 };
+    let qb7 = f16x2{ (if (56 + pair < hd) query[q1 + 56 + pair] else zf) as f16, (if (57 + pair < hd) query[q1 + 57 + pair] else zf) as f16 };
+    let qa8 = f16x2{ (if (64 + pair < hd) query[q0 + 64 + pair] else zf) as f16, (if (65 + pair < hd) query[q0 + 65 + pair] else zf) as f16 };
+    let qb8 = f16x2{ (if (64 + pair < hd) query[q1 + 64 + pair] else zf) as f16, (if (65 + pair < hd) query[q1 + 65 + pair] else zf) as f16 };
+    let qa9 = f16x2{ (if (72 + pair < hd) query[q0 + 72 + pair] else zf) as f16, (if (73 + pair < hd) query[q0 + 73 + pair] else zf) as f16 };
+    let qb9 = f16x2{ (if (72 + pair < hd) query[q1 + 72 + pair] else zf) as f16, (if (73 + pair < hd) query[q1 + 73 + pair] else zf) as f16 };
+    let qa10 = f16x2{ (if (80 + pair < hd) query[q0 + 80 + pair] else zf) as f16, (if (81 + pair < hd) query[q0 + 81 + pair] else zf) as f16 };
+    let qb10 = f16x2{ (if (80 + pair < hd) query[q1 + 80 + pair] else zf) as f16, (if (81 + pair < hd) query[q1 + 81 + pair] else zf) as f16 };
+    let qa11 = f16x2{ (if (88 + pair < hd) query[q0 + 88 + pair] else zf) as f16, (if (89 + pair < hd) query[q0 + 89 + pair] else zf) as f16 };
+    let qb11 = f16x2{ (if (88 + pair < hd) query[q1 + 88 + pair] else zf) as f16, (if (89 + pair < hd) query[q1 + 89 + pair] else zf) as f16 };
+    let qa12 = f16x2{ (if (96 + pair < hd) query[q0 + 96 + pair] else zf) as f16, (if (97 + pair < hd) query[q0 + 97 + pair] else zf) as f16 };
+    let qb12 = f16x2{ (if (96 + pair < hd) query[q1 + 96 + pair] else zf) as f16, (if (97 + pair < hd) query[q1 + 97 + pair] else zf) as f16 };
+    let qa13 = f16x2{ (if (104 + pair < hd) query[q0 + 104 + pair] else zf) as f16, (if (105 + pair < hd) query[q0 + 105 + pair] else zf) as f16 };
+    let qb13 = f16x2{ (if (104 + pair < hd) query[q1 + 104 + pair] else zf) as f16, (if (105 + pair < hd) query[q1 + 105 + pair] else zf) as f16 };
+    let qa14 = f16x2{ (if (112 + pair < hd) query[q0 + 112 + pair] else zf) as f16, (if (113 + pair < hd) query[q0 + 113 + pair] else zf) as f16 };
+    let qb14 = f16x2{ (if (112 + pair < hd) query[q1 + 112 + pair] else zf) as f16, (if (113 + pair < hd) query[q1 + 113 + pair] else zf) as f16 };
+    let qa15 = f16x2{ (if (120 + pair < hd) query[q0 + 120 + pair] else zf) as f16, (if (121 + pair < hd) query[q0 + 121 + pair] else zf) as f16 };
+    let qb15 = f16x2{ (if (120 + pair < hd) query[q1 + 120 + pair] else zf) as f16, (if (121 + pair < hd) query[q1 + 121 + pair] else zf) as f16 };
+
+    var m0: f32 = 0.0; var l0: f32 = 1.0;
+    var m1: f32 = 0.0; var l1: f32 = 1.0;
+    var o0 = f32x4(0.0); var o1 = f32x4(0.0); var o2 = f32x4(0.0); var o3 = f32x4(0.0);
+    var o4 = f32x4(0.0); var o5 = f32x4(0.0); var o6 = f32x4(0.0); var o7 = f32x4(0.0);
+
+    let earliest = past + tile * 16;
+    var first = attention_tile_start(past, tile, window);
+    let end_key = if (earliest + 16 < width) earliest + 16 else width;
+    while (first < end_key) {
+        let all_cold = earliest >= first + 7 + 1024;
+        let has_cold = origin + first < cold_end && earliest + 15 >= first + 1024;
+        let t0 = first + pair;
+        let t1 = t0 + 1;
+
+        var d0: f32 = 0.0; var d1: f32 = 0.0; var d2: f32 = 0.0; var d3: f32 = 0.0;
+        if (all_cold) {
+            let k_key = origin + first + row;
+            let k_ok = k_key < cold_end;
+            let k_off = if (k_ok) k_key * kv + col_base else 0 as usize;
+            var acc = f32x4(0.0);
+            if (hd == 128) {
+                acc = cm.warp_mma_f16x2(qa0, qb0, f16x2{ (if (k_ok) levels[older_k[k_off + pair] as usize] else zf) as f16, (if (k_ok) levels[older_k[k_off + pair + 1] as usize] else zf) as f16 }, acc);
+                acc = cm.warp_mma_f16x2(qa1, qb1, f16x2{ (if (k_ok) levels[older_k[k_off + 8 + pair] as usize] else zf) as f16, (if (k_ok) levels[older_k[k_off + 9 + pair] as usize] else zf) as f16 }, acc);
+                acc = cm.warp_mma_f16x2(qa2, qb2, f16x2{ (if (k_ok) levels[older_k[k_off + 16 + pair] as usize] else zf) as f16, (if (k_ok) levels[older_k[k_off + 17 + pair] as usize] else zf) as f16 }, acc);
+                acc = cm.warp_mma_f16x2(qa3, qb3, f16x2{ (if (k_ok) levels[older_k[k_off + 24 + pair] as usize] else zf) as f16, (if (k_ok) levels[older_k[k_off + 25 + pair] as usize] else zf) as f16 }, acc);
+                acc = cm.warp_mma_f16x2(qa4, qb4, f16x2{ (if (k_ok) levels[older_k[k_off + 32 + pair] as usize] else zf) as f16, (if (k_ok) levels[older_k[k_off + 33 + pair] as usize] else zf) as f16 }, acc);
+                acc = cm.warp_mma_f16x2(qa5, qb5, f16x2{ (if (k_ok) levels[older_k[k_off + 40 + pair] as usize] else zf) as f16, (if (k_ok) levels[older_k[k_off + 41 + pair] as usize] else zf) as f16 }, acc);
+                acc = cm.warp_mma_f16x2(qa6, qb6, f16x2{ (if (k_ok) levels[older_k[k_off + 48 + pair] as usize] else zf) as f16, (if (k_ok) levels[older_k[k_off + 49 + pair] as usize] else zf) as f16 }, acc);
+                acc = cm.warp_mma_f16x2(qa7, qb7, f16x2{ (if (k_ok) levels[older_k[k_off + 56 + pair] as usize] else zf) as f16, (if (k_ok) levels[older_k[k_off + 57 + pair] as usize] else zf) as f16 }, acc);
+                acc = cm.warp_mma_f16x2(qa8, qb8, f16x2{ (if (k_ok) levels[older_k[k_off + 64 + pair] as usize] else zf) as f16, (if (k_ok) levels[older_k[k_off + 65 + pair] as usize] else zf) as f16 }, acc);
+                acc = cm.warp_mma_f16x2(qa9, qb9, f16x2{ (if (k_ok) levels[older_k[k_off + 72 + pair] as usize] else zf) as f16, (if (k_ok) levels[older_k[k_off + 73 + pair] as usize] else zf) as f16 }, acc);
+                acc = cm.warp_mma_f16x2(qa10, qb10, f16x2{ (if (k_ok) levels[older_k[k_off + 80 + pair] as usize] else zf) as f16, (if (k_ok) levels[older_k[k_off + 81 + pair] as usize] else zf) as f16 }, acc);
+                acc = cm.warp_mma_f16x2(qa11, qb11, f16x2{ (if (k_ok) levels[older_k[k_off + 88 + pair] as usize] else zf) as f16, (if (k_ok) levels[older_k[k_off + 89 + pair] as usize] else zf) as f16 }, acc);
+                acc = cm.warp_mma_f16x2(qa12, qb12, f16x2{ (if (k_ok) levels[older_k[k_off + 96 + pair] as usize] else zf) as f16, (if (k_ok) levels[older_k[k_off + 97 + pair] as usize] else zf) as f16 }, acc);
+                acc = cm.warp_mma_f16x2(qa13, qb13, f16x2{ (if (k_ok) levels[older_k[k_off + 104 + pair] as usize] else zf) as f16, (if (k_ok) levels[older_k[k_off + 105 + pair] as usize] else zf) as f16 }, acc);
+                acc = cm.warp_mma_f16x2(qa14, qb14, f16x2{ (if (k_ok) levels[older_k[k_off + 112 + pair] as usize] else zf) as f16, (if (k_ok) levels[older_k[k_off + 113 + pair] as usize] else zf) as f16 }, acc);
+                acc = cm.warp_mma_f16x2(qa15, qb15, f16x2{ (if (k_ok) levels[older_k[k_off + 120 + pair] as usize] else zf) as f16, (if (k_ok) levels[older_k[k_off + 121 + pair] as usize] else zf) as f16 }, acc);
+            } else {
+                var j = pair;
+                while (j < hd) {
+                    let k0 = if (k_ok) levels[older_k[k_off + j] as usize] else 0.0;
+                    let k1 = if (k_ok) levels[older_k[k_off + j + 1] as usize] else 0.0;
+                    acc = cm.warp_mma_f16(query[q0 + j], query[q0 + j + 1], query[q1 + j], query[q1 + j + 1], k0, k1, acc);
+                    j += 8;
+                }
+            }
+            d0 = acc.x; d1 = acc.y; d2 = acc.z; d3 = acc.w;
+        } else if (!has_cold) {
+            let k_key = origin + first + row;
+            let k_ok = k_key < end_pos;
+            let k_off = if (k_ok)(k_key & ring_mask) * kv + col_base else 0 as usize;
+            var acc = f32x4(0.0);
+            if (hd == 128) {
+                let zh = zf as f16;
+                acc = cm.warp_mma_f16x2(qa0, qb0, f16x2{ if (k_ok) recent_k[k_off + pair] else zh, if (k_ok) recent_k[k_off + pair + 1] else zh }, acc);
+                acc = cm.warp_mma_f16x2(qa1, qb1, f16x2{ if (k_ok) recent_k[k_off + 8 + pair] else zh, if (k_ok) recent_k[k_off + 9 + pair] else zh }, acc);
+                acc = cm.warp_mma_f16x2(qa2, qb2, f16x2{ if (k_ok) recent_k[k_off + 16 + pair] else zh, if (k_ok) recent_k[k_off + 17 + pair] else zh }, acc);
+                acc = cm.warp_mma_f16x2(qa3, qb3, f16x2{ if (k_ok) recent_k[k_off + 24 + pair] else zh, if (k_ok) recent_k[k_off + 25 + pair] else zh }, acc);
+                acc = cm.warp_mma_f16x2(qa4, qb4, f16x2{ if (k_ok) recent_k[k_off + 32 + pair] else zh, if (k_ok) recent_k[k_off + 33 + pair] else zh }, acc);
+                acc = cm.warp_mma_f16x2(qa5, qb5, f16x2{ if (k_ok) recent_k[k_off + 40 + pair] else zh, if (k_ok) recent_k[k_off + 41 + pair] else zh }, acc);
+                acc = cm.warp_mma_f16x2(qa6, qb6, f16x2{ if (k_ok) recent_k[k_off + 48 + pair] else zh, if (k_ok) recent_k[k_off + 49 + pair] else zh }, acc);
+                acc = cm.warp_mma_f16x2(qa7, qb7, f16x2{ if (k_ok) recent_k[k_off + 56 + pair] else zh, if (k_ok) recent_k[k_off + 57 + pair] else zh }, acc);
+                acc = cm.warp_mma_f16x2(qa8, qb8, f16x2{ if (k_ok) recent_k[k_off + 64 + pair] else zh, if (k_ok) recent_k[k_off + 65 + pair] else zh }, acc);
+                acc = cm.warp_mma_f16x2(qa9, qb9, f16x2{ if (k_ok) recent_k[k_off + 72 + pair] else zh, if (k_ok) recent_k[k_off + 73 + pair] else zh }, acc);
+                acc = cm.warp_mma_f16x2(qa10, qb10, f16x2{ if (k_ok) recent_k[k_off + 80 + pair] else zh, if (k_ok) recent_k[k_off + 81 + pair] else zh }, acc);
+                acc = cm.warp_mma_f16x2(qa11, qb11, f16x2{ if (k_ok) recent_k[k_off + 88 + pair] else zh, if (k_ok) recent_k[k_off + 89 + pair] else zh }, acc);
+                acc = cm.warp_mma_f16x2(qa12, qb12, f16x2{ if (k_ok) recent_k[k_off + 96 + pair] else zh, if (k_ok) recent_k[k_off + 97 + pair] else zh }, acc);
+                acc = cm.warp_mma_f16x2(qa13, qb13, f16x2{ if (k_ok) recent_k[k_off + 104 + pair] else zh, if (k_ok) recent_k[k_off + 105 + pair] else zh }, acc);
+                acc = cm.warp_mma_f16x2(qa14, qb14, f16x2{ if (k_ok) recent_k[k_off + 112 + pair] else zh, if (k_ok) recent_k[k_off + 113 + pair] else zh }, acc);
+                acc = cm.warp_mma_f16x2(qa15, qb15, f16x2{ if (k_ok) recent_k[k_off + 120 + pair] else zh, if (k_ok) recent_k[k_off + 121 + pair] else zh }, acc);
+            } else {
+                var j = pair;
+                while (j < hd) {
+                    let k0 = if (k_ok) recent_k[k_off + j] as f32 else 0.0;
+                    let k1 = if (k_ok) recent_k[k_off + j + 1] as f32 else 0.0;
+                    acc = cm.warp_mma_f16(query[q0 + j], query[q0 + j + 1], query[q1 + j], query[q1 + j + 1], k0, k1, acc);
+                    j += 8;
+                }
+            }
+            d0 = acc.x; d1 = acc.y; d2 = acc.z; d3 = acc.w;
+        } else {
+            var pass: usize = 0;
+            while (pass <= 1) {
+                let cold = pass == 1;
+                var acc = f32x4(0.0);
+                var j = pair;
+                while (j < hd) {
+                    let k0 = cache_read(recent_k, older_k, levels, cold, origin + first + row, col_base + j, kv, ring_mask, cold_end, end_pos);
+                    let k1 = cache_read(recent_k, older_k, levels, cold, origin + first + row, col_base + j + 1, kv, ring_mask, cold_end, end_pos);
+                    acc = cm.warp_mma_f16(query[q0 + j], query[q0 + j + 1], query[q1 + j], query[q1 + j + 1], k0, k1, acc);
+                    j += 8;
+                }
+                if (cache_accept(cold, past + tok0, t0)) { d0 = acc.x; }
+                if (cache_accept(cold, past + tok0, t1)) { d1 = acc.y; }
+                if (cache_accept(cold, past + tok1, t0)) { d2 = acc.z; }
+                if (cache_accept(cold, past + tok1, t1)) { d3 = acc.w; }
+                pass += 1;
+            }
+        }
+
+        let v0 = tok0 < n && t0 <= past + tok0 && (window == 0 || past + tok0 - t0 < window);
+        let v1 = tok0 < n && t1 <= past + tok0 && (window == 0 || past + tok0 - t1 < window);
+        let v2 = tok1 < n && t0 <= past + tok1 && (window == 0 || past + tok1 - t0 < window);
+        let v3 = tok1 < n && t1 <= past + tok1 && (window == 0 || past + tok1 - t1 < window);
+
+        var s0: f32 = -1.0e30; var s1: f32 = -1.0e30; var s2: f32 = -1.0e30; var s3: f32 = -1.0e30;
+        if (earliest >= first + 7 + extent) {
+            if (v0) { s0 = d0 * scale - z0; }
+            if (v1) { s1 = d1 * scale - z0; }
+            if (v2) { s2 = d2 * scale - z1; }
+            if (v3) { s3 = d3 * scale - z1; }
+        } else {
+            if (v0) { s0 = d0 * scale + rel_dot(r, relative, r0, past + tok0 - t0, rel, extent) - z0; }
+            if (v1) { s1 = d1 * scale + rel_dot(r, relative, r0, past + tok0 - t1, rel, extent) - z0; }
+            if (v2) { s2 = d2 * scale + rel_dot(r, relative, r1, past + tok1 - t0, rel, extent) - z1; }
+            if (v3) { s3 = d3 * scale + rel_dot(r, relative, r1, past + tok1 - t1, rel, extent) - z1; }
+        }
+
+        let mt0 = cm.warp_quad_max_f32(if (s0 > s1) s0 else s1);
+        let mt1 = cm.warp_quad_max_f32(if (s2 > s3) s2 else s3);
+        let m0_new = if (mt0 > m0) mt0 else m0;
+        let m1_new = if (mt1 > m1) mt1 else m1;
+        if (m0_new > m0 || m1_new > m1) {
+            let a0 = math.exp2[f32]((m0 - m0_new) * 1.4426950408889634);
+            let a1 = math.exp2[f32]((m1 - m1_new) * 1.4426950408889634);
+            o0 = scale_o_tile(o0, a0, a1); o1 = scale_o_tile(o1, a0, a1);
+            o2 = scale_o_tile(o2, a0, a1); o3 = scale_o_tile(o3, a0, a1);
+            o4 = scale_o_tile(o4, a0, a1); o5 = scale_o_tile(o5, a0, a1);
+            o6 = scale_o_tile(o6, a0, a1); o7 = scale_o_tile(o7, a0, a1);
+            l0 *= a0;
+            l1 *= a1;
+            m0 = m0_new;
+            m1 = m1_new;
+        }
+
+        let p0 = if (v0) math.exp2[f32]((s0 - m0) * 1.4426950408889634) else 0.0;
+        let p1 = if (v1) math.exp2[f32]((s1 - m0) * 1.4426950408889634) else 0.0;
+        let p2 = if (v2) math.exp2[f32]((s2 - m1) * 1.4426950408889634) else 0.0;
+        let p3 = if (v3) math.exp2[f32]((s3 - m1) * 1.4426950408889634) else 0.0;
+
+        l0 += cm.warp_quad_sum_f32(p0 + p1);
+        l1 += cm.warp_quad_sum_f32(p2 + p3);
+
+        let key0 = origin + t0;
+        let key1 = origin + t1;
+        if (all_cold) {
+            let v0_ok = key0 < cold_end;
+            let v1_ok = key1 < cold_end;
+            let row0 = if (v0_ok) key0 * kv else 0 as usize;
+            let row1 = if (v1_ok) key1 * kv else 0 as usize;
+            o0 = v_mma_cold(o0, older_v, levels, p0, p1, p2, p3, col0, hd, col_base, row, row0, row1, v0_ok, v1_ok);
+            o1 = v_mma_cold(o1, older_v, levels, p0, p1, p2, p3, col0 + 8, hd, col_base, row, row0, row1, v0_ok, v1_ok);
+            o2 = v_mma_cold(o2, older_v, levels, p0, p1, p2, p3, col0 + 16, hd, col_base, row, row0, row1, v0_ok, v1_ok);
+            o3 = v_mma_cold(o3, older_v, levels, p0, p1, p2, p3, col0 + 24, hd, col_base, row, row0, row1, v0_ok, v1_ok);
+            o4 = v_mma_cold(o4, older_v, levels, p0, p1, p2, p3, col0 + 32, hd, col_base, row, row0, row1, v0_ok, v1_ok);
+            o5 = v_mma_cold(o5, older_v, levels, p0, p1, p2, p3, col0 + 40, hd, col_base, row, row0, row1, v0_ok, v1_ok);
+            o6 = v_mma_cold(o6, older_v, levels, p0, p1, p2, p3, col0 + 48, hd, col_base, row, row0, row1, v0_ok, v1_ok);
+            o7 = v_mma_cold(o7, older_v, levels, p0, p1, p2, p3, col0 + 56, hd, col_base, row, row0, row1, v0_ok, v1_ok);
+        } else if (!has_cold) {
+            let v0_ok = key0 < end_pos;
+            let v1_ok = key1 < end_pos;
+            let row0 = if (v0_ok)(key0 & ring_mask) * kv else 0 as usize;
+            let row1 = if (v1_ok)(key1 & ring_mask) * kv else 0 as usize;
+            o0 = v_mma_hot(o0, recent_v, p0, p1, p2, p3, col0, hd, col_base, row, row0, row1, v0_ok, v1_ok);
+            o1 = v_mma_hot(o1, recent_v, p0, p1, p2, p3, col0 + 8, hd, col_base, row, row0, row1, v0_ok, v1_ok);
+            o2 = v_mma_hot(o2, recent_v, p0, p1, p2, p3, col0 + 16, hd, col_base, row, row0, row1, v0_ok, v1_ok);
+            o3 = v_mma_hot(o3, recent_v, p0, p1, p2, p3, col0 + 24, hd, col_base, row, row0, row1, v0_ok, v1_ok);
+            o4 = v_mma_hot(o4, recent_v, p0, p1, p2, p3, col0 + 32, hd, col_base, row, row0, row1, v0_ok, v1_ok);
+            o5 = v_mma_hot(o5, recent_v, p0, p1, p2, p3, col0 + 40, hd, col_base, row, row0, row1, v0_ok, v1_ok);
+            o6 = v_mma_hot(o6, recent_v, p0, p1, p2, p3, col0 + 48, hd, col_base, row, row0, row1, v0_ok, v1_ok);
+            o7 = v_mma_hot(o7, recent_v, p0, p1, p2, p3, col0 + 56, hd, col_base, row, row0, row1, v0_ok, v1_ok);
+        } else {
+            let h_a0 = if (cache_accept(false, past + tok0, t0)) p0 else 0.0;
+            let h_a1 = if (cache_accept(false, past + tok0, t1)) p1 else 0.0;
+            let h_a2 = if (cache_accept(false, past + tok1, t0)) p2 else 0.0;
+            let h_a3 = if (cache_accept(false, past + tok1, t1)) p3 else 0.0;
+            let h0_ok = key0 < end_pos;
+            let h1_ok = key1 < end_pos;
+            let hrow0 = if (h0_ok)(key0 & ring_mask) * kv else 0 as usize;
+            let hrow1 = if (h1_ok)(key1 & ring_mask) * kv else 0 as usize;
+            o0 = v_mma_hot(o0, recent_v, h_a0, h_a1, h_a2, h_a3, col0, hd, col_base, row, hrow0, hrow1, h0_ok, h1_ok);
+            o1 = v_mma_hot(o1, recent_v, h_a0, h_a1, h_a2, h_a3, col0 + 8, hd, col_base, row, hrow0, hrow1, h0_ok, h1_ok);
+            o2 = v_mma_hot(o2, recent_v, h_a0, h_a1, h_a2, h_a3, col0 + 16, hd, col_base, row, hrow0, hrow1, h0_ok, h1_ok);
+            o3 = v_mma_hot(o3, recent_v, h_a0, h_a1, h_a2, h_a3, col0 + 24, hd, col_base, row, hrow0, hrow1, h0_ok, h1_ok);
+            o4 = v_mma_hot(o4, recent_v, h_a0, h_a1, h_a2, h_a3, col0 + 32, hd, col_base, row, hrow0, hrow1, h0_ok, h1_ok);
+            o5 = v_mma_hot(o5, recent_v, h_a0, h_a1, h_a2, h_a3, col0 + 40, hd, col_base, row, hrow0, hrow1, h0_ok, h1_ok);
+            o6 = v_mma_hot(o6, recent_v, h_a0, h_a1, h_a2, h_a3, col0 + 48, hd, col_base, row, hrow0, hrow1, h0_ok, h1_ok);
+            o7 = v_mma_hot(o7, recent_v, h_a0, h_a1, h_a2, h_a3, col0 + 56, hd, col_base, row, hrow0, hrow1, h0_ok, h1_ok);
+
+            let c_a0 = if (cache_accept(true, past + tok0, t0)) p0 else 0.0;
+            let c_a1 = if (cache_accept(true, past + tok0, t1)) p1 else 0.0;
+            let c_a2 = if (cache_accept(true, past + tok1, t0)) p2 else 0.0;
+            let c_a3 = if (cache_accept(true, past + tok1, t1)) p3 else 0.0;
+            let c0_ok = key0 < cold_end;
+            let c1_ok = key1 < cold_end;
+            let crow0 = if (c0_ok) key0 * kv else 0 as usize;
+            let crow1 = if (c1_ok) key1 * kv else 0 as usize;
+            o0 = v_mma_cold(o0, older_v, levels, c_a0, c_a1, c_a2, c_a3, col0, hd, col_base, row, crow0, crow1, c0_ok, c1_ok);
+            o1 = v_mma_cold(o1, older_v, levels, c_a0, c_a1, c_a2, c_a3, col0 + 8, hd, col_base, row, crow0, crow1, c0_ok, c1_ok);
+            o2 = v_mma_cold(o2, older_v, levels, c_a0, c_a1, c_a2, c_a3, col0 + 16, hd, col_base, row, crow0, crow1, c0_ok, c1_ok);
+            o3 = v_mma_cold(o3, older_v, levels, c_a0, c_a1, c_a2, c_a3, col0 + 24, hd, col_base, row, crow0, crow1, c0_ok, c1_ok);
+            o4 = v_mma_cold(o4, older_v, levels, c_a0, c_a1, c_a2, c_a3, col0 + 32, hd, col_base, row, crow0, crow1, c0_ok, c1_ok);
+            o5 = v_mma_cold(o5, older_v, levels, c_a0, c_a1, c_a2, c_a3, col0 + 40, hd, col_base, row, crow0, crow1, c0_ok, c1_ok);
+            o6 = v_mma_cold(o6, older_v, levels, c_a0, c_a1, c_a2, c_a3, col0 + 48, hd, col_base, row, crow0, crow1, c0_ok, c1_ok);
+            o7 = v_mma_cold(o7, older_v, levels, c_a0, c_a1, c_a2, c_a3, col0 + 56, hd, col_base, row, crow0, crow1, c0_ok, c1_ok);
+        }
+        first += 8;
+    }
+
+    let inv0 = 1.0 / l0;
+    let inv1 = 1.0 / l1;
+    store_o_tile(mut out, gates, o0, col0, hd, pair, tok0, tok1, h, heads, n, inv0, inv1);
+    store_o_tile(mut out, gates, o1, col0 + 8, hd, pair, tok0, tok1, h, heads, n, inv0, inv1);
+    store_o_tile(mut out, gates, o2, col0 + 16, hd, pair, tok0, tok1, h, heads, n, inv0, inv1);
+    store_o_tile(mut out, gates, o3, col0 + 24, hd, pair, tok0, tok1, h, heads, n, inv0, inv1);
+    store_o_tile(mut out, gates, o4, col0 + 32, hd, pair, tok0, tok1, h, heads, n, inv0, inv1);
+    store_o_tile(mut out, gates, o5, col0 + 40, hd, pair, tok0, tok1, h, heads, n, inv0, inv1);
+    store_o_tile(mut out, gates, o6, col0 + 48, hd, pair, tok0, tok1, h, heads, n, inv0, inv1);
+    store_o_tile(mut out, gates, o7, col0 + 56, hd, pair, tok0, tok1, h, heads, n, inv0, inv1);
+}
+
+// Fused 4-key-unrolled split-K FlashDecoding for single-query decode over the
+// mixed KV cache. Each warp holds Q and its running O accumulator in registers
+// across 32 lanes (4 elements/lane for hd=128), amortizing warp reductions and
+// online-softmax rescaling across 4 keys at a time.
+kernel fn inkling_cache_flash_decode(query: []f32, recent_k: []f16, older_k: []u8,
+recent_v: []f16, older_v: []u8, levels: []f32,
+relative: []f32, group: []usize, r: []f32, sink: []f32,
+stats: []mut f32, partial: []mut f32,
+heads: usize, hd: usize, kv: usize, rel: usize,
+width: usize, extent: usize, origin: usize, ring_mask: usize,
+span: usize, scale: f32, grid: (usize, usize)) {
+    let (id, h) = grid;
+    let lane = id & 31;
+    let part = id >> 5;
+    let first = part * span;
+    let end = if (first + span < width) first + span else width;
+    let pos = origin + width - 1;
+    let q_base = h * hd;
+    let l0_ok = lane < hd;
+    let l1_ok = lane + 32 < hd;
+    let l2_ok = lane + 64 < hd;
+    let l3_ok = lane + 96 < hd;
+    let q0 = if (l0_ok) query[q_base + lane] else 0.0;
+    let q1 = if (l1_ok) query[q_base + lane + 32] else 0.0;
+    let q2 = if (l2_ok) query[q_base + lane + 64] else 0.0;
+    let q3 = if (l3_ok) query[q_base + lane + 96] else 0.0;
+    let rv = if (lane < rel) r[h * rel + lane] else 0.0;
+    let z = sink[h];
+    let col_base = group[h] * hd;
+
+    var m: f32 = -1.0e30;
+    var l: f32 = 0.0;
+    var o0: f32 = 0.0; var o1: f32 = 0.0; var o2: f32 = 0.0; var o3: f32 = 0.0;
+
+    var t = first;
+    while (t + 3 < end) {
+        let key0 = origin + t;
+        let dist0 = width - 1 - t;
+        let all_cold = pos >= key0 + 3 + 1024;
+        let all_hot = pos < key0 + 1024;
+        if ((all_cold || all_hot) && (dist0 >= extent + 3 || dist0 < extent)) {
+            var d0: f32 = 0.0; var d1: f32 = 0.0; var d2: f32 = 0.0; var d3: f32 = 0.0;
+            if (all_cold) {
+                let r0 = key0 * kv + col_base;
+                let r1 = r0 + kv; let r2 = r1 + kv; let r3 = r2 + kv;
+                if (l0_ok) {
+                    d0 += q0 * levels[older_k[r0 + lane] as usize];
+                    d1 += q0 * levels[older_k[r1 + lane] as usize];
+                    d2 += q0 * levels[older_k[r2 + lane] as usize];
+                    d3 += q0 * levels[older_k[r3 + lane] as usize];
+                }
+                if (l1_ok) {
+                    let c = lane + 32;
+                    d0 += q1 * levels[older_k[r0 + c] as usize];
+                    d1 += q1 * levels[older_k[r1 + c] as usize];
+                    d2 += q1 * levels[older_k[r2 + c] as usize];
+                    d3 += q1 * levels[older_k[r3 + c] as usize];
+                }
+                if (l2_ok) {
+                    let c = lane + 64;
+                    d0 += q2 * levels[older_k[r0 + c] as usize];
+                    d1 += q2 * levels[older_k[r1 + c] as usize];
+                    d2 += q2 * levels[older_k[r2 + c] as usize];
+                    d3 += q2 * levels[older_k[r3 + c] as usize];
+                }
+                if (l3_ok) {
+                    let c = lane + 96;
+                    d0 += q3 * levels[older_k[r0 + c] as usize];
+                    d1 += q3 * levels[older_k[r1 + c] as usize];
+                    d2 += q3 * levels[older_k[r2 + c] as usize];
+                    d3 += q3 * levels[older_k[r3 + c] as usize];
+                }
+            } else {
+                let r0 = (key0 & ring_mask) * kv + col_base;
+                let r1 = ((key0 + 1) & ring_mask) * kv + col_base;
+                let r2 = ((key0 + 2) & ring_mask) * kv + col_base;
+                let r3 = ((key0 + 3) & ring_mask) * kv + col_base;
+                if (l0_ok) {
+                    d0 += q0 * (recent_k[r0 + lane] as f32);
+                    d1 += q0 * (recent_k[r1 + lane] as f32);
+                    d2 += q0 * (recent_k[r2 + lane] as f32);
+                    d3 += q0 * (recent_k[r3 + lane] as f32);
+                }
+                if (l1_ok) {
+                    let c = lane + 32;
+                    d0 += q1 * (recent_k[r0 + c] as f32);
+                    d1 += q1 * (recent_k[r1 + c] as f32);
+                    d2 += q1 * (recent_k[r2 + c] as f32);
+                    d3 += q1 * (recent_k[r3 + c] as f32);
+                }
+                if (l2_ok) {
+                    let c = lane + 64;
+                    d0 += q2 * (recent_k[r0 + c] as f32);
+                    d1 += q2 * (recent_k[r1 + c] as f32);
+                    d2 += q2 * (recent_k[r2 + c] as f32);
+                    d3 += q2 * (recent_k[r3 + c] as f32);
+                }
+                if (l3_ok) {
+                    let c = lane + 96;
+                    d0 += q3 * (recent_k[r0 + c] as f32);
+                    d1 += q3 * (recent_k[r1 + c] as f32);
+                    d2 += q3 * (recent_k[r2 + c] as f32);
+                    d3 += q3 * (recent_k[r3 + c] as f32);
+                }
+            }
+            let dots = subgroup.sum(f32x4{ d0, d1, d2, d3 });
+            var biases = f32x4(0.0);
+            if (dist0 < extent) {
+                let b0 = if (lane < rel) rv * relative[dist0 * rel + lane] else 0.0;
+                let b1 = if (lane < rel) rv * relative[(dist0 - 1) * rel + lane] else 0.0;
+                let b2 = if (lane < rel) rv * relative[(dist0 - 2) * rel + lane] else 0.0;
+                let b3 = if (lane < rel) rv * relative[(dist0 - 3) * rel + lane] else 0.0;
+                biases = subgroup.sum(f32x4{ b0, b1, b2, b3 });
+            }
+            let s0 = dots.x * scale + biases.x - z;
+            let s1 = dots.y * scale + biases.y - z;
+            let s2 = dots.z * scale + biases.z - z;
+            let s3 = dots.w * scale + biases.w - z;
+            let m01 = if (s0 > s1) s0 else s1;
+            let m23 = if (s2 > s3) s2 else s3;
+            let mt = if (m01 > m23) m01 else m23;
+            if (mt > m) {
+                let alpha = if (l > 0.0) math.exp2[f32]((m - mt) * 1.4426950408889634) else 0.0;
+                l *= alpha;
+                o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+                m = mt;
+            }
+            let p0 = math.exp2[f32]((s0 - m) * 1.4426950408889634);
+            let p1 = math.exp2[f32]((s1 - m) * 1.4426950408889634);
+            let p2 = math.exp2[f32]((s2 - m) * 1.4426950408889634);
+            let p3 = math.exp2[f32]((s3 - m) * 1.4426950408889634);
+            l += p0 + p1 + p2 + p3;
+            if (all_cold) {
+                let r0 = key0 * kv + col_base;
+                let r1 = r0 + kv; let r2 = r1 + kv; let r3 = r2 + kv;
+                if (l0_ok) {
+                    o0 += p0 * levels[older_v[r0 + lane] as usize] + p1 * levels[older_v[r1 + lane] as usize] +
+                    p2 * levels[older_v[r2 + lane] as usize] + p3 * levels[older_v[r3 + lane] as usize];
+                }
+                if (l1_ok) {
+                    let c = lane + 32;
+                    o1 += p0 * levels[older_v[r0 + c] as usize] + p1 * levels[older_v[r1 + c] as usize] +
+                    p2 * levels[older_v[r2 + c] as usize] + p3 * levels[older_v[r3 + c] as usize];
+                }
+                if (l2_ok) {
+                    let c = lane + 64;
+                    o2 += p0 * levels[older_v[r0 + c] as usize] + p1 * levels[older_v[r1 + c] as usize] +
+                    p2 * levels[older_v[r2 + c] as usize] + p3 * levels[older_v[r3 + c] as usize];
+                }
+                if (l3_ok) {
+                    let c = lane + 96;
+                    o3 += p0 * levels[older_v[r0 + c] as usize] + p1 * levels[older_v[r1 + c] as usize] +
+                    p2 * levels[older_v[r2 + c] as usize] + p3 * levels[older_v[r3 + c] as usize];
+                }
+            } else {
+                let r0 = (key0 & ring_mask) * kv + col_base;
+                let r1 = ((key0 + 1) & ring_mask) * kv + col_base;
+                let r2 = ((key0 + 2) & ring_mask) * kv + col_base;
+                let r3 = ((key0 + 3) & ring_mask) * kv + col_base;
+                if (l0_ok) {
+                    o0 += p0 * (recent_v[r0 + lane] as f32) + p1 * (recent_v[r1 + lane] as f32) +
+                    p2 * (recent_v[r2 + lane] as f32) + p3 * (recent_v[r3 + lane] as f32);
+                }
+                if (l1_ok) {
+                    let c = lane + 32;
+                    o1 += p0 * (recent_v[r0 + c] as f32) + p1 * (recent_v[r1 + c] as f32) +
+                    p2 * (recent_v[r2 + c] as f32) + p3 * (recent_v[r3 + c] as f32);
+                }
+                if (l2_ok) {
+                    let c = lane + 64;
+                    o2 += p0 * (recent_v[r0 + c] as f32) + p1 * (recent_v[r1 + c] as f32) +
+                    p2 * (recent_v[r2 + c] as f32) + p3 * (recent_v[r3 + c] as f32);
+                }
+                if (l3_ok) {
+                    let c = lane + 96;
+                    o3 += p0 * (recent_v[r0 + c] as f32) + p1 * (recent_v[r1 + c] as f32) +
+                    p2 * (recent_v[r2 + c] as f32) + p3 * (recent_v[r3 + c] as f32);
+                }
+            }
+            t += 4;
+            continue;
+        }
+        let step_end = t + 4;
+        while (t < step_end) {
+            let key = origin + t;
+            let cold = pos >= key + 1024;
+            var dot: f32 = 0.0;
+            var v0: f32 = 0.0; var v1: f32 = 0.0; var v2: f32 = 0.0; var v3: f32 = 0.0;
+            if (cold) {
+                let row = key * kv + col_base;
+                if (l0_ok) { dot += q0 * levels[older_k[row + lane] as usize]; v0 = levels[older_v[row + lane] as usize]; }
+                if (l1_ok) { dot += q1 * levels[older_k[row + lane + 32] as usize]; v1 = levels[older_v[row + lane + 32] as usize]; }
+                if (l2_ok) { dot += q2 * levels[older_k[row + lane + 64] as usize]; v2 = levels[older_v[row + lane + 64] as usize]; }
+                if (l3_ok) { dot += q3 * levels[older_k[row + lane + 96] as usize]; v3 = levels[older_v[row + lane + 96] as usize]; }
+            } else {
+                let row = (key & ring_mask) * kv + col_base;
+                if (l0_ok) { dot += q0 * (recent_k[row + lane] as f32); v0 = recent_v[row + lane] as f32; }
+                if (l1_ok) { dot += q1 * (recent_k[row + lane + 32] as f32); v1 = recent_v[row + lane + 32] as f32; }
+                if (l2_ok) { dot += q2 * (recent_k[row + lane + 64] as f32); v2 = recent_v[row + lane + 64] as f32; }
+                if (l3_ok) { dot += q3 * (recent_k[row + lane + 96] as f32); v3 = recent_v[row + lane + 96] as f32; }
+            }
+            let qk = subgroup.sum(dot);
+            let dist = width - 1 - t;
+            var bias: f32 = 0.0;
+            if (dist < extent) {
+                bias = subgroup.sum(if (lane < rel) rv * relative[dist * rel + lane] else 0.0);
+            }
+            let s = qk * scale + bias - z;
+            if (s > m) {
+                let alpha = if (l > 0.0) math.exp2[f32]((m - s) * 1.4426950408889634) else 0.0;
+                l *= alpha; o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+                m = s;
+            }
+            let p = math.exp2[f32]((s - m) * 1.4426950408889634);
+            l += p;
+            o0 += p * v0; o1 += p * v1; o2 += p * v2; o3 += p * v3;
+            t += 1;
+        }
+    }
+    while (t < end) {
+        let key = origin + t;
+        let cold = pos >= key + 1024;
+        var dot: f32 = 0.0;
+        var v0: f32 = 0.0; var v1: f32 = 0.0; var v2: f32 = 0.0; var v3: f32 = 0.0;
+        if (cold) {
+            let row = key * kv + col_base;
+            if (l0_ok) { dot += q0 * levels[older_k[row + lane] as usize]; v0 = levels[older_v[row + lane] as usize]; }
+            if (l1_ok) { dot += q1 * levels[older_k[row + lane + 32] as usize]; v1 = levels[older_v[row + lane + 32] as usize]; }
+            if (l2_ok) { dot += q2 * levels[older_k[row + lane + 64] as usize]; v2 = levels[older_v[row + lane + 64] as usize]; }
+            if (l3_ok) { dot += q3 * levels[older_k[row + lane + 96] as usize]; v3 = levels[older_v[row + lane + 96] as usize]; }
+        } else {
+            let row = (key & ring_mask) * kv + col_base;
+            if (l0_ok) { dot += q0 * (recent_k[row + lane] as f32); v0 = recent_v[row + lane] as f32; }
+            if (l1_ok) { dot += q1 * (recent_k[row + lane + 32] as f32); v1 = recent_v[row + lane + 32] as f32; }
+            if (l2_ok) { dot += q2 * (recent_k[row + lane + 64] as f32); v2 = recent_v[row + lane + 64] as f32; }
+            if (l3_ok) { dot += q3 * (recent_k[row + lane + 96] as f32); v3 = recent_v[row + lane + 96] as f32; }
+        }
+        let qk = subgroup.sum(dot);
+        let dist = width - 1 - t;
+        var bias: f32 = 0.0;
+        if (dist < extent) {
+            bias = subgroup.sum(if (lane < rel) rv * relative[dist * rel + lane] else 0.0);
+        }
+        let s = qk * scale + bias - z;
+        if (s > m) {
+            let alpha = if (l > 0.0) math.exp2[f32]((m - s) * 1.4426950408889634) else 0.0;
+            l *= alpha; o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+            m = s;
+        }
+        let p = math.exp2[f32]((s - m) * 1.4426950408889634);
+        l += p;
+        o0 += p * v0; o1 += p * v1; o2 += p * v2; o3 += p * v3;
+        t += 1;
+    }
+
+    let pbase = (part * heads + h) * hd;
+    if (l0_ok) { partial[pbase + lane] = o0; }
+    if (l1_ok) { partial[pbase + lane + 32] = o1; }
+    if (l2_ok) { partial[pbase + lane + 64] = o2; }
+    if (l3_ok) { partial[pbase + lane + 96] = o3; }
+    if (lane == 0) {
+        let sbase = 2 * (part * heads + h);
+        stats[sbase] = m;
+        stats[sbase + 1] = l;
+    }
+}
+
+// GQA-3 fused split-K FlashDecoding (hd == 128, heads == 3 * n_heads_kv).
+// One warp shares each loaded K and V row across all 3 query heads in the KV
+// group, cutting KV memory bandwidth and warp reductions by 3x.
+kernel fn inkling_cache_flash_decode_gqa3(query: []f32, recent_k: []f16x2, older_k: []u16,
+recent_v: []f16x2, older_v: []u16, levels: []f32,
+relative: []f32, r: []f32, sink: []f32,
+stats: []mut f32, partial: []mut f32,
+heads: usize, kv: usize, rel: usize,
+width: usize, extent: usize, origin: usize, ring_mask: usize,
+span: usize, scale: f32, grid: (usize, usize)) {
+    let (_, kh) = grid;
+    let lane = subgroup.lane() as usize;
+    let part = workgroup.id_x() * (workgroup.size_x() >> 5) + (subgroup.index() as usize);
+    let first = part * span;
+    let end = if (first + span < width) first + span else width;
+    let pos = origin + width - 1;
+    let h0 = kh * 3;
+    let h1 = h0 + 1;
+    let h2 = h0 + 2;
+    let d_lo = lane * 2;
+    let d_hi = d_lo + 64;
+    let q0_base = h0 * 128;
+    let q1_base = h1 * 128;
+    let q2_base = h2 * 128;
+    let q00 = query[q0_base + d_lo]; let q01 = query[q0_base + d_lo + 1];
+    let q02 = query[q0_base + d_hi]; let q03 = query[q0_base + d_hi + 1];
+    let q10 = query[q1_base + d_lo]; let q11 = query[q1_base + d_lo + 1];
+    let q12 = query[q1_base + d_hi]; let q13 = query[q1_base + d_hi + 1];
+    let q20 = query[q2_base + d_lo]; let q21 = query[q2_base + d_lo + 1];
+    let q22 = query[q2_base + d_hi]; let q23 = query[q2_base + d_hi + 1];
+    let rv0 = if (lane < rel) r[h0 * rel + lane] else 0.0;
+    let rv1 = if (lane < rel) r[h1 * rel + lane] else 0.0;
+    let rv2 = if (lane < rel) r[h2 * rel + lane] else 0.0;
+    let z0 = sink[h0]; let z1 = sink[h1]; let z2 = sink[h2];
+    let kv_pairs = kv >> 1;
+    let col_pair_base = kh * 64;
+
+    var m0: f32 = -1.0e30; var l0: f32 = 0.0;
+    var o00: f32 = 0.0; var o01: f32 = 0.0; var o02: f32 = 0.0; var o03: f32 = 0.0;
+    var m1: f32 = -1.0e30; var l1: f32 = 0.0;
+    var o10: f32 = 0.0; var o11: f32 = 0.0; var o12: f32 = 0.0; var o13: f32 = 0.0;
+    var m2: f32 = -1.0e30; var l2: f32 = 0.0;
+    var o20: f32 = 0.0; var o21: f32 = 0.0; var o22: f32 = 0.0; var o23: f32 = 0.0;
+
+    var t = first;
+    let part_all_cold = end > first && pos >= origin + (end - 1) + 1024;
+    let part_no_rel = end > first && width - 1 >= (end - 1) + extent;
+    if (part_all_cold && part_no_rel) {
+        while (t < end) {
+            let row = (origin + t) * kv_pairs + col_pair_base;
+            let kp0 = cm.decode_e4m3x2(older_k[row + lane] as u32);
+            let kp1 = cm.decode_e4m3x2(older_k[row + lane + 32] as u32);
+            let k0 = kp0.x as f32; let k1 = kp0.y as f32;
+            let k2 = kp1.x as f32; let k3 = kp1.y as f32;
+            let d0 = q00 * k0 + q01 * k1 + q02 * k2 + q03 * k3;
+            let d1 = q10 * k0 + q11 * k1 + q12 * k2 + q13 * k3;
+            let d2 = q20 * k0 + q21 * k1 + q22 * k2 + q23 * k3;
+            let dots = subgroup.sum(f32x4{ d0, d1, d2, 0.0 });
+            let s0 = dots.x * scale - z0;
+            let s1 = dots.y * scale - z1;
+            let s2 = dots.z * scale - z2;
+            let vp0 = cm.decode_e4m3x2(older_v[row + lane] as u32);
+            let vp1 = cm.decode_e4m3x2(older_v[row + lane + 32] as u32);
+            let v0 = vp0.x as f32; let v1 = vp0.y as f32;
+            let v2 = vp1.x as f32; let v3 = vp1.y as f32;
+            if (s0 > m0) {
+                let a0 = if (l0 > 0.0) math.exp2[f32]((m0 - s0) * 1.4426950408889634) else 0.0;
+                l0 *= a0; o00 *= a0; o01 *= a0; o02 *= a0; o03 *= a0;
+                m0 = s0;
+            }
+            let p0 = math.exp2[f32]((s0 - m0) * 1.4426950408889634);
+            l0 += p0; o00 += p0 * v0; o01 += p0 * v1; o02 += p0 * v2; o03 += p0 * v3;
+
+            if (s1 > m1) {
+                let a1 = if (l1 > 0.0) math.exp2[f32]((m1 - s1) * 1.4426950408889634) else 0.0;
+                l1 *= a1; o10 *= a1; o11 *= a1; o12 *= a1; o13 *= a1;
+                m1 = s1;
+            }
+            let p1 = math.exp2[f32]((s1 - m1) * 1.4426950408889634);
+            l1 += p1; o10 += p1 * v0; o11 += p1 * v1; o12 += p1 * v2; o13 += p1 * v3;
+
+            if (s2 > m2) {
+                let a2 = if (l2 > 0.0) math.exp2[f32]((m2 - s2) * 1.4426950408889634) else 0.0;
+                l2 *= a2; o20 *= a2; o21 *= a2; o22 *= a2; o23 *= a2;
+                m2 = s2;
+            }
+            let p2 = math.exp2[f32]((s2 - m2) * 1.4426950408889634);
+            l2 += p2; o20 += p2 * v0; o21 += p2 * v1; o22 += p2 * v2; o23 += p2 * v3;
+            t += 1;
+        }
+    } else {
+        while (t < end) {
+            let key = origin + t;
+            let cold = pos >= key + 1024;
+            var k0: f32 = 0.0; var k1: f32 = 0.0; var k2: f32 = 0.0; var k3: f32 = 0.0;
+            var v0: f32 = 0.0; var v1: f32 = 0.0; var v2: f32 = 0.0; var v3: f32 = 0.0;
+            if (cold) {
+                let row = key * kv_pairs + col_pair_base;
+                let kp0 = cm.decode_e4m3x2(older_k[row + lane] as u32);
+                let kp1 = cm.decode_e4m3x2(older_k[row + lane + 32] as u32);
+                k0 = kp0.x as f32; k1 = kp0.y as f32; k2 = kp1.x as f32; k3 = kp1.y as f32;
+                let vp0 = cm.decode_e4m3x2(older_v[row + lane] as u32);
+                let vp1 = cm.decode_e4m3x2(older_v[row + lane + 32] as u32);
+                v0 = vp0.x as f32; v1 = vp0.y as f32; v2 = vp1.x as f32; v3 = vp1.y as f32;
+            } else {
+                let row = (key & ring_mask) * kv_pairs + col_pair_base;
+                let kp0 = recent_k[row + lane];
+                let kp1 = recent_k[row + lane + 32];
+                k0 = kp0.x as f32; k1 = kp0.y as f32; k2 = kp1.x as f32; k3 = kp1.y as f32;
+                let vp0 = recent_v[row + lane];
+                let vp1 = recent_v[row + lane + 32];
+                v0 = vp0.x as f32; v1 = vp0.y as f32; v2 = vp1.x as f32; v3 = vp1.y as f32;
+            }
+            let d0 = q00 * k0 + q01 * k1 + q02 * k2 + q03 * k3;
+            let d1 = q10 * k0 + q11 * k1 + q12 * k2 + q13 * k3;
+            let d2 = q20 * k0 + q21 * k1 + q22 * k2 + q23 * k3;
+            let dots = subgroup.sum(f32x4{ d0, d1, d2, 0.0 });
+            let dist = width - 1 - t;
+            var biases = f32x4(0.0);
+            if (dist < extent) {
+                let r_val = if (lane < rel) relative[dist * rel + lane] else 0.0;
+                biases = subgroup.sum(f32x4{ rv0 * r_val, rv1 * r_val, rv2 * r_val, 0.0 });
+            }
+            let s0 = dots.x * scale + biases.x - z0;
+            let s1 = dots.y * scale + biases.y - z1;
+            let s2 = dots.z * scale + biases.z - z2;
+            if (s0 > m0) {
+                let a0 = if (l0 > 0.0) math.exp2[f32]((m0 - s0) * 1.4426950408889634) else 0.0;
+                l0 *= a0; o00 *= a0; o01 *= a0; o02 *= a0; o03 *= a0;
+                m0 = s0;
+            }
+            let p0 = math.exp2[f32]((s0 - m0) * 1.4426950408889634);
+            l0 += p0; o00 += p0 * v0; o01 += p0 * v1; o02 += p0 * v2; o03 += p0 * v3;
+
+            if (s1 > m1) {
+                let a1 = if (l1 > 0.0) math.exp2[f32]((m1 - s1) * 1.4426950408889634) else 0.0;
+                l1 *= a1; o10 *= a1; o11 *= a1; o12 *= a1; o13 *= a1;
+                m1 = s1;
+            }
+            let p1 = math.exp2[f32]((s1 - m1) * 1.4426950408889634);
+            l1 += p1; o10 += p1 * v0; o11 += p1 * v1; o12 += p1 * v2; o13 += p1 * v3;
+
+            if (s2 > m2) {
+                let a2 = if (l2 > 0.0) math.exp2[f32]((m2 - s2) * 1.4426950408889634) else 0.0;
+                l2 *= a2; o20 *= a2; o21 *= a2; o22 *= a2; o23 *= a2;
+                m2 = s2;
+            }
+            let p2 = math.exp2[f32]((s2 - m2) * 1.4426950408889634);
+            l2 += p2; o20 += p2 * v0; o21 += p2 * v1; o22 += p2 * v2; o23 += p2 * v3;
+            t += 1;
+        }
+    }
+
+    let p0_base = (part * heads + h0) * 128;
+    partial[p0_base + d_lo] = o00; partial[p0_base + d_lo + 1] = o01;
+    partial[p0_base + d_hi] = o02; partial[p0_base + d_hi + 1] = o03;
+    let p1_base = (part * heads + h1) * 128;
+    partial[p1_base + d_lo] = o10; partial[p1_base + d_lo + 1] = o11;
+    partial[p1_base + d_hi] = o12; partial[p1_base + d_hi + 1] = o13;
+    let p2_base = (part * heads + h2) * 128;
+    partial[p2_base + d_lo] = o20; partial[p2_base + d_lo + 1] = o21;
+    partial[p2_base + d_hi] = o22; partial[p2_base + d_hi + 1] = o23;
+    if (lane == 0) {
+        let s0_base = 2 * (part * heads + h0); stats[s0_base] = m0; stats[s0_base + 1] = l0;
+        let s1_base = 2 * (part * heads + h1); stats[s1_base] = m1; stats[s1_base + 1] = l1;
+        let s2_base = 2 * (part * heads + h2); stats[s2_base] = m2; stats[s2_base + 1] = l2;
+    }
+}
+
+// Merges split-K FlashDecoding partitions with the Inkling-2 sink term (logit 0)
+// and applies the output sigmoid gate. Uses 4 warps (128 threads) per head so
+// each thread owns one head_dim column (for hd <= 128) with coalesced reads.
+kernel fn inkling_flash_decode_merge(stats: []f32, partial: []f32, gates: []f32, out: []mut f32,
+heads: usize, hd: usize, parts: usize, id: usize) {
+    let h = id >> 7;
+    let col = id & 127;
+    let lane = id & 31;
+    var mx: f32 = 0.0;
+    var p = lane;
+    while (p < parts) {
+        let m_p = stats[2 * (p * heads + h)];
+        if (m_p > mx) { mx = m_p; }
+        p += 32;
+    }
+    mx = subgroup.max(mx);
+    var sum_l: f32 = 0.0;
+    p = lane;
+    while (p < parts) {
+        let at = 2 * (p * heads + h);
+        let l_p = stats[at + 1];
+        if (l_p > 0.0) {
+            sum_l += math.exp2[f32]((stats[at] - mx) * 1.4426950408889634) * l_p;
+        }
+        p += 32;
+    }
+    let inv = 1.0 / (subgroup.sum(sum_l) + math.exp2[f32](-mx * 1.4426950408889634));
+    if (col >= hd) { return; }
+    var o: f32 = 0.0;
+    p = 0;
+    while (p < parts) {
+        let at = 2 * (p * heads + h);
+        let l_p = stats[at + 1];
+        if (l_p > 0.0) {
+            let w = math.exp2[f32]((stats[at] - mx) * 1.4426950408889634) * inv;
+            o += w * partial[(p * heads + h) * hd + col];
+        }
+        p += 1;
+    }
+    let obase = h * hd + col;
+    let g = gates[obase];
+    out[obase] = o * (1.0 / (1.0 + math.exp2[f32](-g * 1.4426950408889634)));
+}
+
+struct MixedAttention {
+    key: gpu.Transfer; value: gpu.Transfer; levels: gpu.Transfer;
+    origin: usize; ring_mask: usize; cold_end: usize;
+}
+
+fn mixed_capacity(local: bool, window: usize, max_seq: usize) usize {
+    if (local && window > 0 && window <= CACHE_RECENT) { return cache_min(max_seq, CACHE_RECENT); }
+    return max_seq;
+}
+
+fn flash_decode_span(width: usize) usize {
+    if (width <= 16) { return width; }
+    let span: usize = if (width <= 256) 8 else if (width <= 1024) 16 else if (width <= 4096) 32 else 32;
+    let grid_min = 1 + (width - 1) / 2048;
+    return if (grid_min > span) grid_min else span;
+}

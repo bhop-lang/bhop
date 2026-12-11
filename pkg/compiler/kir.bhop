@@ -1,0 +1,1475 @@
+// pkg/compiler: Typed Control-Flow Graph IR (KIR) modeled after `bootstrap/src/kir.h`,
+// with AST -> KIR lowering (`lower_to_kir`, `lower_program_to_kir`),
+// CFG flow checking & drop elaboration (`check_and_elaborate_kir_flow`),
+// and KIR -> LIR lowering (`lower_kir_to_lir`, `lower_kir_to_lir_typed`).
+//
+// Sema assigns every local binding a unique `LocalId` once; KIR lowering consumes
+// those IDs directly (no second name/scope stack), represents memory locations as
+// `KirPlace` (base + projections), and runs a single CFG flow pass for definite
+// assignment, partial-field move tracking, and drop elaboration.
+
+import "std/fmt";
+
+pub const KIR_LOCAL_NONE: u32 = 0xFFFFFFFF;
+
+pub struct KirLocal {
+    pub id: u32;
+    pub name: str;
+    pub ty: TypeId;
+    pub is_param: bool;
+    pub is_mut: bool;
+    pub is_move_param: bool;
+    pub is_user: bool;
+    pub is_workgroup: bool; // `@workgroup var` for GPU/NPU kernels
+    pub is_flag: bool; // drop flag (`bool`), starts 0
+    pub span: Span;
+}
+
+pub enum KirProjKind: u8 {
+    Field; // a: field index of struct/union/payload
+    Tuple; // a: tuple element index
+    Index; // a: LocalId holding usize index
+    Deref; // through &T / &mut T / Box[T]
+    Payload; // a: variant index
+    OptValue; // inner T of ?T
+    ErrValue; // ok T of T ! E
+    ErrError; // err E of T ! E
+    Lane; // a: constant vector/complex lane
+}
+
+pub pure fn KirProjKind.eq(self, o: KirProjKind) bool {
+    return (self as u8) == (o as u8);
+}
+
+pub struct KirProj {
+    pub kind: KirProjKind;
+    pub a: u32;
+    pub b: u32;
+}
+
+pub enum KirPlaceBase: u8 {
+    Local;
+    Global;
+}
+
+pub pure fn KirPlaceBase.eq(self, o: KirPlaceBase) bool {
+    return (self as u8) == (o as u8);
+}
+
+pub struct KirPlace {
+    pub base_kind: KirPlaceBase;
+    pub base: u32; // LocalId (Local) or SymId (Global)
+    pub first_proj: u32; // index into KirBody.projs
+    pub nproj: u32;
+    pub ty: TypeId;
+}
+
+pub fn KirPlace.local(id: u32, ty: TypeId) KirPlace {
+    return KirPlace{
+        base_kind = .Local,
+        base = id,
+        first_proj = 0,
+        nproj = 0,
+        ty = ty,
+    };
+}
+
+pub enum KirOperand {
+    Copy{ place: KirPlace; }
+    Move{ place: KirPlace; }
+    ConstInt{ val: i64; ty: TypeId; }
+    ConstBool{ val: bool; }
+}
+
+pub enum KirRvalue {
+    Use{ op: KirOperand; }
+    Binary{ op: TokKind; lhs: KirOperand; rhs: KirOperand; ty: TypeId; }
+    Unary{ op: TokKind; val: KirOperand; ty: TypeId; }
+    Cast{ val: KirOperand; ty: TypeId; }
+    Aggregate{ ty: TypeId; fields_start: u32; fields_len: u32; }
+}
+
+pub enum KirStmtKind {
+    Assign{ dst: KirPlace; rvalue: KirRvalue; }
+    Drop{ place: KirPlace; drop_fn: u32; }
+}
+
+pub struct KirStmt {
+    pub kind: KirStmtKind;
+    pub span: Span;
+}
+
+pub enum KirTerm {
+    Unreachable;
+    Goto{ target: u32; }
+    Branch{ cond: KirOperand; true_bb: u32; false_bb: u32; }
+    Call{ callee_fn: u32; args_start: u32; args_len: u32; dst: KirPlace; next_bb: u32; }
+    Return; // returns local `_0`
+}
+
+pub struct KirBlock {
+    pub id: u32;
+    pub stmts: List[KirStmt];
+    pub term: KirTerm;
+}
+
+pub fn KirBlock.new(id: u32) KirBlock {
+    return KirBlock{
+        id = id,
+        stmts = List[KirStmt].new(),
+        term = .Unreachable,
+    };
+}
+
+pub struct KirBody {
+    pub fn_idx: u32;
+    pub sym_id: u32;
+    pub mod_id: u32;
+    pub name: str;
+    pub ret_ty: TypeId;
+    pub num_params: u32;
+    pub is_kernel: bool;
+    pub is_pure: bool;
+    pub is_unsafe: bool;
+    pub is_hermetic: bool;
+    pub locals: List[KirLocal];
+    pub projs: List[KirProj];
+    pub blocks: List[KirBlock];
+    pub call_args: List[KirOperand];
+}
+
+pub struct KirModule {
+    pub bodies: List[KirBody];
+    pub sym_to_fn_idx: List[u32];
+}
+
+// =========================================================================
+// AST -> KIR Lowering (consumes sema's resolved LocalIds & Symbols directly)
+// =========================================================================
+
+struct KirLower {
+    body: KirBody;
+    cur_bb: u32;
+    loop_break_bb: List[u32];
+    loop_cont_bb: List[u32];
+    sym_to_fn_idx: List[u32];
+}
+
+fn KirLower.new_temp(mut self, ty: TypeId) u32 {
+    let id = self.body.locals.len() as u32;
+    self.body.locals.push(KirLocal{
+        id = id,
+        name = "",
+        ty = ty,
+        is_param = false,
+        is_mut = true,
+        is_move_param = false,
+        is_user = false,
+        is_workgroup = false,
+        is_flag = false,
+        span = Span{ file = 0, start = 0, len = 0 },
+    });
+    return id;
+}
+
+fn KirLower.new_block(mut self) u32 {
+    let id = self.body.blocks.len() as u32;
+    self.body.blocks.push(KirBlock.new(id));
+    return id;
+}
+
+fn KirLower.emit_assign(mut self, dst: KirPlace, rv: KirRvalue, sp: Span) {
+    self.body.blocks[self.cur_bb as usize].stmts.push(KirStmt{
+        kind = .Assign{ dst = dst, rvalue = rv },
+        span = sp,
+    });
+}
+
+fn KirLower.term_is_open(self) bool {
+    return self.body.blocks[self.cur_bb as usize].term is .Unreachable;
+}
+
+fn KirLower.set_term(mut self, t: KirTerm) {
+    if (self.term_is_open()) {
+        self.body.blocks[self.cur_bb as usize].term = t;
+    }
+}
+
+fn parse_dec_bytes(bytes: []u8) i64 {
+    var acc: i64 = 0;
+    for (i in 0..bytes.len()) {
+        let b = bytes[i];
+        if (b >= 48 && b <= 57) {
+            let d = (b - 48) as i64;
+            if (acc > 922337203685477580 || (acc == 922337203685477580 && d > 7)) {
+                return 9223372036854775807;
+            }
+            acc = acc * 10 + d;
+        }
+    }
+    return acc;
+}
+
+fn parse_dec_i64(s: str) i64 {
+    return parse_dec_bytes(s.bytes());
+}
+
+fn kir_mangled_name(sym: Symbol) str {
+    if (sym.kind == .Method && sym.owner_name.len() > 0) {
+        return fmt.str("{}_{}", sym.owner_name, sym.name);
+    }
+    if (sym.mod_id == 0) {
+        return sym.name;
+    }
+    return fmt.str("m{}_{}", sym.mod_id, sym.name);
+}
+
+fn kir_find_field_index(types: TypeStore, syms: []Symbol, sym_fields: []SymField, struct_ty: TypeId, fname: str) i64 {
+    if ((struct_ty as usize) < types.items.len()) {
+        let t = types.items[struct_ty as usize];
+        if (t.kind == .Struct && (t.a as usize) < syms.len()) {
+            let ssym = syms[t.a as usize];
+            for (fi in 0..(ssym.field_len as usize)) {
+                if (sym_fields[(ssym.field_start as usize) + fi].name == fname) {
+                    return fi as i64;
+                }
+            }
+        }
+    }
+    return -1;
+}
+
+pub struct KirLowerError {
+    pub span: Span;
+    pub message: str;
+}
+
+fn lower_one_body(
+    ast: AstModule,
+    types: TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    fn_locals: []ResolvedLocal,
+    expr_types: []TypeId,
+    expr_syms: []u32,
+    expr_locals: []u32,
+    stmt_locals: []u32,
+    sym_to_fn: []u32,
+    si: usize,
+    fidx: u32
+) KirBody ! KirLowerError {
+    let sym = syms[si];
+    let d = ast.decls[sym.decl_id as usize];
+
+    var s2f = List[u32].with_capacity(sym_to_fn.len());
+    for (v in sym_to_fn) { s2f.push(v); }
+
+    var body = KirBody{
+        fn_idx = fidx,
+        sym_id = sym.id,
+        mod_id = sym.mod_id,
+        name = kir_mangled_name(sym),
+        ret_ty = sym.ret_ty,
+        num_params = sym.param_len,
+        is_kernel = (d.mods & (FN_MOD_KERNEL | FN_MOD_KERNEL_OPT)) != 0,
+        is_pure = (d.mods & FN_MOD_PURE) != 0,
+        is_unsafe = (d.mods & FN_MOD_UNSAFE) != 0,
+        is_hermetic = (d.mods & FN_MOD_HERMETIC) != 0,
+        locals = List[KirLocal].new(),
+        projs = List[KirProj].new(),
+        blocks = List[KirBlock].new(),
+        call_args = List[KirOperand].new(),
+    };
+    body.blocks.push(KirBlock.new(0));
+
+    // Local 0 = return value place
+    body.locals.push(KirLocal{
+        id = 0,
+        name = "_ret",
+        ty = sym.ret_ty,
+        is_param = false,
+        is_mut = true,
+        is_move_param = false,
+        is_user = false,
+        is_workgroup = false,
+        is_flag = false,
+        span = sym.span,
+    });
+
+    // Locals 1..sym.local_len = all resolved locals from sema (params first, then user locals)
+    for (li in 0..(sym.local_len as usize)) {
+        let rl = fn_locals[(sym.local_start as usize) + li];
+        body.locals.push(KirLocal{
+            id = rl.id,
+            name = rl.name,
+            ty = rl.ty,
+            is_param = rl.is_param,
+            is_mut = rl.is_mut,
+            is_move_param = rl.is_move_param,
+            is_user = true,
+            is_workgroup = false,
+            is_flag = false,
+            span = rl.span,
+        });
+    }
+
+    var kl = KirLower{
+        body = move body,
+        cur_bb = 0,
+        loop_break_bb = List[u32].new(),
+        loop_cont_bb = List[u32].new(),
+        sym_to_fn_idx = move s2f,
+    };
+
+    try kl.lower_stmt(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, stmt_locals, d.body);
+    if (kl.term_is_open() && sym.ret_ty == TY_VOID) {
+        kl.set_term(.Return);
+    }
+    return move kl.body;
+}
+
+/// Lower every function with a body in a single-module `ast`/`checked` into a `KirModule`.
+pub fn lower_to_kir(ast: AstModule, checked: CheckedModule) KirModule ! KirLowerError {
+    var sym_to_fn = List[u32].with_capacity(checked.syms.len());
+    var next_fn: u32 = 0;
+    for (sym in checked.syms) {
+        if (sym.mod_id == 0 && sym.file_idx == 0 && (sym.kind == .Fn || sym.kind == .Method) && ast.decls[sym.decl_id as usize].body != AST_NONE) {
+            sym_to_fn.push(next_fn);
+            next_fn += 1;
+        } else {
+            sym_to_fn.push(SYM_NONE);
+        }
+    }
+
+    var bodies = List[KirBody].new();
+    for (si in 0..checked.syms.len()) {
+        let fidx = sym_to_fn[si];
+        if (fidx == SYM_NONE) { continue; }
+        bodies.push(try lower_one_body(
+            ast,
+            checked.types,
+            checked.syms[..],
+            checked.fn_params[..],
+            checked.fn_param_modes[..],
+            checked.sym_fields[..],
+            checked.fn_locals[..],
+            checked.expr_types[..],
+            checked.expr_syms[..],
+            checked.expr_locals[..],
+            checked.stmt_locals[..],
+            sym_to_fn[..],
+            si,
+            fidx,
+        ));
+    }
+
+    return KirModule{ bodies = move bodies, sym_to_fn_idx = move sym_to_fn };
+}
+
+/// Lower every function and method across every module of a `CheckedProgram` into one `KirModule`.
+pub fn lower_program_to_kir(prog: Program, checked: CheckedProgram) KirModule ! KirLowerError {
+    var sym_to_fn = List[u32].with_capacity(checked.syms.len());
+    var next_fn: u32 = 0;
+    for (sym in checked.syms) {
+        if ((sym.kind == .Fn || sym.kind == .Method) &&
+        (sym.mod_id as usize) < prog.modules.len() &&
+        (sym.file_idx as usize) < prog.modules[sym.mod_id as usize].asts.len() &&
+        prog.modules[sym.mod_id as usize].asts[sym.file_idx as usize].decls[sym.decl_id as usize].body != AST_NONE) {
+            sym_to_fn.push(next_fn);
+            next_fn += 1;
+        } else {
+            sym_to_fn.push(SYM_NONE);
+        }
+    }
+
+    var bodies = List[KirBody].new();
+    for (si in 0..checked.syms.len()) {
+        let fidx = sym_to_fn[si];
+        if (fidx == SYM_NONE) { continue; }
+        let sym = checked.syms[si];
+        var cf_idx = checked.files.len();
+        for (fi in 0..checked.files.len()) {
+            if (checked.files[fi].mod_id == sym.mod_id && checked.files[fi].file_idx == sym.file_idx) {
+                cf_idx = fi;
+                break;
+            }
+        }
+        if (cf_idx == checked.files.len()) { fail KirLowerError{ span = sym.span, message = "missing checked file" }; }
+        bodies.push(try lower_one_body(
+            prog.modules[sym.mod_id as usize].asts[sym.file_idx as usize],
+            checked.types,
+            checked.syms[..],
+            checked.fn_params[..],
+            checked.fn_param_modes[..],
+            checked.sym_fields[..],
+            checked.fn_locals[..],
+            checked.files[cf_idx].expr_types[..],
+            checked.files[cf_idx].expr_syms[..],
+            checked.files[cf_idx].expr_locals[..],
+            checked.files[cf_idx].stmt_locals[..],
+            sym_to_fn[..],
+            si,
+            fidx,
+        ));
+    }
+
+    return KirModule{ bodies = move bodies, sym_to_fn_idx = move sym_to_fn };
+}
+
+fn KirLower.lower_place(
+    mut self,
+    ast: AstModule,
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    expr_types: []TypeId,
+    expr_locals: []u32,
+    eid: u32
+) ?KirPlace {
+    if (eid == AST_NONE) { return null; }
+    let e = ast.exprs[eid as usize];
+    if (e.kind == .Paren) {
+        return self.lower_place(ast, types, syms, sym_fields, expr_types, expr_locals, e.a);
+    }
+    if (e.kind == .Ident) {
+        let lid = if ((eid as usize) < expr_locals.len()) expr_locals[eid as usize] else LOCAL_NONE;
+        if (lid != LOCAL_NONE && (lid as usize) < self.body.locals.len()) {
+            return KirPlace.local(lid, self.body.locals[lid as usize].ty);
+        }
+        return null;
+    }
+    if (e.kind == .Field) {
+        if let (base_p = self.lower_place(ast, types, syms, sym_fields, expr_types, expr_locals, e.a)) {
+            let fidx = kir_find_field_index(types, syms, sym_fields, base_p.ty, e.name);
+            if (fidx >= 0) {
+                let fty = default_concrete_type(expr_types[eid as usize]);
+                let pstart = self.body.projs.len() as u32;
+                for (pi in 0..(base_p.nproj as usize)) {
+                    let old_p = self.body.projs[(base_p.first_proj as usize) + pi];
+                    self.body.projs.push(old_p);
+                }
+                self.body.projs.push(KirProj{ kind = .Field, a = fidx as u32, b = 0 });
+                return KirPlace{
+                    base_kind = base_p.base_kind,
+                    base = base_p.base,
+                    first_proj = pstart,
+                    nproj = base_p.nproj + 1,
+                    ty = fty,
+                };
+            }
+        }
+        return null;
+    }
+    return null;
+}
+
+fn KirLower.lower_stmt(
+    mut self,
+    ast: AstModule,
+    types: TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    expr_types: []TypeId,
+    expr_syms: []u32,
+    expr_locals: []u32,
+    stmt_locals: []u32,
+    sid: u32
+) void ! KirLowerError {
+    if (sid == AST_NONE || !self.term_is_open()) { return; }
+    let s = ast.stmts[sid as usize];
+
+    if (s.kind == .Block || s.kind == .UnsafeBlock) {
+        for (i in 0..(s.range.len as usize)) {
+            let child = ast.id_pool[(s.range.start as usize) + i];
+            try self.lower_stmt(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, stmt_locals, child);
+            if (!self.term_is_open()) { break; }
+        }
+        return;
+    }
+
+    if (s.kind == .Binding) {
+        let lid = if ((sid as usize) < stmt_locals.len()) stmt_locals[sid as usize] else LOCAL_NONE;
+        if (s.name == "_" && s.expr != AST_NONE) {
+            let _ = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, s.expr);
+            return;
+        }
+        if (lid == LOCAL_NONE || (lid as usize) >= self.body.locals.len()) {
+            fail KirLowerError{ span = s.span, message = "unsupported binding pattern" };
+        }
+        if (s.expr != AST_NONE) {
+            let op = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, s.expr);
+            let dst = KirPlace.local(lid, self.body.locals[lid as usize].ty);
+            self.emit_assign(dst, .Use{ op = op }, s.span);
+        }
+        return;
+    }
+
+    if (s.kind == .ExprStmt) {
+        if (s.op != .Eof) {
+            if let (dst = self.lower_place(ast, types, syms, sym_fields, expr_types, expr_locals, s.expr)) {
+                let rhs_op = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, s.rhs);
+                if (s.op == .Eq) {
+                    self.emit_assign(dst, .Use{ op = rhs_op }, s.span);
+                } else {
+                    let bin_op: TokKind = match (s.op) {
+                        .PlusEq => .Plus,
+                        .MinusEq => .Minus,
+                        .StarEq => .Star,
+                        .SlashEq => .Slash,
+                        .PercentEq => .Percent,
+                        .PlusPctEq => .PlusPct,
+                        .MinusPctEq => .MinusPct,
+                        .StarPctEq => .StarPct,
+                        _ => fail KirLowerError{ span = s.span, message = "unsupported compound assignment" },
+                    };
+                    self.emit_assign(dst, .Binary{ op = bin_op, lhs = .Copy{ place = dst }, rhs = rhs_op, ty = dst.ty }, s.span);
+                }
+            } else {
+                fail KirLowerError{ span = s.span, message = "unsupported assignment destination" };
+            }
+        } else {
+            let _ = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, s.expr);
+        }
+        return;
+    }
+
+    if (s.kind == .IfStmt) {
+        let cond = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, s.expr);
+        let then_bb = self.new_block();
+        let else_bb = self.new_block();
+        let join_bb = self.new_block();
+        self.set_term(.Branch{ cond = cond, true_bb = then_bb, false_bb = else_bb });
+
+        self.cur_bb = then_bb;
+        try self.lower_stmt(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, stmt_locals, s.body);
+        self.set_term(.Goto{ target = join_bb });
+
+        self.cur_bb = else_bb;
+        if (s.else_stmt != AST_NONE) {
+            try self.lower_stmt(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, stmt_locals, s.else_stmt);
+        }
+        self.set_term(.Goto{ target = join_bb });
+
+        self.cur_bb = join_bb;
+        return;
+    }
+
+    if (s.kind == .WhileStmt) {
+        let hdr_bb = self.new_block();
+        let body_bb = self.new_block();
+        let exit_bb = self.new_block();
+        self.set_term(.Goto{ target = hdr_bb });
+
+        self.cur_bb = hdr_bb;
+        let cond = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, s.expr);
+        self.set_term(.Branch{ cond = cond, true_bb = body_bb, false_bb = exit_bb });
+
+        self.loop_break_bb.push(exit_bb);
+        self.loop_cont_bb.push(hdr_bb);
+        self.cur_bb = body_bb;
+        try self.lower_stmt(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, stmt_locals, s.body);
+        self.set_term(.Goto{ target = hdr_bb });
+        _ = self.loop_break_bb.pop();
+        _ = self.loop_cont_bb.pop();
+
+        self.cur_bb = exit_bb;
+        return;
+    }
+
+    if (s.kind == .Return) {
+        if (s.expr != AST_NONE) {
+            let op = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, s.expr);
+            let ret_place = KirPlace.local(0, self.body.ret_ty);
+            self.emit_assign(ret_place, .Use{ op = op }, s.span);
+        }
+        self.set_term(.Return);
+        return;
+    }
+
+    if (s.kind == .Break && s.label.len() == 0 && self.loop_break_bb.len() > 0) {
+        self.set_term(.Goto{ target = self.loop_break_bb[self.loop_break_bb.len() - 1] });
+        return;
+    }
+
+    if (s.kind == .Continue && s.label.len() == 0 && self.loop_cont_bb.len() > 0) {
+        self.set_term(.Goto{ target = self.loop_cont_bb[self.loop_cont_bb.len() - 1] });
+        return;
+    }
+    fail KirLowerError{ span = s.span, message = "unsupported statement" };
+}
+
+fn KirLower.lower_expr(
+    mut self,
+    ast: AstModule,
+    types: TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    expr_types: []TypeId,
+    expr_syms: []u32,
+    expr_locals: []u32,
+    eid: u32
+) KirOperand ! KirLowerError {
+    if (eid == AST_NONE) { fail KirLowerError{ span = self.body.locals[0].span, message = "missing expression" }; }
+    let e = ast.exprs[eid as usize];
+    let ty = default_concrete_type(expr_types[eid as usize]);
+
+    if (e.kind == .IntLit) {
+        let value = literal_i64(e.name) ?? fail KirLowerError{ span = e.span, message = "integer exceeds KIR operand width" };
+        return .ConstInt{ val = value, ty = ty };
+    }
+    if (e.kind == .BoolLit) {
+        return .ConstBool{ val = e.flag };
+    }
+    if (e.kind == .Paren) {
+        return try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, e.a);
+    }
+    if (e.kind == .Ident || e.kind == .Field) {
+        if let (p = self.lower_place(ast, types, syms, sym_fields, expr_types, expr_locals, eid)) {
+            return .Copy{ place = p };
+        }
+        fail KirLowerError{ span = e.span, message = "unsupported expression" };
+    }
+    if (e.kind == .Unary) {
+        if (e.op == .KwMove) {
+            if let (p = self.lower_place(ast, types, syms, sym_fields, expr_types, expr_locals, e.a)) {
+                return .Move{ place = p };
+            }
+            return try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, e.a);
+        }
+        if (e.op != .Bang && e.op != .Minus) { fail KirLowerError{ span = e.span, message = "unsupported unary operator" }; }
+        let sub = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, e.a);
+        let tmp = self.new_temp(ty);
+        let dst = KirPlace.local(tmp, ty);
+        self.emit_assign(dst, .Unary{ op = e.op, val = sub, ty = ty }, e.span);
+        return .Copy{ place = dst };
+    }
+    if (e.kind == .Binary) {
+        let lhs = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, e.a);
+        if ((e.op == .AmpAmp || e.op == .PipePipe) && ty == TY_BOOL) {
+            let dst = KirPlace.local(self.new_temp(ty), ty);
+            let rhs_bb = self.new_block();
+            let join_bb = self.new_block();
+            let skip_value = e.op == .PipePipe;
+            self.emit_assign(dst, .Use{ op = .ConstBool{ val = skip_value } }, e.span);
+            self.set_term(.Branch{ cond = lhs, true_bb = if (skip_value) join_bb else rhs_bb,
+                false_bb = if (skip_value) rhs_bb else join_bb });
+            self.cur_bb = rhs_bb;
+            let rhs = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, e.b);
+            self.emit_assign(dst, .Use{ op = rhs }, e.span);
+            self.set_term(.Goto{ target = join_bb });
+            self.cur_bb = join_bb;
+            return .Copy{ place = dst };
+        }
+        if (!(match (e.op) {
+            .Plus, .Minus, .Star, .Slash, .Percent, .PlusPct, .MinusPct, .StarPct,
+            .EqEq, .BangEq, .Lt, .LtEq, .Gt, .GtEq => true,
+            _ => false,
+        })) { fail KirLowerError{ span = e.span, message = "unsupported binary operator" }; }
+        let rhs = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, e.b);
+        let tmp = self.new_temp(ty);
+        let dst = KirPlace.local(tmp, ty);
+        self.emit_assign(dst, .Binary{ op = e.op, lhs = lhs, rhs = rhs, ty = ty }, e.span);
+        return .Copy{ place = dst };
+    }
+    if (e.kind == .StructLit) {
+        if ((ty as usize) < types.items.len() && types.items[ty as usize].kind == .Struct && (types.items[ty as usize].a as usize) < syms.len()) {
+            let ssym = syms[types.items[ty as usize].a as usize];
+            var field_ops = List[?KirOperand].with_capacity(ssym.field_len as usize);
+            for (_ in 0..ssym.field_len) { field_ops.push(null); }
+            // Evaluate in source order. The aggregate uses declaration order.
+            for (ii in 0..(e.range.len as usize)) {
+                let init = ast.inits[(e.range.start as usize) + ii];
+                let idx = kir_find_field_index(types, syms, sym_fields, ty, init.name);
+                if (idx < 0) { fail KirLowerError{ span = e.span, message = "unknown aggregate field" }; }
+                let op = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, init.expr);
+                let field_ty = sym_fields[(ssym.field_start as usize) + (idx as usize)].ty;
+                let dst = KirPlace.local(self.new_temp(field_ty), field_ty);
+                self.emit_assign(dst, .Use{ op = op }, ast.exprs[init.expr as usize].span);
+                field_ops[idx as usize] = KirOperand.Move{ place = dst };
+            }
+            let fstart = self.body.call_args.len() as u32;
+            for (field in field_ops) {
+                let op = field ?? fail KirLowerError{ span = e.span, message = "field default requires lowering" };
+                self.body.call_args.push(op);
+            }
+            let tmp = self.new_temp(ty);
+            let dst = KirPlace.local(tmp, ty);
+            self.emit_assign(dst, .Aggregate{ ty = ty, fields_start = fstart, fields_len = field_ops.len() as u32 }, e.span);
+            return .Move{ place = dst };
+        }
+        fail KirLowerError{ span = e.span, message = "unsupported expression" };
+    }
+    if (e.kind == .IfExpr) {
+        let cond = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, e.a);
+        let res = self.new_temp(ty);
+        let dst = KirPlace.local(res, ty);
+        let then_bb = self.new_block();
+        let else_bb = self.new_block();
+        let join_bb = self.new_block();
+        self.set_term(.Branch{ cond = cond, true_bb = then_bb, false_bb = else_bb });
+
+        self.cur_bb = then_bb;
+        let tv = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, e.b);
+        self.emit_assign(dst, .Use{ op = tv }, e.span);
+        self.set_term(.Goto{ target = join_bb });
+
+        self.cur_bb = else_bb;
+        let ev = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, e.c);
+        self.emit_assign(dst, .Use{ op = ev }, e.span);
+        self.set_term(.Goto{ target = join_bb });
+
+        self.cur_bb = join_bb;
+        return .Copy{ place = dst };
+    }
+    if (e.kind == .Call) {
+        let csym_id = expr_syms[eid as usize];
+        if (csym_id == SYM_NONE || (csym_id as usize) >= self.sym_to_fn_idx.len() ||
+            self.sym_to_fn_idx[csym_id as usize] == SYM_NONE) {
+            fail KirLowerError{ span = e.span, message = "call target has no lowered body" };
+        }
+        let fidx = self.sym_to_fn_idx[csym_id as usize];
+        var is_method_call = false;
+        let csym = syms[csym_id as usize];
+        let callee_e = ast.exprs[e.a as usize];
+        if (csym.kind == .Method && csym.has_self && callee_e.kind == .Field) {
+            let r_sym = expr_syms[callee_e.a as usize];
+            var r_is_type = false;
+            if (r_sym != SYM_NONE) {
+                let rk = syms[r_sym as usize].kind;
+                if (rk == .Struct || rk == .Enum || rk == .Union || rk == .TypeAlias || rk == .Interface) {
+                    r_is_type = true;
+                }
+            }
+            is_method_call = !r_is_type;
+        }
+        var arg_ops = List[KirOperand].new();
+        var p_off: usize = 0;
+        if (is_method_call) {
+            let recv_eid = ast.exprs[e.a as usize].a;
+            var rop = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, recv_eid);
+            if (csym.self_mode == .Move) {
+                if let (.Copy(cp) = rop) { rop = .Move{ place = cp.place }; }
+            }
+            arg_ops.push(rop);
+            p_off = 1;
+        }
+        for (i in 0..(e.range.len as usize)) {
+            let arg = ast.args[(e.range.start as usize) + i];
+            var aop = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, expr_types, expr_syms, expr_locals, arg.expr);
+            if (i + p_off < (csym.param_len as usize) && fn_param_modes[(csym.param_start as usize) + i + p_off] == .Move) {
+                if let (.Copy(cp) = aop) { aop = .Move{ place = cp.place }; }
+            }
+            arg_ops.push(aop);
+        }
+        let astart = self.body.call_args.len() as u32;
+        for (ao in arg_ops) { self.body.call_args.push(ao); }
+        let dst_id = self.new_temp(ty);
+        let dst = KirPlace.local(dst_id, ty);
+        let next_bb = self.new_block();
+        self.set_term(.Call{
+            callee_fn = fidx,
+            args_start = astart,
+            args_len = arg_ops.len() as u32,
+            dst = dst,
+            next_bb = next_bb,
+        });
+        self.cur_bb = next_bb;
+        return .Copy{ place = dst };
+    }
+    fail KirLowerError{ span = e.span, message = "unsupported expression" };
+}
+
+// =========================================================================
+// KIR CFG Flow Analysis (Definite Assignment, Partial-Field Moves, Drops)
+// =========================================================================
+
+// Slot states: 0 = Uninit, 1 = Live, 2 = Moved (or moved on at least one incoming path)
+const FLOW_UNINIT: u8 = 0;
+const FLOW_LIVE: u8 = 1;
+const FLOW_MOVED: u8 = 2;
+
+struct FlowSlotInfo {
+    local_id: u32;
+    field_idx: u32; // 0xFFFFFFFF for whole scalar local, else struct field index
+    ty: TypeId;
+    drop_fn: u32; // fn_idx of T.drop, or SYM_NONE
+    flag_local: u32; // drop flag LocalId, or KIR_LOCAL_NONE
+}
+
+fn kir_find_drop_fn(types: TypeStore, syms: []Symbol, sym_to_fn: []u32, ty: TypeId) u32 {
+    if ((ty as usize) < types.items.len()) {
+        let t = types.items[ty as usize];
+        if ((t.kind == .Struct || t.kind == .Enum) && (t.a as usize) < syms.len()) {
+            let s = syms[t.a as usize];
+            for (si in 0..syms.len()) {
+                if (syms[si].mod_id == s.mod_id && syms[si].kind == .Method && syms[si].owner_name == s.name && syms[si].name == "drop") {
+                    if (si < sym_to_fn.len()) { return sym_to_fn[si]; }
+                }
+            }
+        }
+    }
+    return SYM_NONE;
+}
+
+fn kir_place_slot_range(
+    body: KirBody,
+    local_slot_start: []usize,
+    local_slot_count: []usize,
+    p: KirPlace
+)(usize, usize) {
+    if (p.base_kind != .Local || (p.base as usize) >= local_slot_start.len()) {
+        return (0, 0);
+    }
+    let base_s = local_slot_start[p.base as usize];
+    let base_n = local_slot_count[p.base as usize];
+    if (p.nproj == 0 || base_n <= 1) {
+        return (base_s, base_n);
+    }
+    let proj0 = body.projs[p.first_proj as usize];
+    if (proj0.kind == .Field && (proj0.a as usize) < base_n) {
+        return (base_s + (proj0.a as usize), 1);
+    }
+    return (base_s, base_n);
+}
+
+fn flow_check_operand(
+    body: KirBody,
+    slots: []FlowSlotInfo,
+    local_slot_start: []usize,
+    local_slot_count: []usize,
+    state: []mut u8,
+    op: KirOperand,
+    sp: Span,
+    emit_diags: bool,
+    diags: mut DiagBag
+) {
+    match (op) {
+        .Copy(c) => {
+            let (s0, sn) = kir_place_slot_range(body, local_slot_start, local_slot_count, c.place);
+            for (k in 0..sn) {
+                let st = state[s0 + k];
+                if (emit_diags) {
+                    if (st == FLOW_MOVED) {
+                        diags.error("use-after-move", "value used after being moved", sp);
+                        break;
+                    } else if (st == FLOW_UNINIT) {
+                        diags.error("use-before-assign", "variable used before being assigned", sp);
+                        break;
+                    }
+                }
+            }
+        },
+        .Move(m) => {
+            let (s0, sn) = kir_place_slot_range(body, local_slot_start, local_slot_count, m.place);
+            for (k in 0..sn) {
+                let st = state[s0 + k];
+                if (emit_diags) {
+                    if (st == FLOW_MOVED) {
+                        diags.error("use-after-move", "value used after being moved", sp);
+                        break;
+                    } else if (st == FLOW_UNINIT) {
+                        diags.error("use-before-assign", "variable used before being assigned", sp);
+                        break;
+                    }
+                }
+                if (slots[s0 + k].drop_fn != SYM_NONE) {
+                    state[s0 + k] = FLOW_MOVED;
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn flow_transfer_block(
+    body: KirBody,
+    bb: usize,
+    slots: []FlowSlotInfo,
+    local_slot_start: []usize,
+    local_slot_count: []usize,
+    state: []mut u8,
+    emit_diags: bool,
+    diags: mut DiagBag
+) {
+    for (st in body.blocks[bb].stmts) {
+        match (st.kind) {
+            .Assign(a) => {
+                match (a.rvalue) {
+                    .Use(u) => flow_check_operand(body, slots, local_slot_start, local_slot_count, mut state, u.op, st.span, emit_diags, mut diags),
+                    .Unary(u) => flow_check_operand(body, slots, local_slot_start, local_slot_count, mut state, u.val, st.span, emit_diags, mut diags),
+                    .Cast(c) => flow_check_operand(body, slots, local_slot_start, local_slot_count, mut state, c.val, st.span, emit_diags, mut diags),
+                    .Binary(b) => {
+                        flow_check_operand(body, slots, local_slot_start, local_slot_count, mut state, b.lhs, st.span, emit_diags, mut diags);
+                        flow_check_operand(body, slots, local_slot_start, local_slot_count, mut state, b.rhs, st.span, emit_diags, mut diags);
+                    },
+                    .Aggregate(ag) => {
+                        for (fi in 0..(ag.fields_len as usize)) {
+                            let fop = body.call_args[(ag.fields_start as usize) + fi];
+                            flow_check_operand(body, slots, local_slot_start, local_slot_count, mut state, fop, st.span, emit_diags, mut diags);
+                        }
+                    },
+                }
+                let (d0, dn) = kir_place_slot_range(body, local_slot_start, local_slot_count, a.dst);
+                for (k in 0..dn) { state[d0 + k] = FLOW_LIVE; }
+            },
+            .Drop(_) => {},
+        }
+    }
+    match (body.blocks[bb].term) {
+        .Branch(br) => {
+            flow_check_operand(body, slots, local_slot_start, local_slot_count, mut state, br.cond, body.locals[0].span, emit_diags, mut diags);
+        },
+        .Call(cl) => {
+            for (ai in 0..(cl.args_len as usize)) {
+                let aop = body.call_args[(cl.args_start as usize) + ai];
+                flow_check_operand(body, slots, local_slot_start, local_slot_count, mut state, aop, body.locals[0].span, emit_diags, mut diags);
+            }
+            let (d0, dn) = kir_place_slot_range(body, local_slot_start, local_slot_count, cl.dst);
+            for (k in 0..dn) { state[d0 + k] = FLOW_LIVE; }
+        },
+        _ => {},
+    }
+}
+
+/// Run CFG flow analysis (definite assignment + partial-field move checking) and
+/// elaborate `Drop` statements (with drop flags for conditionally-moved fields) on `kir`.
+pub fn check_and_elaborate_kir_flow(
+    kir: mut KirModule,
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    diags: mut DiagBag
+) {
+    for (bi in 0..kir.bodies.len()) {
+        let nb = kir.bodies[bi].blocks.len();
+        if (nb == 0) { continue; }
+
+        // Build per-local/per-field flow slots for all user locals
+        let nloc = kir.bodies[bi].locals.len();
+        var local_slot_start = List[usize].with_capacity(nloc);
+        var local_slot_count = List[usize].with_capacity(nloc);
+        var slots = List[FlowSlotInfo].new();
+
+        for (li in 0..nloc) {
+            let loc = kir.bodies[bi].locals[li];
+            local_slot_start.push(slots.len());
+            if (!loc.is_user) {
+                local_slot_count.push(0);
+                continue;
+            }
+            let whole_drop = kir_find_drop_fn(types, syms, kir.sym_to_fn_idx[..], loc.ty);
+            if (whole_drop == SYM_NONE && (loc.ty as usize) < types.items.len() && types.items[loc.ty as usize].kind == .Struct && (types.items[loc.ty as usize].a as usize) < syms.len()) {
+                let ssym = syms[types.items[loc.ty as usize].a as usize];
+                if (ssym.field_len > 0) {
+                    for (fi in 0..(ssym.field_len as usize)) {
+                        let fty = sym_fields[(ssym.field_start as usize) + fi].ty;
+                        let fdrop = kir_find_drop_fn(types, syms, kir.sym_to_fn_idx[..], fty);
+                        slots.push(FlowSlotInfo{
+                            local_id = li as u32,
+                            field_idx = fi as u32,
+                            ty = fty,
+                            drop_fn = fdrop,
+                            flag_local = KIR_LOCAL_NONE,
+                        });
+                    }
+                    local_slot_count.push(ssym.field_len as usize);
+                    continue;
+                }
+            }
+            slots.push(FlowSlotInfo{
+                local_id = li as u32,
+                field_idx = 0xFFFFFFFF,
+                ty = loc.ty,
+                drop_fn = whole_drop,
+                flag_local = KIR_LOCAL_NONE,
+            });
+            local_slot_count.push(1);
+        }
+
+        let ns = slots.len();
+        if (ns == 0) { continue; }
+
+        // Forward dataflow fixpoint over blocks
+        var in_state = List[u8].with_capacity(nb * ns);
+        var reachable = List[bool].with_capacity(nb);
+        for (_ in 0..(nb * ns)) {
+            in_state.push(FLOW_UNINIT);
+        }
+        for (_ in 0..nb) { reachable.push(false); }
+        reachable[0] = true;
+        for (si in 0..ns) {
+            let loc = kir.bodies[bi].locals[slots[si].local_id as usize];
+            if (loc.is_param) { in_state[si] = FLOW_LIVE; }
+        }
+
+        var pending = List[usize].with_capacity(nb);
+        var queued = List[bool].with_capacity(nb);
+        for (_ in 0..nb) { queued.push(false); }
+        var work = List[u8].with_capacity(ns);
+        for (_ in 0..ns) { work.push(FLOW_UNINIT); }
+        pending.push(0);
+        queued[0] = true;
+        while (pending.len() > 0) {
+            let b = pending.pop()!;
+            queued[b] = false;
+            for (si in 0..ns) { work[si] = in_state[b * ns + si]; }
+            flow_transfer_block(kir.bodies[bi], b, slots[..], local_slot_start[..], local_slot_count[..], mut work[..], false, mut diags);
+
+            var successors = [2]u32{ 0, 0 };
+            var count: usize = 0;
+            match (kir.bodies[bi].blocks[b].term) {
+                .Goto(g) => { successors[0] = g.target; count = 1; },
+                .Call(c) => { successors[0] = c.next_bb; count = 1; },
+                .Branch(br) => { successors[0] = br.true_bb; successors[1] = br.false_bb; count = 2; },
+                _ => {},
+            }
+            for (i in 0..count) {
+                let succ = successors[i] as usize;
+                var changed = !reachable[succ];
+                // At a join, moved dominates uninitialized, which dominates live.
+                for (si in 0..ns) {
+                    let idx = succ * ns + si;
+                    let old = in_state[idx];
+                    if (!reachable[succ] || work[si] == FLOW_MOVED || old == FLOW_LIVE) {
+                        in_state[idx] = work[si];
+                        if (old != work[si]) { changed = true; }
+                    }
+                }
+                reachable[succ] = true;
+                if (changed && !queued[succ]) {
+                    queued[succ] = true;
+                    pending.push(succ);
+                }
+            }
+        }
+
+        // Emit flow diagnostics once using converged in_state
+        for (b in 0..nb) {
+            if (!reachable[b]) { continue; }
+            for (si in 0..ns) { work[si] = in_state[b * ns + si]; }
+            flow_transfer_block(kir.bodies[bi], b, slots[..], local_slot_start[..], local_slot_count[..], mut work[..], true, mut diags);
+        }
+
+        // Drop elaboration: allocate drop flags for owned slots (user locals and `move` params,
+        // NOT borrowed `self`/`mut self`/read params) that have a `drop` method.
+        var has_any_drop = false;
+        for (si in 0..ns) {
+            let sl_loc = kir.bodies[bi].locals[slots[si].local_id as usize];
+            let is_owned_by_callee = !sl_loc.is_param || sl_loc.is_move_param;
+            if (is_owned_by_callee && slots[si].drop_fn != SYM_NONE) {
+                let fl_id = kir.bodies[bi].locals.len() as u32;
+                kir.bodies[bi].locals.push(KirLocal{
+                    id = fl_id,
+                    name = "_drop_flag",
+                    ty = TY_BOOL,
+                    is_param = false,
+                    is_mut = true,
+                    is_move_param = false,
+                    is_user = false,
+                    is_workgroup = false,
+                    is_flag = true,
+                    span = Span{ file = 0, start = 0, len = 0 },
+                });
+                slots[si].flag_local = fl_id;
+                has_any_drop = true;
+            }
+        }
+        if (!has_any_drop) { continue; }
+
+        // Initialize drop flags in block 0 (1 for params, 0 for uninit locals)
+        var init_stmts = List[KirStmt].new();
+        for (si in 0..ns) {
+            if (slots[si].flag_local == KIR_LOCAL_NONE) { continue; }
+            let loc = kir.bodies[bi].locals[slots[si].local_id as usize];
+            let init_v = loc.is_param;
+            init_stmts.push(KirStmt{
+                kind = .Assign{
+                    dst = KirPlace.local(slots[si].flag_local, TY_BOOL),
+                    rvalue = .Use{ op = .ConstBool{ val = init_v } },
+                },
+                span = loc.span,
+            });
+        }
+        for (old_st in kir.bodies[bi].blocks[0].stmts) { init_stmts.push(old_st); }
+        kir.bodies[bi].blocks[0].stmts = move init_stmts;
+
+        // Maintain drop flags on every assign (set true) and move (set false)
+        for (b in 0..nb) {
+            var new_stmts = List[KirStmt].new();
+            let old_len = kir.bodies[bi].blocks[b].stmts.len();
+            for (sti in 0..old_len) {
+                let st = kir.bodies[bi].blocks[b].stmts[sti];
+                new_stmts.push(st);
+                if let (.Assign(a) = st.kind) {
+                    // Clear flag if operand was a Move
+                    match (a.rvalue) {
+                        .Use(u) => {
+                            if let (.Move(m) = u.op) {
+                                let (m0, mn) = kir_place_slot_range(kir.bodies[bi], local_slot_start[..], local_slot_count[..], m.place);
+                                for (k in 0..mn) {
+                                    if (slots[m0 + k].flag_local != KIR_LOCAL_NONE) {
+                                        new_stmts.push(KirStmt{
+                                            kind = .Assign{ dst = KirPlace.local(slots[m0 + k].flag_local, TY_BOOL), rvalue = .Use{ op = .ConstBool{ val = false } } },
+                                            span = st.span,
+                                        });
+                                    }
+                                }
+                            }
+                        },
+                        .Aggregate(ag) => {
+                            for (fi in 0..(ag.fields_len as usize)) {
+                                if let (.Move(m) = kir.bodies[bi].call_args[(ag.fields_start as usize) + fi]) {
+                                    let (m0, mn) = kir_place_slot_range(kir.bodies[bi], local_slot_start[..], local_slot_count[..], m.place);
+                                    for (k in 0..mn) {
+                                        if (slots[m0 + k].flag_local != KIR_LOCAL_NONE) {
+                                            new_stmts.push(KirStmt{
+                                                kind = .Assign{ dst = KirPlace.local(slots[m0 + k].flag_local, TY_BOOL), rvalue = .Use{ op = .ConstBool{ val = false } } },
+                                                span = st.span,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                    // Set flag on destination
+                    let (d0, dn) = kir_place_slot_range(kir.bodies[bi], local_slot_start[..], local_slot_count[..], a.dst);
+                    for (k in 0..dn) {
+                        if (slots[d0 + k].flag_local != KIR_LOCAL_NONE) {
+                            new_stmts.push(KirStmt{
+                                kind = .Assign{ dst = KirPlace.local(slots[d0 + k].flag_local, TY_BOOL), rvalue = .Use{ op = .ConstBool{ val = true } } },
+                                span = st.span,
+                            });
+                        }
+                    }
+                }
+            }
+            // Clear flags for Move args in Call terminator
+            if let (.Call(cl) = kir.bodies[bi].blocks[b].term) {
+                for (ai in 0..(cl.args_len as usize)) {
+                    if let (.Move(m) = kir.bodies[bi].call_args[(cl.args_start as usize) + ai]) {
+                        let (m0, mn) = kir_place_slot_range(kir.bodies[bi], local_slot_start[..], local_slot_count[..], m.place);
+                        for (k in 0..mn) {
+                            if (slots[m0 + k].flag_local != KIR_LOCAL_NONE) {
+                                new_stmts.push(KirStmt{
+                                    kind = .Assign{ dst = KirPlace.local(slots[m0 + k].flag_local, TY_BOOL), rvalue = .Use{ op = .ConstBool{ val = false } } },
+                                    span = Span{ file = 0, start = 0, len = 0 },
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            kir.bodies[bi].blocks[b].stmts = move new_stmts;
+        }
+
+        // Emit guarded drops before every `.Return` terminator (in reverse slot order)
+        for (b in 0..nb) {
+            if (!(kir.bodies[bi].blocks[b].term is .Return)) { continue; }
+            var cur_b = b;
+            var si_rev = ns;
+            while (si_rev > 0) {
+                si_rev -= 1;
+                let sl = slots[si_rev];
+                if (sl.flag_local == KIR_LOCAL_NONE) { continue; }
+                // Build place for this slot
+                var drop_p = KirPlace.local(sl.local_id, sl.ty);
+                if (sl.field_idx != 0xFFFFFFFF) {
+                    let pstart = kir.bodies[bi].projs.len() as u32;
+                    kir.bodies[bi].projs.push(KirProj{ kind = .Field, a = sl.field_idx, b = 0 });
+                    drop_p = KirPlace{
+                        base_kind = .Local,
+                        base = sl.local_id,
+                        first_proj = pstart,
+                        nproj = 1,
+                        ty = sl.ty,
+                    };
+                }
+                let drop_bb = kir.bodies[bi].blocks.len() as u32;
+                kir.bodies[bi].blocks.push(KirBlock.new(drop_bb));
+                let cont_bb = kir.bodies[bi].blocks.len() as u32;
+                kir.bodies[bi].blocks.push(KirBlock.new(cont_bb));
+                kir.bodies[bi].blocks[cur_b].term = .Branch{
+                    cond = .Copy{ place = KirPlace.local(sl.flag_local, TY_BOOL) },
+                    true_bb = drop_bb,
+                    false_bb = cont_bb,
+                };
+                kir.bodies[bi].blocks[drop_bb as usize].stmts.push(KirStmt{
+                    kind = .Drop{ place = drop_p, drop_fn = sl.drop_fn },
+                    span = Span{ file = 0, start = 0, len = 0 },
+                });
+                kir.bodies[bi].blocks[drop_bb as usize].term = .Goto{ target = cont_bb };
+                kir.bodies[bi].blocks[cont_bb as usize].term = .Return;
+                cur_b = cont_bb as usize;
+            }
+        }
+    }
+}
+
+// =========================================================================
+// KIR -> LIR Lowering with Scalar Replacement of Aggregates (SROA)
+// =========================================================================
+
+fn kir_type_leaf_count(types: TypeStore, syms: []Symbol, sym_fields: []SymField, ty: TypeId, depth: u32) u32 {
+    if (depth > 8 || (ty as usize) >= types.items.len()) { return 1; }
+    let t = types.items[ty as usize];
+    if (t.kind == .Struct && (t.a as usize) < syms.len()) {
+        let ssym = syms[t.a as usize];
+        if (ssym.field_len == 0) { return 1; }
+        var total: u32 = 0;
+        for (fi in 0..(ssym.field_len as usize)) {
+            total += kir_type_leaf_count(types, syms, sym_fields, sym_fields[(ssym.field_start as usize) + fi].ty, depth + 1);
+        }
+        return total;
+    }
+    return 1;
+}
+
+fn kir_place_leaf_vreg(
+    kb: KirBody,
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    local_vreg_base: []u32,
+    p: KirPlace
+)(u32, u32) {
+    if (p.base_kind != .Local || (p.base as usize) >= local_vreg_base.len()) {
+        return (0, 1);
+    }
+    var off = local_vreg_base[p.base as usize];
+    var cur_ty = kb.locals[p.base as usize].ty;
+    for (pi in 0..(p.nproj as usize)) {
+        let pr = kb.projs[(p.first_proj as usize) + pi];
+        if (pr.kind == .Field && (cur_ty as usize) < types.items.len() && types.items[cur_ty as usize].kind == .Struct && (types.items[cur_ty as usize].a as usize) < syms.len()) {
+            let ssym = syms[types.items[cur_ty as usize].a as usize];
+            for (fi in 0..(pr.a as usize)) {
+                off += kir_type_leaf_count(types, syms, sym_fields, sym_fields[(ssym.field_start as usize) + fi].ty, 0);
+            }
+            cur_ty = sym_fields[(ssym.field_start as usize) + (pr.a as usize)].ty;
+        }
+    }
+    let cnt = kir_type_leaf_count(types, syms, sym_fields, cur_ty, 0);
+    return (off, cnt);
+}
+
+fn kir_op_to_vreg_typed(
+    kb: KirBody,
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    local_vreg_base: []u32,
+    op: KirOperand,
+    b: mut LirBlock,
+    next_vreg: mut u32
+) u32 {
+    return match (op) {
+        .Copy(c) => kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base, c.place).0,
+        .Move(m) => kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base, m.place).0,
+        .ConstInt(ci) => {
+            let r = next_vreg;
+            next_vreg += 1;
+            b.insts.push(LirInst.make(.ConstI64, r, VREG_NONE, VREG_NONE, ci.val));
+            r
+        },
+        .ConstBool(cb) => {
+            let r = next_vreg;
+            next_vreg += 1;
+            b.insts.push(LirInst.make(.ConstI64, r, VREG_NONE, VREG_NONE, if (cb.val) 1 else 0));
+            r
+        },
+    };
+}
+
+/// Lower a `KirModule` (with full struct/field metadata for SROA) into a `LirModule`.
+pub fn lower_kir_to_lir_typed(kir: KirModule, types: TypeStore, syms: []Symbol, sym_fields: []SymField) LirModule {
+    var lm = LirModule.new(0);
+    for (kb in kir.bodies) {
+        var local_vreg_base = List[u32].with_capacity(kb.locals.len());
+        var next_vreg: u32 = 0;
+        var flat_params: u32 = 0;
+        for (li in 0..kb.locals.len()) {
+            local_vreg_base.push(next_vreg);
+            let cnt = kir_type_leaf_count(types, syms, sym_fields, kb.locals[li].ty, 0);
+            next_vreg += cnt;
+            if (kb.locals[li].is_param) { flat_params += cnt; }
+        }
+        var lf = LirFunc.new(kb.name, kb.fn_idx, next_vreg, flat_params, next_vreg);
+
+        for (kblk in kb.blocks) {
+            var lb = LirBlock.new(kblk.id);
+
+            for (st in kblk.stmts) {
+                match (st.kind) {
+                    .Assign(a) => {
+                        let (dst_v, dst_cnt) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], a.dst);
+                        match (a.rvalue) {
+                            .Use(u) => {
+                                match (u.op) {
+                                    .Copy(c) => {
+                                        let (src_v, _) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], c.place);
+                                        for (k in 0..dst_cnt) {
+                                            lb.insts.push(LirInst.make(.Copy, dst_v + k, src_v + k, VREG_NONE, 0));
+                                        }
+                                    },
+                                    .Move(m) => {
+                                        let (src_v, _) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], m.place);
+                                        for (k in 0..dst_cnt) {
+                                            lb.insts.push(LirInst.make(.Copy, dst_v + k, src_v + k, VREG_NONE, 0));
+                                        }
+                                    },
+                                    .ConstInt(ci) => {
+                                        lb.insts.push(LirInst.make(.ConstI64, dst_v, VREG_NONE, VREG_NONE, ci.val));
+                                    },
+                                    .ConstBool(cb) => {
+                                        lb.insts.push(LirInst.make(.ConstI64, dst_v, VREG_NONE, VREG_NONE, if (cb.val) 1 else 0));
+                                    },
+                                }
+                            },
+                            .Aggregate(ag) => {
+                                var cur_d = dst_v;
+                                for (fi in 0..(ag.fields_len as usize)) {
+                                    let fop = kb.call_args[(ag.fields_start as usize) + fi];
+                                    match (fop) {
+                                        .Copy(c) => {
+                                            let (sv, sc) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], c.place);
+                                            for (k in 0..sc) {
+                                                lb.insts.push(LirInst.make(.Copy, cur_d + k, sv + k, VREG_NONE, 0));
+                                            }
+                                            cur_d += sc;
+                                        },
+                                        .Move(m) => {
+                                            let (sv, sc) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], m.place);
+                                            for (k in 0..sc) {
+                                                lb.insts.push(LirInst.make(.Copy, cur_d + k, sv + k, VREG_NONE, 0));
+                                            }
+                                            cur_d += sc;
+                                        },
+                                        .ConstInt(ci) => {
+                                            lb.insts.push(LirInst.make(.ConstI64, cur_d, VREG_NONE, VREG_NONE, ci.val));
+                                            cur_d += 1;
+                                        },
+                                        .ConstBool(cb) => {
+                                            lb.insts.push(LirInst.make(.ConstI64, cur_d, VREG_NONE, VREG_NONE, if (cb.val) 1 else 0));
+                                            cur_d += 1;
+                                        },
+                                    }
+                                }
+                            },
+                            .Unary(un) => {
+                                let vr = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], un.val, mut lb, mut next_vreg);
+                                if (un.op == .Minus) {
+                                    lb.insts.push(LirInst.make(.NegOvf, dst_v, vr, VREG_NONE, 0));
+                                } else if (un.op == .Bang) {
+                                    lb.insts.push(LirInst.make(.NotBool, dst_v, vr, VREG_NONE, 0));
+                                } else {
+                                    lb.insts.push(LirInst.make(.Copy, dst_v, vr, VREG_NONE, 0));
+                                }
+                            },
+                            .Binary(bin) => {
+                                let lr = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], bin.lhs, mut lb, mut next_vreg);
+                                let rr = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], bin.rhs, mut lb, mut next_vreg);
+                                if (bin.op == .Plus) { lb.insts.push(LirInst.make(.AddOvf, dst_v, lr, rr, 0)); }
+                                else if (bin.op == .Minus) { lb.insts.push(LirInst.make(.SubOvf, dst_v, lr, rr, 0)); }
+                                else if (bin.op == .Star) { lb.insts.push(LirInst.make(.MulOvf, dst_v, lr, rr, 0)); }
+                                else if (bin.op == .PlusPct) { lb.insts.push(LirInst.make(.Add, dst_v, lr, rr, 0)); }
+                                else if (bin.op == .MinusPct) { lb.insts.push(LirInst.make(.Sub, dst_v, lr, rr, 0)); }
+                                else if (bin.op == .StarPct) { lb.insts.push(LirInst.make(.Mul, dst_v, lr, rr, 0)); }
+                                else if (bin.op == .Slash) { lb.insts.push(LirInst.make(.SDiv, dst_v, lr, rr, 0)); }
+                                else if (bin.op == .Percent) { lb.insts.push(LirInst.make(.SRem, dst_v, lr, rr, 0)); }
+                                else if (bin.op == .EqEq || bin.op == .BangEq || bin.op == .Lt || bin.op == .LtEq || bin.op == .Gt || bin.op == .GtEq) {
+                                    var cmp = LirInst.make(.ICmp, dst_v, lr, rr, 0);
+                                    cmp.cond = match (bin.op) {
+                                        .EqEq => .Eq,
+                                        .BangEq => .Ne,
+                                        .Lt => .Slt,
+                                        .LtEq => .Sle,
+                                        .Gt => .Sgt,
+                                        _ => .Sge,
+                                    };
+                                    lb.insts.push(cmp);
+                                }
+                            },
+                            .Cast(c) => {
+                                let vr = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], c.val, mut lb, mut next_vreg);
+                                lb.insts.push(LirInst.make(.Copy, dst_v, vr, VREG_NONE, 0));
+                            },
+                        }
+                    },
+                    .Drop(dr) => {
+                        let (sv, sc) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], dr.place);
+                        let astart = lf.call_args.len() as u32;
+                        for (k in 0..sc) { lf.call_args.push(sv + k); }
+                        let dummy_dst = next_vreg;
+                        next_vreg += 1;
+                        var ci = LirInst.make(.CallDirect, dummy_dst, VREG_NONE, VREG_NONE, dr.drop_fn as i64);
+                        ci.extra_a = astart;
+                        ci.extra_b = sc;
+                        lb.insts.push(ci);
+                    },
+                }
+            }
+
+            match (kblk.term) {
+                .Unreachable => { lb.term = .Unreachable; },
+                .Goto(g) => { lb.term = .Br{ target = g.target }; },
+                .Branch(br) => {
+                    let cr = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], br.cond, mut lb, mut next_vreg);
+                    lb.term = .BrZero{ a = cr, zero_bb = br.false_bb, nonzero_bb = br.true_bb };
+                },
+                .Call(cl) => {
+                    let astart = lf.call_args.len() as u32;
+                    var total_flat_args: u32 = 0;
+                    for (ai in 0..(cl.args_len as usize)) {
+                        let aop = kb.call_args[(cl.args_start as usize) + ai];
+                        match (aop) {
+                            .Copy(c) => {
+                                let (sv, sc) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], c.place);
+                                for (k in 0..sc) { lf.call_args.push(sv + k); }
+                                total_flat_args += sc;
+                            },
+                            .Move(m) => {
+                                let (sv, sc) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], m.place);
+                                for (k in 0..sc) { lf.call_args.push(sv + k); }
+                                total_flat_args += sc;
+                            },
+                            _ => {
+                                let ar = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], aop, mut lb, mut next_vreg);
+                                lf.call_args.push(ar);
+                                total_flat_args += 1;
+                            },
+                        }
+                    }
+                    let (dst_v, _) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], cl.dst);
+                    var ci = LirInst.make(.CallDirect, dst_v, VREG_NONE, VREG_NONE, cl.callee_fn as i64);
+                    ci.extra_a = astart;
+                    ci.extra_b = total_flat_args;
+                    lb.insts.push(ci);
+                    lb.term = .Br{ target = cl.next_bb };
+                },
+                .Return => { lb.term = .Ret{ val = 0 }; },
+            }
+
+            lf.blocks.push(move lb);
+        }
+
+        lf.num_vregs = next_vreg;
+        lf.frame_regs = next_vreg;
+        lm.fns.push(move lf);
+    }
+    return move lm;
+}
+
+/// Convenience wrapper for scalar-only `KirModule`s (preserves existing single-module callers).
+pub fn lower_kir_to_lir(kir: KirModule) LirModule {
+    let empty_types = TypeStore.new();
+    var empty_syms = List[Symbol].new();
+    var empty_fields = List[SymField].new();
+    return lower_kir_to_lir_typed(kir, empty_types, empty_syms[..], empty_fields[..]);
+}

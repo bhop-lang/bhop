@@ -1,0 +1,458 @@
+// Zero-copy `fs.Mmap`-backed GGUF v2/v3 reader.
+
+import "std/fs";
+import "std/maps";
+
+pure fn rd_u16(bs: []u8, off: usize) u16 {
+    return (bs[off] as u16) | ((bs[off + 1] as u16) << 8);
+}
+
+pure fn rd_u32(bs: []u8, off: usize) u32 {
+    return (bs[off] as u32) |
+    ((bs[off + 1] as u32) << 8) |
+    ((bs[off + 2] as u32) << 16) |
+    ((bs[off + 3] as u32) << 24);
+}
+
+pure fn rd_u64(bs: []u8, off: usize) u64 {
+    let lo = rd_u32(bs, off) as u64;
+    let hi = rd_u32(bs, off + 4) as u64;
+    return lo | (hi << 32);
+}
+
+pure fn scalar_size(vt: u32) usize {
+    return match (vt) {
+        0 => 1,
+        1 => 1,
+        7 => 1,
+        2 => 2,
+        3 => 2,
+        4 => 4,
+        5 => 4,
+        6 => 4,
+        10 => 8,
+        11 => 8,
+        12 => 8,
+        _ => 0,
+    };
+}
+
+// Skips one GGUF value at `off`, returning the new byte offset (or `usize` max on error).
+fn skip_value(bs: []u8, off: usize, vt: u32) usize {
+    let n = bs.len();
+    if (vt == VAL_STRING) {
+        if (off + 8 > n) { return n + 1; }
+        let slen = rd_u64(bs, off) as usize;
+        if (off + 8 + slen > n) { return n + 1; }
+        return off + 8 + slen;
+    }
+    if (vt == VAL_ARRAY) {
+        if (off + 12 > n) { return n + 1; }
+        let et = rd_u32(bs, off);
+        let cnt = rd_u64(bs, off + 4) as usize;
+        var cur = off + 12;
+        if (et == VAL_STRING) {
+            for (_ in 0..cnt) {
+                if (cur + 8 > n) { return n + 1; }
+                let slen = rd_u64(bs, cur) as usize;
+                if (cur + 8 + slen > n) { return n + 1; }
+                cur = cur + 8 + slen;
+            }
+            return cur;
+        }
+        let esz = scalar_size(et);
+        if (esz == 0) { return n + 1; }
+        let total = cnt * esz;
+        if (cur + total > n) { return n + 1; }
+        return cur + total;
+    }
+    let sz = scalar_size(vt);
+    if (sz == 0 || off + sz > n) { return n + 1; }
+    return off + sz;
+}
+
+/// An open, memory-mapped GGUF v2/v3 model file.
+pub struct GgufFile {
+    mmap: fs.Mmap;
+    pub version: u32;
+    pub alignment: usize;
+    pub data_offset: usize;
+    pub kv: List[KvEntry];
+    kv_index: Map[str, usize];
+    pub tensors: List[TensorInfo];
+    tensor_index: Map[str, usize];
+}
+
+/// Opens and parses a GGUF file's header, metadata index, and tensor directory without copying tensor weights.
+pub fn GgufFile.open(path: str) GgufFile ! GgufError {
+    let m = fs.Mmap.open(path) catch (_) { fail .IoFailed; };
+    let file_len = m.len();
+    if (file_len < 24) {
+        fail .Truncated;
+    }
+
+    var version: u32 = 0;
+    var alignment: usize = 32;
+    var data_offset: usize = 0;
+    var kv = List[KvEntry].new();
+    var kv_index = Map[str, usize].new();
+    var tensors = List[TensorInfo].new();
+    var tensor_index = Map[str, usize].new();
+    var err_code: u32 = 0; // 0=ok, 1=magic, 2=ver, 3=trunc, 4=type, 5=utf8
+
+    m.with_bytes() do(bs) {
+        if (bs[0] != 71 || bs[1] != 71 || bs[2] != 85 || bs[3] != 70) { // "GGUF"
+            err_code = 1;
+        } else {
+            version = rd_u32(bs, 4);
+            if (version != 2 && version != 3) {
+                err_code = 2;
+            }
+        }
+        if (err_code == 0) {
+            let n_tensors = rd_u64(bs, 8) as usize;
+            let n_kv = rd_u64(bs, 16) as usize;
+            var pos: usize = 24;
+
+            for (ki in 0..n_kv) {
+                if (pos + 8 > file_len) { err_code = 3; break; }
+                let klen = rd_u64(bs, pos) as usize;
+                pos = pos + 8;
+                if (pos + klen + 4 > file_len) { err_code = 3; break; }
+                let key = str.from_utf8(bs[pos..pos + klen]) catch (_) {
+                    err_code = 5;
+                    break;
+                };
+                pos = pos + klen;
+                let vt = rd_u32(bs, pos);
+                pos = pos + 4;
+
+                var et: u32 = 0;
+                var alen: usize = 0;
+                var voff = pos;
+                if (vt == VAL_ARRAY) {
+                    if (pos + 12 > file_len) { err_code = 3; break; }
+                    et = rd_u32(bs, pos);
+                    alen = rd_u64(bs, pos + 4) as usize;
+                    voff = pos + 12;
+                }
+                let next_pos = skip_value(bs, pos, vt);
+                if (next_pos > file_len) { err_code = 3; break; }
+
+                if (key == "general.alignment" && vt == VAL_U32) {
+                    let a = rd_u32(bs, voff) as usize;
+                    if (a > 0) { alignment = a; }
+                }
+
+                let key_copy = key;
+                _ = kv_index.insert(move key_copy, ki);
+                kv.push(KvEntry{
+                    key = key,
+                    val_type = vt,
+                    elem_type = et,
+                    array_len = alen,
+                    val_off = voff,
+                });
+                pos = next_pos;
+            }
+
+            if (err_code == 0) {
+                for (ti in 0..n_tensors) {
+                    if (pos + 8 > file_len) { err_code = 3; break; }
+                    let nlen = rd_u64(bs, pos) as usize;
+                    pos = pos + 8;
+                    if (pos + nlen + 4 > file_len) { err_code = 3; break; }
+                    let tname = str.from_utf8(bs[pos..pos + nlen]) catch (_) {
+                        err_code = 5;
+                        break;
+                    };
+                    pos = pos + nlen;
+                    let nd = rd_u32(bs, pos) as usize;
+                    pos = pos + 4;
+                    if (nd > 4 || pos + nd * 8 + 12 > file_len) { err_code = 3; break; }
+                    var dims = [4]usize{ 1, 1, 1, 1 };
+                    var numel: usize = 1;
+                    for (d in 0..nd) {
+                        let dv = rd_u64(bs, pos + d * 8) as usize;
+                        dims[d] = dv;
+                        numel = numel * dv;
+                    }
+                    pos = pos + nd * 8;
+                    let raw_t = rd_u32(bs, pos);
+                    let toff = rd_u64(bs, pos + 4) as usize;
+                    pos = pos + 12;
+
+                    let gt = GgmlType.from_u32(raw_t);
+                    let bs_n = gt.block_size();
+                    let ts_n = gt.type_size();
+                    let n_bytes = if (bs_n > 0)(numel / bs_n) * ts_n else 0;
+
+                    let name_copy = tname;
+                    _ = tensor_index.insert(move name_copy, ti);
+                    tensors.push(TensorInfo{
+                        name = tname,
+                        n_dims = nd,
+                        dims = dims,
+                        ggml_type = gt,
+                        raw_type = raw_t,
+                        offset = toff,
+                        n_bytes = n_bytes,
+                    });
+                }
+            }
+
+            if (err_code == 0) {
+                data_offset = ((pos + alignment - 1) / alignment) * alignment;
+            }
+        }
+    };
+
+    if (err_code == 1) { fail .InvalidMagic; }
+    if (err_code == 2) { fail .UnsupportedVersion; }
+    if (err_code == 3) { fail .Truncated; }
+    if (err_code == 4) { fail .InvalidType; }
+    if (err_code == 5) { fail .InvalidUtf8; }
+
+    return GgufFile{
+        mmap = move m,
+        version = version,
+        alignment = alignment,
+        data_offset = data_offset,
+        kv = move kv,
+        kv_index = move kv_index,
+        tensors = move tensors,
+        tensor_index = move tensor_index,
+    };
+}
+
+pub pure fn GgufFile.file_len(self) usize {
+    return self.mmap.len();
+}
+
+/// Raw base pointer of the underlying read-only `fs.Mmap` (page-aligned), for zero-copy GPU wrapping.
+pub unsafe fn GgufFile.mmap_ptr(self) ?*const u8{
+    return self.mmap.raw_ptr();
+}
+
+pub pure fn GgufFile.has_key(self, key: str) bool {
+    return self.kv_index.contains(key);
+}
+
+fn find_kv(f: GgufFile, key: str) usize ! GgufError {
+    let idx = maps.get(f.kv_index, key);
+    if (idx == null) { fail .MissingKey; }
+    return idx ?? 0;
+}
+
+pub fn GgufFile.get_u32(self, key: str) u32 ! GgufError {
+    let idx = try find_kv(self, key);
+    let e = self.kv[idx];
+    if (e.val_type != VAL_U32) { fail .TypeMismatch; }
+    var out: u32 = 0;
+    self.mmap.with_bytes() do(bs) { out = rd_u32(bs, e.val_off); };
+    return out;
+}
+
+pub fn GgufFile.get_i32(self, key: str) i32 ! GgufError {
+    let idx = try find_kv(self, key);
+    let e = self.kv[idx];
+    if (e.val_type != VAL_I32 && e.val_type != VAL_U32) { fail .TypeMismatch; }
+    var out: u32 = 0;
+    self.mmap.with_bytes() do(bs) { out = rd_u32(bs, e.val_off); };
+    return out as i32;
+}
+
+pub fn GgufFile.get_u64(self, key: str) u64 ! GgufError {
+    let idx = try find_kv(self, key);
+    let e = self.kv[idx];
+    if (e.val_type == VAL_U64) {
+        var out: u64 = 0;
+        self.mmap.with_bytes() do(bs) { out = rd_u64(bs, e.val_off); };
+        return out;
+    }
+    if (e.val_type == VAL_U32) {
+        var out: u32 = 0;
+        self.mmap.with_bytes() do(bs) { out = rd_u32(bs, e.val_off); };
+        return out as u64;
+    }
+    fail .TypeMismatch;
+}
+
+pub fn GgufFile.get_f32(self, key: str) f32 ! GgufError {
+    let idx = try find_kv(self, key);
+    let e = self.kv[idx];
+    if (e.val_type != VAL_F32) { fail .TypeMismatch; }
+    var bits: u32 = 0;
+    self.mmap.with_bytes() do(bs) { bits = rd_u32(bs, e.val_off); };
+    return unsafe { bitcast[f32](bits) };
+}
+
+pub fn GgufFile.get_bool(self, key: str) bool ! GgufError {
+    let idx = try find_kv(self, key);
+    let e = self.kv[idx];
+    if (e.val_type != VAL_BOOL) { fail .TypeMismatch; }
+    var out = false;
+    self.mmap.with_bytes() do(bs) { out = bs[e.val_off] != 0; };
+    return out;
+}
+
+pub fn GgufFile.get_str(self, key: str) str ! GgufError {
+    let idx = try find_kv(self, key);
+    let e = self.kv[idx];
+    if (e.val_type != VAL_STRING) { fail .TypeMismatch; }
+    var out = "";
+    var ok = true;
+    self.mmap.with_bytes() do(bs) {
+        let slen = rd_u64(bs, e.val_off) as usize;
+        let s = str.from_utf8(bs[e.val_off + 8..e.val_off + 8 + slen]) catch (_) {
+            ok = false;
+            break;
+        };
+        out = s;
+    };
+    if (!ok) { fail .InvalidUtf8; }
+    return out;
+}
+
+pub fn GgufFile.get_i32_array(self, key: str) List[i32] ! GgufError {
+    let idx = try find_kv(self, key);
+    let e = self.kv[idx];
+    if (e.val_type != VAL_ARRAY || (e.elem_type != VAL_I32 && e.elem_type != VAL_U32)) {
+        fail .TypeMismatch;
+    }
+    var out = List[i32].with_capacity(e.array_len);
+    self.mmap.with_bytes() do(bs) {
+        for (i in 0..e.array_len) {
+            out.push(rd_u32(bs, e.val_off + i * 4) as i32);
+        }
+    };
+    return move out;
+}
+
+pub fn GgufFile.get_u32_array(self, key: str) List[u32] ! GgufError {
+    let idx = try find_kv(self, key);
+    let e = self.kv[idx];
+    if (e.val_type != VAL_ARRAY || (e.elem_type != VAL_U32 && e.elem_type != VAL_I32)) {
+        fail .TypeMismatch;
+    }
+    var out = List[u32].with_capacity(e.array_len);
+    self.mmap.with_bytes() do(bs) {
+        for (i in 0..e.array_len) {
+            out.push(rd_u32(bs, e.val_off + i * 4));
+        }
+    };
+    return move out;
+}
+
+pub fn GgufFile.get_u64_array(self, key: str) List[u64] ! GgufError {
+    let idx = try find_kv(self, key);
+    let e = self.kv[idx];
+    if (e.val_type != VAL_ARRAY || (e.elem_type != VAL_U64 && e.elem_type != VAL_I64)) {
+        fail .TypeMismatch;
+    }
+    var out = List[u64].with_capacity(e.array_len);
+    self.mmap.with_bytes() do(bs) {
+        for (i in 0..e.array_len) {
+            out.push(rd_u64(bs, e.val_off + i * 8));
+        }
+    };
+    return move out;
+}
+
+pub fn GgufFile.get_bool_array(self, key: str) List[bool] ! GgufError {
+    let idx = try find_kv(self, key);
+    let e = self.kv[idx];
+    if (e.val_type != VAL_ARRAY || e.elem_type != VAL_BOOL) {
+        fail .TypeMismatch;
+    }
+    var out = List[bool].with_capacity(e.array_len);
+    self.mmap.with_bytes() do(bs) {
+        for (i in 0..e.array_len) {
+            out.push(bs[e.val_off + i] != 0);
+        }
+    };
+    return move out;
+}
+
+pub fn GgufFile.get_str_array(self, key: str) List[str] ! GgufError {
+    let idx = try find_kv(self, key);
+    let e = self.kv[idx];
+    if (e.val_type != VAL_ARRAY || e.elem_type != VAL_STRING) {
+        fail .TypeMismatch;
+    }
+    var out = List[str].with_capacity(e.array_len);
+    var ok = true;
+    self.mmap.with_bytes() do(bs) {
+        var cur = e.val_off;
+        for (_ in 0..e.array_len) {
+            let slen = rd_u64(bs, cur) as usize;
+            cur = cur + 8;
+            let s = str.from_utf8(bs[cur..cur + slen]) catch (_) {
+                ok = false;
+                break;
+            };
+            out.push(s);
+            cur = cur + slen;
+        }
+    };
+    if (!ok) { fail .InvalidUtf8; }
+    return move out;
+}
+
+/// Looks up a tensor descriptor by name.
+pub fn GgufFile.tensor_info(self, name: str) ?TensorInfo {
+    let idx = maps.get(self.tensor_index, name);
+    if (idx == null) { return null; }
+    return self.tensors[idx ?? 0];
+}
+
+/// Passes a zero-copy `[]u8` slice for an arbitrary byte range `[start..start+len]` in the mapped file.
+pub fn GgufFile.with_bytes_range(self, start: usize, len: usize, body: do([]u8)) {
+    if (start + len > self.mmap.len()) { return; }
+    self.mmap.with_bytes() do(bs) {
+        _ = body(bs[start..start + len]);
+    };
+}
+
+/// Passes a zero-copy `[]u8` slice of a tensor's raw bytes directly from the mapped file.
+pub fn GgufFile.with_tensor_bytes(self, name: str, body: do([]u8)) void ! GgufError {
+    let idx = maps.get(self.tensor_index, name);
+    if (idx == null) { fail .TensorNotFound; }
+    let t = self.tensors[idx ?? 0];
+    let start = self.data_offset + t.offset;
+    let end = start + t.n_bytes;
+    if (end > self.mmap.len()) { fail .OutOfBounds; }
+    self.mmap.with_bytes() do(bs) {
+        _ = body(bs[start..end]);
+    };
+}
+
+/// Passes a zero-copy `[]f32` slice for an `F32` tensor directly from the mapped file.
+pub fn GgufFile.with_tensor_f32(self, name: str, body: do([]f32)) void ! GgufError {
+    let idx = maps.get(self.tensor_index, name);
+    if (idx == null) { fail .TensorNotFound; }
+    let t = self.tensors[idx ?? 0];
+    if (t.ggml_type != .F32) { fail .TypeMismatch; }
+    let start = self.data_offset + t.offset;
+    let count = t.numel();
+    self.mmap.with_f32(start, count) do(xs) {
+        _ = body(xs);
+    } catch (_) {
+        fail .OutOfBounds;
+    };
+}
+
+/// Passes a zero-copy `[]bf16` slice for a `BF16` tensor directly from the mapped file.
+pub fn GgufFile.with_tensor_bf16(self, name: str, body: do([]bf16)) void ! GgufError {
+    let idx = maps.get(self.tensor_index, name);
+    if (idx == null) { fail .TensorNotFound; }
+    let t = self.tensors[idx ?? 0];
+    if (t.ggml_type != .BF16) { fail .TypeMismatch; }
+    let start = self.data_offset + t.offset;
+    let count = t.numel();
+    self.mmap.with_bf16(start, count) do(xs) {
+        _ = body(xs);
+    } catch (_) {
+        fail .OutOfBounds;
+    };
+}

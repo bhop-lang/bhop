@@ -1,0 +1,383 @@
+// pkg/compiler: Loop-aware Linear-Scan Register Allocator.
+//
+// Assigns each virtual register in a `LirFunc` to either:
+//   - a hardware register from `caller_saved` (if its live interval does not
+//     cross any call) or `callee_saved` (safe across calls), or
+//   - `REG_SPILLED` (resident in its frame slot `[regs_base + vreg*8]`).
+//
+// Soundness on loops: live intervals are extended across every backward CFG
+// edge (`succ <= bi`) so loop-carried values are never overwritten inside a loop.
+
+pub const REG_SPILLED: u8 = 0xFF;
+
+/// Live interval for one virtual register.
+pub struct LiveInterval {
+    pub vreg: u32;
+    pub start: usize;
+    pub end: usize;
+    pub crosses_call: bool;
+    pub weight: u32;
+}
+
+/// Register allocation assignment for one `LirFunc`.
+pub struct RegAllocResult {
+    pub preg: List[u8]; // preg[vreg] = physical reg number, or REG_SPILLED
+    pub used_callee_saved: List[u8]; // subset of callee_saved actually assigned
+    pub resident_vregs: List[u32]; // all vregs assigned a physical reg (for CallHelper spill/reload)
+}
+
+fn note_vreg_pos(
+    v: u32,
+    pos: usize,
+    nv: usize,
+    starts: mut List[usize],
+    ends: mut List[usize],
+    seen: mut List[bool],
+    weights: mut List[u32]
+) {
+    if (v == VREG_NONE || (v as usize) >= nv) { return; }
+    let r = v as usize;
+    weights[r] += 1;
+    if (!seen[r]) {
+        seen[r] = true;
+        starts[r] = pos;
+        ends[r] = pos;
+    } else {
+        if (pos < starts[r]) { starts[r] = pos; }
+        if (pos > ends[r]) { ends[r] = pos; }
+    }
+}
+
+/// Run linear-scan register allocation on `f` using separate `callee_saved` and
+/// `caller_saved` physical register pools. When `unique_regs_only` is true,
+/// each allocated vreg receives a dedicated physical register without reuse
+/// (used when opaque runtime helper calls may access arbitrary frame slots).
+pub fn allocate_regs(
+    f: LirFunc,
+    callee_saved: []u8,
+    caller_saved: []u8,
+    unique_regs_only: bool
+) RegAllocResult {
+    let nv = f.num_vregs as usize;
+    var starts = List[usize].with_capacity(nv);
+    var ends = List[usize].with_capacity(nv);
+    var seen = List[bool].with_capacity(nv);
+    var weights = List[u32].with_capacity(nv);
+    for (r in 0..nv) {
+        starts.push(0);
+        ends.push(0);
+        seen.push(false);
+        weights.push(0);
+    }
+
+    // Parameters are live from position 0.
+    for (p in 0..(f.num_params as usize)) {
+        if (p < nv) {
+            seen[p] = true;
+            starts[p] = 0;
+            ends[p] = 0;
+            weights[p] += 2;
+        }
+    }
+
+    let nb = f.blocks.len();
+    var blk_start = List[usize].with_capacity(nb);
+    var blk_end = List[usize].with_capacity(nb);
+    var call_positions = List[usize].new();
+    var pos: usize = 0;
+
+    for (bi in 0..nb) {
+        blk_start.push(pos);
+        for (inst in f.blocks[bi].insts) {
+            if (lir_op_is_call(inst.op)) {
+                call_positions.push(pos);
+            }
+            if (inst.op == .CallDirect || inst.op == .CallHelper) {
+                let st = inst.extra_a as usize;
+                let cnt = inst.extra_b as usize;
+                for (ai in 0..cnt) {
+                    note_vreg_pos(f.call_args[st + ai], pos, nv, mut starts, mut ends, mut seen, mut weights);
+                }
+            } else {
+                note_vreg_pos(inst.a, pos, nv, mut starts, mut ends, mut seen, mut weights);
+                note_vreg_pos(inst.b, pos, nv, mut starts, mut ends, mut seen, mut weights);
+                if (inst.op == .Select || inst.op == .StoreIdx8 || inst.op == .ListSet) {
+                    note_vreg_pos(inst.extra_a, pos, nv, mut starts, mut ends, mut seen, mut weights);
+                }
+                if (inst.op == .Select) {
+                    note_vreg_pos(inst.extra_b, pos, nv, mut starts, mut ends, mut seen, mut weights);
+                }
+            }
+            if (lir_op_has_dst(inst.op)) {
+                note_vreg_pos(inst.dst, pos, nv, mut starts, mut ends, mut seen, mut weights);
+            }
+            pos += 1;
+        }
+        // Terminator at `pos`
+        match (f.blocks[bi].term) {
+            .BrCond(bc) => {
+                note_vreg_pos(bc.a, pos, nv, mut starts, mut ends, mut seen, mut weights);
+                note_vreg_pos(bc.b, pos, nv, mut starts, mut ends, mut seen, mut weights);
+            },
+            .BrZero(bz) => {
+                note_vreg_pos(bz.a, pos, nv, mut starts, mut ends, mut seen, mut weights);
+            },
+            .Ret(rt) => {
+                note_vreg_pos(rt.val, pos, nv, mut starts, mut ends, mut seen, mut weights);
+            },
+            _ => {},
+        }
+        blk_end.push(pos);
+        pos += 1;
+    }
+
+    // Extend intervals across every backward edge (loop backedge) to fixed point.
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (bi in 0..nb) {
+            var s0: i64 = -1;
+            var s1: i64 = -1;
+            match (f.blocks[bi].term) {
+                .Br(br) => { s0 = br.target as i64; },
+                .BrCond(bc) => { s0 = bc.true_bb as i64; s1 = bc.false_bb as i64; },
+                .BrZero(bz) => { s0 = bz.zero_bb as i64; s1 = bz.nonzero_bb as i64; },
+                _ => {},
+            }
+            let bend = blk_end[bi];
+            if (s0 >= 0 && (s0 as usize) <= bi) {
+                let lstart = blk_start[s0 as usize];
+                for (r in 0..nv) {
+                    if (seen[r] && starts[r] <= bend && ends[r] >= lstart) {
+                        if (starts[r] < lstart && ends[r] < bend) {
+                            ends[r] = bend;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if (s1 >= 0 && (s1 as usize) <= bi) {
+                let lstart = blk_start[s1 as usize];
+                for (r in 0..nv) {
+                    if (seen[r] && starts[r] <= bend && ends[r] >= lstart) {
+                        if (starts[r] < lstart && ends[r] < bend) {
+                            ends[r] = bend;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Estimate loop nesting depth per block from backward edges so hot loop
+    // variables win registers when spilling or in `unique_regs_only` mode.
+    var blk_depth = List[u32].with_capacity(nb);
+    for (_ in 0..nb) { blk_depth.push(0); }
+    for (bi in 0..nb) {
+        var s0: i64 = -1;
+        var s1: i64 = -1;
+        match (f.blocks[bi].term) {
+            .Br(br) => { s0 = br.target as i64; },
+            .BrCond(bc) => { s0 = bc.true_bb as i64; s1 = bc.false_bb as i64; },
+            .BrZero(bz) => { s0 = bz.zero_bb as i64; s1 = bz.nonzero_bb as i64; },
+            _ => {},
+        }
+        if (s0 >= 0 && (s0 as usize) <= bi) {
+            for (k in (s0 as usize)..(bi + 1)) {
+                if (blk_depth[k] < 4) { blk_depth[k] += 1; }
+            }
+        }
+        if (s1 >= 0 && (s1 as usize) <= bi) {
+            for (k in (s1 as usize)..(bi + 1)) {
+                if (blk_depth[k] < 4) { blk_depth[k] += 1; }
+            }
+        }
+    }
+    // Re-weight each vreg by loop depth of its uses/defs.
+    for (r in 0..nv) { weights[r] = 0; }
+    for (bi in 0..nb) {
+        let w: u32 = (1 as u32) << (blk_depth[bi] * 2);
+        for (inst in f.blocks[bi].insts) {
+            if (inst.op == .CallDirect || inst.op == .CallHelper) {
+                let st = inst.extra_a as usize;
+                let cnt = inst.extra_b as usize;
+                for (ai in 0..cnt) {
+                    let ar = f.call_args[st + ai];
+                    if (ar != VREG_NONE && (ar as usize) < nv) { weights[ar as usize] += w; }
+                }
+            } else {
+                if (inst.a != VREG_NONE && (inst.a as usize) < nv) { weights[inst.a as usize] += w; }
+                if (inst.b != VREG_NONE && (inst.b as usize) < nv) { weights[inst.b as usize] += w; }
+                if (inst.op == .Select || inst.op == .StoreIdx8 || inst.op == .ListSet) {
+                    if (inst.extra_a != VREG_NONE && (inst.extra_a as usize) < nv) { weights[inst.extra_a as usize] += w; }
+                }
+                if (inst.op == .Select) {
+                    if (inst.extra_b != VREG_NONE && (inst.extra_b as usize) < nv) { weights[inst.extra_b as usize] += w; }
+                }
+            }
+            if (lir_op_has_dst(inst.op) && inst.dst != VREG_NONE && (inst.dst as usize) < nv) {
+                weights[inst.dst as usize] += w;
+            }
+        }
+        match (f.blocks[bi].term) {
+            .BrCond(bc) => {
+                if (bc.a != VREG_NONE && (bc.a as usize) < nv) { weights[bc.a as usize] += w; }
+                if (bc.b != VREG_NONE && (bc.b as usize) < nv) { weights[bc.b as usize] += w; }
+            },
+            .BrZero(bz) => {
+                if (bz.a != VREG_NONE && (bz.a as usize) < nv) { weights[bz.a as usize] += w; }
+            },
+            .Ret(rt) => {
+                if (rt.val != VREG_NONE && (rt.val as usize) < nv) { weights[rt.val as usize] += w; }
+            },
+            _ => {},
+        }
+    }
+
+    // Build sorted interval list.
+    // In `unique_regs_only` mode, sort by descending loop-weighted access count
+    // so the hottest inner-loop variables win callee-saved registers.
+    var intervals = List[LiveInterval].new();
+    for (r in 0..nv) {
+        if (!seen[r]) { continue; }
+        var crosses = false;
+        for (cp in call_positions) {
+            if (starts[r] < cp && ends[r] > cp) {
+                crosses = true;
+                break;
+            }
+        }
+        intervals.push(LiveInterval{
+            vreg = r as u32,
+            start = starts[r],
+            end = ends[r],
+            crosses_call = crosses,
+            weight = weights[r],
+        });
+    }
+    if (unique_regs_only) {
+        for (i in 1..intervals.len()) {
+            let key = intervals[i];
+            var j = i;
+            while (j > 0 && intervals[j - 1].weight < key.weight) {
+                intervals[j] = intervals[j - 1];
+                j -= 1;
+            }
+            intervals[j] = key;
+        }
+    } else {
+        for (i in 1..intervals.len()) {
+            let key = intervals[i];
+            var j = i;
+            while (j > 0 && intervals[j - 1].start > key.start) {
+                intervals[j] = intervals[j - 1];
+                j -= 1;
+            }
+            intervals[j] = key;
+        }
+    }
+
+    var preg = List[u8].with_capacity(nv);
+    for (_ in 0..nv) { preg.push(REG_SPILLED); }
+
+    // Track free status of physical registers (0..31).
+    var reg_busy = List[bool].with_capacity(32);
+    for (_ in 0..32) { reg_busy.push(false); }
+
+    // Active intervals (indices into `intervals` that currently hold a physical reg).
+    var active = List[usize].new();
+
+    for (ii in 0..intervals.len()) {
+        let cur = intervals[ii];
+
+        // 1. Expire intervals whose `end < cur.start` (unless unique_regs_only).
+        if (!unique_regs_only) {
+            var kept_active = List[usize].new();
+            for (ai in active) {
+                if (intervals[ai].end < cur.start) {
+                    let pr = preg[intervals[ai].vreg as usize];
+                    if (pr != REG_SPILLED) { reg_busy[pr as usize] = false; }
+                } else {
+                    kept_active.push(ai);
+                }
+            }
+            active = move kept_active;
+        }
+
+        // 2. Try to grab a free register (prefer caller-saved when not crossing a call).
+        var chosen = REG_SPILLED;
+        if (!cur.crosses_call && !unique_regs_only) {
+            for (r in caller_saved) {
+                if (!reg_busy[r as usize]) {
+                    chosen = r;
+                    break;
+                }
+            }
+        }
+        if (chosen == REG_SPILLED) {
+            for (r in callee_saved) {
+                if (!reg_busy[r as usize]) {
+                    chosen = r;
+                    break;
+                }
+            }
+        }
+
+        if (chosen != REG_SPILLED) {
+            preg[cur.vreg as usize] = chosen;
+            reg_busy[chosen as usize] = true;
+            active.push(ii);
+        } else {
+            // 3. Spill heuristic: if an eligible active interval ends strictly later
+            //    than `cur`, steal its register and spill that active interval.
+            var victim_pos: i64 = -1;
+            var farthest_end = cur.end;
+            for (ak, ai in active) {
+                let pr = preg[intervals[ai].vreg as usize];
+                // If `cur` crosses a call, we can only steal a callee-saved register.
+                var eligible = true;
+                if (cur.crosses_call) {
+                    eligible = false;
+                    for (cs in callee_saved) {
+                        if (cs == pr) { eligible = true; break; }
+                    }
+                }
+                if (eligible && intervals[ai].end > farthest_end) {
+                    farthest_end = intervals[ai].end;
+                    victim_pos = ak as i64;
+                }
+            }
+            if (victim_pos >= 0) {
+                let vi = active[victim_pos as usize];
+                let stolen = preg[intervals[vi].vreg as usize];
+                preg[intervals[vi].vreg as usize] = REG_SPILLED;
+                preg[cur.vreg as usize] = stolen;
+                active[victim_pos as usize] = ii;
+            }
+        }
+    }
+
+    var used_cs = List[u8].new();
+    for (cs in callee_saved) {
+        for (r in 0..nv) {
+            if (preg[r] == cs) {
+                used_cs.push(cs);
+                break;
+            }
+        }
+    }
+
+    var resident = List[u32].new();
+    for (r in 0..nv) {
+        if (preg[r] != REG_SPILLED) {
+            resident.push(r as u32);
+        }
+    }
+
+    return RegAllocResult{
+        preg = move preg,
+        used_callee_saved = move used_cs,
+        resident_vregs = move resident,
+    };
+}

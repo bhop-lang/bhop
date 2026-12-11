@@ -1,0 +1,477 @@
+// OpenAI Responses API inference server for Inkling-2 (NVIDIA PTX & Apple Silicon Metal).
+// Features:
+//   - Continuous batching (chunked prefill + multi-request batched decode)
+//   - Configurable parallelism (--max-concurrency N)
+//   - Two-tier VRAM + host RAM prefix cache (--vram-cache-slots, --ram-cache-gb)
+//   - SSE streaming, previous_response_id, reasoning.effort, and function calling
+//
+// Build & run:
+//   bootstrap/build/bhopc build --backend=native pkg/llmserve --bin llmserve
+//   CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 ./build/llmserve \
+//     --model /path/to/Inkling-2-Mini-UD-Q4_K_XL.gguf --port 8080 --max-concurrency 4 --ram-cache-gb 16
+
+import "std/fmt";
+import "std/io";
+import "std/os";
+import "std/sync";
+import "std/time";
+
+import "pkg/gguf";
+import "pkg/llmserve" as inkling2;
+import "pkg/net";
+
+fn print_usage() {
+    io.print("Usage: llmserve --model <model.gguf> [options]\n");
+    io.print("  --host <ip>                Bind address (default: 127.0.0.1)\n");
+    io.print("  --port <port>              Bind port (default: 8080)\n");
+    io.print("  --model-name <name>        Exposed model ID (default: model filename)\n");
+    io.print("  --backend <auto|ptx|metal> GPU backend (default: auto)\n");
+    io.print("  --gpus <id[,id]>           GPU ordinals, e.g. 0 or 0,1 (default: auto all GPUs)\n");
+    io.print("  --split-layer <N>          Layer split across 2 GPUs (default: auto balanced)\n");
+    io.print("  --draft-model <dir>        DFlash2 draft model directory (config.json + model.safetensors)\n");
+    io.print("  --mtp <mode>               MTP speculative decode: auto|adaptive|off|1..4 (default: auto)\n");
+    io.print("  --max-concurrency <N>      Max concurrent active sequences (default: 2)\n");
+    io.print("  --max-context <tokens>     Max context length per slot (default: 32768)\n");
+    io.print("  --prefill-chunk <tokens>   Chunk size for interleaved prefill (default: 512)\n");
+    io.print("  --vram-cache-slots <N>     Hot VRAM prefix cache slots (default: 1)\n");
+    io.print("  --ram-cache-gb <GB>        Host RAM prefix cache budget in GB (default: 0=off)\n");
+    io.print("  --cache-dir <dir|off>      Disk context cache dir (default: ~/.cache/llmserve, alias: --state-dir)\n");
+    io.print("  --keep-checkpoints <N>     Keep latest N ancestor .kv files per chain; 0=all (default: 4)\n");
+    io.print("  --kv-fp4-after <tokens>    Quantize cold KV older than 1024+N to 4-bit NF4 (default: 0=off)\n");
+    io.print("  --kv-compact-limit <N>     Asymptotic physical KV cap via 64->32 similarity fusion (default: 0=off)\n");
+    io.print("  --kv-pin-prefix <tokens>   Prefix tokens pinned against fusion (default: 512)\n");
+    io.print("  --fp32-kv                  Disable mixed FP16/FP8 KV cache\n");
+    io.print("  --prompt <text>            Run one prompt directly (CLI test/bench mode, no HTTP server)\n");
+    io.print("  --max-tokens <N>           Max generated tokens for --prompt mode (default: 512)\n");
+    io.print("  --temp <T>                 Sampling temperature override for --prompt mode (0 = greedy)\n");
+    io.print("Supported GGUF architectures: {}\n", inkling2.supported_architectures());
+}
+
+fn default_model_name(path: str) str {
+    var start: usize = 0;
+    for (i in 0..path.len()) {
+        if (path[i] == b'/' || path[i] == b'\\') { start = i + 1; }
+    }
+    var end = path.len();
+    if (end >= start + 5 && path.ends_with(".gguf")) {
+        end -= 5;
+    }
+    if (end > start) { return path[start..end]; }
+    return "local-model";
+}
+
+fn default_cache_dir() str {
+    if let (xdg = os.env("XDG_CACHE_HOME")) {
+        if (xdg.len() > 0) { return fmt.str("{}/llmserve", xdg); }
+    }
+    if let (home = os.env("HOME")) {
+        if (home.len() > 0) { return fmt.str("{}/.cache/llmserve", home); }
+    }
+    return "";
+}
+
+fn parse_u64_arg(s: str) ?u64 {
+    if (s.len() == 0) { return null; }
+    var v: u64 = 0;
+    for (b in s.bytes()) {
+        if (b < b'0' || b > b'9') { return null; }
+        v = v * 10 + ((b - b'0') as u64);
+    }
+    return v;
+}
+
+fn parse_gpus_arg(s: str, cfg: mut ServerConfig) bool {
+    if (s.len() == 0) { return false; }
+    var comma: ?usize = null;
+    for (i in 0..s.len()) {
+        if (s[i] == b',') { comma = i; break; }
+    }
+    if let (ci = comma) {
+        let g0 = parse_u64_arg(s[0..ci]) ?? return false;
+        let g1 = parse_u64_arg(s[ci + 1..s.len()]) ?? return false;
+        cfg.gpu0 = g0 as u32;
+        cfg.gpu1 = g1 as u32;
+        cfg.gpu_count = 2;
+        return true;
+    }
+    let g0 = parse_u64_arg(s) ?? return false;
+    cfg.gpu0 = g0 as u32;
+    cfg.gpu1 = g0 as u32;
+    cfg.gpu_count = 1;
+    return true;
+}
+
+struct CliArgs {
+    cfg: ServerConfig;
+    prompt: str = "";
+    max_tokens: usize = 512;
+    temp_override: ?f32 = null;
+}
+
+fn parse_f32_arg(s: str) ?f32 {
+    if (s.len() == 0) { return null; }
+    var neg = false;
+    var idx: usize = 0;
+    if (s[0] == b'-') { neg = true; idx = 1; }
+    var whole: f64 = 0.0;
+    var frac: f64 = 0.0;
+    var scale: f64 = 0.1;
+    var in_frac = false;
+    var any = false;
+    while (idx < s.len()) {
+        let c = s[idx];
+        if (c == b'.' && !in_frac) {
+            in_frac = true;
+        } else if (c >= b'0' && c <= b'9') {
+            any = true;
+            let d = (c - b'0') as f64;
+            if (!in_frac) { whole = whole * 10.0 + d; }
+            else { frac = frac + d * scale; scale = scale * 0.1; }
+        } else {
+            return null;
+        }
+        idx += 1;
+    }
+    if (!any) { return null; }
+    let v = whole + frac;
+    return (if (neg) - v else v) as f32;
+}
+
+fn parse_args(args: []str) ?CliArgs {
+    var cfg = ServerConfig{ model_path = "", model_name = "" };
+    var prompt_arg = "";
+    var max_tokens_arg: usize = 512;
+    var temp_override: ?f32 = null;
+    var cache_dir_set = false;
+    var i: usize = 1;
+    while (i < args.len()) {
+        let a = args[i];
+        if (a == "-h" || a == "--help") {
+            print_usage();
+            return null;
+        } else if (a == "--model" && i + 1 < args.len()) {
+            cfg.model_path = args[i + 1];
+            i += 2;
+        } else if (a == "--model-name" && i + 1 < args.len()) {
+            cfg.model_name = args[i + 1];
+            i += 2;
+        } else if (a == "--backend" && i + 1 < args.len()) {
+            cfg.backend = args[i + 1];
+            i += 2;
+        } else if (a == "--gpus" && i + 1 < args.len()) {
+            if (!parse_gpus_arg(args[i + 1], mut cfg)) {
+                io.print("Invalid --gpus value: {} (expected e.g. 0 or 0,1)\n", args[i + 1]);
+                return null;
+            }
+            i += 2;
+        } else if (a == "--split-layer" && i + 1 < args.len()) {
+            if let (n = parse_u64_arg(args[i + 1])) { cfg.split_layer = n as usize; }
+            i += 2;
+        } else if (a == "--draft-model" && i + 1 < args.len()) {
+            cfg.draft_model_path = args[i + 1];
+            i += 2;
+        } else if (a == "--mtp" && i + 1 < args.len()) {
+            cfg.mtp_mode = args[i + 1];
+            i += 2;
+        } else if (a == "--host" && i + 1 < args.len()) {
+            cfg.host = args[i + 1];
+            i += 2;
+        } else if (a == "--port" && i + 1 < args.len()) {
+            if let (p = parse_u64_arg(args[i + 1])) { cfg.port = p as u16; }
+            i += 2;
+        } else if (a == "--max-concurrency" && i + 1 < args.len()) {
+            if let (n = parse_u64_arg(args[i + 1])) {
+                if (n > 0) { cfg.max_concurrency = n as usize; }
+            }
+            i += 2;
+        } else if (a == "--max-context" && i + 1 < args.len()) {
+            if let (n = parse_u64_arg(args[i + 1])) {
+                if (n >= 128) { cfg.max_context = n as usize; }
+            }
+            i += 2;
+        } else if (a == "--prefill-chunk" && i + 1 < args.len()) {
+            if let (n = parse_u64_arg(args[i + 1])) {
+                if (n >= 16) { cfg.prefill_chunk = n as usize; }
+            }
+            i += 2;
+        } else if (a == "--ram-cache-gb" && i + 1 < args.len()) {
+            if let (n = parse_u64_arg(args[i + 1])) { cfg.ram_cache_gb = n as usize; }
+            i += 2;
+        } else if (a == "--vram-cache-slots" && i + 1 < args.len()) {
+            if let (n = parse_u64_arg(args[i + 1])) { cfg.vram_cache_slots = n as usize; }
+            i += 2;
+        } else if ((a == "--cache-dir" || a == "--state-dir") && i + 1 < args.len()) {
+            let v = args[i + 1];
+            cfg.state_dir = if (v == "off" || v == "none") "" else v;
+            cache_dir_set = true;
+            i += 2;
+        } else if (a == "--keep-checkpoints" && i + 1 < args.len()) {
+            if let (n = parse_u64_arg(args[i + 1])) { cfg.keep_checkpoints = n as usize; }
+            i += 2;
+        } else if (a == "--kv-fp4-after" && i + 1 < args.len()) {
+            if let (n = parse_u64_arg(args[i + 1])) { cfg.kv_fp4_after = n as usize; }
+            i += 2;
+        } else if (a == "--kv-compact-limit" && i + 1 < args.len()) {
+            if let (n = parse_u64_arg(args[i + 1])) { cfg.kv_compact_limit = n as usize; }
+            i += 2;
+        } else if (a == "--kv-pin-prefix" && i + 1 < args.len()) {
+            if let (n = parse_u64_arg(args[i + 1])) { cfg.kv_pin_prefix = n as usize; }
+            i += 2;
+        } else if (a == "--fp32-kv") {
+            cfg.mixed_kv_cache = false;
+            i += 1;
+        } else if (a == "--prompt" && i + 1 < args.len()) {
+            prompt_arg = args[i + 1];
+            i += 2;
+        } else if (a == "--max-tokens" && i + 1 < args.len()) {
+            if let (n = parse_u64_arg(args[i + 1])) {
+                if (n >= 1) { max_tokens_arg = n as usize; }
+            }
+            i += 2;
+        } else if (a == "--temp" && i + 1 < args.len()) {
+            if let (t = parse_f32_arg(args[i + 1])) { temp_override = t; }
+            i += 2;
+        } else {
+            io.print("Unknown argument: {}\n", a);
+            print_usage();
+            return null;
+        }
+    }
+    if (cfg.model_path.len() == 0) {
+        print_usage();
+        return null;
+    }
+    if (cfg.model_name.len() == 0) {
+        cfg.model_name = default_model_name(cfg.model_path);
+    }
+    if (!cache_dir_set) {
+        cfg.state_dir = default_cache_dir();
+    }
+    return CliArgs{
+        cfg = move cfg,
+        prompt = prompt_arg,
+        max_tokens = max_tokens_arg,
+        temp_override = temp_override,
+    };
+}
+
+fn run_oneshot_prompt(
+    model: inkling2.ServedModel,
+    tok: gguf.BpeTokenizer,
+    cfg: ServerConfig,
+    prompt: str,
+    max_tokens: usize,
+    temp_override: ?f32
+) i32 {
+    var msgs = List[PromptMessage].new();
+    msgs.push(PromptMessage{ role = "user", content = prompt });
+    let input = PromptInput{
+        messages = move msgs,
+        tools = List[ToolDef].new(),
+        reasoning_effort = "high",
+    };
+    let prompt_ids = render_prompt(tok, input);
+    let spec = SpecialTokens.from_tokenizer(tok);
+    let vocab = model.vocab_size();
+    let default_samp = model.default_sampling();
+    let temp = temp_override ?? default_samp.temp;
+    let top_k = if (temp <= 0.0) 1 as usize else default_samp.top_k;
+    var sampler = inkling2.Sampler.new(inkling2.SamplerConfig{
+        temp = temp,
+        top_p = default_samp.top_p,
+        top_k = top_k,
+        seed = 42,
+    });
+    var st = model.resident_state(cfg.max_context) catch (_) {
+        io.print("Failed to allocate GPU state\n");
+        return 1;
+    };
+    var logits = List[f32].with_capacity(vocab);
+    for (_ in 0..vocab) { logits.push(0.0); }
+
+    let t0 = time.wall().nanos();
+    model.prefill_chunk(mut st, prompt_ids[..], cfg.prefill_chunk, true, mut logits[..]) catch (_) {
+        io.print("Prefill failed\n");
+        return 1;
+    };
+    let t_prefill = time.wall().nanos();
+
+    var cur_tok = if (temp <= 0.0) inkling2.argmax_logits(logits[..], vocab) else sampler.sample(logits[..], vocab);
+    let use_spec = (model.has_dflash2() || model.has_mtp()) && cfg.mtp_mode != "off";
+    let adaptive = cfg.mtp_mode == "auto" || cfg.mtp_mode == "adaptive";
+    let mtp_k: usize = if (cfg.mtp_mode == "1") 1 else if (cfg.mtp_mode == "2") 2 else if (cfg.mtp_mode == "3") 3 else if (cfg.mtp_mode == "4") 4 else if (cfg.mtp_mode == "5") 5 else if (cfg.mtp_mode == "6") 6 else if (cfg.mtp_mode == "7") 7 else 2;
+
+    var generated: usize = 0;
+    var steps: usize = 0;
+    var out_batch = List[u32].with_capacity(8);
+
+    // Emit first sampled token from prefill.
+    if (cur_tok != tok.eos_id && cur_tok != spec.im_end && cur_tok != spec.end_sampling) {
+        io.print("{}", tok.decode([1]u32{ cur_tok } [..]));
+        generated += 1;
+    }
+
+    while (generated < max_tokens && cur_tok != tok.eos_id && cur_tok != spec.im_end && cur_tok != spec.end_sampling) {
+        steps += 1;
+        if (use_spec) {
+            out_batch.clear();
+            let n_emit = model.spec_step(mut st, cur_tok, mtp_k, adaptive, mut sampler, mut out_batch) catch (e) {
+                match (e) {
+                    .Ptx(pe) => io.print("\nSpeculative decode step failed: Ptx({})\n", pe),
+                    .InvalidModel => io.print("\nSpeculative decode step failed: InvalidModel\n"),
+                    .ContextFull => io.print("\nSpeculative decode step failed: ContextFull\n"),
+                    _ => io.print("\nSpeculative decode step failed\n"),
+                }
+                return 1;
+            };
+            var stopped = false;
+            for (ei in 0..n_emit) {
+                let tid = out_batch[ei];
+                cur_tok = tid;
+                if (tid == tok.eos_id || tid == spec.im_end || tid == spec.end_sampling) {
+                    stopped = true;
+                    break;
+                }
+                io.print("{}", tok.decode([1]u32{ tid } [..]));
+                generated += 1;
+                if (generated >= max_tokens) {
+                    stopped = true;
+                    break;
+                }
+            }
+            if (stopped) { break; }
+        } else if (temp <= 0.0) {
+            let one = [1]u32{ cur_tok };
+            cur_tok = model.predict(mut st, one[..], 1) catch (_) {
+                io.print("\nDecode step failed\n");
+                return 1;
+            };
+            if (cur_tok == tok.eos_id || cur_tok == spec.im_end || cur_tok == spec.end_sampling) { break; }
+            io.print("{}", tok.decode([1]u32{ cur_tok } [..]));
+            generated += 1;
+        } else {
+            cur_tok = model.predict_sampled(mut st, cur_tok, mut sampler) catch (_) {
+                io.print("\nDecode step failed\n");
+                return 1;
+            };
+            if (cur_tok == tok.eos_id || cur_tok == spec.im_end || cur_tok == spec.end_sampling) { break; }
+            io.print("{}", tok.decode([1]u32{ cur_tok } [..]));
+            generated += 1;
+        }
+    }
+    let t_end = time.wall().nanos();
+    let pf_ms = ((t_prefill - t0) as f64) / 1000000.0;
+    let dec_ms = ((t_end - t_prefill) as f64) / 1000000.0;
+    let tps = if (dec_ms > 0.0)((generated as f64) * 1000.0 / dec_ms) else 0.0;
+    let avg_al = if (steps > 0)((generated as f64) / (steps as f64)) else 0.0;
+    io.print("\n[llmserve] prompt_tokens={} gen_tokens={} steps={} avg_accept={:.2} prefill={:.1}ms decode={:.1}ms ({:.1} tok/s)\n",
+    prompt_ids.len(), generated, steps, avg_al, pf_ms, dec_ms, tps);
+    return 0;
+}
+
+pub fn main() i32 {
+    let args = os.args() catch (_) { return 1; };
+    let cli_opt = parse_args(args[..]);
+    let cli = cli_opt ?? return 1;
+    var cfg = cli.cfg;
+
+    // Probe the GGUF header up front so missing/invalid/unsupported models report clearly.
+    let probe = gguf.GgufFile.open(cfg.model_path) catch {
+        io.print("Failed to open GGUF file: {} (missing file or invalid GGUF header)\n", cfg.model_path);
+        return 1;
+    };
+    let arch_str = probe.get_str("general.architecture") catch {
+        io.print("Invalid GGUF file: {} is missing `general.architecture` metadata\n", cfg.model_path);
+        io.print("Supported architectures: {}\n", inkling2.supported_architectures());
+        return 1;
+    };
+    let arch = inkling2.ModelArch.from_gguf(arch_str);
+    if (!arch.is_supported()) {
+        io.print("Unsupported GGUF architecture '{}' in {}\n", arch_str, cfg.model_path);
+        io.print("Supported architectures: {}\n", inkling2.supported_architectures());
+        return 1;
+    }
+    _ = move probe;
+
+    let backend: inkling2.DeviceBackend = if (cfg.backend == "ptx").Ptx
+    else if (cfg.backend == "metal").Metal
+    else .Auto;
+    io.print("Loading {} ({}) onto GPU...\n", cfg.model_path, arch_str);
+    let opts = inkling2.DeviceOptions{
+        backend = backend,
+        activation_precision = .Q8Projections,
+        f16_prefill_attention = true,
+        mixed_kv_cache = cfg.mixed_kv_cache,
+        kv_fp4_after = cfg.kv_fp4_after,
+        kv_compact_limit = cfg.kv_compact_limit,
+        kv_pin_prefix = cfg.kv_pin_prefix,
+        gpu0 = cfg.gpu0,
+        gpu1 = cfg.gpu1,
+        gpu_count = cfg.gpu_count,
+        split_layer = cfg.split_layer,
+        draft_model_path = cfg.draft_model_path,
+    };
+    let model = inkling2.ServedModel.open(cfg.model_path, opts) catch (e) {
+        match (e) {
+            .Ptx(_) => io.print("Failed to initialize GPU backend for {}\n", cfg.model_path),
+            .Gguf(_) => io.print("Failed to read GGUF tensors from {}\n", cfg.model_path),
+            .MissingTensor => io.print("Model file {} is missing required tensors for '{}'\n", cfg.model_path, arch_str),
+            .InvalidModel => {
+                io.print("Invalid or unsupported model '{}' in {}\n", arch_str, cfg.model_path);
+                io.print("Supported architectures: {}\n", inkling2.supported_architectures());
+            }
+            .Quant(_) => io.print("Unsupported tensor quantization in {}\n", cfg.model_path),
+            _ => io.print("Failed to open model on GPU: {}\n", cfg.model_path),
+        }
+        return 1;
+    };
+    let backend_name = match (model.active_backend()) {
+        .Ptx => "PTX",
+        .Metal => "Metal",
+        _ => "unknown",
+    };
+    let spec_label = if (model.has_dflash2()) "dflash2" else if (model.has_mtp()) "mtp" else "none";
+    io.print("Active GPU backend: {} (speculative={})\n", backend_name, spec_label);
+    let tok = model.tokenizer() catch (_) {
+        io.print("Failed to load BPE tokenizer from GGUF\n");
+        return 1;
+    };
+    let model_limit = model.context_length();
+    if (model_limit > 0 && cfg.max_context > model_limit) {
+        cfg.max_context = model_limit;
+    }
+
+    if (cli.prompt.len() > 0) {
+        return run_oneshot_prompt(model, tok, cfg, cli.prompt, cli.max_tokens, cli.temp_override);
+    }
+
+    let addr = net.SocketAddr.parse(fmt.str("{}:{}", cfg.host, cfg.port)) catch (_) {
+        io.print("Invalid bind address: {}:{}\n", cfg.host, cfg.port);
+        return 1;
+    };
+    let listener = net.listen(addr) catch (e) {
+        io.print("Failed to listen on {}: {}\n", addr, e);
+        return 1;
+    };
+    io.print("Listening on http://{} (OpenAI Responses API: POST /v1/responses)\n", listener.local_addr());
+
+    var (conn_tx, conn_rx) = sync.spsc[sync.Receiver[ServerCmd]](128);
+    let model_name = cfg.model_name;
+    scope {
+        let _ = spawn run_scheduler(cfg, move model, move tok, move conn_rx);
+        while (true) {
+            let conn = listener.accept() catch (err) {
+                if (err.kind == .Cancelled) { break; }
+                continue;
+            };
+            let (cmd_tx, cmd_rx) = sync.spsc[ServerCmd](16);
+            conn_tx.send(move cmd_rx) catch {
+                conn.close() catch {};
+                break;
+            };
+            let _ = spawn serve_client_conn(move conn, move cmd_tx, model_name);
+        }
+        conn_tx.close();
+    }
+    return 0;
+}
