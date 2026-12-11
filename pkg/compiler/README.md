@@ -1,6 +1,6 @@
 # Self-hosted compiler
 
-`bhopc-ng check` accepts a file or module directory. The package also exposes KIR, LIR and native emission as library APIs. The CLI currently implements parsing and semantic checking.
+`bhopc-ng check` accepts a file or module directory. `bhopc-ng build <input> -o <executable>` type-checks the program and runs KIR flow analysis, LIR optimization, native object emission and host linking. The build currently uses the runtime archive under `bootstrap/build/runtime` in the distribution containing `lib/std`. Scalar calls and control flow work on the supported host targets. Lowering still rejects many language constructs, and checking and lowering unused imported bodies can prevent a build.
 
 ## Reproducing the front-end measurement
 
