@@ -1,3 +1,9 @@
+/* The self-hosted AOT LIR does not yet carry source locations. */
+_Noreturn void bhop_aot_integer_overflow(void)
+{
+    bhop_panic("integer-overflow", "arithmetic overflow", "<aot>", 0, 0);
+}
+
 void bhop_native_slice_swap(void *data, size_t i, size_t j, size_t elem_size)
 {
     if (i == j || elem_size == 0)
