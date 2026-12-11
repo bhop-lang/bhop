@@ -688,21 +688,26 @@ void bhop_fmt_null(bhop_fmt *f, bool number)
     pad_out(f, "", "", "null", 4, number, false);
 }
 
-static void fmt_arg(bhop_fmt *f, const bhop_dyn *a)
+static void fmt_arg(bhop_fmt *f, const bhop_dyn *args, const bhop_karg *kargs, size_t index)
 {
+    if (kargs) {
+        bhop_fmt_error(f, &kargs[index]);
+        return;
+    }
+    const bhop_dyn *a = &args[index];
     ((bhop_fmt_fn)a->vt[0].fn)(a->data, f);
 }
 
-void bhop_fmt_print(bhop_fmt *f, bhop_str fmt, const bhop_dyn *args, uint64_t nargs)
+static void fmt_print_args(bhop_fmt *f, const char *s, size_t n, const bhop_dyn *args,
+                           const bhop_karg *kargs, uint64_t nargs)
 {
-    const char *s = (const char *)fmt.ptr;
-    size_t n = (size_t)fmt.len, lit = 0, i = 0;
+    size_t lit = 0, i = 0;
     uint64_t next = 0;
     bhop_spec saved = f->spec;
     if (n == 2 && s[0] == '{' && s[1] == '}' && nargs == 1) {
         /* "{}", the most common format: its argument alone. */
         f->spec = (bhop_spec){ .fill = ' ', .prec = -1 };
-        fmt_arg(f, &args[0]);
+        fmt_arg(f, args, kargs, 0);
         f->spec = saved;
         return;
     }
@@ -737,7 +742,7 @@ void bhop_fmt_print(bhop_fmt *f, bhop_str fmt, const bhop_dyn *args, uint64_t na
                 next++;
         } else if (next < nargs) {
             f->spec = sp;
-            fmt_arg(f, &args[next++]);
+            fmt_arg(f, args, kargs, next++);
         } else {
             bhop_kbuf_bytes(f->out, "{!missing}", 10);
         }
@@ -748,9 +753,23 @@ void bhop_fmt_print(bhop_fmt *f, bhop_str fmt, const bhop_dyn *args, uint64_t na
     for (; next < nargs; next++) {
         bhop_kbuf_bytes(f->out, "{!extra}", 8);
         f->spec = (bhop_spec){ .fill = ' ', .prec = -1 };
-        fmt_arg(f, &args[next]);
+        fmt_arg(f, args, kargs, next);
     }
     f->spec = saved;
+}
+
+void bhop_fmt_print(bhop_fmt *f, bhop_str fmt, const bhop_dyn *args, uint64_t nargs)
+{
+    fmt_print_args(f, (const char *)fmt.ptr, fmt.len, args, NULL, nargs);
+}
+
+void bhop_kprint(const char *fmt, size_t fmt_len, const bhop_karg *args, size_t nargs)
+{
+    bhop_kbuf b;
+    bhop_kbuf_init(&b);
+    bhop_fmt f = { &b, { .fill = ' ', .prec = -1 } };
+    fmt_print_args(&f, fmt, fmt_len, NULL, args, nargs);
+    bhop_kbuf_flush(&b);
 }
 
 void bhop_kprint_fmt(bhop_str fmt, const bhop_dyn *args, uint64_t nargs)

@@ -1,3 +1,106 @@
+/* Shared fallback for arithmetic sites without a source location. */
+_Noreturn void bhop_aot_integer_overflow(void)
+{
+    bhop_panic("integer-overflow", "arithmetic overflow", "<aot>", 0, 0);
+}
+
+/* The AOT scalar ABI uses 64-bit registers. Narrow signed results are
+   sign-extended, including after a wrapping operation. */
+uint64_t bhop_aot_arithmetic(uint64_t a, uint64_t b, uint32_t mode,
+                             const char *file, uint32_t line, uint32_t col)
+{
+    unsigned width = mode & 255;
+    unsigned op = mode >> 16;
+    bool is_signed = !(mode & 256);
+    bool wrapping = (mode & 512) != 0;
+    uint64_t mask = UINT64_MAX >> (64 - width);
+    uint64_t sign = UINT64_C(1) << (width - 1);
+    a &= mask;
+    uint64_t bits;
+    switch (op) {
+    case '<': case '>':
+        /* The count has its own type. Check its full register before masking. */
+        if (b >= width)
+            bhop_panic("shift-out-of-range", "shift amount out of range", file, line, col);
+        if (op == '<') bits = a << b;
+        else if (is_signed && (a & sign)) bits = ~((~a & mask) >> b);
+        else bits = a >> b;
+        break;
+    case '&': bits = a & b; break;
+    case '|': bits = a | b; break;
+    case '^': bits = a ^ b; break;
+    default: goto arithmetic;
+    }
+    bits &= mask;
+    return is_signed ? (bits ^ sign) - sign : bits;
+
+arithmetic:
+    b &= mask;
+    if ((op == '/' || op == '%') && !b)
+        bhop_panic("division-by-zero", "division by zero", file, line, col);
+
+    if (is_signed) {
+        bhop_i128 x = (bhop_i128)(a ^ sign) - sign;
+        bhop_i128 y = (bhop_i128)(b ^ sign) - sign;
+        bhop_i128 result;
+        switch (op) {
+        case '+': result = x + y; break;
+        case '-': result = x - y; break;
+        case '*': result = x * y; break;
+        case '/': case '%':
+            if (a == sign && b == mask) goto overflow;
+            result = op == '/' ? (int64_t)x / (int64_t)y : (int64_t)x % (int64_t)y;
+            break;
+        default: abort();
+        }
+        if (!wrapping && (result < -(bhop_i128)sign || result >= (bhop_i128)sign)) goto overflow;
+        return (((uint64_t)result & mask) ^ sign) - sign;
+    }
+    bhop_u128 result;
+    switch (op) {
+    case '+': result = (bhop_u128)a + b; break;
+    case '-': result = (bhop_u128)a - b; break;
+    case '*': result = (bhop_u128)a * b; break;
+    case '/': result = a / b; break;
+    case '%': result = a % b; break;
+    default: abort();
+    }
+    if (!wrapping && result > mask) goto overflow;
+    return (uint64_t)result & mask;
+
+overflow:
+    bhop_panic("integer-overflow", "arithmetic overflow", file, line, col);
+}
+
+/* Scalar register conversions. Bits 0..7 carry width, bit 8 marks unsigned
+   values, and bit 9 restricts the destination to Unicode scalar values. */
+uint64_t bhop_aot_integer_cast(uint64_t bits, uint32_t src, uint32_t dst,
+                              const char *file, uint32_t line, uint32_t col)
+{
+    unsigned sw = src & 255, dw = dst & 255;
+    bhop_i128 value = bits & (UINT64_MAX >> (64 - sw));
+    if (!(src & 256) && (bits & (UINT64_C(1) << (sw - 1))))
+        value -= (bhop_i128)1 << sw;
+    bhop_i128 limit = (bhop_i128)1 << (dw - !(dst & 256));
+    bhop_i128 lower = (dst & 256) ? 0 : -limit;
+    if (value < lower || value >= limit ||
+        ((dst & 512) && (value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff))))
+        bhop_panic("conversion-out-of-range", "value out of range for the type", file, line, col);
+    return (uint64_t)value;
+}
+
+uint64_t bhop_aot_enum_cast(uint64_t value, const uint8_t *tags, size_t count,
+                           const char *file, uint32_t line, uint32_t col)
+{
+    for (size_t i = 0; i < count; i++) {
+        uint64_t tag = 0;
+        for (unsigned j = 0; j < 8; j++)
+            tag |= (uint64_t)tags[8 * i + j] << (8 * j);
+        if (value == tag) return value;
+    }
+    bhop_panic("conversion-out-of-range", "no variant has this value", file, line, col);
+}
+
 void bhop_native_slice_swap(void *data, size_t i, size_t j, size_t elem_size)
 {
     if (i == j || elem_size == 0)

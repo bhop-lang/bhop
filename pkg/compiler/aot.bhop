@@ -1,6 +1,8 @@
 // pkg/compiler: AOT C-ABI native code generators (AAPCS64 ARM64 & System V AMD64)
 // turning `LirModule` into a relocatable `AOTObject` ready for Mach-O / ELF emission.
 
+import "std/fmt";
+
 pub struct AOTSymbol {
     pub name: str;
     pub offset: usize; // byte offset in `text`
@@ -27,6 +29,59 @@ fn push_u32_le(buf: mut List[u8], v: u32) {
     buf.push(((v >> 8) & 0xFF) as u8);
     buf.push(((v >> 16) & 0xFF) as u8);
     buf.push(((v >> 24) & 0xFF) as u8);
+}
+
+// The runtime owns the C entry point and calls the language entry point.
+fn aot_symbol_name(name: str) str {
+    if (name == "main") { return "bhop_main"; }
+    // Keep source identifiers out of the linked runtime's symbol namespace.
+    if (name.starts_with("bhop_")) { return fmt.str("source.{}", name); }
+    return name;
+}
+
+// Embed a counted byte literal and a trailing NUL; return its PC-relative
+// address in x3 / rcx. A cached offset reuses an existing copy.
+fn Arm64Asm.literal_address(mut self, bytes: []u8, offset: mut ?usize) {
+    if (offset == null) {
+        let resume = self.new_label();
+        self.b(resume);
+        offset = self.byte_pos();
+        var word: u32 = 0;
+        for (i in 0..(bytes.len() + 1)) {
+            if (i < bytes.len()) { word |= (bytes[i] as u32) << (((i % 4) * 8) as u32); }
+            if (i % 4 == 3 || i == bytes.len()) { self.emit(word); word = 0; }
+        }
+        self.bind(resume);
+    }
+    let distance = self.byte_pos() - (offset ?? 0);
+    self.emit(0x10000003); // adr x3, .
+    self.mov_imm64(9, distance as u64);
+    self.emit(0xCB090063); // sub x3, x3, x9
+}
+
+fn X64Asm.literal_address(mut self, bytes: []u8, offset: mut ?usize) {
+    if (offset == null) {
+        let resume = self.new_label();
+        self.jmp(resume);
+        offset = self.byte_pos();
+        for (byte in bytes) { self.b(byte); }
+        self.b(0);
+        self.bind(resume);
+    }
+    self.b(0x48); self.b(0x8D); self.b(0x0D); // lea rcx, [rip + disp32]
+    self.i32_le(((offset ?? 0) as i64 - (self.byte_pos() + 4) as i64) as i32);
+}
+
+fn scalar_arithmetic_mode(inst: LirInst) u64 {
+    let operation: u8 = match (inst.op) {
+        .Add, .AddOvf => b'+', .Sub, .SubOvf => b'-', .Mul, .MulOvf => b'*',
+        .SDiv => b'/', .SRem => b'%', .BitAnd => b'&', .BitOr => b'|', .BitXor => b'^',
+        .ShiftLeft => b'<', .ShiftRight => b'>', _ => return 0,
+    };
+    if (inst.imm == 0 && inst.op != .SDiv && inst.op != .SRem) { return 0; }
+    let ty: u64 = if (inst.imm == 0) 64 else inst.imm as u64;
+    let wrapping: u64 = if (inst.op == .Add || inst.op == .Sub || inst.op == .Mul) 512 else 0;
+    return ((operation as u64) << 16) | ty | wrapping;
 }
 
 /// Dispatch AOT LIR lowering to the target architecture.
@@ -56,28 +111,48 @@ pure fn a64_cond_from_lir(c: LirCond) u32 {
     };
 }
 
+// x16 is reserved for materializing spill offsets beyond the scaled imm12.
+fn Arm64Asm.load_slot(mut self, dst: u32, slot: u32) {
+    if (slot < 4096) { self.ldr_off(dst, 31, slot * 8); }
+    else { self.mov_imm64(16, slot as u64 * 8); self.ldr_reg(dst, 31, 16); }
+}
+
+fn Arm64Asm.store_slot(mut self, src: u32, slot: u32) {
+    if (slot < 4096) { self.str_off(src, 31, slot * 8); }
+    else { self.mov_imm64(16, slot as u64 * 8); self.str_reg(src, 31, 16); }
+}
+
 pub fn emit_arm64_aot(m: LirModule, target: TargetSpec) AOTObject {
     var asm = Arm64Asm.new();
     var syms = List[AOTSymbol].new();
 
     for (f in m.fns) {
         let fn_start = asm.byte_pos();
+        var source_offset: ?usize = null;
 
         // 16-byte aligned stack frame for vreg spill slots (8 bytes each)
         let raw_bytes = ((f.num_vregs as u32) + 2) * 8;
-        let frame_sz = (raw_bytes + 15) & (~(15 as u32));
+        let scratch_start = (raw_bytes + 15) & (~(15 as u32));
+        let frame_sz = scratch_start + f.scratch_bytes;
 
         // Prologue: stp x29, x30, [sp, #-16]!; mov x29, sp; sub sp, sp, #frame_sz
         asm.emit(0xA9BF7BFD); // stp x29, x30, [sp, #-16]!
         asm.add_imm(29, 31, 0); // mov x29, sp
         if (frame_sz > 0) {
-            asm.sub_imm(31, 31, frame_sz);
+            asm.adjust_sp(frame_sz, true);
         }
 
         // Store incoming C-ABI args x0..x7 into vreg slots 1..num_params
         var pi: u32 = 0;
         while (pi < f.num_params && pi < 8) {
-            asm.str_off(pi, 31, (pi + 1) * 8);
+            asm.store_slot(pi, (pi + 1));
+            pi += 1;
+        }
+
+        while (pi < f.num_params) {
+            asm.mov_imm64(10, (pi as u64 - 8) * 8 + 16);
+            asm.ldr_reg(9, 29, 10);
+            asm.store_slot(9, pi + 1);
             pi += 1;
         }
 
@@ -87,89 +162,145 @@ pub fn emit_arm64_aot(m: LirModule, target: TargetSpec) AOTObject {
             b_lbls.push(asm.new_label());
         }
 
+        let overflow = asm.new_label();
+        var uses_overflow = false;
         for (bi, blk in f.blocks) {
             asm.bind(b_lbls[bi]);
 
             for (inst in blk.insts) {
                 let op = inst.op;
+                let arithmetic = scalar_arithmetic_mode(inst);
                 if (op == .ConstI64) {
                     asm.mov_imm64(9, i64_bits(inst.imm));
-                    asm.str_off(9, 31, inst.dst * 8);
+                    asm.store_slot(9, inst.dst);
                 } else if (op == .Copy) {
-                    asm.ldr_off(9, 31, inst.a * 8);
-                    asm.str_off(9, 31, inst.dst * 8);
+                    asm.load_slot(9, inst.a);
+                    asm.store_slot(9, inst.dst);
+                } else if (arithmetic != 0) {
+                    asm.load_slot(0, inst.a);
+                    asm.load_slot(1, inst.b);
+                    asm.mov_imm64(2, arithmetic);
+                    asm.literal_address(f.source_path.bytes(), mut source_offset);
+                    asm.mov_imm64(4, inst.location.line as u64);
+                    asm.mov_imm64(5, inst.location.col as u64);
+                    asm.bl_sym("bhop_aot_arithmetic");
+                    asm.store_slot(0, inst.dst);
                 } else if (op == .Add || op == .AddOvf) {
-                    asm.ldr_off(9, 31, inst.a * 8);
-                    asm.ldr_off(10, 31, inst.b * 8);
-                    asm.add_reg(9, 9, 10);
-                    asm.str_off(9, 31, inst.dst * 8);
+                    asm.load_slot(9, inst.a);
+                    asm.load_slot(10, inst.b);
+                    asm.adds_reg(9, 9, 10);
+                    if (op == .AddOvf) {
+                        asm.b_cond(A64_VS, overflow);
+                        uses_overflow = true;
+                    }
+                    asm.store_slot(9, inst.dst);
                 } else if (op == .Sub || op == .SubOvf) {
-                    asm.ldr_off(9, 31, inst.a * 8);
-                    asm.ldr_off(10, 31, inst.b * 8);
+                    asm.load_slot(9, inst.a);
+                    asm.load_slot(10, inst.b);
                     asm.subs_reg(9, 9, 10);
-                    asm.str_off(9, 31, inst.dst * 8);
+                    if (op == .SubOvf) {
+                        asm.b_cond(A64_VS, overflow);
+                        uses_overflow = true;
+                    }
+                    asm.store_slot(9, inst.dst);
                 } else if (op == .AddImmOvf) {
-                    asm.ldr_off(9, 31, inst.a * 8);
+                    asm.load_slot(9, inst.a);
                     if (inst.imm >= 0 && inst.imm < 4096) {
-                        asm.add_imm(9, 9, inst.imm as u32);
+                        asm.adds_imm(9, 9, inst.imm as u32);
                     } else {
                         asm.mov_imm64(10, i64_bits(inst.imm));
-                        asm.add_reg(9, 9, 10);
+                        asm.adds_reg(9, 9, 10);
                     }
-                    asm.str_off(9, 31, inst.dst * 8);
+                    asm.b_cond(A64_VS, overflow);
+                    uses_overflow = true;
+                    asm.store_slot(9, inst.dst);
                 } else if (op == .SubImmOvf) {
-                    asm.ldr_off(9, 31, inst.a * 8);
+                    asm.load_slot(9, inst.a);
                     if (inst.imm >= 0 && inst.imm < 4096) {
-                        asm.sub_imm(9, 9, inst.imm as u32);
+                        asm.subs_imm(9, 9, inst.imm as u32);
                     } else {
                         asm.mov_imm64(10, i64_bits(inst.imm));
                         asm.subs_reg(9, 9, 10);
                     }
-                    asm.str_off(9, 31, inst.dst * 8);
+                    asm.b_cond(A64_VS, overflow);
+                    uses_overflow = true;
+                    asm.store_slot(9, inst.dst);
                 } else if (op == .Mul || op == .MulOvf) {
-                    asm.ldr_off(9, 31, inst.a * 8);
-                    asm.ldr_off(10, 31, inst.b * 8);
+                    asm.load_slot(9, inst.a);
+                    asm.load_slot(10, inst.b);
+                    if (op == .MulOvf) { asm.smulh(11, 9, 10); }
                     asm.mul(9, 9, 10);
-                    asm.str_off(9, 31, inst.dst * 8);
-                } else if (op == .SDiv) {
-                    asm.ldr_off(9, 31, inst.a * 8);
-                    asm.ldr_off(10, 31, inst.b * 8);
-                    asm.sdiv(9, 9, 10);
-                    asm.str_off(9, 31, inst.dst * 8);
-                } else if (op == .SRem) {
-                    asm.ldr_off(9, 31, inst.a * 8);
-                    asm.ldr_off(10, 31, inst.b * 8);
-                    asm.sdiv(11, 9, 10);
-                    asm.msub(9, 11, 10, 9);
-                    asm.str_off(9, 31, inst.dst * 8);
+                    if (op == .MulOvf) {
+                        asm.cmp_sign_extension(11, 9);
+                        asm.b_cond(A64_NE, overflow);
+                        uses_overflow = true;
+                    }
+                    asm.store_slot(9, inst.dst);
                 } else if (op == .NegOvf) {
-                    asm.ldr_off(9, 31, inst.a * 8);
+                    asm.load_slot(9, inst.a);
                     asm.negs(9, 9);
-                    asm.str_off(9, 31, inst.dst * 8);
+                    asm.b_cond(A64_VS, overflow);
+                    uses_overflow = true;
+                    asm.store_slot(9, inst.dst);
                 } else if (op == .NotBool) {
-                    asm.ldr_off(9, 31, inst.a * 8);
+                    asm.load_slot(9, inst.a);
                     asm.cmp_imm(9, 0);
                     asm.cset(9, A64_EQ);
-                    asm.str_off(9, 31, inst.dst * 8);
+                    asm.store_slot(9, inst.dst);
                 } else if (op == .ICmp) {
-                    asm.ldr_off(9, 31, inst.a * 8);
-                    asm.ldr_off(10, 31, inst.b * 8);
+                    asm.load_slot(9, inst.a);
+                    asm.load_slot(10, inst.b);
                     asm.cmp_reg(9, 10);
                     asm.cset(9, a64_cond_from_lir(inst.cond));
-                    asm.str_off(9, 31, inst.dst * 8);
-                } else if (op == .CallDirect) {
-                    let callee_name = m.fns[inst.imm as usize].name;
+                    asm.store_slot(9, inst.dst);
+                } else if (op == .SourceAddr) {
+                    asm.literal_address(f.source_path.bytes(), mut source_offset);
+                    asm.store_slot(3, inst.dst);
+                } else if (op == .LiteralAddr) {
+                    var offset: ?usize = null;
+                    asm.literal_address(f.literals[inst.imm as usize][..], mut offset);
+                    asm.store_slot(3, inst.dst);
+                } else if (op == .ScratchAddr) {
+                    asm.add_imm(9, 31, 0);
+                    asm.mov_imm64(10, scratch_start as u64);
+                    asm.add_reg(9, 9, 10);
+                    asm.store_slot(9, inst.dst);
+                } else if (op == .LoadOff) {
+                    asm.load_slot(9, inst.a);
+                    asm.mov_imm64(11, i64_bits(inst.imm));
+                    asm.ldr_reg(10, 9, 11);
+                    asm.store_slot(10, inst.dst);
+                } else if (op == .StoreOff) {
+                    asm.load_slot(9, inst.a);
+                    asm.load_slot(10, inst.b);
+                    asm.mov_imm64(11, i64_bits(inst.imm));
+                    asm.str_reg(10, 9, 11);
+                } else if (op == .CallDirect || op == .CallExternal) {
+                    let callee_name = if (op == .CallExternal) f.extern_names[inst.imm as usize] else aot_symbol_name(m.fns[inst.imm as usize].name);
                     let astart = inst.extra_a as usize;
                     let acnt = inst.extra_b as usize;
                     var ai: usize = 0;
                     while (ai < acnt && ai < 8) {
                         let vr = f.call_args[astart + ai];
-                        asm.ldr_off(ai as u32, 31, vr * 8);
+                        asm.load_slot(ai as u32, vr);
                         ai += 1;
                     }
+                    let stack_bytes = if (acnt > 8) (((acnt - 8) * 8 + 15) & ~(15 as usize)) as u32 else 0;
+                    if (stack_bytes != 0) {
+                        asm.add_imm(12, 31, 0);
+                        asm.adjust_sp(stack_bytes, true);
+                        while (ai < acnt) {
+                            asm.mov_imm64(11, f.call_args[astart + ai] as u64 * 8);
+                            asm.ldr_reg(9, 12, 11);
+                            asm.mov_imm64(11, (ai as u64 - 8) * 8);
+                            asm.str_reg(9, 31, 11);
+                            ai += 1;
+                        }
+                    }
                     asm.bl_sym(callee_name);
+                    if (stack_bytes != 0) { asm.adjust_sp(stack_bytes, false); }
                     if (inst.dst != VREG_NONE) {
-                        asm.str_off(0, 31, inst.dst * 8);
+                        asm.store_slot(0, inst.dst);
                     }
                 }
             }
@@ -182,8 +313,8 @@ pub fn emit_arm64_aot(m: LirModule, target: TargetSpec) AOTObject {
                     }
                 },
                 .BrCond(bc) => {
-                    asm.ldr_off(9, 31, bc.a * 8);
-                    asm.ldr_off(10, 31, bc.b * 8);
+                    asm.load_slot(9, bc.a);
+                    asm.load_slot(10, bc.b);
                     asm.cmp_reg(9, 10);
                     asm.b_cond(a64_cond_from_lir(bc.cond), b_lbls[bc.true_bb as usize]);
                     if ((bc.false_bb as usize) != bi + 1) {
@@ -191,7 +322,7 @@ pub fn emit_arm64_aot(m: LirModule, target: TargetSpec) AOTObject {
                     }
                 },
                 .BrZero(bz) => {
-                    asm.ldr_off(9, 31, bz.a * 8);
+                    asm.load_slot(9, bz.a);
                     asm.cbz(9, b_lbls[bz.zero_bb as usize]);
                     if ((bz.nonzero_bb as usize) != bi + 1) {
                         asm.b(b_lbls[bz.nonzero_bb as usize]);
@@ -199,10 +330,10 @@ pub fn emit_arm64_aot(m: LirModule, target: TargetSpec) AOTObject {
                 },
                 .Ret(rt) => {
                     if (rt.val != VREG_NONE) {
-                        asm.ldr_off(0, 31, rt.val * 8);
+                        asm.load_slot(0, rt.val);
                     }
                     if (frame_sz > 0) {
-                        asm.add_imm(31, 31, frame_sz);
+                        asm.adjust_sp(frame_sz, false);
                     }
                     asm.emit(0xA8C17BFD); // ldp x29, x30, [sp], #16
                     asm.ret();
@@ -210,9 +341,13 @@ pub fn emit_arm64_aot(m: LirModule, target: TargetSpec) AOTObject {
             }
         }
 
+        if (uses_overflow) {
+            asm.bind(overflow);
+            asm.bl_sym("bhop_aot_integer_overflow");
+        }
         let fn_end = asm.byte_pos();
         syms.push(AOTSymbol{
-            name = f.name,
+            name = aot_symbol_name(f.name),
             offset = fn_start,
             size = fn_end - fn_start,
             is_global = true,
@@ -270,9 +405,10 @@ pub fn emit_x86_64_aot(m: LirModule, target: TargetSpec) AOTObject {
 
     for (f in m.fns) {
         let fn_start = asm.byte_pos();
+        var source_offset: ?usize = null;
 
         let raw_bytes = ((f.num_vregs as i32) + 2) * 8;
-        let frame_sz = ((raw_bytes + 15) / 16) * 16;
+        let frame_sz = ((raw_bytes + 15) / 16) * 16 + f.scratch_bytes as i32;
 
         // Prologue: push rbp; mov rbp, rsp; sub rsp, frame_sz
         asm.push_reg(X_RBP);
@@ -288,31 +424,57 @@ pub fn emit_x86_64_aot(m: LirModule, target: TargetSpec) AOTObject {
             pi += 1;
         }
 
+        while (pi < f.num_params as usize) {
+            asm.load_mem(X_RAX, X_RBP, 16 + (pi as i32 - 6) * 8);
+            asm.store_mem(X_RBP, x64_slot_disp((pi + 1) as u32), X_RAX);
+            pi += 1;
+        }
+
         var b_lbls = List[Label].with_capacity(f.blocks.len());
         for (_ in 0..f.blocks.len()) {
             b_lbls.push(asm.new_label());
         }
 
+        let overflow = asm.new_label();
+        var uses_overflow = false;
         for (bi, blk in f.blocks) {
             asm.bind(b_lbls[bi]);
 
             for (inst in blk.insts) {
                 let op = inst.op;
+                let arithmetic = scalar_arithmetic_mode(inst);
                 if (op == .ConstI64) {
                     asm.mov_imm64(X_RAX, i64_bits(inst.imm));
                     asm.store_mem(X_RBP, x64_slot_disp(inst.dst), X_RAX);
                 } else if (op == .Copy) {
                     asm.load_mem(X_RAX, X_RBP, x64_slot_disp(inst.a));
                     asm.store_mem(X_RBP, x64_slot_disp(inst.dst), X_RAX);
+                } else if (arithmetic != 0) {
+                    asm.load_mem(X_RDI, X_RBP, x64_slot_disp(inst.a));
+                    asm.load_mem(X_RSI, X_RBP, x64_slot_disp(inst.b));
+                    asm.mov_imm64(X_RDX, arithmetic);
+                    asm.literal_address(f.source_path.bytes(), mut source_offset);
+                    asm.mov_imm64(X_R8, inst.location.line as u64);
+                    asm.mov_imm64(X_R9, inst.location.col as u64);
+                    asm.call_sym("bhop_aot_arithmetic");
+                    asm.store_mem(X_RBP, x64_slot_disp(inst.dst), X_RAX);
                 } else if (op == .Add || op == .AddOvf) {
                     asm.load_mem(X_RAX, X_RBP, x64_slot_disp(inst.a));
                     asm.load_mem(X_RCX, X_RBP, x64_slot_disp(inst.b));
                     asm.add_rr(X_RAX, X_RCX);
+                    if (op == .AddOvf) {
+                        asm.jcc(XCC_O, overflow);
+                        uses_overflow = true;
+                    }
                     asm.store_mem(X_RBP, x64_slot_disp(inst.dst), X_RAX);
                 } else if (op == .Sub || op == .SubOvf) {
                     asm.load_mem(X_RAX, X_RBP, x64_slot_disp(inst.a));
                     asm.load_mem(X_RCX, X_RBP, x64_slot_disp(inst.b));
                     asm.sub_rr(X_RAX, X_RCX);
+                    if (op == .SubOvf) {
+                        asm.jcc(XCC_O, overflow);
+                        uses_overflow = true;
+                    }
                     asm.store_mem(X_RBP, x64_slot_disp(inst.dst), X_RAX);
                 } else if (op == .AddImmOvf) {
                     asm.load_mem(X_RAX, X_RBP, x64_slot_disp(inst.a));
@@ -322,6 +484,8 @@ pub fn emit_x86_64_aot(m: LirModule, target: TargetSpec) AOTObject {
                         asm.mov_imm64(X_RCX, i64_bits(inst.imm));
                         asm.add_rr(X_RAX, X_RCX);
                     }
+                    asm.jcc(XCC_O, overflow);
+                    uses_overflow = true;
                     asm.store_mem(X_RBP, x64_slot_disp(inst.dst), X_RAX);
                 } else if (op == .SubImmOvf) {
                     asm.load_mem(X_RAX, X_RBP, x64_slot_disp(inst.a));
@@ -331,27 +495,23 @@ pub fn emit_x86_64_aot(m: LirModule, target: TargetSpec) AOTObject {
                         asm.mov_imm64(X_RCX, i64_bits(inst.imm));
                         asm.sub_rr(X_RAX, X_RCX);
                     }
+                    asm.jcc(XCC_O, overflow);
+                    uses_overflow = true;
                     asm.store_mem(X_RBP, x64_slot_disp(inst.dst), X_RAX);
                 } else if (op == .Mul || op == .MulOvf) {
                     asm.load_mem(X_RAX, X_RBP, x64_slot_disp(inst.a));
                     asm.load_mem(X_RCX, X_RBP, x64_slot_disp(inst.b));
                     asm.imul_rr(X_RAX, X_RCX);
+                    if (op == .MulOvf) {
+                        asm.jcc(XCC_O, overflow);
+                        uses_overflow = true;
+                    }
                     asm.store_mem(X_RBP, x64_slot_disp(inst.dst), X_RAX);
-                } else if (op == .SDiv) {
-                    asm.load_mem(X_RAX, X_RBP, x64_slot_disp(inst.a));
-                    asm.load_mem(X_RCX, X_RBP, x64_slot_disp(inst.b));
-                    asm.cqo();
-                    asm.idiv_r(X_RCX);
-                    asm.store_mem(X_RBP, x64_slot_disp(inst.dst), X_RAX);
-                } else if (op == .SRem) {
-                    asm.load_mem(X_RAX, X_RBP, x64_slot_disp(inst.a));
-                    asm.load_mem(X_RCX, X_RBP, x64_slot_disp(inst.b));
-                    asm.cqo();
-                    asm.idiv_r(X_RCX);
-                    asm.store_mem(X_RBP, x64_slot_disp(inst.dst), X_RDX);
                 } else if (op == .NegOvf) {
                     asm.load_mem(X_RAX, X_RBP, x64_slot_disp(inst.a));
                     asm.neg_r(X_RAX);
+                    asm.jcc(XCC_O, overflow);
+                    uses_overflow = true;
                     asm.store_mem(X_RBP, x64_slot_disp(inst.dst), X_RAX);
                 } else if (op == .NotBool) {
                     asm.load_mem(X_RAX, X_RBP, x64_slot_disp(inst.a));
@@ -366,8 +526,25 @@ pub fn emit_x86_64_aot(m: LirModule, target: TargetSpec) AOTObject {
                     asm.setcc_al(x64_cc_from_lir(inst.cond));
                     asm.movzx_r64_al(X_RAX);
                     asm.store_mem(X_RBP, x64_slot_disp(inst.dst), X_RAX);
-                } else if (op == .CallDirect) {
-                    let callee_name = m.fns[inst.imm as usize].name;
+                } else if (op == .SourceAddr) {
+                    asm.literal_address(f.source_path.bytes(), mut source_offset);
+                    asm.store_mem(X_RBP, x64_slot_disp(inst.dst), X_RCX);
+                } else if (op == .LiteralAddr) {
+                    var offset: ?usize = null;
+                    asm.literal_address(f.literals[inst.imm as usize][..], mut offset);
+                    asm.store_mem(X_RBP, x64_slot_disp(inst.dst), X_RCX);
+                } else if (op == .ScratchAddr) {
+                    asm.store_mem(X_RBP, x64_slot_disp(inst.dst), X_RSP);
+                } else if (op == .LoadOff) {
+                    asm.load_mem(X_RAX, X_RBP, x64_slot_disp(inst.a));
+                    asm.load_mem(X_RCX, X_RAX, inst.imm as i32);
+                    asm.store_mem(X_RBP, x64_slot_disp(inst.dst), X_RCX);
+                } else if (op == .StoreOff) {
+                    asm.load_mem(X_RAX, X_RBP, x64_slot_disp(inst.a));
+                    asm.load_mem(X_RCX, X_RBP, x64_slot_disp(inst.b));
+                    asm.store_mem(X_RAX, inst.imm as i32, X_RCX);
+                } else if (op == .CallDirect || op == .CallExternal) {
+                    let callee_name = if (op == .CallExternal) f.extern_names[inst.imm as usize] else aot_symbol_name(m.fns[inst.imm as usize].name);
                     let astart = inst.extra_a as usize;
                     let acnt = inst.extra_b as usize;
                     var ai: usize = 0;
@@ -376,7 +553,17 @@ pub fn emit_x86_64_aot(m: LirModule, target: TargetSpec) AOTObject {
                         asm.load_mem(x64_arg_reg(ai), X_RBP, x64_slot_disp(vr));
                         ai += 1;
                     }
+                    let stack_bytes = if (acnt > 6) (((acnt - 6) * 8 + 15) & ~(15 as usize)) as i32 else 0;
+                    if (stack_bytes != 0) {
+                        asm.alu_ri32(5, X_RSP, stack_bytes);
+                        while (ai < acnt) {
+                            asm.load_mem(X_RAX, X_RBP, x64_slot_disp(f.call_args[astart + ai]));
+                            asm.store_mem(X_RSP, (ai as i32 - 6) * 8, X_RAX);
+                            ai += 1;
+                        }
+                    }
                     asm.call_sym(callee_name);
+                    if (stack_bytes != 0) { asm.alu_ri32(0, X_RSP, stack_bytes); }
                     if (inst.dst != VREG_NONE) {
                         asm.store_mem(X_RBP, x64_slot_disp(inst.dst), X_RAX);
                     }
@@ -418,9 +605,13 @@ pub fn emit_x86_64_aot(m: LirModule, target: TargetSpec) AOTObject {
             }
         }
 
+        if (uses_overflow) {
+            asm.bind(overflow);
+            asm.call_sym("bhop_aot_integer_overflow");
+        }
         let fn_end = asm.byte_pos();
         syms.push(AOTSymbol{
-            name = f.name,
+            name = aot_symbol_name(f.name),
             offset = fn_start,
             size = fn_end - fn_start,
             is_global = true,

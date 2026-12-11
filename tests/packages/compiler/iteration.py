@@ -52,10 +52,25 @@ def check_inputs(root):
     assert [(d["file"], d["line"], d["col"], d["slug"]) for d in errors] == [
         (str(imported), 2, col, "invalid-utf8") for col in (3, 4)
     ]
+    if os.name == "posix" and os.geteuid() != 0:
+        imported.chmod(0)
+        try:
+            diag, = check(source, 2)
+            assert (diag["severity"], diag["slug"], diag["file"]) == ("fatal", "cannot-read", str(imported))
+        finally:
+            imported.chmod(0o600)
     imported.unlink()
-    imported.mkdir()  # Listing succeeds, reading the selected source fails.
-    diag, = check(source, 2)
-    assert (diag["severity"], diag["slug"], diag["file"]) == ("fatal", "cannot-read", str(imported))
+    imported.mkdir()  # A directory ending in .bhop is a subdirectory, not a source.
+    diag, = check(source, 1)
+    assert diag["slug"] == "unknown-module"
+    if hasattr(os, "mkfifo"):
+        fifo = dep / "pipe.bhop"
+        os.mkfifo(fifo)
+        (dep / "link.bhop").symlink_to(fifo)
+        (dep / "implementation").write_text("pub fn f() {}")
+        (dep / "regular.bhop").symlink_to("implementation")
+        source.write_text('import "dep"; pub fn main() { dep.f(); }')
+        assert not check(source, 0)
 
     reader_case = ROOT / "tests/conformance/std/io-reader-try-for.bhop"
     source.write_text(reader_case.read_text().replace("try for (", "for ("))
