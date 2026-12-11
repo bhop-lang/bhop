@@ -1,6 +1,6 @@
 # Self-hosted compiler
 
-`bhopc-ng check` accepts a file or module directory. `bhopc-ng build <input> -o <executable>` type-checks the program and runs KIR flow analysis, LIR optimization, native object emission and host linking. The build currently uses the runtime archive under `bootstrap/build/runtime` in the distribution containing `lib/std`. Scalar calls and control flow work on the supported host targets. Lowering still rejects many language constructs, and checking and lowering unused imported bodies can prevent a build.
+`bhopc-ng check` accepts a file or module directory. `bhopc-ng build <input> -o <executable>` type-checks the program and runs KIR flow analysis, LIR optimization, native object emission and host linking. The build currently uses the runtime archive under `bootstrap/build/runtime` in the distribution containing `lib/std`. Scalar calls and control flow work on the supported host targets. The executable body plan starts at the root module’s main function, follows resolved references and destructors into imported modules, and assigns the selected bodies their KIR function indices. Application bodies are type-checked before selection.
 
 ## Reproducing the front-end measurement
 
