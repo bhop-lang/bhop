@@ -43,6 +43,8 @@ The 1,682 passes comprise 651 of 1,411 check/parse fixtures and 1,031 of 1,350 s
 
 On the 2,762 fixtures at `34878e9`, the interface and generic-bound changes increased front-end passes from 1,688 to 1,817. All previously passing fixtures still pass. Chapter 08 increased from 117 to 205 of 346. Bootstrap passed all 2,762 front-end checks.
 
+Finite instantiation brings the same fixture tree to 1,856/2,762 front-end passes, including 244/346 in chapter 08 and all 56 `finite-*` fixtures. The normal runner passes 770/2,762. The CLI at this measurement implements `check` only.
+
 ## Architecture and remaining gaps
 
 - **Module loading and symbols.** The loader assigns a source ID to each file and resolves its import edges. Semantic analysis collects module declarations, resolves signatures, and checks bodies with per-file import aliases and expression tables. Symbol metadata carries facts such as generic arity across file boundaries. Interface requirements and generic bounds carry resolved types from their declarations. The checker specializes them with the use site's arguments and checks method visibility there. Constant evaluation still uses the declaring file's AST. Cross-file forward references need an explicit declaration-resolution order.
