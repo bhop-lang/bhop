@@ -3633,6 +3633,23 @@ def case_info_manifest_root(compiler, tmp):
             raise Failure(f"info-root {root!r}: {result.stdout!r} {result.stderr!r}")
 
 
+def case_leading_zero_hints(compiler, tmp):
+    import subprocess
+    from pathlib import Path
+    digits = "12345670" * 5
+    src = Path(tmp) / "leading_zero.bhop"
+    for value, hint in (
+        ("09", "write `9`"),
+        ("t.01", "write `1`"),
+        ("0" + digits, f"write `0o{digits}` for octal or `{digits}` for decimal"),
+        ("0" + digits + "1", "use an `0o` prefix for octal"),
+    ):
+        src.write_text("fn f(t: (i32, i32)) { let x = " + value + "; }\n", encoding="utf-8")
+        r = subprocess.run(compiler + ["check", str(src)], capture_output=True, text=True, timeout=TIMEOUT)
+        if r.returncode != 1 or "error[leading-zero]" not in r.stderr or hint not in r.stderr:
+            raise Failure(f"expected {hint!r} for {value}: {r.stderr!r}")
+
+
 def case_info_queries(compiler, tmp):
     import subprocess
 
@@ -4635,6 +4652,7 @@ CASES = [
     ("fetch-cache-paths", case_fetch_cache_paths),
     ("check-unicode-path", case_check_unicode_path),
     ("info-manifest-root", case_info_manifest_root),
+    ("leading-zero-hints", case_leading_zero_hints),
     ("info-queries", case_info_queries),
     ("info-error-hints", case_info_error_hints),
     ("fmt-unicode-directory", case_fmt_unicode_directory),

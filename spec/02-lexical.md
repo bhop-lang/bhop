@@ -110,7 +110,15 @@ octal:   0o755
 binary:  0b1010_0101
 ```
 
-A leading `0` does not mean octal. Underscores may separate digits, and only
+A decimal integer literal other than `0` cannot begin with `0`: `007`,
+`0777`, `00` and `0_1` are errors, because C reads `0777` as octal 511, and
+reading it as decimal 777 would change the value of a constant copied from
+C. Octal is written `0o777`. The rule is about integers: leading zeros are
+valid in a floating-point literal (`00.5`, `01.5`), in an exponent
+(`1e-007`) and after a prefix (`0x00FF`, `0o007`). A tuple index is a
+decimal integer literal, so `t.01` is an error too.
+
+Underscores may separate digits, and only
 digits: `1_000` and `0xFF_FF` are valid, `1_`, `0x_FF` and `1__0` are not.
 
 A numeric literal is read together with any letters, digits and `_` that
