@@ -3017,19 +3017,22 @@ static void opt_func(Arena *arena, LirFunc *f, LirOptStats *stats, ByteSets *set
                     }
                 }
                 if (div_idx < 0) continue;
-                /* Verify qv is only used by this icmp in bb. */
+                /* Verify qv is only used by this icmp across the entire function. */
                 uint32_t uses = 0;
-                for (uint32_t kk = 0; kk < bb->insts.len; kk++) {
-                    const LirInst *kn = &bb->insts.items[kk];
-                    if (kn->a == qv) uses++;
-                    if (kn->b == qv) uses++;
-                    if (lir_has_call_args(kn->op)) {
-                        for (uint32_t m = 0; m < kn->nargs; m++)
-                            if (f->call_args.items[kn->first_arg + m] == qv) uses++;
+                for (uint32_t b2 = 0; b2 < nb && uses <= 1; b2++) {
+                    const LirBlock *bb2 = &f->blocks.items[b2];
+                    for (uint32_t kk = 0; kk < bb2->insts.len && uses <= 1; kk++) {
+                        const LirInst *kn = &bb2->insts.items[kk];
+                        if (kn->a == qv) uses++;
+                        if (kn->b == qv) uses++;
+                        if (lir_has_call_args(kn->op)) {
+                            for (uint32_t m = 0; m < kn->nargs; m++)
+                                if (f->call_args.items[kn->first_arg + m] == qv) uses++;
+                        }
                     }
+                    if (bb2->term.val == qv) uses++;
+                    if (bb2->term.val2 == qv) uses++;
                 }
-                if (bb->term.val == qv) uses++;
-                if (bb->term.val2 == qv) uses++;
                 if (uses == 1) {
                     icmp_div[ii] = div_idx;
                     del_div[div_idx] = true;

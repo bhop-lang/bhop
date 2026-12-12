@@ -249,6 +249,40 @@ static bool is_type_start(TokKind k)
            k == T_QUEST || k == T_AMP || k == T_SHARED || k == T_DYN || k == T_FN;
 }
 
+/* Returns true if `]` at `rbracket_idx` closes an index/slice expression
+ * (like `a[i]` or `a[i][j]`) rather than a slice/array type (`[]T`, `[4]T`, `[4][4]&T`). */
+static bool is_index_rbracket(const Token *toks, uint32_t rbracket_idx, bool in_header)
+{
+    if (in_header)
+        return false;
+    uint32_t idx = rbracket_idx;
+    while (idx > 0 && toks[idx].kind == T_RBRACKET) {
+        /* Empty `[]` is always a slice type, never an index expression. */
+        if (toks[idx - 1].kind == T_LBRACKET)
+            return false;
+        int depth = 1;
+        uint32_t j = idx;
+        while (j > 0 && depth > 0) {
+            j--;
+            if (toks[j].kind == T_RBRACKET)
+                depth++;
+            else if (toks[j].kind == T_LBRACKET)
+                depth--;
+        }
+        if (depth != 0 || j == 0)
+            return false;
+        TokKind before = toks[j - 1].kind;
+        if (before == T_RBRACKET) {
+            idx = j - 1;
+            continue;
+        }
+        return before == T_IDENT || before == T_RPAREN || before == T_SELF ||
+               before == T_SELF_TYPE || before == T_RBRACE || before == T_STRING ||
+               before == T_BSTRING || before == T_BANG;
+    }
+    return false;
+}
+
 static bool is_unary_tok(const Token *toks, uint32_t ntoks, uint32_t idx)
 {
     TokKind cur = toks[idx].kind;
@@ -259,11 +293,16 @@ static bool is_unary_tok(const Token *toks, uint32_t ntoks, uint32_t idx)
         return true;
     if (cur == T_QUEST)
         return true; /* `?T` optional type (postfix uses `?.` / `??`) */
-    if (cur == T_MINUS || cur == T_STAR)
+    if (cur == T_MINUS || cur == T_STAR) {
+        if (cur == T_STAR && prev == T_RBRACKET && !is_index_rbracket(toks, idx - 1, false))
+            return true; /* `[]*T` / `[4]*T` */
         return is_prefix_context(prev);
+    }
     if (cur == T_AMP) {
         if (next == T_MUT)
             return true; /* `&mut T` / `&mut x` is always prefix */
+        if (prev == T_RBRACKET && !is_index_rbracket(toks, idx - 1, false))
+            return true; /* `[]&T` / `[4]&T` */
         return is_prefix_context(prev);
     }
     if (cur == T_BANG) {
@@ -282,6 +321,23 @@ static bool is_error_union_bang(const Token *toks, uint32_t ntoks, uint32_t idx)
         return false;
     TokKind next = idx + 1 < ntoks ? toks[idx + 1].kind : T_EOF;
     return is_type_start(next);
+}
+
+static bool is_continuation_line(TokKind prev, TokKind cur)
+{
+    if (cur == T_RBRACE || cur == T_RPAREN || cur == T_RBRACKET || cur == T_LBRACE)
+        return false;
+    if (prev == T_SEMI || prev == T_LBRACE || prev == T_RBRACE || prev == T_COMMA ||
+        prev == T_LPAREN || prev == T_LBRACKET)
+        return false;
+    if (is_binary_op(prev) || prev == T_DOT || prev == T_QUEST_DOT ||
+        prev == T_DOTDOT || prev == T_DOTDOT_EQ ||
+        prev == T_AS || prev == T_IS || prev == T_CATCH)
+        return true;
+    if (is_binary_op(cur) || cur == T_DOT || cur == T_QUEST_DOT ||
+        cur == T_AS || cur == T_IS || cur == T_CATCH)
+        return true;
+    return false;
 }
 
 static bool need_space_between(const Token *toks, uint32_t ntoks, uint32_t prev_idx, uint32_t cur_idx,
@@ -352,9 +408,13 @@ static bool need_space_between(const Token *toks, uint32_t ntoks, uint32_t prev_
     if (cur == T_QUEST_DOT)
         return false;
     if (cur == T_DOT) {
-        /* Member access (`a.b`, `f().b`, `xs[0].b`, `self.x`) vs leading-dot (`.None`, `= .Rect`). */
+        /* Member access (`a.b`, `f().b`, `xs[0].b`, `self.x`, `"abc".bytes()`, `t.0.1`)
+         * vs leading-dot (`.None`, `= .Rect`). */
         if (prev == T_IDENT || prev == T_RPAREN || prev == T_RBRACKET ||
-            prev == T_SELF || prev == T_SELF_TYPE || prev == T_RBRACE)
+            prev == T_SELF || prev == T_SELF_TYPE || prev == T_RBRACE ||
+            prev == T_STRING || prev == T_BSTRING || prev == T_CSTRING ||
+            prev == T_INT || prev == T_FLOAT || prev == T_CHAR ||
+            prev == T_TRUE || prev == T_FALSE)
             return false;
         if (prev == T_BANG && !is_error_union_bang(toks, ntoks, prev_idx) && !is_unary_tok(toks, ntoks, prev_idx))
             return false;
@@ -391,10 +451,13 @@ static bool need_space_between(const Token *toks, uint32_t ntoks, uint32_t prev_
         return true;
     }
 
-    /* Slice/array types: `[]T`, `[]mut T`, `[4]i64`, `[]?T`, `[]&T`, `[4][4]f32`. */
+    /* Slice/array types: `[]T`, `[]mut T`, `[4]i64`, `[]?T`, `[]&T`, `[]*T`, `[4][4]f32`.
+     * When `]` closes an indexing expression (`a[i] & b`, `a[i] * b`), `&`/`*` are binary. */
     if (prev == T_RBRACKET) {
+        if ((cur == T_AMP || cur == T_STAR) && is_index_rbracket(toks, prev_idx, in_header))
+            return true;
         if (cur == T_IDENT || cur == T_SELF_TYPE || cur == T_MUT ||
-            cur == T_QUEST || cur == T_AMP || cur == T_DYN || cur == T_SHARED || cur == T_FN)
+            cur == T_QUEST || cur == T_AMP || cur == T_STAR || cur == T_DYN || cur == T_SHARED || cur == T_FN)
             return false;
         return true;
     }
@@ -566,7 +629,8 @@ static void emit_token_range(FmtBuf *out, const unsigned char *text, const Token
             }
 
             /* Closing delimiter on its own line dedents before emitting. */
-            int comment_indent = *indent;
+            bool is_cont = is_continuation_line(prev, cur);
+            int comment_indent = *indent + (is_cont ? 1 : 0);
             bool dedented_for_close = false;
             if (is_closing && *sp > 0) {
                 DelimFrame top = stack[*sp - 1];
@@ -613,7 +677,10 @@ static void emit_token_range(FmtBuf *out, const unsigned char *text, const Token
 
         /* Emit indentation or horizontal spacing before token `i`. */
         if (*at_line_start) {
-            fb_indent(out, *indent);
+            int line_indent = *indent;
+            if (i > start_tok && is_continuation_line(toks[i - 1].kind, cur))
+                line_indent++;
+            fb_indent(out, line_indent);
             *at_line_start = false;
         } else if (i > start_tok) {
             if (need_space_between(toks, ntoks, i - 1, i, *in_header))
