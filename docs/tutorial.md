@@ -48,8 +48,8 @@ fn describe_user() {
 
 ## 3. Strings and UTF-8
 
-`str` is always valid UTF-8 and reference-counted. `s.len()` is in bytes, and
-raw slicing `s[i..j]` traps if an index is not on a UTF-8 character boundary.
+`str` is always valid UTF-8 and reference-counted. `s.len()` and `s[i..j]` count Unicode scalars.
+For example, `"aéz"[1..2]` gives `"é"`. Use `s.byte_len()` and `s.bytes()` for binary formats.
 Always prefer BunnyHopper's standard UTF-8 safe string methods (`bhopc info str`):
 
 ```c

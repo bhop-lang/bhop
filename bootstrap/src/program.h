@@ -949,7 +949,7 @@ typedef enum {
     SQ_NONE,        /* not indexed */
     SQ_ARRAY,       /* by the compiler (5.7) */
     SQ_SLICE,
-    SQ_STR,         /* its bytes; not Index[u8] */
+    SQ_STR,         /* Unicode scalars; not an Index place */
     SQ_LIST,        /* a List, as its slice */
     SQ_BUILDER,     /* a StringBuilder's bytes, read-only; not Index[u8] */
     SQ_AT,          /* through `at`, and `at_mut` for a mutable place */

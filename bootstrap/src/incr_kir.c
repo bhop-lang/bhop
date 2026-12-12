@@ -27,7 +27,7 @@
 #include "types.h"
 
 /* Bumped whenever the encoding below or the meaning of KIR changes. */
-#define KIR_VERSION 45
+#define KIR_VERSION 46
 
 Hash incr_kir_key(Hash unit_key)
 {

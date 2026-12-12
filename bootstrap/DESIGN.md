@@ -2854,9 +2854,9 @@ for a literal; a string made at run time (`bhop_str_from_bytes`,
 count and an optional separately owned byte allocation. Copied strings keep
 bytes inline after the owner; adopted lists retain their original allocation.
 The last release frees that separate allocation, if present, then the owner.
-Both forms use the same retain/release and slicing operations, so `s[i..j]` shares (`KB_STR_PART`, `bhop_str_part`, which
-panics with `not-char-boundary` after the range checks; `..=` tests
-`j + 1`). `s[i]` is a `u8`, and `s.bytes()` is `KB_STR_BYTES`, a `[]u8`
+Both forms share storage for slicing (`KB_STR_PART`). Brackets use scalar
+positions (`KB_SCALAR_AT`, `KB_SCALAR_OFFSET`); explicit `slice_bytes`
+checks byte bounds before scalar boundaries. `s.bytes()` is `KB_STR_BYTES`, a `[]u8`
 that borrows the `str`. An `Error` holding a `str` releases it
 (`bhop_error_drop`). The methods of `str` and `[]u8` are BunnyHopper in
 `lib/std/prelude/str.bhop`, declared on the std aliases `Str` and `Bytes`,

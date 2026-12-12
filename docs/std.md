@@ -189,11 +189,10 @@ type for bytes, and every string function that makes sense on bytes is also
 available on `[]u8` through `s.bytes()`, so there is one API, not two (Go's
 `strings`/`bytes` duplication).
 
-- Indexing and slicing are by byte offset (spec 5.7): `s[i]` is a `u8`, and
-  `s[i..j]` is a `str` sharing the buffer, without a copy. A bound past the
-  length, or a start after the end, traps with `index-out-of-bounds`; then a
-  bound inside a UTF-8 sequence traps with `not-char-boundary`. For
-  `s[i..=j]` the end offset `j + 1` is tested.
+- Indexing and slicing use Unicode scalar positions (spec 5.7), not grapheme
+  clusters. `s[i]` is a `char`; `s[i..j]` shares storage. Looking up a
+  position can take linear time. Use `s.chars()` for a single-pass traversal.
+  A reversed or out-of-bounds range traps with `index-out-of-bounds`.
 - `s.bytes()` is a view expression (spec 3.6): it gives the string's bytes
   as a read-only `[]u8`, without a copy, and is written only where a view
   expression may be, as an argument, a method receiver or the operand of a
@@ -213,13 +212,17 @@ available on `[]u8` through `s.bytes()`, so there is one API, not two (Go's
 
 | Method | Result |
 |---|---|
-| `len(self) usize` | the length in bytes |
+| `len(self) usize` | number of Unicode scalars |
+| `byte_len(self) usize` | UTF-8 byte length, in constant time |
+| `slice_bytes(self, start: usize, end: usize) str`, `slice_bytes_from(self, start: usize) str` | shared exact byte range or suffix. Checks range first, then traps with `not-char-boundary` if a bound splits a scalar |
 | `bytes(self) []u8` | the bytes, a view expression (above) |
 | `prefix_bytes(self, budget: usize) str`, `suffix_bytes(self, budget: usize) str` | longest prefix or suffix fitting the byte budget without splitting a Unicode scalar; shares storage and returns the entire string if it fits |
 | `chars(self) Chars` | the `char`s, for `for (c in s.chars())` (below) |
-| `char_indices(self) CharIndices` | each `char` with its byte offset, for `for (i, c in s.char_indices())` |
-| `find(self, sub: str) ?usize` | the offset of the first `sub`; `find("")` is 0 |
-| `rfind(self, sub: str) ?usize` | the offset of the last `sub`; `rfind("")` is `len()` |
+| `char_indices(self) CharIndices` | each `char` with its scalar index, for `for (i, c in s.char_indices())` |
+| `char_byte_indices(self) CharIndices` | each `char` with its byte offset |
+| `find_bytes(self, sub: str) ?usize`, `rfind_bytes(self, sub: str) ?usize` | byte offset of the first or last match |
+| `find(self, sub: str) ?usize` | the scalar index of the first `sub`; `find("")` is 0 |
+| `rfind(self, sub: str) ?usize` | the scalar index of the last `sub`; `rfind("")` is `len()` |
 | `contains(self, sub: str) bool` | whether `sub` occurs |
 | `starts_with(self, prefix: str) bool`, `ends_with(self, suffix: str) bool` | whether the string begins or ends with it |
 | `cut(self, sep: str) ?(str, str)` | the parts before and after the first `sep` |
@@ -297,22 +300,22 @@ are sliced read-only as those of a `List[u8]` are, `sb[..]` (spec 3.6).
 | `StringBuilder.new() StringBuilder` | an empty builder, which is also its zero value (spec 4.1) |
 | `push(mut self, s: str)` | copies `s` into the builder |
 | `push_parts(mut self, first: str, middle: str, last: str)` | appends the three strings in order, reserving space for them together |
-| `push_range(mut self, s: str, start: usize, end: usize)` | copies the byte range `[start, end)` of `s`, without creating a string handle |
+| `push_byte_range(mut self, s: str, start: usize, end: usize)` | copies the byte range `[start, end)` of `s`, without creating a string handle |
 | `push_ascii(mut self, b: []u8)` | checks that every byte is ASCII, then copies the bytes |
 | `push_utf8(mut self, b: []u8) void ! Utf8Error` | validates the whole slice as UTF-8, then copies it; an error leaves the builder unchanged |
 | `unsafe push_utf8_unchecked(mut self, b: []u8)` | copies the slice without validation; the caller must establish complete valid UTF-8, including both scalar boundaries |
 | `unsafe fill_utf8_unchecked(mut self, extra: usize, body: do([]mut u8, mut usize))` | reserves at least `extra` spare bytes and runs `body` on the uninitialized spare slice; `body` sets its second parameter to the number of valid UTF-8 bytes written at the front |
 | `push_char(mut self, c: char)` | appends `c`, encoded as UTF-8 |
 | `print(mut self, fmt: str, args: ..dyn Format)` | appends the formatted text (5) |
-| `len(self) usize` | the length in bytes, as `str.len()` |
+| `len(self) usize` | the length in bytes, as `str.byte_len()` |
 | `finish(move self) str` | consumes and adopts the backing bytes without copying or UTF-8 revalidation; nonempty output allocates a shared owner |
 | `into_bytes(move self) List[u8]` | transfers the backing byte list without a copy |
 
-`push`, `push_parts`, `push_range`, `push_ascii`, `push_char` and `print` return nothing.
+`push`, `push_parts`, `push_byte_range`, `push_ascii`, `push_char` and `print` return nothing.
 A builder that cannot grow panics, as any allocation does (spec 5.10).
-`sb.push_range(s, start, end)` is the bulk form of `sb.push(s[start..end])`:
+`sb.push_byte_range(s, start, end)` is the bulk form of `sb.push(s.slice_bytes(start, end))`:
 it copies the range directly without creating an intermediate `str`.
-`push_range` checks `start <= end <= s.len()` first, panicking with
+`push_byte_range` checks `start <= end <= s.byte_len()` first, panicking with
 `index-out-of-bounds` otherwise; both offsets must then be character
 boundaries, even for an empty range, or it panics with `not-char-boundary`.
 `push_ascii` panics with `invalid-argument` if any byte is at least 0x80.

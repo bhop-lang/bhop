@@ -202,6 +202,7 @@ KirOperand lower_pack(Lower *L, const uint32_t *args, uint32_t n, TypeId st, Nod
 bool lower_place(Lower *L, NodeId e, KirPlace *out);
 bool lower_place_auto(Lower *L, NodeId e, KirPlace *out);
 KirOperand lower_range_value(Lower *L, NodeId e);
+KirPlace hold_string(Lower *L, KirPlace text, NodeId at);
 KirOperand lower_slice(Lower *L, NodeId e);
 KirOperand lower_try_as(Lower *L, NodeId e, NodeId arg);
 bool managed(Lower *L, TypeId t);

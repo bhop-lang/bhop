@@ -313,7 +313,7 @@ extern fn sqlite3_bind_text(stmt: *sqlite3_stmt, i: c_int, text: cstr, n: c_int,
 unsafe fn bind(stmt: *sqlite3_stmt, i: i32, text: str) i32 {
     // SQLITE_TRANSIENT: SQLite copies the bytes before it returns.
     let transient = bitcast[extern fn(?*c_void)](-1 as isize);
-    return sqlite3_bind_text(stmt, i, cstr.from_ptr(text.bytes().ptr()), text.len() as i32,
+    return sqlite3_bind_text(stmt, i, cstr.from_ptr(text.bytes().ptr()), text.byte_len() as i32,
         transient);
 }
 ```

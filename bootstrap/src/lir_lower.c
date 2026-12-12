@@ -4866,6 +4866,14 @@ static void lower_assign(LowerCx *cx, const KirStmt *st)
             uint8_t atys[5] = { LT_PTR, LT_I64, LT_I64, LT_I64, LT_I64 };
             val = new_vreg(cx);
             emit_call(cx, LT_PTR, val, "bhop_buf_resize", args, atys, 5);
+        } else if (rv->op == KB_SCALAR_AT || rv->op == KB_SCALAR_OFFSET) {
+            LirVReg args[5] = { lower_place_addr(cx, &o0->place, NULL),
+                lower_operand_scalar(cx, &cx->kb->operands.items[rv->first_op + 1]) };
+            emit_panic_site(cx, st->span, args + 2);
+            uint8_t types[] = { c_string_arg(cx), LT_I64, LT_PTR, LT_I32, LT_I32 };
+            val = new_vreg(cx);
+            bool at = rv->op == KB_SCALAR_AT;
+            emit_call(cx, at ? LT_I32 : LT_I64, val, at ? "bhop_scalar_at" : "bhop_scalar_offset", args, types, 5);
         } else if (rv->op == KB_ADDR) {
             val = lower_operand_scalar(cx, o0);
         } else {

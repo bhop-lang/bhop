@@ -65,6 +65,7 @@ static const BuiltinEntry entries[] = {
     { "rotate_right", BM_ROTATE_RIGHT, RK_INT, "w", 'i', true, false, false },
     { "swap_bytes", BM_SWAP_BYTES, RK_INT, "", 'i', true, false, false },
     /* `s.bytes()`, a view expression (3.6, std 3). */
+    { "slice_bytes", BM_SLICE_BYTES, RK_STR, "uu", 's', true, false, false },
     { "bytes", BM_STR_BYTES, RK_STR, "", 'B', true, false, false },
 };
 

@@ -415,6 +415,7 @@ typedef enum KirBufOp {
     KB_TO_ARRAY,                /* ops: []T -> ?[N]T (the rvalue type): a copy
                                    of the elements when the length is N, else
                                    null (`to_array`, 5.7) */
+    KB_SCALAR_OFFSET, KB_SCALAR_AT, /* str, scalar position -> byte offset or char */
 } KirBufOp;
 
 typedef struct KirRvalue {

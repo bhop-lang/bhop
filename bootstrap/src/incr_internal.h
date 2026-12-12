@@ -8,7 +8,7 @@
 
 /* Bumped whenever the format of an entry changes, so that entries of an
  * older layout are never read as the newer one. */
-#define CACHE_FORMAT 25
+#define CACHE_FORMAT 26
 
 /* A set of 128-bit hashes, open addressing; zero is the empty slot. */
 typedef struct HashSet {

@@ -843,7 +843,7 @@ static KirPlace seq_place_how(Lower *L, KirPlace p, bool mut, bool lend, NodeId 
 {
     Compiler *c = L->c;
     if (type_underlying(c, p.type) == TY_STR) {
-        /* A `str` indexes and slices as its bytes (5.7). */
+        /* The storage view used after mapping scalar positions to bytes (5.7). */
         KirOperand o = kir_copy(p);
         KirRvalue rv = rv_ops(L, KR_BUF, type_slice(c, TY_U8, false), &o, 1);
         rv.op = KB_STR_BYTES;
@@ -1293,6 +1293,14 @@ static bool lower_place_raw(Lower *L, NodeId e, KirPlace *out)
          * `at_mut`, a type parameter's constraints, or the compiler. */
         SeqCaps sc;
         seq_caps(c, FILE_ANY, lower_auto_deref(L, n->a) ? L->cb->node_coerce[n->a] : ntype(L, n->a), &sc);
+        if (sc.index == SQ_STR) {
+            KirPlace text = hold_string(L, place_of(L, n->a), n->a);
+            KirOperand ops[] = { kir_copy(text), value(L, arg) };
+            KirRvalue rv = rv_ops(L, KR_BUF, TY_CHAR, ops, 2);
+            rv.op = KB_SCALAR_AT;
+            *out = to_temp(L, rv, e).place;
+            return true;
+        }
         if (sc.index == SQ_AT) {
             *out = user_index_place(L, e, &sc);
             return true;
@@ -4723,6 +4731,13 @@ static KirOperand lower_aggregate(Lower *L, NodeId e)
     }
 }
 
+/* A bound may call code that replaces the receiver. Keep its evaluated
+ * handle alive, so the byte view and its owner are always the same string. */
+KirPlace hold_string(Lower *L, KirPlace text, NodeId at)
+{
+    return own(L, at, kir_copy(text)).place;
+}
+
 /* A slice expression `a[lo..hi]`. */
 KirOperand lower_slice(Lower *L, NodeId e)
 {
@@ -4735,6 +4750,8 @@ KirOperand lower_slice(Lower *L, NodeId e)
     L->reading = !smut;
     KirPlace whole = place_of(L, n->a);
     L->reading = false;
+    if (type_underlying(c, whole.type) == TY_STR)
+        whole = hold_string(L, whole, n->a);
     KirPlace base = seq_place_how(L, whole, smut, true, e);
     if (type_kind(c, type_underlying(c, base.type)) == TY_ARRAY)
         packed_ref(L, base, type_elem(c, type_underlying(c, ntype(L, e))), e);
@@ -4746,6 +4763,21 @@ KirOperand lower_slice(Lower *L, NodeId e)
             hi = inclusive_end(L, stable(L, hi, rg->b), e);
     } else {
         hi = len_of(L, base, e);
+    }
+    if (type_underlying(c, whole.type) == TY_STR) {
+        /* An omitted upper bound is already the byte length. */
+        KirOperand args[] = { kir_copy(whole), lo };
+        if (rg->a) {
+            KirRvalue off = rv_ops(L, KR_BUF, TY_USIZE, args, 2);
+            off.op = KB_SCALAR_OFFSET;
+            lo = to_temp(L, off, e);
+        }
+        if (rg->b) {
+            args[1] = hi;
+            KirRvalue off = rv_ops(L, KR_BUF, TY_USIZE, args, 2);
+            off.op = KB_SCALAR_OFFSET;
+            hi = to_temp(L, off, e);
+        }
     }
     KirOperand ops[2] = { lo, hi };
     TypeId st = ntype(L, e);

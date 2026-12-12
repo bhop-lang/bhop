@@ -60,8 +60,8 @@ pub fn main() {
 
 ## Strings and UTF-8
 
-`str` is always valid UTF-8 and reference-counted. `s.len()` is in **bytes**, `s[i]` is a `u8` byte,
-and `s[i..j]` traps if `i` or `j` is not a UTF-8 character boundary.
+`str` is always valid UTF-8 and reference-counted. `s.len()`, `s[i]`, `s[i..j]` and `s.find()` use **Unicode scalars**.
+Use `s.bytes()[i]`, `s.byte_len()` and `s.slice_bytes(i, j)` for exact byte offsets.
 
 Use `s.prefix_bytes(n)` or `s.suffix_bytes(n)` for a byte budget. For parsing, prefer text methods:
 
@@ -78,7 +78,7 @@ fn parse_header(line: str) ?(str, str) {
 }
 ```
 
-- **Iterate safely**: use `s.chars()` for Unicode scalars (`char`), `s.char_indices()` for `(byte_offset, char)`,
+- **Iterate safely**: use `s.chars()` for Unicode scalars (`char`), `s.char_indices()` for `(scalar_index, char)`,
   and `s.bytes()` only when intentionally working on raw bytes. Never sort or reverse raw bytes of a `str`.
 - **Search and split**: `cut`, `split`, `lines`, `fields`, `trim`, `starts_with`, `ends_with`, `contains`, `replace`
   all preserve UTF-8 boundaries (`bhopc info str`).

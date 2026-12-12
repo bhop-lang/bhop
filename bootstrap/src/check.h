@@ -53,7 +53,7 @@ typedef enum ResKind {
  * methods of `Formatter` (std.md 5.3); BM_FMT_SPEC, `f.spec()`, calls
  * `formatter_spec` of std/fmt. */
 typedef enum BuiltinMethod { BM_NONE, BM_LEN, BM_REV, BM_STEP, BM_CONTAINS, BM_EQ, BM_CMP, BM_CLONE,
-                             BM_FORMAT, BM_FMT_WRITE, BM_FMT_PRINT, BM_FMT_SPEC, BM_SPLIT_AT, BM_STR_BYTES,
+                             BM_FORMAT, BM_FMT_WRITE, BM_FMT_PRINT, BM_FMT_SPEC, BM_SPLIT_AT, BM_STR_BYTES, BM_SLICE_BYTES,
                              /* N-dimensional views (3.6) */
                              BM_RESHAPE, BM_RESHAPE_COL, BM_STRIDED, BM_EXTENT, BM_STRIDE,
                              BM_IS_CONTIGUOUS, BM_ROWS, BM_COLS, BM_TRANSPOSE, BM_SPLIT_ROWS,

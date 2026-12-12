@@ -491,21 +491,21 @@ is read-only, also of a mutable place or a mutable slice; written as a
 `mut` argument, `f(mut a[i..j])`, of a mutable place or a mutable slice,
 it is a `[]mut T` (3.6).
 
-A `str` is indexed and sliced by byte offset. `s[i]` is the `u8` at offset
-`i`, and `s[i..j]` is a `str` that shares the string's buffer: it retains it
-and copies nothing. Unlike a slice, it is a value of a counted type, which
-may be bound and stored. Neither is a mutable place. The range checks above come
-first (`index-out-of-bounds`). Then a slice also traps if a bound is not a
-character boundary, that is, if the byte at that offset is a UTF-8
-continuation byte (`not-char-boundary`); for `s[i..=j]` the end offset
-tested is `j + 1`.
+A `str` is indexed and sliced by Unicode scalar position (not by byte or
+by grapheme cluster). `s[i]` returns a `char`; `s[i..j]` returns a `str`
+sharing the original buffer. The same range and bounds checks apply as for
+other sequences, with the length in scalars. Neither is a mutable place.
+Locating a scalar by position can require scanning from the start.
+`s.bytes()[i]` indexes the encoding. `s.slice_bytes(i, j)` shares an
+exact byte range: bounds are checked first (`index-out-of-bounds`), then
+both ends must be character boundaries (`not-char-boundary`).
 
 ```c
-let s = "aé!";          // bytes 61 c3 a9 21
-let b = s[1];           // 0xc3, a u8
-let t = s[1..3];        // "é", a str
-let u = s[0..2];        // traps: not-char-boundary
-let v = s[2..9];        // traps: index-out-of-bounds, checked first
+let s = "aé!";
+let c = s[1];              // 'é'
+let t = s[1..2];           // "é"
+let b = s.bytes()[1];      // 0xc3
+let u = s.slice_bytes(1, 3); // "é"
 ```
 
 The compiler removes bounds checks it can prove redundant. Some forms are

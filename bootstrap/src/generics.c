@@ -1458,7 +1458,7 @@ static void caps_of(Compiler *c, uint32_t file, TypeId t, SeqCaps *out, int dept
         return;
     case TY_STR:
         out->index = SQ_STR;
-        out->elem = TY_U8;
+        out->elem = TY_CHAR;
         out->len = out->slices = true;
         return;
     case TY_RANGE:

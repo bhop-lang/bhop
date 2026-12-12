@@ -60,6 +60,24 @@ void bhop_str_retain_buf(bhop_strbuf *b)
     atomic_fetch_add_explicit(&b->count, 1, memory_order_relaxed);
 }
 
+uint64_t bhop_scalar_offset(bhop_str s, uint64_t i, const char *file, uint32_t line, uint32_t col)
+{
+    size_t off = 0;
+    while (i && off < s.len) {
+        utf8_next((const char *)s.ptr, s.len, &off);
+        i--;
+    }
+    if (i) bhop_panic("index-out-of-bounds", "scalar offset past the end", file, line, col);
+    return off;
+}
+
+uint32_t bhop_scalar_at(bhop_str s, uint64_t i, const char *file, uint32_t line, uint32_t col)
+{
+    size_t off = bhop_scalar_offset(s, i, file, line, col);
+    if (off == s.len) bhop_panic("index-out-of-bounds", "scalar index at the end", file, line, col);
+    return utf8_next((const char *)s.ptr, s.len, &off);
+}
+
 bhop_str bhop_str_part(bhop_str s, const uint8_t *p, uint64_t n, const char *file, uint32_t line, uint32_t col)
 {
     uint64_t a = (uint64_t)(p - s.ptr), b = a + n;

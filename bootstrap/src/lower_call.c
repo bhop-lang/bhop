@@ -1770,6 +1770,19 @@ KirOperand lower_call(Lower *L, NodeId e)
     }
     if (r.kind == RES_BUILTIN_METHOD && r.id >= BM_COUNT_ONES && r.id <= BM_SWAP_BYTES)
         return bit_method(L, e, (BuiltinMethod)r.id);
+    if (r.kind == RES_BUILTIN_METHOD && r.id == BM_SLICE_BYTES) {
+        NodeId recv = node(L, n->a)->a;
+        KirPlace text = hold_string(L, place_of(L, recv), recv);
+        KirPlace bytes = seq_place(L, text, false, e);
+        KirOperand lo = stable(L, value(L, args[0]), args[0]);
+        KirOperand bounds[] = { lo, value(L, args[1]) };
+        KirRvalue slice = rv_ops(L, KR_SLICE, bytes.type, bounds, 2);
+        slice.place = bytes;
+        KirOperand ops[] = { kir_copy(text), to_temp(L, slice, e) };
+        KirRvalue rv = rv_ops(L, KR_BUF, TY_STR, ops, 2);
+        rv.op = KB_STR_PART;
+        return to_temp(L, rv, e);
+    }
     if (r.kind == RES_BUILTIN_METHOD && r.id == BM_STR_BYTES) {
         /* `s.bytes()` (std 3): builtin.str_bytes(s). */
         uint32_t recv = node(L, n->a)->a;

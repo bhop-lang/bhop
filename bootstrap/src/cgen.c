@@ -3293,6 +3293,15 @@ static void emit_assign(Cgen *g, const KirStmt *st)
             emit_operand(g, o0);
             emit(g, ").len };\n");
             return;
+        case KB_SCALAR_AT: case KB_SCALAR_OFFSET:
+            emit(g, rv->op == KB_SCALAR_AT ? "bhop_scalar_at(" : "bhop_scalar_offset(");
+            emit_operand(g, o0);
+            emit(g, ", ");
+            emit_operand(g, op_at(g, rv->first_op, 1));
+            emit(g, ", ");
+            emit_loc(g, st->span);
+            emit(g, ");\n");
+            return;
         case KB_STR_PART:
             emit(g, "bhop_str_part(");
             emit_operand(g, o0);

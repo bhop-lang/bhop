@@ -5248,7 +5248,7 @@ static TypeId check_table_method(Checker *k, NodeId e, NodeId callee, TypeId bt,
     const NodeId *args = ast_list(k->ast, n->b);
     if (na != np) {
         bad_call(k, e);
-        kerr(k, e, "type-mismatch", "`%s` takes %s", m, np == 0 ? "no arguments" : "one argument");
+        kerr(k, e, "type-mismatch", "`%s` takes %s", m, np == 0 ? "no arguments" : np == 1 ? "one argument" : "two arguments");
         return bad(k, e);
     }
     for (uint32_t i = 0; i < na; i++) {

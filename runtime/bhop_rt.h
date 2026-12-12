@@ -161,6 +161,8 @@ static inline void bhop_str_retain(const bhop_str *s) { if (s->buf) bhop_str_ret
 static inline void bhop_str_release(const bhop_str *s) { if (s->buf) bhop_str_release_buf(s->buf); }
 /* The part p[0..n] of s's bytes as a `str` sharing s's buffer (std.md 3):
  * `not-char-boundary` unless both ends are at character boundaries. */
+uint64_t bhop_scalar_offset(bhop_str s, uint64_t i, const char *file, uint32_t line, uint32_t col);
+uint32_t bhop_scalar_at(bhop_str s, uint64_t i, const char *file, uint32_t line, uint32_t col);
 bhop_str bhop_str_part(bhop_str s, const uint8_t *p, uint64_t n, const char *file, uint32_t line, uint32_t col);
 /* `builtin.case_map(c, upper)` (std/prelude): c's Unicode case mapping,
  * up to three chars of 21 bits in *out, the first in the lowest bits. */
