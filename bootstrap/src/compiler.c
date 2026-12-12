@@ -382,8 +382,17 @@ void diags_write(Compiler *c, FILE *out)
             fprintf(out, "%s:%u:%u: %s[%s]: %s\n", path, d->line, d->col, sev,
                     d->slug, d->message);
             if (d->severity == SEV_ERROR && hint_count < 3) {
-                char tmp[256];
-                const char *h = bhop_info_hint(d->slug, d->message, tmp, sizeof tmp);
+                char tmp[240], line[256];
+                const char *h = NULL;
+                const char *imp = bhop_import_hint(d->slug, d->message, tmp, sizeof tmp);
+                const char *cmd = imp ? NULL : bhop_info_hint(d->slug, d->message, tmp, sizeof tmp);
+                if (imp) {
+                    snprintf(line, sizeof line, "add '%s'", imp);
+                    h = line;
+                } else if (cmd) {
+                    snprintf(line, sizeof line, "run '%s'", cmd);
+                    h = line;
+                }
                 if (h) {
                     bool seen = false;
                     for (size_t k = 0; k < hint_count; k++) {
@@ -402,7 +411,7 @@ void diags_write(Compiler *c, FILE *out)
     }
     if (!c->json_diagnostics) {
         for (size_t k = 0; k < hint_count; k++)
-            fprintf(out, "hint: run '%s'\n", hints[k]);
+            fprintf(out, "hint: %s\n", hints[k]);
     }
     fflush(out);
 }
