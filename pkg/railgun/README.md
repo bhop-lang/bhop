@@ -1,3 +1,23 @@
+### Local Bash guardrails
+
+Railgun checks Bash calls locally before execution. It does not ask a second
+model or prompt the operator. Unrecognized commands run normally. A match
+withholds the whole invocation and returns guidance to the agent.
+
+Checks cover common recursive or wildcard deletions, recursive permission
+changes, destructive Git commands, writes to sensitive home paths, nested
+execution in inline scripts, downloads piped to interpreters and recognizable
+literal credentials. Detected credentials cause Bash arguments to be replaced
+before conversation history, transcript recording and tool display. This is
+not a general secret scrubber for messages, files or tool output. The personal
+path check also applies to `write_file` and `edit_file`.
+
+For necessary bulk changes, write an inspectable script that validates its
+targets, defaults to a dry run and requires explicit application. Inspect the
+preview first. This workflow is guidance, not enforcement. The scanner is not
+a sandbox or a full shell parser: it may flag examples, miss expansions or
+symlinks, and cannot see what external scripts or build targets do.
+
 ### Images in the prompt
 
 Copy a screenshot, focus Railgun’s prompt, and press **Ctrl+V**. Railgun reads the
@@ -24,6 +44,20 @@ after the compaction summary and before the verbatim conversation tail.
 
 ### Agent skills
 
+Start a prompt with `/<skill-name>` to load a skill and optionally follow it
+with a request, in the TUI or with `--prompt`. For example:
+
+```text
+/continue Check whether our tests cover the changes we made last time.
+/code-review Focus on the staged changes.
+/check-docs Verify the new examples.
+```
+
+`/continue` tells the agent to read recent workspace history and logs, then
+check the current branch, commits and working tree. By itself it asks for a
+short handover and suggested next step. Existing UI commands take precedence;
+unknown names and paths remain ordinary prompts.
+
 Place a `SKILL.md` in `.agents/skills/<name>/` under the current working
 directory or your home directory. Start it with YAML frontmatter containing
 `name` (matching the directory) and `description`, then write the instructions
@@ -41,4 +75,4 @@ Compare each changed example with the corresponding public API and tests.
 reads one skill without running its scripts. A valid project skill wins over a
 user skill of the same name. Disk discovery uses the native YAML-with-sanity profile (`pkg/yaml`), skips malformed
 or unsupported frontmatter, and limits each file to 128 KiB. No Ruby runtime or
-external parser is required. The reserved `code-review` skill is embedded.
+external parser is required. The reserved `code-review` and `continue` skills are embedded.
