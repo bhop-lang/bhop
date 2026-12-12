@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L /* mode_t, chmod, lstat, S_ISLNK under -std=c11 */
+
 #include <openssl/bn.h>
 #include <openssl/ec.h>
 #include <openssl/ecdsa.h>
