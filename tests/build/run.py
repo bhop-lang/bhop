@@ -11,6 +11,7 @@ and expect- directives are read by the conformance runner's code
 """
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -812,6 +813,16 @@ def execute(scn, compiler, timeout):
 
 # --------------------------------------------------------------------------
 
+def compiler_digest(path):
+    # The compiler hashes its own executable into every declaration cache
+    # key. A rebuild during the suite can invalidate unrelated declarations.
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.digest()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Run BunnyHopper build tests (docs/test-contract.md 7).")
@@ -860,6 +871,12 @@ def main(argv=None):
               "%d scenarios not run" % (args.compiler, len(scenarios)))
         return 2
 
+    try:
+        initial = compiler_digest(args.compiler)
+    except OSError as e:
+        print("run.py: cannot fingerprint compiler: %s" % e)
+        return 2
+
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
         results = list(pool.map(
             lambda s: execute(s, compiler, args.timeout), scenarios))
@@ -880,6 +897,14 @@ def main(argv=None):
         summary += ", %d beyond milestone %d not run" % (len(skipped),
                                                           args.milestone)
     print(summary)
+    try:
+        if compiler_digest(args.compiler) != initial:
+            print("INVALID RUN: compiler changed during incremental tests; "
+                  "cache keys depend on its contents. Rerun with a fixed compiler.")
+            return 2
+    except OSError as e:
+        print("INVALID RUN: cannot verify compiler after tests: %s" % e)
+        return 2
     return 1 if failed else 0
 
 
