@@ -18,4 +18,6 @@ semantics, no backtracking, ReDoS-immune).
   `(?i)` simple case folding, and General Category properties (`\p{L}`,
   `\p{Nd}`, `\P{...}`, etc.) are Unicode-aware. Use `(?-u)` for ASCII-only
   character classes and boundaries.
-- `Match` is a `Plain` byte span (`start`, `end`) with `m.slice(text)`.
+- `Match` is a `Plain` byte span (`byte_start`, `byte_end`) with `m.byte_len()`.
+  Use `m.slice(text)` to extract a match. String brackets use scalar positions,
+  whereas `find_at` and bounded searches take UTF-8 byte offsets.
