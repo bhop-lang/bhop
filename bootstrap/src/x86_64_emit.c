@@ -539,6 +539,34 @@ static void emit_fixed_memcmp_for_equality(X86 *x, unsigned size)
 
 /* Inline __bhop_str_eq(a=rdi, b=rsi) -> eax (0/1):
  * length check -> empty -> same-ptr -> unaligned 1..16B fast path -> memcmp. */
+/* Inline `__bhop_volatile_load(p=rdi) -> rax or xmm0` and
+ * `__bhop_volatile_store(p=rdi, v=rsi or xmm0)` (13.1): one access of the
+ * width of ty, made at the call; an i8 or i16 is zero-extended. */
+static void emit_volatile_access(X86 *x, uint8_t ty, bool store)
+{
+    switch (ty) {
+    case LT_I8:
+        if (store) { byte(x, 0x40); byte(x, 0x88); byte(x, 0x37); }  /* mov [rdi], sil */
+        else { byte(x, 0x0f); byte(x, 0xb6); byte(x, 0x07); }        /* movzx eax, byte [rdi] */
+        break;
+    case LT_I16:
+        if (store) { byte(x, 0x66); byte(x, 0x89); byte(x, 0x37); }  /* mov [rdi], si */
+        else { byte(x, 0x0f); byte(x, 0xb7); byte(x, 0x07); }        /* movzx eax, word [rdi] */
+        break;
+    case LT_I32:
+        byte(x, store ? 0x89 : 0x8b); byte(x, store ? 0x37 : 0x07);  /* mov [rdi], esi / mov eax, [rdi] */
+        break;
+    case LT_F32: case LT_F64:
+        byte(x, ty == LT_F32 ? 0xf3 : 0xf2); byte(x, 0x0f);          /* movss / movsd */
+        byte(x, store ? 0x11 : 0x10); byte(x, 0x07);                  /* [rdi], xmm0 / xmm0, [rdi] */
+        break;
+    default:
+        byte(x, 0x48); byte(x, store ? 0x89 : 0x8b);                  /* mov [rdi], rsi / mov rax, [rdi] */
+        byte(x, store ? 0x37 : 0x07);
+        break;
+    }
+}
+
 static void emit_str_eq(X86 *x)
 {
     byte(x, 0x48); byte(x, 0x8b); byte(x, 0x57); byte(x, 0x08); /* mov rdx, [rdi+8] */
@@ -784,6 +812,10 @@ static bool emit_call(X86 *x, const LirBlock *bb, unsigned ii, const LirInst *in
                x->remat[x->fn->call_args.items[in->first_arg + 4]]->op == LI_CONST &&
                x->remat[x->fn->call_args.items[in->first_arg + 4]]->imm == 1) {
         emit_byte_buf_copy(x, x->remat[x->fn->call_args.items[in->first_arg + 3]]);
+    } else if (!strcmp(in->callee, "__bhop_volatile_load")) {
+        emit_volatile_access(x, in->ty, false);
+    } else if (!strcmp(in->callee, "__bhop_volatile_store")) {
+        emit_volatile_access(x, x->fn->call_arg_tys.items[in->first_arg + 1], true);
     } else if (!strcmp(in->callee, "__bhop_str_eq")) {
         emit_str_eq(x);
     } else if (in->nargs == 3 && in->ty == LT_I32 && !strcmp(in->callee, "memcmp") &&

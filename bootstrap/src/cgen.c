@@ -3231,6 +3231,27 @@ static void emit_assign(Cgen *g, const KirStmt *st)
             emit(g, ").has = false;\n    }\n");
             return;
         }
+        if (rv->op == KB_VOLATILE_LOAD || rv->op == KB_VOLATILE_STORE) {
+            /* `T volatile *`, so that a pointer T is itself the volatile
+             * object (13.1). */
+            TypeId t = repr(g, rv->type);
+            emit(g, "    ");
+            if (rv->op == KB_VOLATILE_LOAD) {
+                emit_place(g, &st->place);
+                emit(g, " = ");
+            }
+            emit(g, "*(");
+            emit_ctype(g, t);
+            emit(g, " volatile *)(");
+            emit_operand(g, o0);
+            emit(g, ")");
+            if (rv->op == KB_VOLATILE_STORE) {
+                emit(g, " = ");
+                emit_operand(g, op_at(g, rv->first_op, 1));
+            }
+            emit(g, ";\n");
+            return;
+        }
         emit(g, "    ");
         emit_place(g, &st->place);
         emit(g, " = ");
@@ -3340,7 +3361,7 @@ static void emit_assign(Cgen *g, const KirStmt *st)
             emit(g, ").len);\n");
             return;
         }
-        case KB_TO_ARRAY:
+        case KB_TO_ARRAY: case KB_VOLATILE_LOAD: case KB_VOLATILE_STORE:
             return;             /* above */
         }
         return;

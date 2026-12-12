@@ -22,6 +22,8 @@ The following operations are allowed only in an `unsafe` block or an
 - accessing a module-level `var`;
 - `bitcast[T](x)`, reinterpreting the bits of a plain value as another plain
   type of the same size;
+- volatile access to memory with `volatile_load` and `volatile_store`
+  (below);
 - converting between raw pointers and integers (`ptr_to_int(p) usize`,
   `int_to_ptr[T](n) *T`), between raw pointer types (`ptr_cast[U](p)`), and
   between raw pointers and `shared` handles (see 13.6);
@@ -88,6 +90,36 @@ returns. Nothing checks this.
 A raw pointer `*T` converts implicitly to `*const T`, to `*c_void` and to
 `*const c_void`, and a `*const T` to `*const c_void`, also under `?`
 (3.10 rule 8). The other directions need `ptr_cast`.
+
+### Volatile access
+
+`volatile_load(p)` reads the `T` at `p`, a `*T` or a `*const T`, and
+`volatile_store(p, v)` writes the `T` `v` to `p`, a `*T`. `T` is an
+integer type other than `i128` and `u128`, `bool`, `char`, `f32`, `f64`
+or a raw pointer type, including the C scalar types (13.2); an optional
+pointer, a struct or any other type is `type-mismatch`. So is a `p` that is
+not a raw pointer, or a `*const T` for `volatile_store`, and a `v` that is
+not a `T`. Both need `unsafe`.
+
+These are for memory that changes, or whose changes have effects, outside
+the program: the registers of a memory-mapped device, or memory shared with
+another processor or a device. Each call that runs makes exactly one access
+of the size of `T`; `p` must be aligned for `T`. The compiler keeps every
+volatile access and the order of volatile accesses: it does not remove,
+repeat, merge or split one, move one past another, or reuse a value one
+read for a later one, even when nothing in the program writes the memory
+between them. A loop that polls a register reads it at every iteration:
+
+```c
+fn wait_ready(status: *const u32) {
+    while ((unsafe { volatile_load(status) } & 1) == 0) {}
+}
+```
+
+Ordinary loads and stores may still move across a volatile access, as they
+may in C. A volatile access is not atomic and is not a fence: it orders
+nothing for other threads, and the processor may still reorder it with
+other memory accesses; ordering in hardware needs a barrier instruction.
 
 ### Raw memory as slices and strings
 

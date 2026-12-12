@@ -1477,6 +1477,20 @@ KirOperand lower_call(Lower *L, NodeId e)
             (void)to_temp(L, rv, e);
             return kir_const(c, L->b, TY_VOID, (ConstValue){ 0 });
         }
+        case BI_VOLATILE_LOAD: case BI_VOLATILE_STORE: {
+            /* One access through the pointer (13.1). KR_BUF is opaque to
+             * the optimizers: never removed, merged or moved. */
+            bool store = r.id == BI_VOLATILE_STORE;
+            KirOperand ops[2];
+            ops[0] = stable(L, value(L, args[0]), args[0]);
+            if (store)
+                ops[1] = stable(L, value(L, args[1]), args[1]);
+            TypeId t = store ? type_elem(c, ops[0].type) : rt;
+            KirRvalue rv = rv_ops(L, KR_BUF, t, ops, store ? 2 : 1);
+            rv.op = store ? KB_VOLATILE_STORE : KB_VOLATILE_LOAD;
+            KirOperand v = to_temp(L, rv, e);
+            return store ? kir_const(c, L->b, TY_VOID, (ConstValue){ 0 }) : v;
+        }
         case BI_RAW_SLICE: case BI_RAW_SLICE_MUT: {
             /* The pointer and the length (13.1); KB_RAW_SLICE reads its
              * operands 1 and 2. */

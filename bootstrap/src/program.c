@@ -1696,6 +1696,7 @@ static void universe_init(Compiler *c)
         { "ptr_of", NK_BUILTIN, BI_PTR_OF }, { "ptr_to_int", NK_BUILTIN, BI_PTR_TO_INT },
         { "int_to_ptr", NK_BUILTIN, BI_INT_TO_PTR }, { "ptr_cast", NK_BUILTIN, BI_PTR_CAST },
         { "bitcast", NK_BUILTIN, BI_BITCAST },
+        { "volatile_load", NK_BUILTIN, BI_VOLATILE_LOAD }, { "volatile_store", NK_BUILTIN, BI_VOLATILE_STORE },
         { "shared_into_raw", NK_BUILTIN, BI_SHARED_INTO_RAW }, { "shared_from_raw", NK_BUILTIN, BI_SHARED_FROM_RAW },
         { "shared_peek_raw", NK_BUILTIN, BI_SHARED_PEEK_RAW },
         { "from_utf8_unchecked", NK_BUILTIN, BI_FROM_UTF8_UNCHECKED },

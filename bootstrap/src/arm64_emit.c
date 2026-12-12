@@ -1266,6 +1266,7 @@ static void emit_call_inst(Arm64Cx *cx, const LirFunc *f, const LirBlock *bb,
                            !(do_shrink_wrap && is_fast_pre[bi]) && ii + 1 == emit_len &&
                            !(in->nargs == 5 && in->callee && strcmp(in->callee, "bhop_buf_copy") == 0) &&
                            !(in->nargs == 2 && in->callee && strcmp(in->callee, "__bhop_str_eq") == 0) &&
+                           !(in->callee && strncmp(in->callee, "__bhop_volatile_", 16) == 0) &&
                            ((bb->term.kind == LTERM_RET && bb->term.val2 == 0 &&
                              ((in->dst == 0 && bb->term.val == 0) ||
                               (in->dst != 0 && bb->term.val == in->dst && in->ty == f->ret_ty))) ||
@@ -1390,6 +1391,26 @@ static void emit_call_inst(Arm64Cx *cx, const LirFunc *f, const LirBlock *bb,
                     patch32(cx, blo4_off, enc_b_cond(0x3, (int32_t)(lt4_off - blo4_off) / 4));
                     patch32(cx, bdone2_off, 0x14000000u | (((int32_t)(done_off - bdone2_off) / 4) & 0x03FFFFFFu));
                     patch32(cx, bdone3_off, 0x14000000u | (((int32_t)(done_off - bdone3_off) / 4) & 0x03FFFFFFu));
+                } else if (in->callee && strncmp(in->callee, "__bhop_volatile_", 16) == 0) {
+                    /* Inline __bhop_volatile_load(p=x0) -> w0, x0, s0 or d0, and
+                     * __bhop_volatile_store(p=x0, v=w1, x1, s0 or d0) (13.1): one
+                     * access of the width of the type, made at the call. */
+                    bool store = strcmp(in->callee, "__bhop_volatile_store") == 0;
+                    uint8_t ty = store ? f->call_arg_tys.items[in->first_arg + 1] : in->ty;
+                    uint32_t op;
+                    switch (ty) {
+                    case LT_I8:  op = 0x39000000u; break;            /* strb / ldrb */
+                    case LT_I16: op = 0x79000000u; break;            /* strh / ldrh */
+                    case LT_I32: op = 0xB9000000u; break;            /* str / ldr w */
+                    case LT_F32: op = 0xBD000000u; break;            /* str / ldr s */
+                    case LT_F64: op = 0xFD000000u; break;            /* str / ldr d */
+                    default:     op = 0xF9000000u; break;            /* str / ldr x */
+                    }
+                    bool fp = ty == LT_F32 || ty == LT_F64;
+                    if (store)
+                        emit32(cx, op | (fp ? 0u : 1u));             /* str {w1,x1,s0,d0}, [x0] */
+                    else
+                        emit32(cx, op | 0x00400000u);                /* ldr {w0,x0,s0,d0}, [x0] */
                 } else if (in->nargs == 2 && in->callee && strcmp(in->callee, "__bhop_str_eq") == 0) {
                     /* Inline string equality __bhop_str_eq(a=x0, b=x1) -> w0 (0/1):
                      * length check -> empty -> same-ptr -> unaligned 1..16B fast path -> memcmp. */

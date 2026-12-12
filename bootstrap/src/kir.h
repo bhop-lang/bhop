@@ -416,6 +416,9 @@ typedef enum KirBufOp {
                                    of the elements when the length is N, else
                                    null (`to_array`, 5.7) */
     KB_SCALAR_OFFSET, KB_SCALAR_AT, /* str, scalar position -> byte offset or char */
+    KB_VOLATILE_LOAD,           /* ops: *T or *const T -> T, one volatile access (13.1) */
+    KB_VOLATILE_STORE,          /* ops: *T, T -> T (the value, unused): one volatile
+                                   access (13.1) */
 } KirBufOp;
 
 typedef struct KirRvalue {

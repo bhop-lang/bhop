@@ -4945,6 +4945,22 @@ static void lower_assign(LowerCx *cx, const KirStmt *st)
             emit_call(cx, at ? LT_I32 : LT_I64, val, at ? "bhop_scalar_at" : "bhop_scalar_offset", args, types, 5);
         } else if (rv->op == KB_ADDR) {
             val = lower_operand_scalar(cx, o0);
+        } else if (rv->op == KB_VOLATILE_LOAD || rv->op == KB_VOLATILE_STORE) {
+            /* A pseudo-call that both emitters make one access of in place
+             * (13.1): to every pass a call, so never removed, repeated,
+             * merged or moved past another. */
+            LirVReg args[2] = { lower_operand_scalar(cx, o0) };
+            uint8_t types[2] = { LT_PTR, (uint8_t)dst_lt };
+            if (rv->op == KB_VOLATILE_LOAD) {
+                if (cx->failed) return;
+                val = new_vreg(cx);
+                emit_call(cx, dst_lt, val, "__bhop_volatile_load", args, types, 1);
+            } else {
+                args[1] = lower_operand_scalar(cx, &cx->kb->operands.items[rv->first_op + 1]);
+                if (cx->failed) return;
+                emit_call(cx, LT_VOID, 0, "__bhop_volatile_store", args, types, 2);
+                val = args[1];
+            }
         } else {
             lower_fail(cx, "unsupported scalar KR_BUF op");
             return;
@@ -7666,6 +7682,8 @@ LirProgram *lir_lower_program(Compiler *c, const KirProgram *kp, const TargetSpe
                 }
                 if (st->rv.kind == KR_BUF) {
                     ro = false; ash = false;
+                    /* A device register is no argument's memory (13.1). */
+                    if (st->rv.op == KB_VOLATILE_LOAD || st->rv.op == KB_VOLATILE_STORE) amo = false;
                 }
                 if (st->rv.kind == KR_GPU_OP ||
                     (st->rv.kind == KR_LANES && st->rv.op == KL_STORE)) {

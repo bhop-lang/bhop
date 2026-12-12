@@ -1234,6 +1234,7 @@ static void dump_rvalue(Compiler *c, const KirBody *b, const KirRvalue *rv, FILE
         [KB_REALLOC] = "BufRealloc", [KB_SLICE] = "BufSlice", [KB_STR_BYTES] = "StrBytes",
         [KB_STR_FROM_BYTES] = "StrFromBytes", [KB_STR_TAKE_BYTES] = "StrTakeBytes", [KB_FMT_STR] = "FmtStr",
         [KB_STR_PART] = "StrPart", [KB_RAW_SLICE] = "RawSlice", [KB_TO_ARRAY] = "ToArray",
+        [KB_VOLATILE_LOAD] = "VolatileLoad", [KB_VOLATILE_STORE] = "VolatileStore",
     };
     switch (rv->kind) {
     case KR_USE:

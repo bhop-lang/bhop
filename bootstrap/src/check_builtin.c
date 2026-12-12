@@ -333,6 +333,72 @@ TypeId check_ptr_builtin(Checker *k, NodeId e, Builtin b, TypeId targ)
     }
 }
 
+/* Whether `volatile_load` and `volatile_store` access a T (13.1): one
+ * machine access of at most 8 bytes, an integer other than i128 and u128,
+ * bool, char, f32, f64 or a raw pointer. */
+static bool volatile_type(Compiler *c, TypeId t)
+{
+    if (t == TY_BOOL || t == TY_CHAR || t == TY_F32 || t == TY_F64)
+        return true;
+    if (type_is_integer(t))
+        return t != TY_I128 && t != TY_U128;
+    return type_kind(c, t) == TY_PTR;
+}
+
+/* `volatile_load(p)`, the T at a `*T` or `*const T`, and
+ * `volatile_store(p, v)`, of a T through a `*T` (13.1). Both need
+ * `unsafe`; the backends make exactly one access for each. */
+static TypeId check_volatile(Checker *k, NodeId e, Builtin b)
+{
+    Compiler *c = k->c;
+    const Node *n = ast_node(k->ast, e);
+    uint32_t na = ast_list_len(k->ast, n->b);
+    const uint32_t *args = ast_list(k->ast, n->b);
+    bool store = b == BI_VOLATILE_STORE;
+    const char *name = store ? "volatile_store" : "volatile_load";
+    k->t->res[n->a] = (Res){ RES_BUILTIN, b, 0 };
+    if (na != (store ? 2u : 1u)) {
+        for (uint32_t i = 0; i < na; i++)
+            check_expr(k, ast_node(k->ast, args[i])->kind == N_MUT_ARG ? ast_node(k->ast, args[i])->a : args[i],
+                       TY_NONE);
+        kerr(k, e, "type-mismatch", store ? "`volatile_store` takes a pointer and a value"
+                                          : "`volatile_load` takes one pointer");
+        return bad(k, e);
+    }
+    if (k->unsafe_depth == 0)
+        kerr(k, e, "unsafe-required", "`%s` requires `unsafe`", name);
+    TypeId p = find_type(k, check_expr(k, args[0], TY_NONE));
+    if (p == TY_ERROR) {
+        if (store)
+            check_expr(k, args[1], TY_NONE);
+        return bad(k, e);
+    }
+    bool ok = type_kind(c, p) == TY_PTR;
+    if (!ok)
+        kerr(k, args[0], "type-mismatch", "`%s` takes a raw pointer, found `%s`", name, tname(k, p));
+    TypeId t = ok ? type_elem(c, p) : TY_ERROR;
+    if (ok && !volatile_type(c, t)) {
+        kerr(k, args[0], "type-mismatch",
+             "`%s` accesses an integer of at most 64 bits, `bool`, `char`, `f32`, `f64` or a raw pointer, not `%s`",
+             name, tname(k, t));
+        ok = false;
+    }
+    if (ok && store && (type_get(c, p)->flags & TYF_CONST)) {
+        kerr(k, args[0], "type-mismatch", "`volatile_store` writes through a `*%s`, not a `%s`",
+             tname(k, t), tname(k, p));
+        ok = false;
+    }
+    if (store) {
+        if (ok)
+            check_expect(k, args[1], t);
+        else
+            check_expr(k, args[1], TY_NONE);
+    }
+    if (!ok)
+        return bad(k, e);
+    return set_type(k, e, store ? TY_VOID : t);
+}
+
 /* `raw_slice(p, n)` and `raw_slice_mut(p, n)` (13.1): the n values of T
  * at p, a `*const T`, `*T` or optional one, as a `[]T` or `[]mut T`, view
  * expressions (3.6). Both need `unsafe`. */
@@ -886,6 +952,8 @@ TypeId check_builtin_call(Checker *k, NodeId e, Builtin b, TypeId expected)
         return check_raw_ref_builtin(k, e, b, 0);
     case BI_RAW_SLICE: case BI_RAW_SLICE_MUT:
         return check_raw_slice(k, e, b);
+    case BI_VOLATILE_LOAD: case BI_VOLATILE_STORE:
+        return check_volatile(k, e, b);
     case BI_CSTR_FROM_PTR: {
         /* `cstr.from_ptr(p)` (13.1): the bytes at a `*const i8` or
          * `*const u8` (a `*T` converts), unchecked; needs `unsafe`. */

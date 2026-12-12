@@ -1620,6 +1620,64 @@ fn main() {
     print("PASS: local_cse_backward_block_remap")
 
 
+def disassembly(exe: Path, symbol: str):
+    """The (address, instruction) pairs of one function."""
+    out = run(["objdump", "-d", "--no-show-raw-insn", "--disassemble=" + symbol, str(exe)]).stdout
+    body = out.split("<" + symbol + ">:", 1)[1]
+    insts = []
+    for line in body.splitlines():
+        m = re.match(r"\s*([0-9a-f]+):\s+(.*\S)", line)
+        if m:
+            insts.append((int(m.group(1), 16), m.group(2)))
+    return insts
+
+
+def test_volatile_access(td: Path):
+    # 13.1 Volatile access: a polling loop reads the register at every
+    # iteration, and two stores to it both remain, on either backend.
+    src = td / "volatile.bhop"
+    src.write_text("""@export("wait_ready") pub fn wait_ready(status: *const u32) u32 {
+    var spins: u32 = 0;
+    while (unsafe { volatile_load(status) } == 0) { spins +%= 1; }
+    return spins;
+}
+@export("pulse") pub fn pulse(reg: *u32) {
+    unsafe { volatile_store(reg, 1); volatile_store(reg, 0); }
+}
+pub fn main() {
+    var r: u32 = 3;
+    let p: *u32 = unsafe { ptr_of(mut r) };
+    let spins = wait_ready(p);
+    pulse(p);
+    assert(spins == 0 && r == 0);
+}
+""")
+    x86 = platform.machine() == "x86_64"
+    base = r"\((%r(?!sp|bp)\w+)\)" if x86 else r"\[x(?!29)\d+\]"
+    load = (r"mov\w*\s+" + base + r",") if x86 else (r"ldr\s+w\d+, " + base)
+    store = (r"mov\w*\s+(\$0x[0-9a-f]+|%\w+)," + base + r"$") if x86 else (r"str\s+w(\d+|zr), " + base)
+    for backend in ("native", "c"):
+        exe = td / ("volatile-" + backend)
+        run([str(BHOPC), "build", "--backend=" + backend, "--opt=3", str(src), "-o", str(exe)])
+        run([str(exe)])
+        insts = disassembly(exe, "wait_ready")
+        loops = []
+        for addr, text in insts:
+            m = re.match(r"(?:j\w+|b(?:\.\w+)?|cbn?z\s+\w+,|tbn?z\s+\w+,\s*#\w+,)\s+([0-9a-f]+)\b", text)
+            if m and int(m.group(1), 16) <= addr:
+                # A jump back over a return is a path out, not a loop.
+                start = int(m.group(1), 16)
+                if not any(start <= a <= addr and re.match(r"(ret|rep ret)\b", t) for a, t in insts):
+                    loops.append((start, addr))
+        assert loops, f"{backend}: no loop in wait_ready:\n" + "\n".join(t for _, t in insts)
+        for start, end in loops:
+            body = [t for a, t in insts if start <= a <= end]
+            assert any(re.search(load, t) for t in body), \
+                f"{backend}: the polling loop does not reload the register:\n" + "\n".join(body)
+        stores = [t for _, t in disassembly(exe, "pulse") if re.search(store, t)]
+        assert len(stores) >= 2, f"{backend}: expected two stores in pulse, found {stores}"
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="bhop-native-opt-") as d:
         td = Path(d)
@@ -1657,6 +1715,7 @@ def main():
         test_wave13_licm_split_preheader_slot_lt_lim_and_branchless_ovf(td)
         test_wave14_neon_u8_count_and_col_ptr_sr(td)
         test_local_cse_backward_block_remap(td)
+        test_volatile_access(td)
 
 
 if __name__ == "__main__":
