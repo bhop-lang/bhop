@@ -239,6 +239,22 @@ def case_runtime_notices(compiler, tmp):
     one_fatal(records, status, "usage")
 
 
+def case_version(compiler, tmp):
+    status, out, err, timed_out = conf.run_process(
+        compiler + ["--version"], TIMEOUT, cwd=tmp)
+    if timed_out or status != 0 or err:
+        raise Failure("bhopc --version failed: %s %r" % (status, err))
+    text = out.decode("utf-8", errors="replace")
+    # One line: the program name and the version, which is the commit
+    # the compiler was built from (`git describe`), or `unknown`.
+    if not re.fullmatch(r"bhopc [0-9A-Za-z][0-9A-Za-z._+/-]*\n", text):
+        raise Failure("bhopc --version should print one line, "
+                      "'bhopc <version>', got %r" % text)
+    status, _, records = run_bhopc(
+        compiler, ["--version", "unexpected", "--diagnostics=json"], tmp)
+    one_fatal(records, status, "usage")
+
+
 def case_not_implemented(compiler, tmp):
     name = copy_source("not-implemented.bhop", tmp)
     status, _, records = run_bhopc(
@@ -4529,6 +4545,7 @@ CASES = [
     ("missing-cc", case_missing_cc),
     ("unknown-option", case_unknown_option),
     ("runtime-notices", case_runtime_notices),
+    ("version", case_version),
     ("not-implemented", case_not_implemented),
     ("debug-lines", case_debug_lines),
     ("debug-symbols", case_debug_symbols),

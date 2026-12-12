@@ -30,6 +30,8 @@ BUILTINS := $(shell $(CC) --rtlib=compiler-rt --print-libgcc-file-name)
 LDLIBS := "$(BUILTINS)"
 mkdir = if not exist "$(subst /,\,$1)" mkdir "$(subst /,\,$1)"
 remove = if exist "$(subst /,\,$1)" del /q "$(subst /,\,$1)"
+devnull := nul
+touch_new = type nul > "$(subst /,\,$1)"
 else
 run = $1
 OUT := build
@@ -41,6 +43,8 @@ endif
 LDLIBS := -lm -pthread
 mkdir = mkdir -p "$1"
 remove = rm -f "$1"
+devnull := /dev/null
+touch_new = : > "$1"
 endif
 
 # The runtime's debug records are linked into programs built in other checkouts.
@@ -63,6 +67,15 @@ GENERATOR := $(GEN)/embed_bundle$(EXE)
 BUNDLE_C := $(GEN)/embedded_bundle.c
 BUNDLE_OBJ := $(OUT)/obj/embedded_bundle.o
 ASAN_BUNDLE_OBJ := $(OUT)/asan/obj/embedded_bundle.o
+# What `bhopc --version` prints: the commit of this checkout as `git describe`
+# names it, or `unknown` outside a Git checkout. version.o depends on a stamp
+# named after it, so it is rebuilt only when the version changes.
+BHOPC_VERSION := $(strip $(shell git -C .. describe --always --dirty --abbrev=12 2>$(devnull)))
+ifeq ($(BHOPC_VERSION),)
+BHOPC_VERSION := unknown
+endif
+VERSION_STAMP := $(GEN)/version-$(subst /,_,$(BHOPC_VERSION)).stamp
+VERSION_DEF := "-DBHOPC_VERSION=\"$(BHOPC_VERSION)\""
 NOTICES := ../COPYRIGHT ../LICENSE ../CONTRIBUTORS ../LICENSE-MIT ../LICENSE-APACHE \
            ../runtime/LICENSE-EXCEPTION ../runtime/LICENSE-UNICODE ../pkg/quant/LICENSE-GGML
 
@@ -93,6 +106,15 @@ $(OUT)/bhopc$(EXE): $(OBJS) $(BUNDLE_OBJ)
 
 $(OUT)/asan/bhopc$(EXE): $(ASAN_OBJS) $(ASAN_BUNDLE_OBJ)
 	$(CC) $(CFLAGS) $(LINK) $(SAN) -o $@ $^ $(LDLIBS)
+
+$(VERSION_STAMP): | $(GEN)
+	@$(call touch_new,$@)
+
+$(OUT)/obj/version.o: src/version.c $(VERSION_STAMP) Makefile | $(OUT)/obj
+	$(CC) $(WARN) $(CFLAGS) $(VERSION_DEF) -MMD -MP -c -o $@ $<
+
+$(OUT)/asan/obj/version.o: src/version.c $(VERSION_STAMP) Makefile | $(OUT)/asan/obj
+	$(CC) $(WARN) $(CFLAGS) $(SAN) $(VERSION_DEF) -MMD -MP -c -o $@ $<
 
 $(OUT)/obj/%.o: src/%.c Makefile | $(OUT)/obj
 	$(CC) $(WARN) $(CFLAGS) -MMD -MP -c -o $@ $<
