@@ -30,6 +30,8 @@ BUILTINS := $(shell $(CC) --rtlib=compiler-rt --print-libgcc-file-name)
 LDLIBS := "$(BUILTINS)"
 mkdir = if not exist "$(subst /,\,$1)" mkdir "$(subst /,\,$1)"
 remove = if exist "$(subst /,\,$1)" del /q "$(subst /,\,$1)"
+devnull := nul
+touch_new = type nul > "$(subst /,\,$1)"
 else
 run = $1
 OUT := build
@@ -41,6 +43,8 @@ endif
 LDLIBS := -lm -pthread
 mkdir = mkdir -p "$1"
 remove = rm -f "$1"
+devnull := /dev/null
+touch_new = : > "$1"
 endif
 
 # The runtime's debug records are linked into programs built in other checkouts.
@@ -63,6 +67,22 @@ GENERATOR := $(GEN)/embed_bundle$(EXE)
 BUNDLE_C := $(GEN)/embedded_bundle.c
 BUNDLE_OBJ := $(OUT)/obj/embedded_bundle.o
 ASAN_BUNDLE_OBJ := $(OUT)/asan/obj/embedded_bundle.o
+# What `bhopc --version` prints: the commit of this checkout as `git describe`
+# names it, or `unknown` outside a Git checkout. Track the last successful
+# link separately for each build. Force both steps on a version change even
+# when the previous build was in the same second (GNU Make 3.81).
+BHOPC_VERSION := $(strip $(shell git -C .. describe --always --dirty --abbrev=12 2>$(devnull)))
+ifeq ($(BHOPC_VERSION),)
+BHOPC_VERSION := unknown
+endif
+VERSION_STAMP := bhopc-version-$(subst /,_,$(BHOPC_VERSION)).stamp
+ifeq ($(wildcard $(OUT)/$(VERSION_STAMP)),)
+.PHONY: $(OUT)/obj/version.o $(OUT)/bhopc$(EXE)
+endif
+ifeq ($(wildcard $(OUT)/asan/$(VERSION_STAMP)),)
+.PHONY: $(OUT)/asan/obj/version.o $(OUT)/asan/bhopc$(EXE)
+endif
+VERSION_DEF := "-DBHOPC_VERSION=\"$(BHOPC_VERSION)\""
 NOTICES := ../COPYRIGHT ../LICENSE ../CONTRIBUTORS ../LICENSE-MIT ../LICENSE-APACHE \
            ../runtime/LICENSE-EXCEPTION ../runtime/LICENSE-UNICODE ../pkg/quant/LICENSE-GGML
 
@@ -90,9 +110,21 @@ $(ASAN_BUNDLE_OBJ): $(BUNDLE_C) src/bundle.h | $(OUT)/asan/obj
 
 $(OUT)/bhopc$(EXE): $(OBJS) $(BUNDLE_OBJ)
 	$(CC) $(CFLAGS) $(LINK) -o $@ $^ $(LDLIBS)
+	@$(call touch_new,$(@D)/$(VERSION_STAMP))
 
 $(OUT)/asan/bhopc$(EXE): $(ASAN_OBJS) $(ASAN_BUNDLE_OBJ)
 	$(CC) $(CFLAGS) $(LINK) $(SAN) -o $@ $^ $(LDLIBS)
+	@$(call touch_new,$(@D)/$(VERSION_STAMP))
+
+# Invalidate the previous link before replacing its version object.
+clear_version = $(call remove,$(firstword $(wildcard $1/bhopc-version-*.stamp) $1/$(VERSION_STAMP)))
+$(OUT)/obj/version.o: src/version.c Makefile | $(OUT)/obj
+	@$(call clear_version,$(OUT))
+	$(CC) $(WARN) $(CFLAGS) $(VERSION_DEF) -MMD -MP -c -o $@ $<
+
+$(OUT)/asan/obj/version.o: src/version.c Makefile | $(OUT)/asan/obj
+	@$(call clear_version,$(OUT)/asan)
+	$(CC) $(WARN) $(CFLAGS) $(SAN) $(VERSION_DEF) -MMD -MP -c -o $@ $<
 
 $(OUT)/obj/%.o: src/%.c Makefile | $(OUT)/obj
 	$(CC) $(WARN) $(CFLAGS) -MMD -MP -c -o $@ $<
