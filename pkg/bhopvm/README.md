@@ -2,6 +2,13 @@
 
 `pkg/bhopvm` is an embeddable, statically typed, capability-scoped bytecode VM for **BunnyHopper Script** — a safe subset of BunnyHopper designed for sandboxing AI coding agents, user scripts, and plugins with zero Docker/VM overhead.
 
+## String offsets
+
+`s.len()` and `s.slice(start, end)` count Unicode scalars, not grapheme clusters.
+For byte parsers, use `s.byte_len()`, `s.byte_at(i)` and `s.slice_bytes(start, end)`.
+Both slices are half-open. Invalid ranges and byte endpoints inside a scalar
+trap with `IndexOutOfBounds`. Memory limits still count bytes.
+
 ## Safety guarantees
 - **Strict BunnyHopper subset**: BunnyHopper Script is statically typed and matches BunnyHopper's syntax and idioms — `i64`, `f64`, `bool`, `str`, `StringBuilder`, `fmt.str`, `List[T]`, `Map[str, V]`, `?T` (`null`, `??`, `!`, `if let`), `T ! E` (`fail`, `try`, `catch`), `struct` (with methods), `enum` (`match`, `is`), and `panic(msg)`.
 - **Independent bytecode verifier (`verify`)**: verifies register bounds, register type preservation, jump targets, constant/struct/enum/function/host indices, and function termination (`Ret`/`Trap`) independently of the compiler.
