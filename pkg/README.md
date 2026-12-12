@@ -25,6 +25,7 @@ not grant std-only builtins or access to runtime internals.
 | `pkg/gguf` | zero-copy `fs.Mmap`-backed GGUF v2/v3 reader and byte-level GPT-2 BPE tokenizer |
 | `pkg/quant` | GGML block dequantizers and fused GEMV (`Q8_0`, `Q4_K`–`Q6_K`, `IQ2`/`IQ3`/`IQ4_NL`, `NVFP4`, `BF16`) |
 | `pkg/llm` | portable LLM types, tool calling, and OpenAI / Anthropic HTTP+SSE clients |
+| `pkg/digest` | message digests: SHA-2, SHA-3, SHAKE, Keccak, and MD5 and SHA-1 for existing formats |
 | `pkg/oauth` | OAuth 2.0 / OIDC PKCE (SHA-256), Base64URL, RS256/ES256 JWT/JWKS verification, loopback callbacks, and token lifecycle helpers |
 | `pkg/llmserve` | local multi-architecture LLM inference engine (`inkling2_loop`, extensible via `ModelArch`) backed by `pkg/gguf` + `pkg/quant` |
 | `pkg/term` | ANSI colors/styles, raw mode, key/resize/resume event decoding, and readline/reedline-style line editing |
