@@ -70,5 +70,8 @@ int bhopc_xcode(int argc, char **argv);
 /* Returns a confident `bhopc info ...` command suggestion for a compile error
  * (or NULL if no confident mapping applies). Writes into `buf` when needed. */
 const char *bhop_info_hint(const char *slug, const char *message, char *buf, size_t cap);
+/* For an undeclared name that an import of a std module or bundled package
+ * would bind: the import declaration, `import "std/fmt";`. Else NULL. */
+const char *bhop_import_hint(const char *slug, const char *message, char *buf, size_t cap);
 
 #endif

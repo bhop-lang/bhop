@@ -3732,6 +3732,25 @@ def case_info_error_hints(compiler, tmp):
     if r3.returncode != 1 or "hint: run 'bhopc info" in r3.stderr:
         raise Failure(f"unexpected hint for local struct: rc={r3.returncode} stderr={r3.stderr!r}")
 
+    # 5. An undeclared name that a std module or a bundled package binds when
+    # imported suggests the import; std wins over a package of the same name.
+    for name, src, want in (
+        ("fmt", 'import "std/io";\npub fn main() { io.print("{}\\n", fmt.str("{}", 1)); }\n',
+         'hint: add \'import "std/fmt";\''),
+        ("par", "pub fn main() { _ = par.map[usize, usize](0..3, 0, fn(_, i) => i); }\n",
+         'hint: add \'import "pkg/par";\''),
+    ):
+        p = root / f"missing_{name}.bhop"
+        p.write_text(src, encoding="utf-8")
+        r = subprocess.run(compiler + ["check", str(p)], capture_output=True, text=True, timeout=60)
+        if r.returncode != 1 or "error[undefined-name]" not in r.stderr or want not in r.stderr:
+            raise Failure(f"expected {want!r}: rc={r.returncode} stderr={r.stderr!r}")
+    p4 = root / "missing_other.bhop"
+    p4.write_text("pub fn main() { _ = nosuchmodule.value(); }\n", encoding="utf-8")
+    r4 = subprocess.run(compiler + ["check", str(p4)], capture_output=True, text=True, timeout=60)
+    if r4.returncode != 1 or "hint: add" in r4.stderr:
+        raise Failure(f"unexpected import hint: rc={r4.returncode} stderr={r4.stderr!r}")
+
 
 def case_fmt_unicode_directory(compiler, tmp):
     import os
