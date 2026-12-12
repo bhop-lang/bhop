@@ -582,6 +582,17 @@ int bhopc_info(int argc, char **argv)
         return rc;
     }
 
+    /* The integer types share one entry: `bhopc info u64` shows it. */
+    static const char *const integer_types[] = {
+        "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "isize", "usize",
+    };
+    for (size_t i = 0; i < sizeof integer_types / sizeof *integer_types; i++) {
+        if (ci_eq(query, integer_types[i])) {
+            strcpy(query, "integers");
+            break;
+        }
+    }
+
     /* 1. Exact module match (e.g. `pkg/http`, `std/io`, `http`, `io`, or local module). */
     if (try_print_module(&ld, query)) {
         local_free(&ld);

@@ -144,6 +144,20 @@ static void add_prelude_builtins(void)
                "Convert any E: Format + Send explicitly with Error.from[E](e).");
     local_push(&docs, "std/prelude", "cstr", "type", "builtin type cstr",
                "NUL-terminated C string handle for C interop (see 'bhopc info c-interop').");
+    local_push(&docs, "std/prelude", "integers", "type",
+               "builtin integer types i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 isize usize",
+               "Two's complement integers; isize and usize are pointer-sized, and indexes and lengths are usize.\n"
+               "+ - * trap on overflow (+% -% *% wrap); / and % trap on zero.\n"
+               "Constants: T.MIN and T.MAX, the least and greatest value of T (i64.MAX).\n"
+               "Bit methods on every integer type T (spec 3.2; none traps):\n"
+               "  x.count_ones() u32        the number of 1 bits (popcount)\n"
+               "  x.leading_zeros() u32     0 bits above the highest 1 bit; the bit width for 0\n"
+               "  x.trailing_zeros() u32    0 bits below the lowest 1 bit; the bit width for 0\n"
+               "  x.rotate_left(n: u32) T   bits rotated toward the high end by n % width\n"
+               "  x.rotate_right(n: u32) T  bits rotated toward the low end by n % width\n"
+               "  x.swap_bytes() T          the bytes in reverse order\n"
+               "Bytes: x.to_le_bytes() and T.from_le_bytes(b), also _be_ and _ne_ (see byte_order).\n"
+               "Text: parse_int[T](s.bytes(), base) and the {} {:x} {:b} placeholders (see formatting).");
     local_push(&docs, "std/prelude", "byte_order", "fn",
                "T.to_le_bytes / to_be_bytes / to_ne_bytes / from_le_bytes / from_be_bytes / from_ne_bytes",
                "Endians conversions available on every integer (i8..i128, u8..u128, isize, usize)\n"
