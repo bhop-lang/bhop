@@ -3640,6 +3640,18 @@ def case_info_queries(compiler, tmp):
     if "builtin slice []u8" not in bytes_out or "bytes.find(" not in bytes_out:
         raise Failure(f"unexpected info bytes: {bytes_out!r}")
 
+    # Every integer type name shows the integer constants and bit methods.
+    for query in ("integers", "u64", "i32", "usize"):
+        int_out = run_info(query)
+        for needle in ("builtin integer types", "T.MAX", "count_ones() u32",
+                       "rotate_left(n: u32)", "swap_bytes()"):
+            if needle not in int_out:
+                raise Failure(f"info {query} missing {needle!r}: {int_out!r}")
+    for word in ("count_ones", "popcount"):
+        found = run_info("--search", word)
+        if "integers" not in found:
+            raise Failure(f"info --search {word} misses the integers entry: {found!r}")
+
     err_out = run_info("Error")
     if "builtin type Error" not in err_out or "Error.from[" not in err_out:
         raise Failure(f"unexpected info Error: {err_out!r}")
