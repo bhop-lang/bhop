@@ -821,12 +821,6 @@ static void extend(X86 *x, unsigned reg, uint8_t ty, bool sign)
     byte(x, 0xc0 | (reg << 3) | reg);
 }
 
-static void width_prefix(X86 *x, uint8_t ty)
-{
-    if (ty == LT_I16) byte(x, 0x66);
-    if (ty == LT_I64 || ty == LT_PTR) byte(x, 0x48);
-}
-
 static void string_address(X86 *x, unsigned reg, const char *s)
 {
     unsigned off = x->obj->rodata.len;
@@ -1862,14 +1856,18 @@ static void copy_zero_extended(X86 *x, unsigned dst, LirVReg value, uint8_t ty)
         if (dst != x->phys[value]) move_reg(x, dst, x->phys[value], false);
         return;
     }
-    if (ty == LT_I8 || ty == LT_I16) {
+    if (ty == LT_I8 || ty == LT_I16 || ty == LT_I32) {
         const LirInst *def = x->remat[value];
         if (def && def->op == LI_CONST) {
-            immediate(x, dst, def->imm & (ty == LT_I8 ? UINT8_MAX : UINT16_MAX));
+            uint64_t mask = ty == LT_I8 ? UINT8_MAX : ty == LT_I16 ? UINT16_MAX : UINT32_MAX;
+            immediate(x, dst, def->imm & mask);
             return;
         }
     }
-    move_slot_value(x, dst, read_reg(x, value, dst), ty);
+    unsigned src = read_reg(x, value, dst);
+    if (src == dst && ty == LT_I32 && x->clean_width[value] && x->clean_width[value] <= 32)
+        return;
+    move_slot_value(x, dst, src, ty);
 }
 
 static bool instruction(X86 *x, const LirBlock *bb, unsigned ii, const LirInst *in)
@@ -1990,13 +1988,16 @@ static bool instruction(X86 *x, const LirBlock *bb, unsigned ii, const LirInst *
     case LI_SDIV: case LI_UDIV: case LI_SREM: case LI_UREM:
         divide(x, in);
         break;
-    case LI_NOT: case LI_NEG:
-        spill(x, 0, in->a, true);
-        width_prefix(x, in->ty);
+    case LI_NOT: case LI_NEG: {
+        unsigned dst = x->phys[in->dst];
+        spill(x, dst, in->a, true);
+        reg_prefix(x, in->ty, 0, dst);
         byte(x, in->ty == LT_I8 ? 0xf6 : 0xf7);
-        byte(x, in->op == LI_NEG ? 0xd8 : 0xd0);
+        byte(x, (in->op == LI_NEG ? 0xd8 : 0xd0) | (dst & 7));
         if (in->op == LI_NEG && in->cond) check(x, in, 1, "integer-overflow");
-        break;
+        if (!dst) spill(x, 0, in->dst, false);
+        return true;
+    }
     case LI_SEXT: case LI_ZEXT: case LI_TRUNC: case LI_BITCAST: {
         unsigned dst = x->phys[in->dst];
         if (in->op == LI_BITCAST || (in->op == LI_SEXT && width_bits(in->src_ty) == 64)) {
@@ -2013,13 +2014,16 @@ static bool instruction(X86 *x, const LirBlock *bb, unsigned ii, const LirInst *
         if (!dst) spill(x, 0, in->dst, false);
         return true;
     }
-    case LI_SHL: case LI_ASHR: case LI_LSHR: case LI_ROR_IMM: {
+    case LI_SHL: case LI_ASHR: case LI_LSHR: case LI_ROR_IMM: case LI_ROL: case LI_ROR: {
         const LirInst *count = x->remat[in->b];
-        bool rotate = in->op == LI_ROR_IMM;
-        bool imm = rotate || (count && count->op == LI_CONST);
-        unsigned amount = rotate ? in->imm : imm ? (uint8_t)count->imm : 0;
+        bool rot_imm = in->op == LI_ROR_IMM;
+        bool imm = rot_imm || (count && count->op == LI_CONST);
+        unsigned mask = width_bits(in->ty) - 1;
+        unsigned amount = rot_imm ? in->imm : imm ? ((uint8_t)count->imm & mask) : 0;
         unsigned dst = x->phys[in->dst];
-        unsigned group = rotate ? 1 : in->op == LI_SHL ? 4 : in->op == LI_ASHR ? 7 : 5;
+        unsigned group = in->op == LI_ROL ? 0 :
+                         (in->op == LI_ROR || rot_imm) ? 1 :
+                         in->op == LI_SHL ? 4 : in->op == LI_ASHR ? 7 : 5;
         if (!imm) spill(x, 1, in->b, true);
         spill(x, dst, in->a, true);
         if (!imm || amount != 0) {
@@ -2397,7 +2401,7 @@ static bool scalar_scratch_only(const LirInst *in)
     case LI_MUL: case LI_MUL_OVF: case LI_SMULH: case LI_UMULH:
     case LI_SDIV: case LI_UDIV: case LI_SREM: case LI_UREM:
     case LI_AND: case LI_OR: case LI_XOR: case LI_NOT: case LI_NEG:
-    case LI_SHL: case LI_LSHR: case LI_ASHR: case LI_ROR_IMM: case LI_ICMP: case LI_SELECT:
+    case LI_SHL: case LI_LSHR: case LI_ASHR: case LI_ROR_IMM: case LI_ROL: case LI_ROR: case LI_ICMP: case LI_SELECT:
     case LI_SEXT: case LI_ZEXT: case LI_TRUNC: case LI_BITCAST:
     case LI_CHECK_BOUNDS: case LI_CHECK_SOME:
     case LI_V16_BINOP: case LI_VF_BINOP: case LI_V16_ANY: case LI_V16_ALL: case LI_V16_BITMASK:
@@ -2941,11 +2945,12 @@ static void touch_condition(X86 *x, LiveRange *ranges, LirVReg v, unsigned b, un
     }
 }
 
-static unsigned assign_registers(X86 *x, LirFunc *f)
+static unsigned assign_registers(X86 *x, LirFunc *f, LiveRange **out_ranges)
 {
     size_t n = (size_t)f->nvregs + 1;
     LiveRange *ranges = arena_alloc(&x->c->arena, n * sizeof *ranges);
     memset(ranges, 0, n * sizeof *ranges);
+    *out_ranges = ranges;
     x->phys = arena_alloc(&x->c->arena, n);
     memset(x->phys, 0, n);
     bool vector_slots = false;
@@ -3060,6 +3065,7 @@ static unsigned assign_registers(X86 *x, LirFunc *f)
     for (unsigned b = 0; b < f->blocks.len; b++) {
         static const unsigned temps[] = {10, 11, 8, 9, 6, 7};
         unsigned available[5] = {0}, volatile_free[sizeof temps / sizeof *temps] = {0};
+        LirVReg saved_owner[5] = {0}, volatile_owner[sizeof temps / sizeof *temps] = {0};
         unsigned fence = 0;
         const LirBlock *bb = &f->blocks.items[b];
         for (unsigned i = 0; i < bb->insts.len; i++) {
@@ -3068,29 +3074,43 @@ static unsigned assign_registers(X86 *x, LirFunc *f)
             LirVReg v = bb->insts.items[i].dst;
             LiveRange *r = &ranges[v];
             if (x->phys[v] || !r->defined || r->block != b + 1 || r->second_block || x->remat[v] || x->folded[v]) continue;
-            if (r->last < fence || (fence == bb->insts.len && r->last == fence)) {
-                /* A two-address operation can overwrite its first operand at
-                 * its final use. Never recycle a dedicated slot register.
-                 * SELECT initializes its destination from the chosen arm. */
-                const LirInst *in = &bb->insts.items[i];
-                LirVReg tied = in->op == LI_SELECT && !x->remat[in->a] ? in->b : in->a;
-                if (commutative_alu(in->op) && ranges[in->b].last == i &&
-                    (x->remat[tied] || !x->phys[tied] || ranges[tied].last != i))
-                    tied = in->b;
-                unsigned tied_reg = x->phys[tied];
-                if (tied_reg && ranges[tied].last == i && !(x->block_slot_regs[b] & (1u << tied_reg))) {
+            bool can_temp = r->last < fence || (fence == bb->insts.len && r->last == fence);
+            /* A two-address operation can overwrite its first operand at
+             * its final use. Never recycle a dedicated slot register.
+             * SELECT initializes its destination from the chosen arm. */
+            const LirInst *in = &bb->insts.items[i];
+            LirVReg tied = in->op == LI_SELECT && !x->remat[in->a] ? in->b : in->a;
+            if (commutative_alu(in->op) && ranges[in->b].last == i &&
+                (x->remat[tied] || !x->phys[tied] || ranges[tied].last != i))
+                tied = in->b;
+            unsigned tied_reg = x->phys[tied];
+            if (tied_reg && ranges[tied].last == i && !(x->block_slot_regs[b] & (1u << tied_reg))) {
+                if (can_temp) {
                     for (unsigned k = 0; k < sizeof temps / sizeof *temps; k++) {
                         if (temps[k] != tied_reg) continue;
                         x->phys[v] = tied_reg;
                         volatile_free[k] = r->last + 1;
+                        volatile_owner[k] = v;
                         break;
                     }
                     if (x->phys[v]) continue;
                 }
+                for (unsigned k = 0; k < 5; k++) {
+                    if (saved_regs[k] != tied_reg) continue;
+                    x->phys[v] = tied_reg;
+                    available[k] = r->last + 1;
+                    saved_owner[k] = v;
+                    if (used <= k) used = k + 1;
+                    break;
+                }
+                if (x->phys[v]) continue;
+            }
+            if (can_temp) {
                 for (unsigned k = 0; k < sizeof temps / sizeof *temps; k++) {
                     if (volatile_free[k] > i || (x->block_slot_regs[b] & (1u << temps[k]))) continue;
                     x->phys[v] = temps[k];
                     volatile_free[k] = r->last + 1;
+                    volatile_owner[k] = v;
                     break;
                 }
                 if (x->phys[v]) continue;
@@ -3098,9 +3118,48 @@ static unsigned assign_registers(X86 *x, LirFunc *f)
             for (unsigned k = 0; k < 5; k++) {
                 if (available[k] > i || (x->block_slot_regs[b] & (1u << saved_regs[k]))) continue;
                 available[k] = r->last + 1;
+                saved_owner[k] = v;
                 x->phys[v] = saved_regs[k];
                 if (used <= k) used = k + 1;
                 break;
+            }
+            if (x->phys[v]) continue;
+            /* Linear-scan spill heuristic: if all registers are busy, evict
+             * the active temporary whose live range ends furthest in the future
+             * (when strictly further than `r->last`) so short-lived intermediates
+             * stay in registers. */
+            unsigned best_last = r->last;
+            int best_temp = -1, best_saved = -1;
+            if (can_temp) {
+                for (unsigned k = 0; k < sizeof temps / sizeof *temps; k++) {
+                    if (x->block_slot_regs[b] & (1u << temps[k])) continue;
+                    LirVReg ow = volatile_owner[k];
+                    if (ow && volatile_free[k] > i && ranges[ow].last > best_last) {
+                        best_last = ranges[ow].last;
+                        best_temp = (int)k;
+                        best_saved = -1;
+                    }
+                }
+            }
+            for (unsigned k = 0; k < 5; k++) {
+                if (x->block_slot_regs[b] & (1u << saved_regs[k])) continue;
+                LirVReg ow = saved_owner[k];
+                if (ow && available[k] > i && ranges[ow].last > best_last) {
+                    best_last = ranges[ow].last;
+                    best_saved = (int)k;
+                    best_temp = -1;
+                }
+            }
+            if (best_temp >= 0) {
+                x->phys[volatile_owner[best_temp]] = 0;
+                x->phys[v] = temps[best_temp];
+                volatile_owner[best_temp] = v;
+                volatile_free[best_temp] = r->last + 1;
+            } else if (best_saved >= 0) {
+                x->phys[saved_owner[best_saved]] = 0;
+                x->phys[v] = saved_regs[best_saved];
+                saved_owner[best_saved] = v;
+                available[best_saved] = r->last + 1;
             }
         }
     }
@@ -3184,10 +3243,41 @@ static bool emit_function(X86 *x, LirFunc *f)
         for (unsigned v = 1; v <= f->nvregs; v++)
             if (x->mask_regs[mask_slot(x, v)]) x->folded[v] = true;
     }
-    unsigned saved = assign_registers(x, f);
+    LiveRange *ranges = NULL;
+    unsigned saved = assign_registers(x, f, &ranges);
     frame = 8 * saved;
+    /* Reuse 8-byte spill slots across non-overlapping single-block vregs so
+     * high-pressure blocks stay compact and keep 1-byte rbp displacements. */
+    unsigned spill_pool_free[256];
+    int32_t spill_pool_disp[256];
+    unsigned n_pool = 0;
+    for (unsigned b = 0; b < f->blocks.len; b++) {
+        memset(spill_pool_free, 0, n_pool * sizeof *spill_pool_free);
+        const LirBlock *bb = &f->blocks.items[b];
+        for (unsigned i = 0; i < bb->insts.len; i++) {
+            LirVReg v = bb->insts.items[i].dst;
+            if (!v || x->spill_disp[v] != 1 || x->remat[v] || x->folded[v] || x->phys[v] || x->xmm_phys[v])
+                continue;
+            if (ranges[v].block != b + 1 || ranges[v].second_block)
+                continue;
+            int slot_idx = -1;
+            for (unsigned k = 0; k < n_pool; k++) {
+                if (spill_pool_free[k] <= i) { slot_idx = (int)k; break; }
+            }
+            if (slot_idx >= 0) {
+                x->spill_disp[v] = spill_pool_disp[slot_idx];
+                spill_pool_free[slot_idx] = ranges[v].last + 1;
+            } else if (n_pool < 256) {
+                frame += 8;
+                if (frame > INT32_MAX) return false;
+                spill_pool_disp[n_pool] = -(int32_t)frame;
+                spill_pool_free[n_pool] = ranges[v].last + 1;
+                x->spill_disp[v] = spill_pool_disp[n_pool++];
+            }
+        }
+    }
     for (unsigned v = 1; v <= f->nvregs; v++) {
-        if (x->spill_disp[v] && !x->remat[v] && !x->folded[v] && !x->phys[v] && !x->xmm_phys[v]) {
+        if (x->spill_disp[v] == 1 && !x->remat[v] && !x->folded[v] && !x->phys[v] && !x->xmm_phys[v]) {
             frame += 8;
             if (frame > INT32_MAX) return false;
             x->spill_disp[v] = -(int32_t)frame;

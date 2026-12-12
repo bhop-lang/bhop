@@ -350,6 +350,11 @@ static uint32_t enc_asrv(bool sf, uint32_t rd, uint32_t rn, uint32_t rm)
     return (sf ? 0x9AC02800u : 0x1AC02800u) | (rm << 16) | (rn << 5) | rd;
 }
 
+static uint32_t enc_rorv(bool sf, uint32_t rd, uint32_t rn, uint32_t rm)
+{
+    return (sf ? 0x9AC02C00u : 0x1AC02C00u) | (rm << 16) | (rn << 5) | rd;
+}
+
 static uint32_t enc_lsl_imm(bool sf, uint32_t rd, uint32_t rn, uint32_t sh)
 {
     if (sf) return 0xD3400000u | (((64u - sh) & 63u) << 16) | (((63u - sh) & 63u) << 10) | (rn << 5) | rd;
@@ -3515,6 +3520,30 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                 uint32_t rn = vreg_in(cx, 9, in->a), rd = vreg_dst(cx, 9, in->dst);
                 uint32_t base = sf ? 0x93C00000u : 0x13800000u;
                 emit32(cx, base | (rn << 16) | ((uint32_t)in->imm << 10) | (rn << 5) | rd);
+                vreg_commit(cx, rd, in->dst);
+                break;
+            }
+            case LI_ROL:
+            case LI_ROR: {
+                uint32_t ra = vreg_in(cx, 9, in->a), rd = vreg_dst(cx, 9, in->dst);
+                uint32_t bits = sf ? 64u : 32u;
+                if (v_is_imm[in->b]) {
+                    uint32_t amt = (uint32_t)(v_imm_val[in->b] & (bits - 1));
+                    if (in->op == LI_ROL) amt = (bits - amt) & (bits - 1);
+                    if (amt == 0) {
+                        if (rd != ra) emit32(cx, enc_orr(sf, rd, 31, ra));
+                    } else {
+                        uint32_t base = sf ? 0x93C00000u : 0x13800000u;
+                        emit32(cx, base | (ra << 16) | (amt << 10) | (ra << 5) | rd);
+                    }
+                } else {
+                    uint32_t rb = vreg_in(cx, 10, in->b);
+                    if (in->op == LI_ROL) {
+                        emit32(cx, enc_sub_reg(false, 10, 31, rb));
+                        rb = 10;
+                    }
+                    emit32(cx, enc_rorv(sf, rd, ra, rb));
+                }
                 vreg_commit(cx, rd, in->dst);
                 break;
             }
