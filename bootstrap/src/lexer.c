@@ -378,6 +378,37 @@ static bool digit_run_ok(const Lexer *L, uint32_t from, uint32_t to)
     return true;
 }
 
+/* A decimal integer literal other than `0` that begins with `0`, s[start,
+ * L->pos) (2.7). C reads `0777` as octal, so the message names both
+ * readings, and only the decimal one when a digit is 8 or 9. */
+static void leading_zero(Lexer *L, bool tuple_index, uint32_t start, uint32_t line, uint32_t col)
+{
+    uint32_t len = L->pos - start, skip = 0;
+    while (skip < len && (L->s[start + skip] == '0' || L->s[start + skip] == '_'))
+        skip++;
+    bool octal = true;
+    for (uint32_t i = start; i < L->pos; i++)
+        if (L->s[i] == '8' || L->s[i] == '9')
+            octal = false;
+    /* The literal without its leading zeros, or `0` when it is all zeros. */
+    const char *digits = skip == len ? "0" : (const char *)L->s + start + skip;
+    int n = skip == len ? 1 : (int)(len - skip);
+    char msg[160];
+    if (n > 40)
+        snprintf(msg, sizeof msg, "leading zeros in %s are not permitted%s",
+                 tuple_index ? "a tuple index" : "decimal integer literals",
+                 octal && !tuple_index ? "; use an `0o` prefix for octal" : "");
+    else if (tuple_index || !octal)
+        snprintf(msg, sizeof msg, "leading zeros in %s are not permitted; write `%.*s`",
+                 tuple_index ? "a tuple index" : "decimal integer literals", n, digits);
+    else
+        snprintf(msg, sizeof msg,
+                 "leading zeros in decimal integer literals are not permitted; "
+                 "write `0o%.*s` for octal or `%.*s` for decimal",
+                 n, digits, n, digits);
+    lex_error(L, "leading-zero", start, line, col, msg);
+}
+
 static void number(Lexer *L, bool after_dot)
 {
     uint32_t start = L->pos, line = L->line, col = col_of(L, start);
@@ -450,6 +481,8 @@ static void number(Lexer *L, bool after_dot)
         while (is_ident_char(at(L, L->pos)))
             L->pos++;
         lex_error(L, "malformed-number", start, line, col, "malformed numeric literal");
+    } else if (kind == T_INT && L->s[start] == '0' && is_dec_or_us(at(L, start + 1))) {
+        leading_zero(L, after_dot, start, line, col);
     }
     push(L, kind, 0, start, line, col);
 }

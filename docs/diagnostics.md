@@ -135,6 +135,7 @@ last `matrix-dimension-mismatch`.
 | `invalid-character` | 2.1 | a control character other than tab, LF and CR outside a comment or literal |
 | `non-ascii-identifier` | 2.4 | a non-ASCII character outside a comment, string or character literal, such as in an identifier |
 | `malformed-number` | 2.7 | a numeric literal, together with the letters, digits and `_` directly after it, is not one of the forms of 2.7 (`0x`, `0b12`, `1e`, `12px`, and misplaced underscores: `1_`, `0x_FF`, `1__0`) |
+| `leading-zero` | 2.7 | a decimal integer literal other than `0` begins with `0` (`007`, `0777`, `00`, `0_1`, the tuple index `t.01`); octal is written `0o777` |
 | `invalid-escape` | 2.7 | an escape that is not one of `\n \r \t \0 \\ \" \' \xHH \u{H...}`, or a `\u{...}` that is not a Unicode scalar value, or a `\xHH` above `\x7F` in a `"..."` string or a character literal |
 | `unterminated-string` | 2.7 | a string literal is not closed on its line, or a raw string before the end of the file |
 | `invalid-char-literal` | 2.7 | a character literal does not hold exactly one character or escape, or a byte literal one ASCII character or escape |
