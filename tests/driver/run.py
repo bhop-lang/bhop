@@ -3727,6 +3727,19 @@ def case_info_queries(compiler, tmp):
     if "# Appendix A. Grammar" not in gram_out:
         raise Failure(f"info spec grammar failed: {gram_out[:120]!r}")
 
+    math_mod = run_info("std/math")
+    for needle in ("fn sqrt", "fn abs", "fn max", "fn min"):
+        if needle not in math_mod:
+            raise Failure(f"info std/math missing {needle!r}: {math_mod[:240]!r}")
+
+    math_abs = run_info("math.abs")
+    if "[std/math]" not in math_abs or "fn abs" not in math_abs:
+        raise Failure(f"unexpected info math.abs: {math_abs!r}")
+
+    seq_filled = run_info("seq.filled")
+    if "[std/seq]" not in seq_filled or "fn filled" not in seq_filled:
+        raise Failure(f"unexpected info seq.filled: {seq_filled!r}")
+
 
 def case_info_error_hints(compiler, tmp):
     import json
@@ -3833,6 +3846,40 @@ def case_fmt_stdin(compiler, tmp):
                            capture_output=True, text=True, timeout=60)
     if r_bad.returncode != 1 or r_bad.stdout != "":
         raise Failure(f"fmt --stdin syntax error: rc={r_bad.returncode} out={r_bad.stdout!r}")
+
+
+def case_fmt_spacing_and_continuations(compiler, tmp):
+    import subprocess
+
+    canonical = (
+        'fn f(b: u32, c: u32, s: []u8, refs: []&u32) u32 {\n'
+        '    let n = "abc".bytes().len() as u32;\n'
+        '    let x = (b as u32)\n'
+        '        | (c as u32 << 8);\n'
+        '    let y = b +\n'
+        '        c;\n'
+        '    let z = 3.cmp(4);\n'
+        '    let _ = refs;\n'
+        '    let _ = z;\n'
+        '    return n + x + y + s.len() as u32;\n'
+        '}\n'
+        '\n'
+        'fn g(b: []u32, i: usize) u32 {\n'
+        '    let a = ~b[i] & b[0];\n'
+        '    return a;\n'
+        '}\n'
+        '\n'
+        'pub fn main() {}\n'
+    )
+    r = subprocess.run(compiler + ["fmt", "--stdin"], input=canonical, cwd=tmp,
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0 or r.stdout != canonical:
+        raise Failure(f"fmt canonical changed:\nwant:\n{canonical}\ngot:\n{r.stdout}\nerr={r.stderr!r}")
+
+    r2 = subprocess.run(compiler + ["fmt", "--stdin", "--check"], input=r.stdout, cwd=tmp,
+                        capture_output=True, text=True, timeout=60)
+    if r2.returncode != 0:
+        raise Failure(f"fmt not idempotent: rc={r2.returncode}")
 
 
 def case_editor_config_nvim(compiler, tmp):
@@ -4657,6 +4704,7 @@ CASES = [
     ("info-error-hints", case_info_error_hints),
     ("fmt-unicode-directory", case_fmt_unicode_directory),
     ("fmt-stdin", case_fmt_stdin),
+    ("fmt-spacing-and-continuations", case_fmt_spacing_and_continuations),
     ("editor-config-nvim", case_editor_config_nvim),
     ("editor-config-vscode", case_editor_config_vscode),
     ("lsp-basic", case_lsp_basic),

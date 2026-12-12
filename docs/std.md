@@ -131,7 +131,7 @@ type conforms to `Len` is pure, and every `hash` through which one conforms
 to `Hash` hermetic, as those interfaces require (spec 8.5), such as `len`
 of `Deque[T]`, `StringBuilder` and `SortedMap[K, V]`. A `clone` is always
 pure (spec 8.5), so the functions below that clone elements, `seq.from[T]`,
-`seq.get[T]`, `maps.get[K, V]`, `maps.clone` and `maps.clone_set`, are
+`seq.filled[T]`, `seq.get[T]`, `maps.get[K, V]`, `maps.clone` and `maps.clone_set`, are
 `pure`, and `seq.extend[T]` is `hermetic`. A method that takes a block or a `fn` is
 pure or hermetic only where this document says so. Other methods are
 neither unless this document says so.
@@ -147,6 +147,7 @@ arguments written:
 | Function | Result |
 |---|---|
 | `seq.from[T: Clone](xs: []T) List[T]` | a new list of clones of the elements of an array, a slice or a list; a plain or counted element is copied |
+| `seq.filled[T: Clone](n: usize, v: T) List[T]` | a new list of `n` clones of `v`; a plain or counted value is copied |
 | `seq.get[T: Clone](xs: []T, i: usize) ?T` | a clone of the element at `i`, or `null` when `i >= len` |
 | `seq.extend[T: Clone](out: mut List[T], xs: []T)` | appends a clone of each element of `xs`, reallocating at most once |
 | `seq.zip[A, B](a: []A, b: []B, body: do(A, B))` | runs `body` on each pair `a[i]`, `b[i]`, in order, in place, until the end or until the block stops; panics with `invalid-argument`, reported at the call, when the lengths differ (pass `a[..n]` for a prefix) |
