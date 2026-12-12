@@ -42,6 +42,14 @@ The list belongs to the current conversation: it survives turns and automatic
 compaction, but starting a new conversation clears it. A nonempty list appears
 after the compaction summary and before the verbatim conversation tail.
 
+For multi-step work, use `pending` and `in_progress` while working. Only `done`
+and `blocked` are terminal. If a normal reply ends without tool calls and any
+item has another status, Railgun sends an automatic user message asking the
+agent to continue or update the list. By default there is no turn limit
+(`--max-turns -1`). Set a positive limit such as `--max-turns 24` to cap
+model requests per prompt, including follow-ups.
+Cancellation, errors and token limits do not trigger this reminder.
+
 ### Agent skills
 
 Start a prompt with `/<skill-name>` to load a skill and optionally follow it
