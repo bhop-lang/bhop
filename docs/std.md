@@ -106,6 +106,7 @@ the current task scope. Addresses, sockets and connection policy belong in
 | `std/encoding` | `Encoder`, `Decoder`, `Number`, `EncodeError`, `DecodeError`, the type descriptions `Record` and `Variants`: the data model of spec 8.8; codecs of the collections; little- and big-endian integers in bytes (9.4) |
 | `pkg/json` | JSON codec, token stream, dynamic `Value`, `Raw`; `pkg/json/text`: the JSON text of single values |
 | `pkg/toml` | TOML 1.0 decoder and encoder, used for package manifests |
+| `pkg/digest` | MD5, SHA-1, SHA-2, SHA-3, SHAKE and Keccak digests, one-shot and incremental (9.5) |
 | `std/testing` | assertions with spec-friendly messages, fuzz entry points, deterministic time |
 | `pkg/log` | levelled structured logging: `Logger`, `Level`, `Record`, user-provided `Backend`s, `Text` and `JsonLines` backends, immutable worker context and controller-owned output (10) |
 | `std/sort` | sorting and searching slices |
@@ -2432,8 +2433,11 @@ async TLS wrappers in other languages do. A TLS read or write is therefore an
 ordinary blocking operation that suspends only the task and is cancelled with
 its scope, and no task ever blocks under BoringSSL's frames, which would
 hold an OS thread (spec 11.1).
-`pkg/crypto` (hashes, HMAC, AEAD, signatures) uses BoringSSL's primitives
-too, so there is one cryptography implementation in a program. BoringSSL
+`pkg/crypto` (HMAC, AEAD, signatures) uses BoringSSL's primitives
+too, so there is one cryptography implementation in a program. Message
+digests are the exception: `pkg/digest` (9.5) is written in BunnyHopper,
+because BoringSSL's Keccak is internal and covers only SHA3-256, SHA3-512
+and SHAKE, and a digest needs no key, randomness or platform service. BoringSSL
 doesn't promise a stable API; the package pins a version and updates
 it deliberately.
 
@@ -3151,6 +3155,58 @@ fn value_len(record: []u8) u32 {
     return encoding.get_le[u32](record[4..]);
 }
 ```
+
+### 9.5 Message digests
+
+`pkg/digest` computes message digests: the SHA-2 family (FIPS 180-4),
+SHA-3 and SHAKE (FIPS 202), the original Keccak that SHA-3 was standardized
+from, and MD5 (RFC 1321) and SHA-1 (FIPS 180-4) for existing formats. It is
+written in BunnyHopper and links no C library, so it works on every target.
+
+| Function | Result |
+|---|---|
+| `md5(data: []u8) [16]u8`, `sha1(data: []u8) [20]u8` | MD5 and SHA-1 |
+| `sha224(data: []u8) [28]u8`, `sha256` (`[32]u8`), `sha384` (`[48]u8`), `sha512` (`[64]u8`), `sha512_224` (`[28]u8`), `sha512_256` (`[32]u8`) | SHA-2 |
+| `sha3_224(data: []u8) [28]u8`, `sha3_256` (`[32]u8`), `sha3_384` (`[48]u8`), `sha3_512` (`[64]u8`) | SHA-3 |
+| `keccak224(data: []u8) [28]u8`, `keccak256` (`[32]u8`), `keccak384` (`[48]u8`), `keccak512` (`[64]u8`) | Keccak with its original padding, as Ethereum uses: the same permutation and rates as SHA-3, but a different result |
+| `shake128(data: []u8, n: usize) List[u8]`, `shake256(data: []u8, n: usize) List[u8]` | the first `n` bytes of SHAKE128 or SHAKE256 output |
+| `hex(data: []u8) str` | `data` as lowercase hexadecimal, two digits a byte |
+
+To hash a message that arrives in pieces, a `Hasher` takes one of the
+fixed-size algorithms, named by the unit enum `Algorithm` (`.Md5`, `.Sha1`,
+`.Sha224`, `.Sha256`, `.Sha384`, `.Sha512`, `.Sha512_224`, `.Sha512_256`,
+`.Sha3_224`, `.Sha3_256`, `.Sha3_384`, `.Sha3_512`, `.Keccak224`,
+`.Keccak256`, `.Keccak384`, `.Keccak512`):
+
+| Function | Result |
+|---|---|
+| `Algorithm.size(self) usize` | the digest length in bytes |
+| `Algorithm.block_size(self) usize` | the bytes consumed per compression: 64 for MD5, SHA-1, SHA-224 and SHA-256, 128 for the SHA-512 family, and the sponge rate for SHA-3 and Keccak (`200 - 2 * size`) |
+| `Hasher.new(algorithm: Algorithm) Hasher` | a hasher for an empty message |
+| `Hasher.algorithm(self) Algorithm` | the algorithm it computes |
+| `Hasher.update(mut self, data: []u8)` | appends `data` to the message |
+| `Hasher.finish(mut self) List[u8]` | the digest of the message so far, `algorithm().size()` bytes; the hasher then starts a new, empty message |
+
+However a message is split between `update` calls, `finish` gives what the
+one-shot function gives for the whole message. A `Hasher` holds no
+allocation and is `Plain`: copying one copies the hash state, so the
+digest of a shared prefix is computed once. SHAKE is one-shot only for now.
+
+```c
+import "pkg/digest";
+
+fn file_id(chunks: []List[u8]) str {
+    var h = digest.Hasher.new(.Sha256);
+    for (c in chunks) { h.update(c[..]); }
+    let d = h.finish();
+    return digest.hex(d[..]);
+}
+```
+
+MD5 and SHA-1 are broken: collisions can be computed for both. Use them
+only where a format or protocol requires them, never to authenticate data
+or to check that data hasn't been tampered with. None of the functions is
+a password hash or a key derivation function.
 
 ## 10. Logging
 
