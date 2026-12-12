@@ -68,13 +68,20 @@ BUNDLE_C := $(GEN)/embedded_bundle.c
 BUNDLE_OBJ := $(OUT)/obj/embedded_bundle.o
 ASAN_BUNDLE_OBJ := $(OUT)/asan/obj/embedded_bundle.o
 # What `bhopc --version` prints: the commit of this checkout as `git describe`
-# names it, or `unknown` outside a Git checkout. version.o depends on a stamp
-# named after it, so it is rebuilt only when the version changes.
+# names it, or `unknown` outside a Git checkout. Track the last successful
+# link separately for each build. Force both steps on a version change even
+# when the previous build was in the same second (GNU Make 3.81).
 BHOPC_VERSION := $(strip $(shell git -C .. describe --always --dirty --abbrev=12 2>$(devnull)))
 ifeq ($(BHOPC_VERSION),)
 BHOPC_VERSION := unknown
 endif
-VERSION_STAMP := $(GEN)/version-$(subst /,_,$(BHOPC_VERSION)).stamp
+VERSION_STAMP := bhopc-version-$(subst /,_,$(BHOPC_VERSION)).stamp
+ifeq ($(wildcard $(OUT)/$(VERSION_STAMP)),)
+.PHONY: $(OUT)/obj/version.o $(OUT)/bhopc$(EXE)
+endif
+ifeq ($(wildcard $(OUT)/asan/$(VERSION_STAMP)),)
+.PHONY: $(OUT)/asan/obj/version.o $(OUT)/asan/bhopc$(EXE)
+endif
 VERSION_DEF := "-DBHOPC_VERSION=\"$(BHOPC_VERSION)\""
 NOTICES := ../COPYRIGHT ../LICENSE ../CONTRIBUTORS ../LICENSE-MIT ../LICENSE-APACHE \
            ../runtime/LICENSE-EXCEPTION ../runtime/LICENSE-UNICODE ../pkg/quant/LICENSE-GGML
@@ -103,17 +110,20 @@ $(ASAN_BUNDLE_OBJ): $(BUNDLE_C) src/bundle.h | $(OUT)/asan/obj
 
 $(OUT)/bhopc$(EXE): $(OBJS) $(BUNDLE_OBJ)
 	$(CC) $(CFLAGS) $(LINK) -o $@ $^ $(LDLIBS)
+	@$(call touch_new,$(@D)/$(VERSION_STAMP))
 
 $(OUT)/asan/bhopc$(EXE): $(ASAN_OBJS) $(ASAN_BUNDLE_OBJ)
 	$(CC) $(CFLAGS) $(LINK) $(SAN) -o $@ $^ $(LDLIBS)
+	@$(call touch_new,$(@D)/$(VERSION_STAMP))
 
-$(VERSION_STAMP): | $(GEN)
-	@$(call touch_new,$@)
-
-$(OUT)/obj/version.o: src/version.c $(VERSION_STAMP) Makefile | $(OUT)/obj
+# Invalidate the previous link before replacing its version object.
+clear_version = $(call remove,$(firstword $(wildcard $1/bhopc-version-*.stamp) $1/$(VERSION_STAMP)))
+$(OUT)/obj/version.o: src/version.c Makefile | $(OUT)/obj
+	@$(call clear_version,$(OUT))
 	$(CC) $(WARN) $(CFLAGS) $(VERSION_DEF) -MMD -MP -c -o $@ $<
 
-$(OUT)/asan/obj/version.o: src/version.c $(VERSION_STAMP) Makefile | $(OUT)/asan/obj
+$(OUT)/asan/obj/version.o: src/version.c Makefile | $(OUT)/asan/obj
+	@$(call clear_version,$(OUT)/asan)
 	$(CC) $(WARN) $(CFLAGS) $(SAN) $(VERSION_DEF) -MMD -MP -c -o $@ $<
 
 $(OUT)/obj/%.o: src/%.c Makefile | $(OUT)/obj
