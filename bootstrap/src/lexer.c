@@ -393,8 +393,10 @@ static void leading_zero(Lexer *L, bool tuple_index, uint32_t start, uint32_t li
     /* The literal without its leading zeros, or `0` when it is all zeros. */
     const char *digits = skip == len ? "0" : (const char *)L->s + start + skip;
     int n = skip == len ? 1 : (int)(len - skip);
-    char msg[160];
-    if (n > 40)
+    /* The longest suggestion quotes the significant digits twice. */
+    enum { max_digits = 40 };
+    char msg[128 + 2 * max_digits];
+    if (n > max_digits)
         snprintf(msg, sizeof msg, "leading zeros in %s are not permitted%s",
                  tuple_index ? "a tuple index" : "decimal integer literals",
                  octal && !tuple_index ? "; use an `0o` prefix for octal" : "");
