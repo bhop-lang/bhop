@@ -200,7 +200,15 @@ stmt            = binding
                 | "continue" IDENT? ";"
                 | "defer" stmt
                 | "errdefer" ( "(" IDENT ")" )? stmt \ "("
-                | "assert" "(" expr ")" ";" ;
+                | "assert" "(" expr ")" ";"
+                | asm_stmt ;
+
+asm_stmt        = "asm" "volatile"? "(" STRING asm_outputs? ")" ";" ;
+asm_outputs     = ":" asm_operands? asm_inputs? ;
+asm_inputs      = ":" asm_operands? asm_clobbers? ;
+asm_clobbers    = ":" ( STRING ( "," STRING )* )? ;
+asm_operands    = asm_operand ( "," asm_operand )* ;
+asm_operand     = ( "[" IDENT "]" )? STRING "(" expr ")" ;
 
 assign_op       = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "+%=" | "-%=" | "*%="
                 | "&=" | "|=" | "^=" | "<<=" | ">>=" ;

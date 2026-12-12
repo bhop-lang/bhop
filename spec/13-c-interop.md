@@ -375,3 +375,102 @@ There is no safe channel-based callback push API. A synchronous C adapter can
 collect its own result and return it; any asynchronous foreign-side handoff
 requires an explicitly unsafe adapter that upholds its own synchronization and
 lifetime contract.
+
+## 13.7 Inline assembly
+
+*Draft: proposed in bhop-lang/bhop#13 and not implemented yet.*
+
+An `asm` statement puts target instructions into a function. Its form and
+meaning are those of the extended `asm` statement of GCC and Clang, so
+existing knowledge, documentation and code carry over.
+
+```c
+fn outb(port: u16, value: u8) {
+    unsafe { asm volatile("outb %0, %1" : : "a"(value), "Nd"(port)); }
+}
+
+fn inb(port: u16) u8 {
+    var v: u8 = 0;
+    unsafe { asm volatile("inb %1, %0" : "=a"(v) : "Nd"(port)); }
+    return v;
+}
+
+fn rdtsc() u64 {
+    var lo: u32 = 0;
+    var hi: u32 = 0;
+    unsafe { asm volatile("rdtsc" : "=a"(lo), "=d"(hi)); }
+    return (hi as u64 << 32) | lo as u64;
+}
+
+fn add_carry(a: u64, b: u64) u64 {
+    var sum = a;
+    unsafe { asm("addq %[b], %[sum]" : [sum] "+r"(sum) : [b] "r"(b) : "cc"); }
+    return sum;
+}
+
+fn halt() {
+    unsafe { asm volatile("cli; hlt" : : : "memory"); }
+}
+```
+
+The statement is `asm`, optionally `volatile`, and in parentheses a
+template, then up to three sections, each introduced by `:`: outputs,
+inputs and clobbers. Later sections may be left out, and an empty section
+is written as nothing between its colons.
+
+- **Unsafe.** An `asm` statement is allowed only in an `unsafe` block or an
+  `unsafe fn` (13.1), `unsafe-required` elsewhere. It is not allowed in a
+  `kernel fn` or `kernel? fn` (`asm-in-kernel`); hermetic code can't
+  contain one, since it can't contain `unsafe` (`impure-operation`).
+- **Template.** The template is one string literal; a raw string can hold
+  several lines. Its text is assembly in the syntax GCC uses by default for
+  the target: AT&T syntax on x86-64, the standard syntax on AArch64. `%0`,
+  `%1`, ... name the operands, outputs first and then inputs, counting from
+  0; `%[name]` names an operand written with `[name]`; `%%` is a `%`, and
+  `%=` a number unique to this statement. Operand modifiers such as `%b0`,
+  `%k0` and `%w0` are those of GCC for the target. A reference to an operand
+  that doesn't exist is `asm-operand-reference`. The instructions themselves
+  are checked by the assembler.
+- **Operands.** An operand is an optional `[name]`, a constraint string
+  and an expression in parentheses. Constraints have GCC's meaning for the
+  target. A compiler supports at least `r`, `m`, `i`, `n` and `g`, the
+  modifiers `=`, `+` and `&`, on x86-64 the register letters `a`, `b`,
+  `c`, `d`, `S`, `D` and the constant constraint `N`, and on AArch64 `w` for
+  floating-point registers. A constraint it doesn't support is
+  `asm-constraint`.
+- **Outputs.** An output's constraint begins with `=`, written only, or
+  `+`, read and written. Its expression must be a mutable place,
+  `mut-of-immutable` otherwise; it is written without `mut`, since the
+  constraint says it. `&` marks an output written before all inputs are
+  read, which then gets a register of its own.
+- **Types.** A register operand has an integer type, `bool`, `char` or a
+  raw pointer type, no wider than a register, or a float type with a
+  floating-point register constraint. An `m` operand is a place of any
+  `Plain` type. An `i`, `n` or `N` operand is a constant expression of an
+  integer type. Any other operand is `asm-operand-type`.
+- **Clobbers.** A clobber is a register name as GCC spells it for the
+  target, `"cc"` for the condition flags, or `"memory"`. An unknown
+  register is `asm-clobber`.
+- **Volatile.** An `asm` with at least one output and without `volatile`
+  is treated as a pure function of its inputs: it may be removed when its
+  outputs are unused, merged with an identical statement, or moved out of a
+  loop. An `asm` without outputs is volatile whether or not it says so. A
+  volatile `asm` runs exactly as many times as it is reached, and stays in
+  order with other volatile `asm` statements.
+- **Memory.** Without a `"memory"` clobber, the compiler may keep values in
+  registers across the statement and assume it reads and writes memory only
+  through its `m` operands. With one, every place whose address has been
+  taken or that is reachable through a raw pointer is written to memory
+  before the statement and read again after it.
+
+The instructions are not checked. A program whose `asm` statement does any
+of the following has undefined behavior:
+
+- changes a register or memory that isn't an output or a clobber;
+- leaves the stack pointer different from how it found it;
+- jumps out of the statement or into another one;
+- writes an output before reading all inputs without the `&` modifier.
+
+Assembly is target-specific. Code for several targets puts each target's
+`asm` in a file of its own, chosen with `@when(target.ARCH == .X86_64)`
+(see [the compiler input directives](../docs/compiler-input-directives.md)).
