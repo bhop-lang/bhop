@@ -228,7 +228,7 @@ inspection is not a boot test.
   through checking and emission without changing hosted defaults.
 - [x] **2. Reachability.** Support exports, retained symbols, data initializers,
   function addresses, drops and independent device roots without requiring main.
-- [ ] **3. Effects.** Build KIR call summaries and preserve volatile accesses,
+- [x] **3. Effects (IR infrastructure).** Build KIR call summaries and preserve volatile accesses,
   atomic ordering, fences and assembly constraints through LIR.
 - [ ] **4. Runtime and objects.** Track implicit dependencies and emit sections
   with explicit linkage, alignment, retention and relocations.
@@ -260,7 +260,7 @@ hooks. General C ABI classification and section/linkage policy remain separate.
 Run `tests/packages/compiler/roots.py build/bhopc-ng` with Python to exercise
 C linkage (using test hooks), implicit drops and no-main failure paths.
 
-### Stage 3: call effects (in progress)
+### Stage 3: call effects
 
 `effects.bhop` computes what a body may do outside its own activation. After
 flow inserts drops, it scans all blocks, then propagates reads, writes, traps
@@ -306,8 +306,28 @@ both targets. Host execution covers neighboring bytes, zero extension,
 wraparound, CAS mismatch, four contending workers and a release/acquire
 publication handshake. These stress tests do not prove the memory model.
 
-Next: represent assembly operand constraints and clobbers separately from
-memory effects. Source integration and VM support remain open.
+### Stage 3: assembly constraints (internal IR only)
+
+`assembly.bhop` describes one target-specific assembly site and a range of
+operands in the owning function. Inputs and outputs are scalar locals in KIR
+and virtual registers in LIR. Ties are relative to the site, so copying an
+operand range during lowering does not change them. Flow checks all reads
+before assigning any outputs. Explicit memory operands carry an address,
+width and read/write direction. Unknown memory, register and flags clobbers,
+observable execution, traps and calls are independent properties.
+
+`AsmSite.plan_registers` takes target-provided integer and floating-point
+register masks. The caller must exclude reserved and live-through registers.
+The planner excludes clobbers, reserves fixed registers, binds tied operands
+and allows late outputs to reuse consumed inputs. This is a local assignment,
+not a whole-function spill or save/restore plan. Optimization retains operand
+uses, clears local value facts at the site and skips loop motion in functions
+with assembly until it accounts for multiple definitions.
+
+The build pipeline rejects assembly before device dispatch. The IR contract
+does not implement a source syntax, instruction encoding, VM support or
+integration with whole-function register allocation. Those remain separate
+from the Stage 3 requirement to preserve constraints through LIR.
 
 ### Implementation notes
 
