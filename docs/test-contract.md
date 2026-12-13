@@ -20,6 +20,7 @@ bhopc build <path> -o <executable> [--diagnostics=json]
                    [--lto | --lto-incremental]
                    [--cache=<dir>] [--build-log=<file>] [<c-options>]
 bhopc runtime-notices [--diagnostics=json]
+bhopc --version [--diagnostics=json]
 ```
 
 - `<path>` is a `.bhop` file, or a directory holding a module (all its `.bhop`
@@ -47,6 +48,10 @@ bhopc runtime-notices [--diagnostics=json]
   are embedded in the compiler and available outside a source checkout.
   The command takes no program or path. `--diagnostics=json` formats errors
   without changing the notice output.
+- `--version` writes one line to standard output, `bhopc <version>`, and
+  exits with status `0`. The version is the commit the compiler was built
+  from, as `git describe --always --dirty` names it, or `unknown` when it
+  was not built in a Git checkout. Any other argument is a usage error.
 - `--cache` and `--build-log` are for separate compilation (section 7).
   Without them the compiler keeps no state between runs, and the
   conformance runner never passes them.

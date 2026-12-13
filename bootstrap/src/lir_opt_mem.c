@@ -970,11 +970,15 @@ void lir_opt_local_cse(Arena *arena, LirFunc *f, uint32_t first_temp_slot,
         bool *v_scalar_slot5 = arena_alloc(arena, (nv + 1) * sizeof *v_scalar_slot5);
         uint32_t *v_slot5 = arena_alloc(arena, (nv + 1) * sizeof *v_slot5);
         uint32_t *v_off5 = arena_alloc(arena, (nv + 1) * sizeof *v_off5);
+        LirVReg *v_base5 = arena_alloc(arena, (nv + 1) * sizeof *v_base5);
+        uint32_t *v_boff5 = arena_alloc(arena, (nv + 1) * sizeof *v_boff5);
         for (uint32_t v = 0; v <= nv; v++) {
             cremap[v] = v; v_ptr_hdr[v] = 0; v_off_hdr[v] = 0; c_is5[v] = false; c_val5[v] = 0;
             v_scalar_slot5[v] = false;
             v_slot5[v] = UINT32_MAX;
             v_off5[v] = 0;
+            v_base5[v] = 0;
+            v_boff5[v] = 0;
         }
         for (uint32_t bi = 0; bi < f->blocks.len; bi++) {
             const LirBlock *bb = &f->blocks.items[bi];
@@ -1045,8 +1049,22 @@ void lir_opt_local_cse(Arena *arena, LirFunc *f, uint32_t first_temp_slot,
                         continue;
                     }
                     LirVReg hit = 0;
+                    uint32_t ld_s = (in.a && in.a <= nv) ? v_slot5[in.a] : UINT32_MAX;
+                    uint32_t ld_o = (ld_s != UINT32_MAX) ? v_off5[in.a] : 0;
+                    LirVReg ld_b = (in.a && in.a <= nv) ? (v_base5[in.a] ? v_base5[in.a] : in.a) : 0;
+                    uint32_t ld_bo = (in.a && in.a <= nv && v_base5[in.a]) ? v_boff5[in.a] : 0;
                     for (uint32_t k = 0; k < nloads; k++) {
-                        if (loads[k].addr == in.a && loads[k].ty == in.ty) { hit = loads[k].val; break; }
+                        if (loads[k].ty != in.ty) continue;
+                        if (loads[k].addr == in.a) { hit = loads[k].val; break; }
+                        if (ld_s != UINT32_MAX && loads[k].addr <= nv &&
+                            v_slot5[loads[k].addr] == ld_s && v_off5[loads[k].addr] == ld_o) {
+                            hit = loads[k].val; break;
+                        }
+                        if (ld_b && loads[k].addr <= nv) {
+                            LirVReg eb = v_base5[loads[k].addr] ? v_base5[loads[k].addr] : loads[k].addr;
+                            uint32_t ebo = v_base5[loads[k].addr] ? v_boff5[loads[k].addr] : 0;
+                            if (eb == ld_b && ebo == ld_bo) { hit = loads[k].val; break; }
+                        }
                     }
                     if (hit) {
                         cremap[in.dst] = hit;
@@ -1085,10 +1103,31 @@ void lir_opt_local_cse(Arena *arena, LirFunc *f, uint32_t first_temp_slot,
                         }
                         nloads = keep;
                     } else {
+                        uint32_t st_s = (in.a && in.a <= nv) ? v_slot5[in.a] : UINT32_MAX;
+                        uint32_t st_o = (st_s != UINT32_MAX) ? v_off5[in.a] : 0;
+                        LirVReg st_b = (in.a && in.a <= nv) ? (v_base5[in.a] ? v_base5[in.a] : in.a) : 0;
+                        uint32_t st_bo = (in.a && in.a <= nv && v_base5[in.a]) ? v_boff5[in.a] : 0;
+                        uint32_t st_sz = (uint32_t)lir_type_size(in.ty);
                         uint32_t keep = 0;
                         for (uint32_t k = 0; k < nloads; k++) {
-                            if (loads[k].addr <= nv && v_scalar_slot5[loads[k].addr])
+                            if (loads[k].addr <= nv && v_scalar_slot5[loads[k].addr]) {
                                 loads[keep++] = loads[k];
+                                continue;
+                            }
+                            uint32_t e_sz = (uint32_t)lir_type_size(loads[k].ty);
+                            if (st_s != UINT32_MAX && loads[k].addr <= nv && v_slot5[loads[k].addr] != UINT32_MAX) {
+                                uint32_t es = v_slot5[loads[k].addr];
+                                uint32_t eo = v_off5[loads[k].addr];
+                                if (es != st_s || st_o + st_sz <= eo || eo + e_sz <= st_o)
+                                    loads[keep++] = loads[k];
+                                continue;
+                            }
+                            if (st_s == UINT32_MAX && st_b && loads[k].addr <= nv) {
+                                LirVReg eb = v_base5[loads[k].addr] ? v_base5[loads[k].addr] : loads[k].addr;
+                                uint32_t ebo = v_base5[loads[k].addr] ? v_boff5[loads[k].addr] : 0;
+                                if (eb == st_b && (st_bo + st_sz <= ebo || ebo + e_sz <= st_bo))
+                                    loads[keep++] = loads[k];
+                            }
                         }
                         nloads = keep;
                     }
@@ -1258,6 +1297,7 @@ void lir_opt_local_cse(Arena *arena, LirFunc *f, uint32_t first_temp_slot,
                                 in.op == LI_ADD_OVF || in.op == LI_SUB_OVF || in.op == LI_MUL_OVF ||
                                 in.op == LI_AND || in.op == LI_OR || in.op == LI_XOR ||
                                 in.op == LI_SHL || in.op == LI_LSHR || in.op == LI_ASHR ||
+                                in.op == LI_ROL || in.op == LI_ROR ||
                                 in.op == LI_SEXT || in.op == LI_ZEXT || in.op == LI_TRUNC ||
                                 in.op == LI_ICMP)) {
                         uint64_t folded = 0;
@@ -1274,6 +1314,7 @@ void lir_opt_local_cse(Arena *arena, LirFunc *f, uint32_t first_temp_slot,
                      in.op == LI_MUL || in.op == LI_UMULH || in.op == LI_SMULH ||
                      in.op == LI_AND || in.op == LI_OR || in.op == LI_XOR ||
                      in.op == LI_SHL || in.op == LI_LSHR || in.op == LI_ASHR ||
+                     in.op == LI_ROL || in.op == LI_ROR ||
                      in.op == LI_SEXT || in.op == LI_ZEXT || in.op == LI_TRUNC || in.op == LI_ICMP ||
                      in.op == LI_VDUP);
                 if (is_pure) {
@@ -1300,6 +1341,11 @@ void lir_opt_local_cse(Arena *arena, LirFunc *f, uint32_t first_temp_slot,
                             in.dst <= nv) {
                             v_slot5[in.dst] = v_slot5[in.a];
                             v_off5[in.dst] = v_off5[in.a] + (uint32_t)c_val5[in.b];
+                        }
+                        if (in.a <= nv && in.b <= nv && c_is5[in.b] && c_val5[in.b] <= 0x100000u &&
+                            in.dst <= nv) {
+                            v_base5[in.dst] = v_base5[in.a] ? v_base5[in.a] : in.a;
+                            v_boff5[in.dst] = (v_base5[in.a] ? v_boff5[in.a] : 0) + (uint32_t)c_val5[in.b];
                         }
                     }
                     if (ncse < 128) {

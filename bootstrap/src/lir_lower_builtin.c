@@ -687,6 +687,34 @@ bool lir_lower_runtime_stmt(LowerCx *cx, const KirStmt *st)
             LirVReg a[4] = { out_p, emit_const(cx, LT_I32, 4), emit_const(cx, LT_I64, 0), dval };
             uint8_t t[4] = { LT_PTR, LT_I32, LT_I64, LT_I64 };
             emit_call(cx, LT_VOID, 0, "bhop_op_init", a, t, 4);
+        } else if (!strcmp(xn, "has_sha256") || !strcmp(xn, "has_sha512")) {
+            LirVReg r0 = new_vreg(cx), r = 0;
+            if (cx->target->arch == TARGET_ARCH_AARCH64) {
+                r = new_vreg(cx);
+                emit_call(cx, LT_I8, r, !strcmp(xn, "has_sha256") ? "bhop_cpu_has_sha256" : "bhop_cpu_has_sha512", NULL, NULL, 0);
+            } else {
+                r = emit_const(cx, LT_I8, 0);
+            }
+            emit_inst(cx, (LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = r0, .slot = cx->local_slot[0] });
+            emit_inst(cx, (LirInst){ .op = LI_STORE, .ty = LT_I8, .a = r0, .b = r });
+        } else if (!strcmp(xn, "has_x86_sha")) {
+            LirVReg r0 = new_vreg(cx), r = 0;
+            if (cx->target->arch == TARGET_ARCH_X86_64) {
+                r = new_vreg(cx);
+                emit_call(cx, LT_I8, r, "bhop_cpu_has_x86_sha", NULL, NULL, 0);
+            } else {
+                r = emit_const(cx, LT_I8, 0);
+            }
+            emit_inst(cx, (LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = r0, .slot = cx->local_slot[0] });
+            emit_inst(cx, (LirInst){ .op = LI_STORE, .ty = LT_I8, .a = r0, .b = r });
+        } else if (!strcmp(xn, "sha256h") || !strcmp(xn, "sha256h2") || !strcmp(xn, "sha256su0") || !strcmp(xn, "sha256su1") ||
+                   !strcmp(xn, "sha512h") || !strcmp(xn, "sha512h2") || !strcmp(xn, "sha512su0") || !strcmp(xn, "sha512su1") ||
+                   !strcmp(xn, "ext_u64x2") ||
+                   !strcmp(xn, "x86_sha256rnds2") || !strcmp(xn, "x86_sha256msg1") ||
+                   !strcmp(xn, "x86_sha256msg2") || !strcmp(xn, "x86_palignr4")) {
+            LirVReg r0 = new_vreg(cx);
+            emit_inst(cx, (LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = r0, .slot = cx->local_slot[0] });
+            emit_inst(cx, (LirInst){ .op = LI_MEMZERO, .a = r0, .imm = 16 });
         } else if (!strcmp(xn, "sqrt") || !strcmp(xn, "rsqrt") || !strcmp(xn, "floor") || !strcmp(xn, "ceil") ||
                    !strcmp(xn, "trunc") || !strcmp(xn, "round") ||
                    !strcmp(xn, "sin") || !strcmp(xn, "cos") || !strcmp(xn, "tan") ||

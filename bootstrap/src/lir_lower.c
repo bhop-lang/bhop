@@ -2033,7 +2033,7 @@ void store_operand_into(LowerCx *cx, LirVReg dst_addr, TypeId dst_ty, const KirO
         TypeId du = type_underlying(cx->c, dst_ty);
         if (type_kind(cx->c, du) == TY_VECTOR && sz == 16) {
             LirType elt = scalar_lir_type(cx->c, type_elem(cx->c, du));
-            if (elt == LT_F32 || elt == LT_F64) {
+            if (elt == LT_F32 || elt == LT_F64 || elt == LT_I32) {
                 LirVReg v = new_vreg(cx);
                 emit_inst(cx, (LirInst){ .op = LI_LOAD, .ty = LT_V128, .dst = v, .a = saddr });
                 emit_inst(cx, (LirInst){ .op = LI_STORE, .ty = LT_V128, .a = dst_addr, .b = v });
@@ -3144,6 +3144,66 @@ static void lower_assign(LowerCx *cx, const KirStmt *st)
         const KirOperand *ops = &cx->kb->operands.items[rv->first_op];
         if (rv->nops == 0) { lower_fail(cx, "empty call"); return; }
 
+        /* 1-instruction inline for std/target hardware SHA-256 / SHA-512 vector intrinsics (ARM64 & x86-64). */
+        if (rv->kind == KR_CALL && ops[0].kind == KO_FN &&
+            type_kind(cx->c, type_underlying(cx->c, dst_ty)) == TY_VECTOR &&
+            (cx->target->arch == TARGET_ARCH_AARCH64 || cx->target->arch == TARGET_ARCH_X86_64) &&
+            (rv->nops == 3 || rv->nops == 4)) {
+            const KirBody *ckb = find_body(cx->kp, ops[0].inst);
+            if (ckb && ckb->blocks.len == 1 && ckb->blocks.items[0].stmts.len == 1 &&
+                ckb->blocks.items[0].stmts.items[0].kind == KS_RUNTIME) {
+                const char *rn = sym_text(&cx->c->names, ckb->blocks.items[0].stmts.items[0].format);
+                if (!strncmp(rn, "bhop_x:", 7)) {
+                    const char *xn = rn + 7;
+                    uint8_t cop = 0;
+                    uint32_t want_nops = 0;
+                    if (cx->target->arch == TARGET_ARCH_AARCH64) {
+                        if (!strcmp(xn, "sha256h"))        { cop = LI_SHA256H;   want_nops = 4; }
+                        else if (!strcmp(xn, "sha256h2"))  { cop = LI_SHA256H2;  want_nops = 4; }
+                        else if (!strcmp(xn, "sha256su0")) { cop = LI_SHA256SU0; want_nops = 3; }
+                        else if (!strcmp(xn, "sha256su1")) { cop = LI_SHA256SU1; want_nops = 4; }
+                        else if (!strcmp(xn, "sha512h"))   { cop = LI_SHA512H;   want_nops = 4; }
+                        else if (!strcmp(xn, "sha512h2"))  { cop = LI_SHA512H2;  want_nops = 4; }
+                        else if (!strcmp(xn, "sha512su0")) { cop = LI_SHA512SU0; want_nops = 3; }
+                        else if (!strcmp(xn, "sha512su1")) { cop = LI_SHA512SU1; want_nops = 4; }
+                        else if (!strcmp(xn, "ext_u64x2")) { cop = LI_VEXT8;     want_nops = 3; }
+                    } else if (cx->target->arch == TARGET_ARCH_X86_64) {
+                        if (!strcmp(xn, "x86_sha256rnds2"))     { cop = LI_X86_SHA256RNDS2; want_nops = 4; }
+                        else if (!strcmp(xn, "x86_sha256msg1")) { cop = LI_X86_SHA256MSG1;  want_nops = 3; }
+                        else if (!strcmp(xn, "x86_sha256msg2")) { cop = LI_X86_SHA256MSG2;  want_nops = 3; }
+                        else if (!strcmp(xn, "x86_palignr4"))   { cop = LI_X86_PALIGNR4;    want_nops = 3; }
+                    }
+                    if (cop && rv->nops == want_nops &&
+                        (ops[1].kind == KO_COPY || ops[1].kind == KO_MOVE) &&
+                        (ops[2].kind == KO_COPY || ops[2].kind == KO_MOVE) &&
+                        (want_nops == 3 || ops[3].kind == KO_COPY || ops[3].kind == KO_MOVE)) {
+                        LirVReg pa = lower_place_addr(cx, &ops[1].place, NULL);
+                        LirVReg pb = lower_place_addr(cx, &ops[2].place, NULL);
+                        LirVReg pc = (want_nops == 4) ? lower_place_addr(cx, &ops[3].place, NULL) : 0;
+                        LirVReg da = lower_place_addr(cx, &st->place, NULL);
+                        if (cx->failed) return;
+                        LirVReg va = new_vreg(cx), vb = new_vreg(cx), vr = new_vreg(cx);
+                        emit_inst(cx, (LirInst){ .op = LI_LOAD, .ty = LT_V128, .dst = va, .a = pa });
+                        emit_inst(cx, (LirInst){ .op = LI_LOAD, .ty = LT_V128, .dst = vb, .a = pb });
+                        if (want_nops == 4) {
+                            LirVReg vc = new_vreg(cx);
+                            emit_inst(cx, (LirInst){ .op = LI_LOAD, .ty = LT_V128, .dst = vc, .a = pc });
+                            uint32_t first = cx->lf->call_args.len;
+                            vec_push(&cx->c->arena, &cx->lf->call_args, vc);
+                            vec_push(&cx->c->arena, &cx->lf->call_arg_tys, (uint8_t)LT_V128);
+                            emit_inst(cx, (LirInst){
+                                .op = cop, .ty = LT_V128, .dst = vr, .a = va, .b = vb,
+                                .first_arg = first, .nargs = 1,
+                            });
+                        } else {
+                            emit_inst(cx, (LirInst){ .op = cop, .ty = LT_V128, .dst = vr, .a = va, .b = vb });
+                        }
+                        emit_inst(cx, (LirInst){ .op = LI_STORE, .ty = LT_V128, .a = da, .b = vr });
+                        return;
+                    }
+                }
+            }
+        }
         /* 1-instruction inline for std/math hardware FP intrinsics (sqrt, fma, floor, ceil, trunc, round, abs, min, max). */
         if (rv->kind == KR_CALL && ops[0].kind == KO_FN && (dst_lt == LT_F32 || dst_lt == LT_F64)) {
             const KirBody *mkb = find_body(cx->kp, ops[0].inst);
@@ -3917,7 +3977,16 @@ static void lower_assign(LowerCx *cx, const KirStmt *st)
                 if (rv->nops == 0) {
                     emit_inst(cx, (LirInst){ .op = LI_MEMZERO, .a = daddr, .imm = sz });
                 } else if (rv->nops == 1 && n > 1) {
-                    /* Vector splat: store ops[0] into all n lanes. */
+                    /* Vector splat: use native LI_VDUP for 128-bit i32/u32/f32/f64 vectors. */
+                    LirType elt = scalar_lir_type(cx->c, ety);
+                    if (dk == TY_VECTOR && sz == 16 && (elt == LT_I32 || elt == LT_F32 || elt == LT_F64)) {
+                        LirVReg sv = lower_operand_scalar(cx, &cx->kb->operands.items[rv->first_op]);
+                        if (cx->failed) return;
+                        LirVReg vr = new_vreg(cx);
+                        emit_inst(cx, (LirInst){ .op = LI_VDUP, .ty = LT_V128, .src_ty = (uint8_t)elt, .dst = vr, .a = sv });
+                        emit_inst(cx, (LirInst){ .op = LI_STORE, .ty = LT_V128, .a = daddr, .b = vr });
+                        return;
+                    }
                     for (uint64_t i = 0; i < n; i++) {
                         store_operand_into(cx, emit_add_off(cx, daddr, i * esz), ety,
                                            &cx->kb->operands.items[rv->first_op]);
@@ -5340,26 +5409,30 @@ static void lower_assign(LowerCx *cx, const KirStmt *st)
         }
         case BOP_ROTATE_LEFT:
         case BOP_ROTATE_RIGHT: {
-            uint32_t bits = lir_type_bits(op_lt);
-            LirVReg a64 = a;
-            if (bits < 64) {
-                a64 = new_vreg(cx);
-                emit_inst(cx, (LirInst){ .op = LI_ZEXT, .ty = LT_I64, .src_ty = (uint8_t)op_lt, .dst = a64, .a = a });
+            bool left = rv->op == BOP_ROTATE_LEFT;
+            if (op_lt == LT_I32 || op_lt == LT_I64) {
+                emit_inst(cx, (LirInst){
+                    .op = left ? LI_ROL : LI_ROR,
+                    .ty = (uint8_t)op_lt,
+                    .dst = val,
+                    .a = a,
+                    .b = b,
+                });
+                break;
             }
+            uint32_t bits = lir_type_bits(op_lt);
+            LirVReg a64 = new_vreg(cx);
+            emit_inst(cx, (LirInst){ .op = LI_ZEXT, .ty = LT_I64, .src_ty = (uint8_t)op_lt, .dst = a64, .a = a });
             LirVReg b64 = new_vreg(cx), r = new_vreg(cx), inv0 = new_vreg(cx), inv = new_vreg(cx);
             emit_inst(cx, (LirInst){ .op = LI_ZEXT, .ty = LT_I64, .src_ty = LT_I32, .dst = b64, .a = b });
             emit_inst(cx, (LirInst){ .op = LI_AND, .ty = LT_I64, .dst = r, .a = b64, .b = emit_const(cx, LT_I64, bits - 1) });
             emit_inst(cx, (LirInst){ .op = LI_SUB, .ty = LT_I64, .dst = inv0, .a = emit_const(cx, LT_I64, bits), .b = r });
             emit_inst(cx, (LirInst){ .op = LI_AND, .ty = LT_I64, .dst = inv, .a = inv0, .b = emit_const(cx, LT_I64, bits - 1) });
             LirVReg p1 = new_vreg(cx), p2 = new_vreg(cx), r64 = new_vreg(cx);
-            bool left = rv->op == BOP_ROTATE_LEFT;
             emit_inst(cx, (LirInst){ .op = left ? LI_SHL : LI_LSHR, .ty = LT_I64, .dst = p1, .a = a64, .b = r });
             emit_inst(cx, (LirInst){ .op = left ? LI_LSHR : LI_SHL, .ty = LT_I64, .dst = p2, .a = a64, .b = inv });
             emit_inst(cx, (LirInst){ .op = LI_OR, .ty = LT_I64, .dst = r64, .a = p1, .b = p2 });
-            if (bits < 64)
-                emit_inst(cx, (LirInst){ .op = LI_TRUNC, .ty = (uint8_t)op_lt, .src_ty = LT_I64, .dst = val, .a = r64 });
-            else
-                val = r64;
+            emit_inst(cx, (LirInst){ .op = LI_TRUNC, .ty = (uint8_t)op_lt, .src_ty = LT_I64, .dst = val, .a = r64 });
             break;
         }
         case BOP_EQ: case BOP_NE: case BOP_LT: case BOP_LE: case BOP_GT: case BOP_GE: {
@@ -7594,7 +7667,8 @@ LirProgram *lir_lower_program(Compiler *c, const KirProgram *kp, const TargetSpe
                 if (st->rv.kind == KR_BUF) {
                     ro = false; ash = false;
                 }
-                if (st->rv.kind == KR_GPU_OP) {
+                if (st->rv.kind == KR_GPU_OP ||
+                    (st->rv.kind == KR_LANES && st->rv.op == KL_STORE)) {
                     ro = false; amo = false; ash = false;
                 }
                 if (st->rv.kind == KR_CALL) {
@@ -7736,6 +7810,17 @@ void lir_dump(const LirProgram *lp, FILE *out)
                 switch (in->op) {
                 case LI_CONST: fprintf(out, "const %" PRIu64 "\n", in->imm); break;
                 case LI_ROR_IMM: fprintf(out, "ror v%u, %" PRIu64 "\n", in->a, in->imm); break;
+                case LI_BSWAP: fprintf(out, "bswap v%u\n", in->a); break;
+                case LI_PHI:
+                    fprintf(out, "phi");
+                    for (uint32_t k = 0; k < in->nargs; k++) {
+                        const LirPhiArg *pa = &f->phi_args.items[in->first_arg + k];
+                        fprintf(out, "%s [bb%u: v%u]", k ? "," : "", pa->pred, pa->val);
+                    }
+                    fprintf(out, "\n");
+                    break;
+                case LI_ROL: fprintf(out, "rol v%u, v%u\n", in->a, in->b); break;
+                case LI_ROR: fprintf(out, "ror v%u, v%u\n", in->a, in->b); break;
                 case LI_RODATA_ADDR: fprintf(out, "rodata_addr +%" PRIu64 "\n", in->imm); break;
                 case LI_SLOT_ADDR: fprintf(out, "slot_addr s%u + %" PRIu64 "\n", in->slot, in->imm); break;
                 case LI_LOAD: fprintf(out, "load v%u\n", in->a); break;

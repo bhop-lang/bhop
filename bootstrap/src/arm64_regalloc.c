@@ -86,41 +86,13 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
         }
     }
 
-    /* Compute exact loop nesting depth via natural loop discovery + cold-block detection
-     * (blocks that only lead to LI_TRAP / LTERM_UNREACHABLE get weight 1 even inside loops). */
+    /* Compute exact loop nesting depth, cold blocks, and spill costs via shared lir_liveness.c. */
     uint32_t nblks = f->blocks.len;
-    uint8_t *loop_depth = lir_loop_depths(&cx->c->arena, f, NULL, &cx->loop_headers);
+    LirLiveness lv = lir_compute_liveness_weights(&cx->c->arena, f);
+    uint8_t *loop_depth = lv.loop_depth;
     cx->loop_depth = loop_depth;
-    bool *is_cold = arena_alloc(&cx->c->arena, (nblks + 1) * sizeof *is_cold);
-    memset(is_cold, 0, (nblks + 1) * sizeof *is_cold);
-    {
-        for (uint32_t bi = 0; bi < nblks; bi++) {
-            const LirBlock *bb = &f->blocks.items[bi];
-            if (bb->term.kind == LTERM_UNREACHABLE) { is_cold[bi] = true; continue; }
-            for (uint32_t ii = 0; ii < bb->insts.len; ii++) {
-                const LirInst *in = &bb->insts.items[ii];
-                if (in->op == LI_TRAP || (in->op == LI_CALL && lir_is_cold_callee(in->callee))) {
-                    is_cold[bi] = true;
-                    break;
-                }
-            }
-        }
-        for (int pass = 0; pass < 4; pass++) {
-            bool ch = false;
-            for (uint32_t bi = 0; bi < nblks; bi++) {
-                if (is_cold[bi]) continue;
-                const LirTerm *t = &f->blocks.items[bi].term;
-                if (t->kind == LTERM_JMP && t->target < nblks && is_cold[t->target]) {
-                    is_cold[bi] = true; ch = true;
-                } else if (t->kind == LTERM_BR &&
-                           t->target < nblks && is_cold[t->target] &&
-                           t->other < nblks && is_cold[t->other]) {
-                    is_cold[bi] = true; ch = true;
-                }
-            }
-            if (!ch) break;
-        }
-    }
+    cx->loop_headers = lv.loop_headers;
+    bool *is_cold = lv.is_cold;
     static const uint32_t depth_wt[4] = { 1u, 16u, 256u, 4096u };
     /* Track each slot's deepest non-cold enclosing loop so that at nesting depth > 3,
      * outer-loop init/exit accesses (depth k-1) are still discounted relative to the
@@ -257,7 +229,7 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
             const LirInst *in = &bb->insts.items[ii];
             if (in->op == LI_V16_BINOP || in->op == LI_V16_ANY || in->op == LI_V16_ALL || in->op == LI_V16_BITMASK)
                 has_v16 = true;
-            if (in->op == LI_CALL || in->op == LI_CALL_INDIRECT)
+            if (!is_cold[bi] && (in->op == LI_CALL || in->op == LI_CALL_INDIRECT))
                 fn_has_call_ra = true;
             if (in->dst && (in->ty == LT_F32 || in->ty == LT_F64))
                 v_is_fp[in->dst] = true;
@@ -665,15 +637,20 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
                     }
                     if (!safe_s || min_bi == UINT32_MAX) continue;
                     for (uint32_t bi = min_bi; bi <= max_bi; bi++) {
+                        if (is_cold[bi]) continue;
                         if (blk_has_call[bi]) { safe_s = false; break; }
                         const LirTerm *t = &f->blocks.items[bi].term;
                         if (bi < max_bi) {
-                            if (t->kind == LTERM_JMP && (t->target < min_bi || t->target > max_bi))
+                            if (t->kind == LTERM_JMP && (t->target < min_bi || t->target > max_bi) &&
+                                !(t->target < f->blocks.len && is_cold[t->target]))
                                 safe_s = false;
-                            else if (t->kind == LTERM_BR &&
-                                     ((t->target < min_bi || t->target > max_bi) ||
-                                      (t->other < min_bi || t->other > max_bi)))
-                                safe_s = false;
+                            else if (t->kind == LTERM_BR) {
+                                bool bad_t = (t->target < min_bi || t->target > max_bi) &&
+                                             !(t->target < f->blocks.len && is_cold[t->target]);
+                                bool bad_o = (t->other < min_bi || t->other > max_bi) &&
+                                             !(t->other < f->blocks.len && is_cold[t->other]);
+                                if (bad_t || bad_o) safe_s = false;
+                            }
                         }
                     }
                     if (!safe_s) continue;
@@ -702,7 +679,7 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
                 vq_cand[j] = key;
             }
             uint32_t next_q = 16;
-            for (uint32_t i = 0; i < nvq_cand && next_q <= 27; i++) {
+            for (uint32_t i = 0; i < nvq_cand && next_q <= 31; i++) {
                 cx->slot_freg[vq_cand[i]] = (uint8_t)(1u + next_q++);
             }
         }
@@ -930,11 +907,19 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
         for (uint32_t bi = 0; bi < f->blocks.len; bi++) {
             const LirBlock *bb = &f->blocks.items[bi];
             uint32_t bb_start = p;
-            /* Collect positions of LI_STORE to promoted slots in this block. */
+            /* Collect positions of LI_STORE to and LI_LOAD from promoted slots in this block. */
             uint32_t store_pos[128];
             uint32_t store_slot[128];
             LirVReg store_val[128];
             uint32_t nstores = 0;
+            uint32_t load_pos[128];
+            uint32_t load_end[128];
+            uint8_t load_reg[128];
+            uint32_t nloads = 0;
+            uint32_t coal_lo[128];
+            uint32_t coal_hi[128];
+            uint8_t coal_reg[128];
+            uint32_t ncoal = 0;
             for (uint32_t ii = 0; ii < bb->insts.len; ii++) {
                 p++;
                 const LirInst *in = &bb->insts.items[ii];
@@ -945,10 +930,19 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
                         store_val[nstores] = in->b;
                         nstores++;
                     }
+                } else if (in->op == LI_LOAD && in->dst && in->a &&
+                           cx->vreg_slot_alias[in->a] != UINT32_MAX) {
+                    uint32_t s = cx->vreg_slot_alias[in->a];
+                    if (cx->slot_reg[s] && nloads < 128) {
+                        load_pos[nloads] = p;
+                        load_end[nloads] = use_pos[in->dst];
+                        load_reg[nloads] = cx->slot_reg[s];
+                        nloads++;
+                    }
                 }
             }
             p++; /* terminator */
-            if (nstores >= 128) continue;
+            if (nstores >= 128 || nloads >= 128) continue;
             uint32_t q = bb_start;
             for (uint32_t ii = 0; ii < bb->insts.len; ii++) {
                 q++;
@@ -1017,12 +1011,15 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
                                   in->op == LI_ADD_OVF || in->op == LI_SUB_OVF ||
                                   in->op == LI_AND || in->op == LI_OR || in->op == LI_XOR ||
                                   in->op == LI_SHL || in->op == LI_LSHR || in->op == LI_ASHR ||
-                                  in->op == LI_ROR_IMM || in->op == LI_LOAD || in->op == LI_SELECT) &&
+                                  in->op == LI_ROR_IMM || in->op == LI_BSWAP || in->op == LI_ROL || in->op == LI_ROR ||
+                                  in->op == LI_LOAD || in->op == LI_SELECT) &&
                                  (in->ty == LT_I64 || in->ty == LT_PTR);
                     bool ok_32 = (in->op == LI_ADD || in->op == LI_SUB || in->op == LI_MUL ||
+                                  in->op == LI_ADD_OVF || in->op == LI_SUB_OVF ||
                                   in->op == LI_AND || in->op == LI_OR || in->op == LI_XOR ||
                                   in->op == LI_SHL || in->op == LI_LSHR || in->op == LI_ASHR ||
-                                  in->op == LI_ROR_IMM || in->op == LI_LOAD || in->op == LI_SELECT) &&
+                                  in->op == LI_ROR_IMM || in->op == LI_BSWAP || in->op == LI_ROL || in->op == LI_ROR ||
+                                  in->op == LI_LOAD || in->op == LI_SELECT) &&
                                  in->ty == LT_I32;
                     bool ok_8 = (in->op == LI_ICMP || (in->op == LI_LOAD && in->ty == LT_I8));
                     if (ok_64 || ok_32 || ok_8) {
@@ -1052,16 +1049,92 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
                                         safe = false;
                                 }
                             }
-                            if (safe) cx->vreg_reg[in->dst] = sr;
+                            for (uint32_t j = 0; j < ncoal && safe; j++) {
+                                if (coal_reg[j] == sr && !(use_pos[in->dst] <= coal_lo[j] || coal_hi[j] <= q))
+                                    safe = false;
+                            }
+                            if (safe) {
+                                cx->vreg_reg[in->dst] = sr;
+                                if (ncoal < 128) {
+                                    coal_lo[ncoal] = q;
+                                    coal_hi[ncoal] = use_pos[in->dst];
+                                    coal_reg[ncoal] = sr;
+                                    ncoal++;
+                                }
+                            }
+                        } else if (def_pos[in->dst] == q && def_bb[in->dst] == bi &&
+                                   !cross_bb[in->dst] && use_pos[in->dst] <= p &&
+                                   in->op != LI_ADD_OVF && in->op != LI_SUB_OVF &&
+                                   in->op != LI_SELECT) {
+                            /* General intra-block promoted-slot coalescing: if `in->dst` is
+                             * stored to a promoted slot `sr` later in the same block, and `sr`
+                             * is dead across `(q, store_pos[k])` and unclobbered until `use_pos`,
+                             * write `in->dst` directly into `sr` to eliminate the later MOV. */
+                            for (uint32_t k = 0; k < nstores; k++) {
+                                if (store_val[k] != in->dst || store_pos[k] <= q) continue;
+                                uint32_t ss = store_slot[k];
+                                uint8_t sr = cx->slot_reg[ss];
+                                if (!sr) continue;
+                                uint8_t sty = slot_ty[ss];
+                                bool ty_ok = (ok_64 && (sty == LT_I64 || sty == LT_PTR)) ||
+                                             (ok_32 && sty == LT_I32) ||
+                                             (ok_8 && sty == LT_I8);
+                                if (!ty_ok) continue;
+                                if (sr < 19 && (cross_call[in->dst] || used_at_call[in->dst]))
+                                    continue;
+                                uint32_t sp = store_pos[k];
+                                uint32_t uend = use_pos[in->dst];
+                                bool safe = true;
+                                for (uint32_t j = 0; j < nloads && safe; j++) {
+                                    if (load_reg[j] != sr) continue;
+                                    if ((load_pos[j] < q && load_end[j] > q) ||
+                                        (load_pos[j] > q && load_pos[j] < sp))
+                                        safe = false;
+                                }
+                                for (uint32_t j = 0; j < nstores && safe; j++) {
+                                    if (j == k || cx->slot_reg[store_slot[j]] != sr) continue;
+                                    if (store_pos[j] > q && store_pos[j] < uend)
+                                        safe = false;
+                                }
+                                for (uint32_t j = 0; j < ncoal && safe; j++) {
+                                    if (coal_reg[j] == sr && !(uend <= coal_lo[j] || coal_hi[j] <= q))
+                                        safe = false;
+                                }
+                                if (safe) {
+                                    cx->vreg_reg[in->dst] = sr;
+                                    if (ncoal < 128) {
+                                        coal_lo[ncoal] = q;
+                                        coal_hi[ncoal] = uend;
+                                        coal_reg[ncoal] = sr;
+                                        ncoal++;
+                                    }
+                                    break;
+                                }
+                            }
                         }
                     } else if (in->ty == LT_V128 && ii + 1 < bb->insts.len && !cx->vreg_freg[in->dst]) {
+                        uint32_t st_step = 1;
                         const LirInst *nx = &bb->insts.items[ii + 1];
+                        if (nx->op == LI_SLOT_ADDR && nx->dst && cx->vreg_slot_alias[nx->dst] != UINT32_MAX &&
+                            ii + 2 < bb->insts.len) {
+                            nx = &bb->insts.items[ii + 2];
+                            st_step = 2;
+                        }
                         if (nx->op == LI_STORE && nx->ty == LT_V128 && nx->b == in->dst && nx->a &&
                             cx->vreg_slot_alias[nx->a] != UINT32_MAX &&
                             cx->slot_freg[cx->vreg_slot_alias[nx->a]] &&
                             def_pos[in->dst] == q && def_bb[in->dst] == bi &&
-                            !cross_bb[in->dst] && use_pos[in->dst] == q + 1) {
-                            cx->vreg_freg[in->dst] = cx->slot_freg[cx->vreg_slot_alias[nx->a]];
+                            !cross_bb[in->dst] && use_pos[in->dst] <= p) {
+                            uint8_t sf = cx->slot_freg[cx->vreg_slot_alias[nx->a]];
+                            bool safe = !cross_call[in->dst];
+                            if (use_pos[in->dst] > q + st_step) {
+                                for (uint32_t k = 0; k < nstores && safe; k++) {
+                                    if (cx->slot_freg[store_slot[k]] == sf &&
+                                        store_pos[k] > q + st_step && store_pos[k] < use_pos[in->dst])
+                                        safe = false;
+                                }
+                            }
+                            if (safe) cx->vreg_freg[in->dst] = sf;
                         }
                     }
                 }
@@ -1073,8 +1146,12 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
      * and dedicated FP registers d16..d31 (caller-saved when !has_v16) + d8..d15 (callee-saved). */
     uint32_t reg_end[32];
     memset(reg_end, 0, sizeof reg_end);
+    LirVReg reg_owner[32];
+    memset(reg_owner, 0, sizeof reg_owner);
     uint32_t freg_end[32];
+    LirVReg freg_owner[32];
     memset(freg_end, 0, sizeof freg_end);
+    memset(freg_owner, 0, sizeof freg_owner);
     uint32_t spill_end[256];
     uint32_t nspills = 0;
     uint32_t *v_spill_idx = arena_alloc(&cx->c->arena, (nv + 1) * sizeof *v_spill_idx);
@@ -1167,6 +1244,8 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
             alloc_v[j] = kv;
         }
     }
+    uint8_t *v_max_depth = lv.v_max_depth;
+    uint32_t *v_spill_cost = lv.v_spill_cost;
     for (uint32_t ai = 0; ai < nalloc; ai++) {
         LirVReg v = alloc_v[ai];
         const LirInst *din = &f->blocks.items[def_bb[v]].insts.items[def_ii[v]];
@@ -1185,20 +1264,41 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
                             fchosen = cr;
                     }
                 }
+                /* Coalesce destructive ARMv8 SHA-256/SHA-512 destination with dying `a` operand! */
+                bool is_sha_op = (din->op == LI_SHA256H || din->op == LI_SHA256H2 ||
+                                  din->op == LI_SHA256SU0 || din->op == LI_SHA256SU1 ||
+                                  din->op == LI_SHA512H || din->op == LI_SHA512H2 ||
+                                  din->op == LI_SHA512SU0 || din->op == LI_SHA512SU1);
+                if (!fchosen && is_sha_op && din->a && cx->vreg_freg[din->a] && use_pos[din->a] <= d &&
+                    cx->vreg_freg[din->a] != cx->vreg_freg[din->b]) {
+                    LirVReg cv = (din->nargs == 1) ? f->call_args.items[din->first_arg] : 0;
+                    if (!cv || cx->vreg_freg[din->a] != cx->vreg_freg[cv]) {
+                        uint8_t ar = (uint8_t)(cx->vreg_freg[din->a] - 1u);
+                        if ((ar >= 16 || (ar >= 4 && ar <= 7)) && freg_end[ar] <= d)
+                            fchosen = ar;
+                    }
+                }
                 uint8_t av_r = (din->a && cx->vreg_freg[din->a]) ? (uint8_t)(cx->vreg_freg[din->a] - 1u) : 255u;
                 uint8_t bv_r = (din->b && cx->vreg_freg[din->b]) ? (uint8_t)(cx->vreg_freg[din->b] - 1u) : 255u;
+                uint8_t cv_r = (is_sha_op && din->nargs == 1 && f->call_args.items[din->first_arg] &&
+                                cx->vreg_freg[f->call_args.items[din->first_arg]])
+                    ? (uint8_t)(cx->vreg_freg[f->call_args.items[din->first_arg]] - 1u) : 255u;
                 bool avoid_ab = (din->op == LI_VFMLA || din->op == LI_VFMLS);
                 if (!fchosen) {
                     for (uint32_t r = 16; r <= 31; r++) {
-                        if (freg_end[r] <= d && (!avoid_ab || (r != av_r && r != bv_r))) { fchosen = (uint8_t)r; break; }
+                        if (freg_end[r] <= d &&
+                            (!avoid_ab || (r != av_r && r != bv_r)) &&
+                            (!is_sha_op || (r != bv_r && r != cv_r))) { fchosen = (uint8_t)r; break; }
                     }
                 }
                 if (!fchosen) {
                     for (uint32_t r = 4; r <= 7; r++) {
-                        if (freg_end[r] <= d && (!avoid_ab || (r != av_r && r != bv_r))) { fchosen = (uint8_t)r; break; }
+                        if (freg_end[r] <= d &&
+                            (!avoid_ab || (r != av_r && r != bv_r)) &&
+                            (!is_sha_op || (r != bv_r && r != cv_r))) { fchosen = (uint8_t)r; break; }
                     }
                 }
-                if (!fchosen && avoid_ab) {
+                if (!fchosen && (avoid_ab || is_sha_op)) {
                     for (uint32_t r = 16; r <= 31; r++) {
                         if (freg_end[r] <= d) { fchosen = (uint8_t)r; break; }
                     }
@@ -1212,16 +1312,39 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
             if (fchosen) {
                 cx->vreg_freg[v] = (uint8_t)(1u + fchosen);
                 freg_end[fchosen] = u;
+                freg_owner[fchosen] = v;
             } else {
-                uint32_t si = UINT32_MAX;
-                for (uint32_t k = 0; k < n128_spills; k++) {
-                    if (v128_spill_end[k] <= d) { si = k; v128_spill_end[k] = u; break; }
+                uint8_t evict_f = 0;
+                uint32_t best_end = u;
+                if (!cross_call[v] && !has_v16) {
+                    for (uint32_t r = 16; r <= 31; r++) {
+                        if (freg_owner[r] && freg_end[r] > best_end) { best_end = freg_end[r]; evict_f = (uint8_t)r; }
+                    }
+                    for (uint32_t r = 4; r <= 7; r++) {
+                        if (freg_owner[r] && freg_end[r] > best_end) { best_end = freg_end[r]; evict_f = (uint8_t)r; }
+                    }
                 }
-                if (si == UINT32_MAX) {
-                    if (n128_spills < 128) { si = n128_spills++; v128_spill_end[si] = u; }
+                if (evict_f) {
+                    LirVReg ev = freg_owner[evict_f];
+                    cx->vreg_freg[ev] = 0;
+                    uint32_t si;
+                    if (n128_spills < 128) { si = n128_spills++; v128_spill_end[si] = freg_end[evict_f]; }
                     else si = 128u + extra_v128_spills++;
+                    v128_spill_idx[ev] = si;
+                    cx->vreg_freg[v] = (uint8_t)(1u + evict_f);
+                    freg_end[evict_f] = u;
+                    freg_owner[evict_f] = v;
+                } else {
+                    uint32_t si = UINT32_MAX;
+                    for (uint32_t k = 0; k < n128_spills; k++) {
+                        if (v128_spill_end[k] <= d) { si = k; v128_spill_end[k] = u; break; }
+                    }
+                    if (si == UINT32_MAX) {
+                        if (n128_spills < 128) { si = n128_spills++; v128_spill_end[si] = u; }
+                        else si = 128u + extra_v128_spills++;
+                    }
+                    v128_spill_idx[v] = si;
                 }
-                v128_spill_idx[v] = si;
             }
             continue;
         }
@@ -1254,8 +1377,37 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
             }
             continue;
         }
+        /* Fold constant-offset pointer adds (&stack_arr[c] and &readonly_slot_ptr[c]) directly
+         * into ARM64 [sp/x29/base, #imm] addressing instead of burning registers on address temps. */
+        if (din->op == LI_ADD && din->ty == LT_PTR) {
+            if (ls_fp_slot[v] != UINT32_MAX) {
+                cx->vreg_is_remat_fp[v] = true;
+                continue;
+            }
+            if (din->a && din->a <= nv && din->b && din->b <= nv &&
+                ls_is_const[din->b] && ls_const_val[din->b] <= 4095) {
+                uint8_t ar = cx->vreg_reg[din->a];
+                if (ar && reg_is_slot[ar] && !reg_has_slot_write[ar] &&
+                    (ar >= 19 || !cross_call[v])) {
+                    cx->vreg_is_remat_add[v] = true;
+                    cx->vreg_remat_add_reg[v] = ar;
+                    cx->vreg_remat_add_imm[v] = (uint32_t)ls_const_val[din->b];
+                    continue;
+                }
+            }
+        }
         uint8_t chosen = 0;
-        if (!cross_call[v]) {
+        /* Dying-source / copy-coalescing hint: if source `a` dies here and sits in a legal
+         * free register, reuse it to eliminate copy/zext/trunc MOVs and keep registers compact. */
+        if (din->a && din->a <= nv && cx->vreg_reg[din->a]) {
+            uint8_t hr = cx->vreg_reg[din->a];
+            bool legal = (hr >= next_callee && hr <= 28) ||
+                         (!cross_call[v] && ((hr >= 12 && hr <= 15) ||
+                                             (!used_at_call[v] && hr >= 1 && hr <= 7)));
+            if (legal && reg_end[hr] <= d)
+                chosen = hr;
+        }
+        if (!chosen && !cross_call[v]) {
             for (uint32_t r = 12; r <= 15; r++) {
                 if (reg_end[r] <= d) { chosen = (uint8_t)r; break; }
             }
@@ -1265,7 +1417,8 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
                 }
             }
         }
-        if (!chosen) {
+        if (!chosen && !(din->op == LI_CONST && din->imm == 0 &&
+                         din->ty != LT_F32 && din->ty != LT_F64 && cross_call[v])) {
             for (uint32_t r = next_callee; r <= 28; r++) {
                 if (reg_end[r] <= d) { chosen = (uint8_t)r; break; }
             }
@@ -1273,6 +1426,7 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
         if (chosen) {
             cx->vreg_reg[v] = chosen;
             reg_end[chosen] = u;
+            reg_owner[chosen] = v;
             if (chosen >= 19) used_callee_mask |= (1u << chosen);
         } else if (din->op == LI_SLOT_ADDR ||
                    (din->op == LI_ADD && ls_fp_slot[v] != UINT32_MAX)) {
@@ -1287,27 +1441,66 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
                    (din->ty == LT_PTR || din->ty == LT_I64) &&
                    din->a && din->a <= nv &&
                    din->b && din->b <= nv &&
-                   cx->vreg_reg[din->a] >= 19 &&
-                   cx->vreg_reg[din->a] <= 28 &&
+                   cx->vreg_reg[din->a] &&
+                   reg_is_slot[cx->vreg_reg[din->a]] &&
                    !reg_has_slot_write[cx->vreg_reg[din->a]] &&
-                   (reg_is_slot[cx->vreg_reg[din->a]] ||
-                    (use_pos[din->a] >= u && live_start[din->a] < d)) &&
+                   (cx->vreg_reg[din->a] >= 19 || !cross_call[v]) &&
                    ls_is_const[din->b] &&
                    ls_const_val[din->b] <= 4095) {
-            /* Rematerialize spilled `callee_saved_reg + imm12` at use sites (single ADD) instead of spilling. */
+            /* Rematerialize spilled `readonly_slot_reg + imm12` at use sites (single ADD) instead of spilling. */
             cx->vreg_is_remat_add[v] = true;
             cx->vreg_remat_add_reg[v] = cx->vreg_reg[din->a];
             cx->vreg_remat_add_imm[v] = (uint32_t)ls_const_val[din->b];
         } else {
-            uint32_t si = UINT32_MAX;
-            for (uint32_t k = 0; k < nspills; k++) {
-                if (spill_end[k] <= d) { si = k; spill_end[k] = u; break; }
+            /* Spill-cost-density eviction (Chaitin-Briggs): compare `spill_cost / remaining_len`
+             * using exact 64-bit cross-multiplication so short-lived high-density temps never
+             * thrash to stack while high-use values (like Keccak d0..d4) outrank low-use long ranges. */
+            uint8_t evict_r = 0;
+            uint32_t best_cost = v_spill_cost[v];
+            uint32_t best_len = (u > d) ? (u - d) : 1u;
+            uint32_t best_end = u;
+            #define TRY_EVICT_GPR(r) do { \
+                LirVReg _ev = reg_owner[(r)]; \
+                if (_ev && v_max_depth[_ev] <= v_max_depth[v]) { \
+                    uint32_t _ec = v_spill_cost[_ev]; \
+                    uint32_t _el = (reg_end[(r)] > d) ? (reg_end[(r)] - d) : 1u; \
+                    uint64_t _lhs = (uint64_t)_ec * (uint64_t)best_len; \
+                    uint64_t _rhs = (uint64_t)best_cost * (uint64_t)_el; \
+                    if (_lhs < _rhs || (_lhs == _rhs && reg_end[(r)] > best_end)) { \
+                        best_cost = _ec; best_len = _el; best_end = reg_end[(r)]; evict_r = (uint8_t)(r); \
+                    } \
+                } \
+            } while (0)
+            if (!cross_call[v]) {
+                for (uint32_t r = 12; r <= 15; r++) TRY_EVICT_GPR(r);
+                if (!used_at_call[v]) {
+                    for (uint32_t r = 1; r <= 7; r++) TRY_EVICT_GPR(r);
+                }
             }
-            if (si == UINT32_MAX) {
-                if (nspills < 256) { si = nspills++; spill_end[si] = u; }
+            for (uint32_t r = next_callee; r <= 28; r++) TRY_EVICT_GPR(r);
+            #undef TRY_EVICT_GPR
+            if (evict_r) {
+                LirVReg ev = reg_owner[evict_r];
+                cx->vreg_reg[ev] = 0;
+                uint32_t si;
+                if (nspills < 256) { si = nspills++; spill_end[si] = reg_end[evict_r]; }
                 else si = 256u + extra_spills++;
+                v_spill_idx[ev] = si;
+                cx->vreg_reg[v] = evict_r;
+                reg_end[evict_r] = u;
+                reg_owner[evict_r] = v;
+                if (evict_r >= 19) used_callee_mask |= (1u << evict_r);
+            } else {
+                uint32_t si = UINT32_MAX;
+                for (uint32_t k = 0; k < nspills; k++) {
+                    if (spill_end[k] <= d) { si = k; spill_end[k] = u; break; }
+                }
+                if (si == UINT32_MAX) {
+                    if (nspills < 256) { si = nspills++; spill_end[si] = u; }
+                    else si = 256u + extra_spills++;
+                }
+                v_spill_idx[v] = si;
             }
-            v_spill_idx[v] = si;
         }
     }
 

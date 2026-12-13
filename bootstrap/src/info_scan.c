@@ -135,9 +135,17 @@ static bool parse_pub_decl(const char *line, char *kind_out, size_t kcap,
     }
     if (!match_word(&p, "pub"))
         return false;
-    while (match_word(&p, "pure") || match_word(&p, "hermetic") ||
-           match_word(&p, "unsafe") || match_word(&p, "extern") ||
-           match_word(&p, "kernel")) {
+    for (;;) {
+        if (match_word(&p, "pure") || match_word(&p, "hermetic") ||
+            match_word(&p, "unsafe") || match_word(&p, "extern") ||
+            match_word(&p, "kernel")) {
+            continue;
+        }
+        if (strncmp(p, "kernel?", 7) == 0) {
+            p = info_skip_ws(p + 7);
+            continue;
+        }
+        break;
     }
     static const char *const kinds[] = { "fn", "struct", "enum", "interface", "type", "const" };
     const char *kind = NULL;

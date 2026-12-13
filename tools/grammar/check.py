@@ -502,6 +502,8 @@ PUNCT = sorted("""
 # `_` is malformed, not a number and a name. In str and char literals `\xHH`
 # is at most \x7F; b"..." and c"..." take any byte.
 DEC = r"[0-9]+(?:_[0-9]+)*"
+# A decimal integer other than 0 has no leading zero (spec 2.7).
+INT_DEC = r"(?:0|[1-9][0-9]*(?:_[0-9]+)*)"
 HEX = r"[0-9A-Fa-f]+(?:_[0-9A-Fa-f]+)*"
 ESC = r"\\(?:[nrt0\\\"']|x[0-7][0-9A-Fa-f]|u\{[0-9A-Fa-f]+\})"
 BESC = r"\\(?:[nrt0\\\"']|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]+\})"
@@ -518,7 +520,7 @@ LEX = re.compile(r"""
 | (?P<float>(?:0x""" + HEX + r"\." + HEX + r"p[+-]?[0-9]+"
           + "|" + DEC + r"\." + DEC + r"(?:[eE][+-]?[0-9]+)?"
           + "|" + DEC + r"[eE][+-]?[0-9]+)" + END_NUM + r""")
-| (?P<int>(?:0x""" + HEX + "|0o[0-7]+(?:_[0-7]+)*|0b[01]+(?:_[01]+)*|" + DEC + ")"
+| (?P<int>(?:0x""" + HEX + "|0o[0-7]+(?:_[0-7]+)*|0b[01]+(?:_[01]+)*|" + INT_DEC + ")"
           + END_NUM + r""")
 | (?P<ident>[A-Za-z_][A-Za-z0-9_]*)
 | (?P<punct>""" + "|".join(re.escape(p) for p in PUNCT) + r""")
@@ -529,7 +531,7 @@ CLASS = {"raw": "STRING", "cstring": "CSTRING", "bstring": "BSTRING",
          "byte": "INT"}
 
 
-TUPLE_INDEX = re.compile(DEC + END_NUM)
+TUPLE_INDEX = re.compile(INT_DEC + END_NUM)
 
 
 def lex(src):

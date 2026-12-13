@@ -582,6 +582,17 @@ int bhopc_info(int argc, char **argv)
         return rc;
     }
 
+    /* The integer types share one entry: `bhopc info u64` shows it. */
+    static const char *const integer_types[] = {
+        "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "isize", "usize",
+    };
+    for (size_t i = 0; i < sizeof integer_types / sizeof *integer_types; i++) {
+        if (ci_eq(query, integer_types[i])) {
+            strcpy(query, "integers");
+            break;
+        }
+    }
+
     /* 1. Exact module match (e.g. `pkg/http`, `std/io`, `http`, `io`, or local module). */
     if (try_print_module(&ld, query)) {
         local_free(&ld);
@@ -707,6 +718,43 @@ static bool has_documented_type(const char *type_query)
             return true;
     }
     return false;
+}
+
+/* The module whose import binds `name` (its last path component): a std
+ * module, or else a bundled package; NULL when none does. The prelude is
+ * never imported. */
+static const char *module_binding(const char *name, size_t len)
+{
+    const char *package = NULL;
+    for (size_t i = 0; i < bhop_doc_entry_count; i++) {
+        const char *m = bhop_doc_entries[i].module;
+        bool is_std = strncmp(m, "std/", 4) == 0;
+        if ((!is_std && strncmp(m, "pkg/", 4) != 0) || strcmp(m, "std/prelude") == 0)
+            continue;
+        const char *last = strrchr(m, '/') + 1;
+        if (strlen(last) != len || strncmp(last, name, len) != 0)
+            continue;
+        if (is_std)
+            return m;
+        if (!package)
+            package = m;
+    }
+    return package;
+}
+
+const char *bhop_import_hint(const char *slug, const char *message, char *buf, size_t cap)
+{
+    /* The message of an undeclared name: "`name` is not declared". */
+    if (!slug || strcmp(slug, "undefined-name") != 0 || !message || message[0] != '`')
+        return NULL;
+    const char *end = strchr(message + 1, '`');
+    if (!end || end == message + 1 || strcmp(end, "` is not declared") != 0)
+        return NULL;
+    const char *module = module_binding(message + 1, (size_t)(end - (message + 1)));
+    if (!module)
+        return NULL;
+    snprintf(buf, cap, "import \"%s\";", module);
+    return buf;
 }
 
 const char *bhop_info_hint(const char *slug, const char *message, char *buf, size_t cap)

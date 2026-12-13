@@ -272,7 +272,7 @@ fn closures(xs: mut List[i64]) {
 ```
 
 - Constraints: `[K: Eq + Hash, V]`; constants: `[N: usize]`. A generic `T` is move-only unless `T: Plain`.
-- Calls infer omitted type arguments from arguments; write any arguments a call cannot infer (`max[i32](a, b)`).
+- Calls infer omitted type arguments from arguments; write any arguments a call cannot infer (`math.max[i32](a, b)`).
 - `fn(A) R` literals borrow caller variables and cannot be stored. `shared fn(A) R` is the stored kind (fields, collections, `spawn`) and copies/moves read-only captures. Write `pure fn(...)` when a `pure fn` type is expected.
 
 ## Concurrency and sharing
@@ -310,7 +310,7 @@ fn concurrency(a: []u8, d: Doc) {
 | `f(&mut x)`, `&x`, `fn f(x: &T)` | `f(mut x)`, `f(x)`, `fn f(x: T)`: modes, not references |
 | `let s = &xs[1..];`, a field `s: []u8` | pass `xs[1..]` as an argument; store `List[u8]` or `str` |
 | `m.iter().filter(p).map(f)` | `for (k, mut v in m) { ... }`: loops and `do` blocks |
-| `List.new()`, `max(a, b)` | `List[i32].new()`, `max[i32](a, b)` |
+| `List.new()`, `max(a, b)` | `List[i32].new()`, `math.max[i32](a, b)` |
 | `a == b` on structs, lists, tuples | `a.eq(b)`; `a.cmp(b) == .Less` |
 | `h.x`, `b.m()` on `shared` or `Box` | `(*h).x`, `(*b).m()` |
 | `#[derive(Eq)]`, `: Eq` generating `eq` | write `eq`, or run `tools/derive` |

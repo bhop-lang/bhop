@@ -239,6 +239,22 @@ def case_runtime_notices(compiler, tmp):
     one_fatal(records, status, "usage")
 
 
+def case_version(compiler, tmp):
+    status, out, err, timed_out = conf.run_process(
+        compiler + ["--version"], TIMEOUT, cwd=tmp)
+    if timed_out or status != 0 or err:
+        raise Failure("bhopc --version failed: %s %r" % (status, err))
+    text = out.decode("utf-8", errors="replace")
+    # One line: the program name and the version, which is the commit
+    # the compiler was built from (`git describe`), or `unknown`.
+    if not re.fullmatch(r"bhopc [0-9A-Za-z][0-9A-Za-z._+/-]*\n", text):
+        raise Failure("bhopc --version should print one line, "
+                      "'bhopc <version>', got %r" % text)
+    status, _, records = run_bhopc(
+        compiler, ["--version", "unexpected", "--diagnostics=json"], tmp)
+    one_fatal(records, status, "usage")
+
+
 def case_not_implemented(compiler, tmp):
     name = copy_source("not-implemented.bhop", tmp)
     status, _, records = run_bhopc(
@@ -2512,6 +2528,63 @@ def case_native_x86_object(compiler, tmp):
         raise Failure(f"unexpected ELF relocations: {out} {err}")
 
 
+def case_native_x86_rotate_and_spills(compiler, tmp):
+    import re
+    import shutil
+    from pathlib import Path
+
+    src = Path(tmp) / "rotmix.bhop"
+    src.write_text(
+        'import "std/io";\n'
+        'fn mix32(x: u32, s: u32) u32 {\n'
+        '    var a: u32 = 0x67452301;\n'
+        '    var b: u32 = 0xefcdab89;\n'
+        '    a = a +% (x ^ b).rotate_left(7);\n'
+        '    b = b +% a.rotate_right(s);\n'
+        '    return a ^ b.rotate_left(s);\n'
+        '}\n'
+        'fn mix64(x: u64, s: u32) u64 {\n'
+        '    return x.rotate_left(13) ^ x.rotate_right(s);\n'
+        '}\n'
+        'pub fn main() {\n'
+        '    io.print("{:x} {:x} {:x} {:x}\\n",\n'
+        '        mix32(0x12345678, 0), mix32(0x12345678, 11),\n'
+        '        mix64(0x0123456789abcdef, 0), mix64(0x0123456789abcdef, 19));\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    status, _, err = tool_output(
+        compiler + ["build", str(src), "--backend=native", "--target=x86_64-linux", "--opt=3", "--emit-obj", "rotmix.o"],
+        tmp,
+    )
+    if status:
+        raise Failure(f"x86-64 emit-obj failed: {err}")
+
+    objdump = shutil.which("llvm-objdump") or shutil.which("objdump")
+    if objdump:
+        status, out, err = tool_output([objdump, "-d", "rotmix.o"], tmp)
+        if status:
+            raise Failure(f"objdump failed: {err}")
+        if "\trol" not in out or "\tror" not in out:
+            raise Failure(f"expected rol/ror instructions in x86-64 disassembly:\n{out[:1200]}")
+        lines = out.splitlines()
+        for prev, cur in zip(lines, lines[1:]):
+            m = re.search(r"\tmovl\s+(%\w+),\s+\1$", cur)
+            if m and re.search(r"\tmovl\s+\$[^,]+,\s+" + re.escape(m.group(1)) + r"$", prev):
+                raise Failure(f"unexpected no-op movl after 32-bit constant:\n{prev}\n{cur}")
+
+    need_native_host()
+    c_exe = build(compiler, tmp, str(src), "rotmix-c", ["--backend=c", "--opt=3"])
+    c_res = tool_output([c_exe], tmp)
+    if c_res[0] != 0:
+        raise Failure(f"c backend failed: {c_res!r}")
+    for opt in (1, 3):
+        n_exe = build(compiler, tmp, str(src), f"rotmix-n{opt}", ["--backend=native", f"--opt={opt}"])
+        n_res = tool_output([n_exe], tmp)
+        if n_res != c_res:
+            raise Failure(f"native --opt={opt} mismatch: got {n_res!r}, want {c_res!r}")
+
+
 def case_native_x86_entry(compiler, tmp):
     if sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"):
         raise Skip("requires a Linux x86-64 host")
@@ -3617,6 +3690,23 @@ def case_info_manifest_root(compiler, tmp):
             raise Failure(f"info-root {root!r}: {result.stdout!r} {result.stderr!r}")
 
 
+def case_leading_zero_hints(compiler, tmp):
+    import subprocess
+    from pathlib import Path
+    digits = "12345670" * 5
+    src = Path(tmp) / "leading_zero.bhop"
+    for value, hint in (
+        ("09", "write `9`"),
+        ("t.01", "write `1`"),
+        ("0" + digits, f"write `0o{digits}` for octal or `{digits}` for decimal"),
+        ("0" + digits + "1", "use an `0o` prefix for octal"),
+    ):
+        src.write_text("fn f(t: (i32, i32)) { let x = " + value + "; }\n", encoding="utf-8")
+        r = subprocess.run(compiler + ["check", str(src)], capture_output=True, text=True, timeout=TIMEOUT)
+        if r.returncode != 1 or "error[leading-zero]" not in r.stderr or hint not in r.stderr:
+            raise Failure(f"expected {hint!r} for {value}: {r.stderr!r}")
+
+
 def case_info_queries(compiler, tmp):
     import subprocess
 
@@ -3639,6 +3729,18 @@ def case_info_queries(compiler, tmp):
     bytes_out = run_info("bytes")
     if "builtin slice []u8" not in bytes_out or "bytes.find(" not in bytes_out:
         raise Failure(f"unexpected info bytes: {bytes_out!r}")
+
+    # Every integer type name shows the integer constants and bit methods.
+    for query in ("integers", "u64", "i32", "usize"):
+        int_out = run_info(query)
+        for needle in ("builtin integer types", "T.MAX", "count_ones() u32",
+                       "rotate_left(n: u32)", "swap_bytes()"):
+            if needle not in int_out:
+                raise Failure(f"info {query} missing {needle!r}: {int_out!r}")
+    for word in ("count_ones", "popcount"):
+        found = run_info("--search", word)
+        if "integers" not in found:
+            raise Failure(f"info --search {word} misses the integers entry: {found!r}")
 
     err_out = run_info("Error")
     if "builtin type Error" not in err_out or "Error.from[" not in err_out:
@@ -3682,6 +3784,19 @@ def case_info_queries(compiler, tmp):
     if "# Appendix A. Grammar" not in gram_out:
         raise Failure(f"info spec grammar failed: {gram_out[:120]!r}")
 
+    math_mod = run_info("std/math")
+    for needle in ("fn sqrt", "fn abs", "fn max", "fn min"):
+        if needle not in math_mod:
+            raise Failure(f"info std/math missing {needle!r}: {math_mod[:240]!r}")
+
+    math_abs = run_info("math.abs")
+    if "[std/math]" not in math_abs or "fn abs" not in math_abs:
+        raise Failure(f"unexpected info math.abs: {math_abs!r}")
+
+    seq_filled = run_info("seq.filled")
+    if "[std/seq]" not in seq_filled or "fn filled" not in seq_filled:
+        raise Failure(f"unexpected info seq.filled: {seq_filled!r}")
+
 
 def case_info_error_hints(compiler, tmp):
     import json
@@ -3719,6 +3834,25 @@ def case_info_error_hints(compiler, tmp):
     r3 = subprocess.run(compiler + ["check", str(p3)], capture_output=True, text=True, timeout=60)
     if r3.returncode != 1 or "hint: run 'bhopc info" in r3.stderr:
         raise Failure(f"unexpected hint for local struct: rc={r3.returncode} stderr={r3.stderr!r}")
+
+    # 5. An undeclared name that a std module or a bundled package binds when
+    # imported suggests the import; std wins over a package of the same name.
+    for name, src, want in (
+        ("fmt", 'import "std/io";\npub fn main() { io.print("{}\\n", fmt.str("{}", 1)); }\n',
+         'hint: add \'import "std/fmt";\''),
+        ("par", "pub fn main() { _ = par.map[usize, usize](0..3, 0, fn(_, i) => i); }\n",
+         'hint: add \'import "pkg/par";\''),
+    ):
+        p = root / f"missing_{name}.bhop"
+        p.write_text(src, encoding="utf-8")
+        r = subprocess.run(compiler + ["check", str(p)], capture_output=True, text=True, timeout=60)
+        if r.returncode != 1 or "error[undefined-name]" not in r.stderr or want not in r.stderr:
+            raise Failure(f"expected {want!r}: rc={r.returncode} stderr={r.stderr!r}")
+    p4 = root / "missing_other.bhop"
+    p4.write_text("pub fn main() { _ = nosuchmodule.value(); }\n", encoding="utf-8")
+    r4 = subprocess.run(compiler + ["check", str(p4)], capture_output=True, text=True, timeout=60)
+    if r4.returncode != 1 or "hint: add" in r4.stderr:
+        raise Failure(f"unexpected import hint: rc={r4.returncode} stderr={r4.stderr!r}")
 
 
 def case_fmt_unicode_directory(compiler, tmp):
@@ -3769,6 +3903,40 @@ def case_fmt_stdin(compiler, tmp):
                            capture_output=True, text=True, timeout=60)
     if r_bad.returncode != 1 or r_bad.stdout != "":
         raise Failure(f"fmt --stdin syntax error: rc={r_bad.returncode} out={r_bad.stdout!r}")
+
+
+def case_fmt_spacing_and_continuations(compiler, tmp):
+    import subprocess
+
+    canonical = (
+        'fn f(b: u32, c: u32, s: []u8, refs: []&u32) u32 {\n'
+        '    let n = "abc".bytes().len() as u32;\n'
+        '    let x = (b as u32)\n'
+        '        | (c as u32 << 8);\n'
+        '    let y = b +\n'
+        '        c;\n'
+        '    let z = 3.cmp(4);\n'
+        '    let _ = refs;\n'
+        '    let _ = z;\n'
+        '    return n + x + y + s.len() as u32;\n'
+        '}\n'
+        '\n'
+        'fn g(b: []u32, i: usize) u32 {\n'
+        '    let a = ~b[i] & b[0];\n'
+        '    return a;\n'
+        '}\n'
+        '\n'
+        'pub fn main() {}\n'
+    )
+    r = subprocess.run(compiler + ["fmt", "--stdin"], input=canonical, cwd=tmp,
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0 or r.stdout != canonical:
+        raise Failure(f"fmt canonical changed:\nwant:\n{canonical}\ngot:\n{r.stdout}\nerr={r.stderr!r}")
+
+    r2 = subprocess.run(compiler + ["fmt", "--stdin", "--check"], input=r.stdout, cwd=tmp,
+                        capture_output=True, text=True, timeout=60)
+    if r2.returncode != 0:
+        raise Failure(f"fmt not idempotent: rc={r2.returncode}")
 
 
 def case_editor_config_nvim(compiler, tmp):
@@ -4529,6 +4697,7 @@ CASES = [
     ("missing-cc", case_missing_cc),
     ("unknown-option", case_unknown_option),
     ("runtime-notices", case_runtime_notices),
+    ("version", case_version),
     ("not-implemented", case_not_implemented),
     ("debug-lines", case_debug_lines),
     ("debug-symbols", case_debug_symbols),
@@ -4563,6 +4732,7 @@ CASES = [
     ("relocated-debug-build", case_relocated_debug_build),
     ("native-target-objects", case_native_target_objects),
     ("native-x86-object", case_native_x86_object),
+    ("native-x86-rotate-and-spills", case_native_x86_rotate_and_spills),
     ("native-x86-entry", case_native_x86_entry),
     ("native-range-values", case_native_range_values),
     ("native-logscan", case_native_logscan),
@@ -4587,10 +4757,12 @@ CASES = [
     ("fetch-cache-paths", case_fetch_cache_paths),
     ("check-unicode-path", case_check_unicode_path),
     ("info-manifest-root", case_info_manifest_root),
+    ("leading-zero-hints", case_leading_zero_hints),
     ("info-queries", case_info_queries),
     ("info-error-hints", case_info_error_hints),
     ("fmt-unicode-directory", case_fmt_unicode_directory),
     ("fmt-stdin", case_fmt_stdin),
+    ("fmt-spacing-and-continuations", case_fmt_spacing_and_continuations),
     ("editor-config-nvim", case_editor_config_nvim),
     ("editor-config-vscode", case_editor_config_vscode),
     ("lsp-basic", case_lsp_basic),

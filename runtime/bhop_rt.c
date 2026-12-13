@@ -38,7 +38,13 @@
 #define BHOP_EPOLL 1
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
 #include <sys/event.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #define BHOP_KQUEUE 1
+#endif
+#if defined(__linux__) && defined(__aarch64__) && !defined(BHOP_NATIVE_STACK_GUARDS)
+#include <sys/auxv.h>
 #endif
 #include <sys/wait.h>
 #include <time.h>
@@ -1084,4 +1090,69 @@ void bhop_par_for(size_t count, bhop_par_fn fn, void *ctx)
         }
     }
     pthread_mutex_unlock(&par_dispatch_mu);
+}
+
+/* ---- Runtime CPU crypto feature detection (std/target.has_sha256 / has_sha512) ---- */
+
+uint8_t bhop_cpu_has_sha256(void)
+{
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v >= 0) return (uint8_t)v;
+    int res = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+    int val = 0;
+    size_t sz = sizeof val;
+    if (sysctlbyname("hw.optional.arm.FEAT_SHA256", &val, &sz, NULL, 0) == 0 && val)
+        res = 1;
+#elif defined(__linux__) && defined(__aarch64__)
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    if (hwcap & (1UL << 6)) /* HWCAP_SHA2 */
+        res = 1;
+#endif
+    __atomic_store_n(&cached, res, __ATOMIC_RELAXED);
+    return (uint8_t)res;
+}
+
+uint8_t bhop_cpu_has_sha512(void)
+{
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v >= 0) return (uint8_t)v;
+    int res = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+    int val = 0;
+    size_t sz = sizeof val;
+    if (sysctlbyname("hw.optional.arm.FEAT_SHA512", &val, &sz, NULL, 0) == 0 && val)
+        res = 1;
+#elif defined(__linux__) && defined(__aarch64__)
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    if (hwcap & (1UL << 21)) /* HWCAP_SHA512 */
+        res = 1;
+#endif
+    __atomic_store_n(&cached, res, __ATOMIC_RELAXED);
+    return (uint8_t)res;
+}
+
+uint8_t bhop_cpu_has_x86_sha(void)
+{
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v >= 0) return (uint8_t)v;
+    int res = 0;
+#if defined(__x86_64__)
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0u), "c"(0u));
+    if (eax >= 7u) {
+        unsigned int eax1 = 0, ebx1 = 0, ecx1 = 0, edx1 = 0;
+        __asm__ __volatile__("cpuid" : "=a"(eax1), "=b"(ebx1), "=c"(ecx1), "=d"(edx1) : "a"(1u), "c"(0u));
+        unsigned int eax7 = 0, ebx7 = 0, ecx7 = 0, edx7 = 0;
+        __asm__ __volatile__("cpuid" : "=a"(eax7), "=b"(ebx7), "=c"(ecx7), "=d"(edx7) : "a"(7u), "c"(0u));
+        /* Require SSSE3 (leaf 1 ECX bit 9) and SHA-NI (leaf 7 EBX bit 29). */
+        if ((ecx1 & (1u << 9)) && (ebx7 & (1u << 29)))
+            res = 1;
+    }
+#endif
+    __atomic_store_n(&cached, res, __ATOMIC_RELAXED);
+    return (uint8_t)res;
 }

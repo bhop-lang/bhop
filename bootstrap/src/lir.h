@@ -147,6 +147,9 @@ typedef enum LirOp {
     LI_VADD_OVF,        /* dst(v128) = a(v128) +_ovf b(v128) (checked signed i32x4; traps on any lane overflow) */
     LI_VCMEQ_U8,        /* dst(v128) = (a.16b == b.16b) ? 1 : 0 per byte (cond=1 for !=) */
     LI_ROR_IMM,         /* dst(i32/i64) = rotate a right by imm bits */
+    LI_BSWAP,           /* dst(i32/i64) = byte-swap a */
+    LI_ROL,             /* dst(i32/i64) = rotate a left by (b & (bits-1)) bits */
+    LI_ROR,             /* dst(i32/i64) = rotate a right by (b & (bits-1)) bits */
     /* Packed integer operations used by the x86-64 late loop vectorizer. */
     LI_VSHL_BYTES, LI_VSHR_BYTES, /* shift a by imm bytes, filling with zero */
     LI_VPACK_I32_I16,   /* pack a then b, saturating signed lanes */
@@ -155,11 +158,28 @@ typedef enum LirOp {
     LI_VANDNOT,         /* (~a) & b */
     LI_VMAX_I16,        /* signed maximum of eight pairs */
     LI_VLSHR_I32,       /* logical lane-wise right shift by imm bits */
+    LI_VSHL_I32,        /* lane-wise left shift by imm bits */
     LI_VZIP_LO_I16, LI_VZIP_HI_I16, /* interleave low or high halves */
     LI_VLAST_U16,       /* zero-extend the last lane into a scalar */
     LI_VDUP_LAST_I16,   /* broadcast the last word to all lanes */
     LI_VSMINV,          /* dst(i32) = horizontal signed min (cond=0) or max (cond=1) of a(v128) */
     LI_VGATHER4_I32,    /* dst(v128) = [*(i32*)(a + 0), *(i32*)(a + imm), *(i32*)(a + 2*imm), *(i32*)(a + 3*imm)] */
+    /* ARMv8 hardware SHA-256 / SHA-512 vector intrinsics (128-bit LT_V128). */
+    LI_SHA256H,         /* dst(v128) = sha256h(a, b, call_args[first_arg]) (nargs=1) */
+    LI_SHA256H2,        /* dst(v128) = sha256h2(a, b, call_args[first_arg]) (nargs=1) */
+    LI_SHA256SU0,       /* dst(v128) = sha256su0(a, b) */
+    LI_SHA256SU1,       /* dst(v128) = sha256su1(a, b, call_args[first_arg]) (nargs=1) */
+    LI_SHA512H,         /* dst(v128) = sha512h(a, b, call_args[first_arg]) (nargs=1) */
+    LI_SHA512H2,        /* dst(v128) = sha512h2(a, b, call_args[first_arg]) (nargs=1) */
+    LI_SHA512SU0,       /* dst(v128) = sha512su0(a, b) */
+    LI_SHA512SU1,       /* dst(v128) = sha512su1(a, b, call_args[first_arg]) (nargs=1) */
+    LI_VEXT8,           /* dst(v128) = {a[1], b[0]} (NEON EXT.16B #8) */
+    /* x86-64 SHA-NI + SSSE3 vector intrinsics (128-bit LT_V128). */
+    LI_X86_SHA256RNDS2, /* dst(v128) = sha256rnds2(a, b, call_args[first_arg]) (nargs=1) */
+    LI_X86_SHA256MSG1,  /* dst(v128) = sha256msg1(a, b) */
+    LI_X86_SHA256MSG2,  /* dst(v128) = sha256msg2(a, b) */
+    LI_X86_PALIGNR4,    /* dst(v128) = palignr(a, b, 4) */
+    LI_PHI,             /* dst(ty) = phi(phi_args[first_arg .. first_arg + nargs]) */
 } LirOp;
 
 enum {
@@ -176,7 +196,10 @@ static inline bool lir_has_call_args(uint8_t op)
     return op == LI_CALL || op == LI_CALL_INDIRECT ||
            op == LI_V16_BINOP || op == LI_VF_BINOP ||
            op == LI_SELECT || op == LI_FMA ||
-           op == LI_VFMLA || op == LI_VFMLS;
+           op == LI_VFMLA || op == LI_VFMLS ||
+           op == LI_SHA256H || op == LI_SHA256H2 || op == LI_SHA256SU1 ||
+           op == LI_SHA512H || op == LI_SHA512H2 || op == LI_SHA512SU1 ||
+           op == LI_X86_SHA256RNDS2;
 }
 
 /* C aggregate operands remain addresses in the LIR. The SysV boundary
@@ -242,6 +265,7 @@ typedef struct LirSlot {
     uint32_t size;
     uint32_t align;
     int32_t offset;     /* assigned by backend relative to frame pointer */
+    bool is_phi;        /* synthetic slot created by out-of-SSA phi destruction */
 } LirSlot;
 
 typedef enum LirDebugType {
@@ -283,6 +307,11 @@ typedef struct LirDebugVar {
     bool by_ptr;        /* slot holds a pointer to the value */
 } LirDebugVar;
 
+typedef struct LirPhiArg {
+    LirBlockId pred;
+    LirVReg    val;
+} LirPhiArg;
+
 typedef struct LirFunc {
     LirCSignature *c_signature;
     Arm64HfaSignature *arm64_hfas;
@@ -298,6 +327,7 @@ typedef struct LirFunc {
     Vec(LirBlock) blocks;
     Vec(LirVReg) call_args;
     Vec(uint8_t) call_arg_tys;  /* LirType per call argument (for GPR vs FP regs) */
+    Vec(LirPhiArg) phi_args;    /* incoming (pred, val) pairs for LI_PHI instructions */
     uint32_t nvregs;    /* virtual registers 1 .. nvregs */
 } LirFunc;
 
@@ -427,6 +457,26 @@ static inline bool lir_magic_s64(uint64_t d, LirMagicS64 *out)
     }
     return false;
 }
+
+/* Target-independent cold-block, loop-depth, and spill-cost analysis (lir_liveness.c). */
+typedef struct LirLiveness {
+    uint8_t *loop_depth;    /* [nblks] natural loop nesting depth */
+    bool *loop_headers;     /* [nblks] */
+    bool *is_cold;          /* [nblks] trap/cold-call-only blocks */
+    uint32_t *v_spill_cost; /* [nv+1] loop-weighted def+use count */
+    uint8_t *v_max_depth;   /* [nv+1] max non-cold loop depth of any def/use */
+} LirLiveness;
+
+LirLiveness lir_compute_liveness_weights(Arena *arena, const LirFunc *f);
+
+/* Target-independent stack-slot coloring for non-escaping temporary slots.
+ * Assigns negative frame-pointer offsets (`f->slots.items[i].offset`) for all
+ * slots where `slot_needs_frame[i]` is true, packing non-interfering slots
+ * with `i >= first_temp_slot` and `align <= max_color_align` into shared frame
+ * buckets. Updates `*io_frame`. Returns false on invalid alignment or overflow. */
+bool lir_color_stack_slots(Arena *arena, LirFunc *f, uint32_t first_temp_slot,
+                           const bool *slot_needs_frame, uint32_t max_color_align,
+                           uint64_t *io_frame);
 
 /* Prints a human-readable dump of LIR (for `--dump-lir`). */
 void lir_dump(const LirProgram *lp, FILE *out);

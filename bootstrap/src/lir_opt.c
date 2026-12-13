@@ -219,8 +219,13 @@ bool *lir_private_register_slots(Arena *arena, const LirFunc *f, const LirInst *
                  lir_type_size(in->ty) != f->slots.items[addr->slot].size))
                 eligible[addr->slot] = false;
             reject_slot_address(eligible, defs[in->b]);
-            for (unsigned k = 0; k < in->nargs; k++)
-                reject_slot_address(eligible, defs[f->call_args.items[in->first_arg + k]]);
+            if (in->op == LI_PHI) {
+                for (unsigned k = 0; k < in->nargs; k++)
+                    reject_slot_address(eligible, defs[f->phi_args.items[in->first_arg + k].val]);
+            } else if (lir_has_call_args(in->op)) {
+                for (unsigned k = 0; k < in->nargs; k++)
+                    reject_slot_address(eligible, defs[f->call_args.items[in->first_arg + k]]);
+            }
         }
         reject_slot_address(eligible, defs[bb->term.val]);
         reject_slot_address(eligible, defs[bb->term.val2]);
@@ -288,7 +293,11 @@ static void coalesce_slot_copies(Arena *arena, LirFunc *f, unsigned first_temp)
                 seen[in->dst] = 1;
             }
             uses[in->a]++; uses[in->b]++;
-            for (unsigned k = 0; k < in->nargs; k++) uses[f->call_args.items[in->first_arg + k]]++;
+            if (in->op == LI_PHI) {
+                for (unsigned k = 0; k < in->nargs; k++) uses[f->phi_args.items[in->first_arg + k].val]++;
+            } else if (lir_has_call_args(in->op)) {
+                for (unsigned k = 0; k < in->nargs; k++) uses[f->call_args.items[in->first_arg + k]]++;
+            }
         }
         uses[bb->term.val]++; uses[bb->term.val2]++;
     }
@@ -582,7 +591,11 @@ static ReassociationInfo reassociation_info(Arena *arena, const LirFunc *f)
                 position[in->dst] = i;
             }
             uses[in->a]++; uses[in->b]++;
-            for (uint32_t k = 0; k < in->nargs; k++) uses[f->call_args.items[in->first_arg + k]]++;
+            if (in->op == LI_PHI) {
+                for (uint32_t k = 0; k < in->nargs; k++) uses[f->phi_args.items[in->first_arg + k].val]++;
+            } else if (lir_has_call_args(in->op)) {
+                for (uint32_t k = 0; k < in->nargs; k++) uses[f->call_args.items[in->first_arg + k]]++;
+            }
         }
         uses[bb->term.val]++; uses[bb->term.val2]++;
     }
@@ -887,6 +900,360 @@ static void fuse_constant_rotates(LirFunc *f, ReassociationInfo info)
     }
 }
 
+typedef struct ByteLeaf {
+    LirVReg addr;
+    LirVReg load_v;
+    bool load_excl;
+    uint32_t load_rank;
+    LirVReg ptr_base;
+    LirVReg idx_v;
+    int64_t off;
+} ByteLeaf;
+
+typedef struct ByteChain {
+    uint32_t blks[16];     /* blks[0] = target block, blks[k] = k-th single predecessor */
+    uint32_t nblks;
+    uint32_t limit0;       /* instruction index of root LI_OR in blks[0] */
+} ByteChain;
+
+static bool byte_op_writes_mem(uint8_t op)
+{
+    return op == LI_STORE || op == LI_CALL || op == LI_CALL_INDIRECT ||
+           op == LI_MEMCPY || op == LI_MEMZERO || op == LI_V16_BINOP || op == LI_VF_BINOP;
+}
+
+static bool byte_chain_pos(const ByteChain *ch, uint32_t owner_blk, uint32_t pos, uint32_t *out_rank)
+{
+    for (uint32_t k = 0; k < ch->nblks; k++) {
+        if (ch->blks[k] == owner_blk) {
+            if (k == 0 && pos >= ch->limit0) return false;
+            /* Higher rank = later in execution order. */
+            *out_rank = ((ch->nblks - 1u - k) << 16) | (pos & 0xFFFFu);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Decompose an address vreg into (ptr_base, idx_v, const_off) so contiguous
+ * byte accesses like &b[at], &b[at+1], &b[at+2], &b[at+3] share (ptr_base, idx_v). */
+static void peel_const_offset(ReassociationInfo info, LirVReg *v, int64_t *off)
+{
+    for (int depth = 0; depth < 8 && *v; depth++) {
+        const LirInst *d = info.defs[*v];
+        if (!d) break;
+        if (d->op == LI_ADD || (d->op == LI_ADD_OVF && !d->cond)) {
+            const LirInst *ca = d->a ? info.defs[d->a] : NULL;
+            const LirInst *cb = d->b ? info.defs[d->b] : NULL;
+            if (cb && cb->op == LI_CONST) { *off += (int64_t)cb->imm; *v = d->a; continue; }
+            if (ca && ca->op == LI_CONST) { *off += (int64_t)ca->imm; *v = d->b; continue; }
+        }
+        break;
+    }
+}
+
+static LirVReg canonicalize_slot_load(ReassociationInfo info, LirVReg v)
+{
+    const LirInst *d = v ? info.defs[v] : NULL;
+    if (d && d->op == LI_LOAD && (d->ty == LT_PTR || d->ty == LT_I64) && d->a) {
+        const LirInst *sa = info.defs[d->a];
+        if (sa && sa->op == LI_SLOT_ADDR && sa->imm == 0)
+            return (LirVReg)(0x40000000u | sa->slot);
+    }
+    return v;
+}
+
+static void decompose_byte_addr(ReassociationInfo info, LirVReg v,
+                                LirVReg *out_base, LirVReg *out_idx, int64_t *out_off)
+{
+    LirVReg base = v, idx = 0;
+    int64_t off = 0;
+    peel_const_offset(info, &base, &off);
+    const LirInst *d = base ? info.defs[base] : NULL;
+    if (d && d->op == LI_ADD && d->ty == LT_PTR && d->a && d->b) {
+        LirVReg a = d->a, b = d->b;
+        peel_const_offset(info, &a, &off);
+        peel_const_offset(info, &b, &off);
+        base = a;
+        idx = canonicalize_slot_load(info, b);
+        d = base ? info.defs[base] : NULL;
+    }
+    if (d && d->op == LI_SLOT_ADDR) {
+        off += (int64_t)d->imm;
+        base = (LirVReg)(0x80000000u | d->slot);
+    } else {
+        base = canonicalize_slot_load(info, base);
+    }
+    *out_base = base;
+    *out_idx = idx;
+    *out_off = off;
+}
+
+static bool collect_byte_leaves(const LirFunc *f, ReassociationInfo info,
+                                const bool *private_slots, const ByteChain *ch,
+                                LirVReg v, uint32_t shift, uint32_t nbytes,
+                                ByteLeaf leaves[8], uint8_t *seen_mask,
+                                bool exclusive, int depth)
+{
+    uint32_t rank = 0;
+    if (depth > 20 || !v || !info.owner[v] ||
+        !byte_chain_pos(ch, info.owner[v] - 1u, info.position[v], &rank))
+        return false;
+    bool excl = exclusive && (info.uses[v] == 1);
+    const LirInst *d = info.defs[v];
+    if (!d) return false;
+    if (d->op == LI_OR) {
+        return collect_byte_leaves(f, info, private_slots, ch, d->a, shift, nbytes, leaves, seen_mask, excl, depth + 1) &&
+               collect_byte_leaves(f, info, private_slots, ch, d->b, shift, nbytes, leaves, seen_mask, excl, depth + 1);
+    }
+    if (d->op == LI_SHL) {
+        const LirInst *c = d->b ? info.defs[d->b] : NULL;
+        if (!c || c->op != LI_CONST || (c->imm & 7u) != 0 || shift + c->imm >= nbytes * 8u)
+            return false;
+        return collect_byte_leaves(f, info, private_slots, ch, d->a, shift + (uint32_t)c->imm, nbytes, leaves, seen_mask, excl, depth + 1);
+    }
+    if (d->op == LI_ZEXT) {
+        return collect_byte_leaves(f, info, private_slots, ch, d->a, shift, nbytes, leaves, seen_mask, excl, depth + 1);
+    }
+    /* Follow loads of private scalar temp slots back to their preceding store in the same block. */
+    if (d->op == LI_LOAD && (d->ty == LT_I32 || d->ty == LT_I64) && d->a) {
+        const LirInst *sa = info.defs[d->a];
+        if (sa && sa->op == LI_SLOT_ADDR && sa->imm == 0 &&
+            sa->slot < f->slots.len && private_slots[sa->slot]) {
+            uint32_t ob = info.owner[v] - 1u;
+            const LirBlock *obb = &f->blocks.items[ob];
+            for (uint32_t j = info.position[v]; j-- > 0;) {
+                const LirInst *st = &obb->insts.items[j];
+                if (st->op == LI_STORE && st->a && info.defs[st->a] &&
+                    info.defs[st->a]->op == LI_SLOT_ADDR &&
+                    info.defs[st->a]->slot == sa->slot && info.defs[st->a]->imm == 0) {
+                    if (st->ty == d->ty)
+                        return collect_byte_leaves(f, info, private_slots, ch, st->b, shift, nbytes, leaves, seen_mask, false, depth + 1);
+                    break;
+                }
+            }
+        }
+    }
+    if (d->op == LI_LOAD && d->ty == LT_I8) {
+        uint32_t pos = shift / 8u;
+        if (pos >= nbytes || (*seen_mask & (1u << pos))) return false;
+        *seen_mask |= (uint8_t)(1u << pos);
+        leaves[pos].addr = d->a;
+        leaves[pos].load_v = v;
+        leaves[pos].load_excl = excl;
+        leaves[pos].load_rank = rank;
+        decompose_byte_addr(info, d->a, &leaves[pos].ptr_base, &leaves[pos].idx_v, &leaves[pos].off);
+        return true;
+    }
+    if (d->op == LI_LOAD && d->ty == LT_I32 && nbytes == 8u && (shift == 0 || shift == 32u)) {
+        LirVReg pb, iv;
+        int64_t off;
+        decompose_byte_addr(info, d->a, &pb, &iv, &off);
+        for (uint32_t k = 0; k < 4u; k++) {
+            uint32_t pos = shift / 8u + k;
+            if (*seen_mask & (1u << pos)) return false;
+            *seen_mask |= (uint8_t)(1u << pos);
+            leaves[pos] = (ByteLeaf){ .addr = (k == 0 ? d->a : 0),
+                                      .load_v = (k == 0 ? v : 0), .load_excl = (k == 0 ? excl : false),
+                                      .load_rank = rank, .ptr_base = pb, .idx_v = iv, .off = off + (int64_t)k };
+        }
+        return true;
+    }
+    if (d->op == LI_BSWAP && d->ty == LT_I32 && nbytes == 8u && (shift == 0 || shift == 32u)) {
+        uint32_t lrank = 0;
+        if (!d->a || !info.owner[d->a] ||
+            !byte_chain_pos(ch, info.owner[d->a] - 1u, info.position[d->a], &lrank))
+            return false;
+        const LirInst *ld = info.defs[d->a];
+        if (!ld || ld->op != LI_LOAD || ld->ty != LT_I32) return false;
+        bool lexcl = excl && (info.uses[d->a] == 1);
+        LirVReg pb, iv;
+        int64_t off;
+        decompose_byte_addr(info, ld->a, &pb, &iv, &off);
+        for (uint32_t k = 0; k < 4u; k++) {
+            uint32_t pos = shift / 8u + (3u - k);
+            if (*seen_mask & (1u << pos)) return false;
+            *seen_mask |= (uint8_t)(1u << pos);
+            leaves[pos] = (ByteLeaf){ .addr = (k == 0 ? ld->a : 0),
+                                      .load_v = (k == 0 ? d->a : 0), .load_excl = (k == 0 ? lexcl : false),
+                                      .load_rank = lrank, .ptr_base = pb, .idx_v = iv, .off = off + (int64_t)k };
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool byte_chain_intervening_write(const LirFunc *f, ReassociationInfo info,
+                                         const bool *private_slots, const ByteChain *ch,
+                                         uint32_t min_rank, LirVReg pb, LirVReg iv)
+{
+    uint32_t end_rank = ((ch->nblks - 1u) << 16) | (ch->limit0 & 0xFFFFu);
+    for (uint32_t k = 0; k < ch->nblks; k++) {
+        const LirBlock *bb = &f->blocks.items[ch->blks[k]];
+        uint32_t base_rank = (ch->nblks - 1u - k) << 16;
+        uint32_t hi = (k == 0) ? ch->limit0 : bb->insts.len;
+        for (uint32_t j = 0; j < hi; j++) {
+            uint32_t r = base_rank | (j & 0xFFFFu);
+            if (r > min_rank && r < end_rank && byte_op_writes_mem(bb->insts.items[j].op)) {
+                const LirInst *wi = &bb->insts.items[j];
+                if (wi->op == LI_STORE && wi->a && info.defs[wi->a] &&
+                    info.defs[wi->a]->op == LI_SLOT_ADDR &&
+                    info.defs[wi->a]->slot < f->slots.len &&
+                    private_slots[info.defs[wi->a]->slot]) {
+                    uint32_t ws = info.defs[wi->a]->slot;
+                    if (pb != (LirVReg)(0x80000000u | ws) &&
+                        pb != (LirVReg)(0x40000000u | ws) &&
+                        iv != (LirVReg)(0x40000000u | ws))
+                        continue;
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Combine contiguous 4-byte / 8-byte little-endian or big-endian byte loads
+ * (e.g. `b[i] | (b[i+1]<<8) | ...`) into a single 32-bit/64-bit LI_LOAD
+ * (+ LI_BSWAP for big-endian). Walks single-predecessor block chains so
+ * bounds-check splits between consecutive byte accesses still combine safely. */
+static bool combine_byte_loads_width(Arena *arena, LirFunc *f, ReassociationInfo info,
+                                     const bool *private_slots, const uint32_t *single_pred,
+                                     uint8_t target_ty)
+{
+    uint32_t nv_orig = f->nvregs;
+    uint32_t nbytes = (target_ty == LT_I32) ? 4u : 8u;
+    uint8_t full_mask = (uint8_t)((1u << nbytes) - 1u);
+    bool rebuilt_any = false;
+    typedef struct BeRewrite { uint32_t idx; LirVReg addr; } BeRewrite;
+    for (uint32_t b = 0; b < f->blocks.len; b++) {
+        LirBlock *bb = &f->blocks.items[b];
+        ByteChain ch = { 0 };
+        uint32_t cur = b;
+        while (ch.nblks < 16 && cur != UINT32_MAX) {
+            ch.blks[ch.nblks++] = cur;
+            cur = single_pred[cur];
+        }
+        Vec(BeRewrite) be_list = { 0 };
+        for (uint32_t i = 0; i < bb->insts.len; i++) {
+            LirInst *in = &bb->insts.items[i];
+            if (in->op != LI_OR || in->ty != target_ty) continue;
+            ch.limit0 = i;
+            ByteLeaf leaves[8];
+            uint8_t seen = 0;
+            if (!collect_byte_leaves(f, info, private_slots, &ch, in->a, 0, nbytes, leaves, &seen, true, 0) ||
+                !collect_byte_leaves(f, info, private_slots, &ch, in->b, 0, nbytes, leaves, &seen, true, 0))
+                continue;
+            if (seen != full_mask) continue;
+            LirVReg pb = leaves[0].ptr_base, iv = leaves[0].idx_v;
+            bool same_base = true;
+            for (uint32_t k = 1; k < nbytes; k++) {
+                if (leaves[k].ptr_base != pb || leaves[k].idx_v != iv) { same_base = false; break; }
+            }
+            if (!same_base) continue;
+            bool is_le = (leaves[0].addr != 0);
+            for (uint32_t k = 1; k < nbytes && is_le; k++) {
+                if (leaves[k].off != leaves[0].off + (int64_t)k) is_le = false;
+            }
+            bool is_be = (!is_le && leaves[nbytes - 1].addr != 0);
+            for (uint32_t k = 0; k < nbytes && is_be; k++) {
+                if (leaves[k].off != leaves[nbytes - 1].off + (int64_t)(nbytes - 1 - k)) is_be = false;
+            }
+            if (!is_le && !is_be) continue;
+            uint32_t min_rank = leaves[0].load_rank;
+            for (uint32_t k = 1; k < nbytes; k++) {
+                if (leaves[k].load_rank < min_rank) min_rank = leaves[k].load_rank;
+            }
+            if (byte_chain_intervening_write(f, info, private_slots, &ch, min_rank, pb, iv)) continue;
+            for (uint32_t k = 0; k < nbytes; k++) {
+                LirVReg lv = leaves[k].load_v;
+                if (leaves[k].load_excl && lv && info.owner[lv]) {
+                    LirBlock *lb = &f->blocks.items[info.owner[lv] - 1u];
+                    uint32_t pos = info.position[lv];
+                    if (pos < lb->insts.len && lb->insts.items[pos].dst == lv &&
+                        lb->insts.items[pos].op == LI_LOAD) {
+                        LirInst *ld = &lb->insts.items[pos];
+                        ld->op = LI_CONST;
+                        ld->a = 0;
+                        ld->b = 0;
+                        ld->imm = 0;
+                    }
+                }
+            }
+            if (is_le) {
+                in->op = LI_LOAD;
+                in->a = leaves[0].addr;
+                in->b = 0;
+                in->imm = 0;
+            } else {
+                vec_push(arena, &be_list, ((BeRewrite){ .idx = i, .addr = leaves[nbytes - 1].addr }));
+            }
+        }
+        if (be_list.len > 0) {
+            rebuilt_any = true;
+            Vec(LirInst) out = { 0 };
+            uint32_t bi_idx = 0;
+            for (uint32_t i = 0; i < bb->insts.len; i++) {
+                LirInst in = bb->insts.items[i];
+                if (bi_idx < be_list.len && be_list.items[bi_idx].idx == i) {
+                    LirVReg tmp = ++f->nvregs;
+                    vec_push(arena, &out, ((LirInst){
+                        .op = LI_LOAD, .ty = target_ty, .dst = tmp,
+                        .a = be_list.items[bi_idx].addr,
+                        .file_id = in.file_id, .line = in.line,
+                    }));
+                    vec_push(arena, &out, ((LirInst){
+                        .op = LI_BSWAP, .ty = target_ty, .dst = in.dst,
+                        .a = tmp, .file_id = in.file_id, .line = in.line,
+                    }));
+                    bi_idx++;
+                } else {
+                    vec_push(arena, &out, in);
+                }
+            }
+            bb->insts.items = out.items;
+            bb->insts.len = out.len;
+            bb->insts.cap = out.cap;
+            for (uint32_t k = 0; k < bb->insts.len; k++) {
+                LirVReg d = bb->insts.items[k].dst;
+                if (d && d <= nv_orig)
+                    info.position[d] = k;
+            }
+        }
+    }
+    return rebuilt_any;
+}
+
+static void combine_byte_loads(Arena *arena, LirFunc *f, ReassociationInfo info)
+{
+    const bool *private_slots = lir_private_scalar_slots(arena, f, info.defs);
+    uint32_t nb = f->blocks.len;
+    uint32_t *single_pred = arena_alloc(arena, (nb + 1) * sizeof *single_pred);
+    uint8_t *pred_cnt = arena_alloc(arena, (nb + 1) * sizeof *pred_cnt);
+    for (uint32_t b = 0; b < nb; b++) { single_pred[b] = UINT32_MAX; pred_cnt[b] = 0; }
+    for (uint32_t b = 0; b < nb; b++) {
+        const LirTerm *t = &f->blocks.items[b].term;
+        if (t->kind == LTERM_JMP && t->target < nb) {
+            if (++pred_cnt[t->target] == 1) single_pred[t->target] = b;
+            else single_pred[t->target] = UINT32_MAX;
+        } else if (t->kind == LTERM_BR) {
+            if (t->target < nb) {
+                if (++pred_cnt[t->target] == 1) single_pred[t->target] = b;
+                else single_pred[t->target] = UINT32_MAX;
+            }
+            if (t->other < nb && t->other != t->target) {
+                if (++pred_cnt[t->other] == 1) single_pred[t->other] = b;
+                else single_pred[t->other] = UINT32_MAX;
+            }
+        }
+    }
+    if (combine_byte_loads_width(arena, f, info, private_slots, single_pred, LT_I32)) {
+        info = reassociation_info(arena, f);
+        private_slots = lir_private_scalar_slots(arena, f, info.defs);
+    }
+    combine_byte_loads_width(arena, f, info, private_slots, single_pred, LT_I64);
+}
+
 /* These expressions can be reevaluated across a branch when memory has
  * not changed. No computation is moved across the edge. */
 static bool guard_expression(uint8_t op)
@@ -913,6 +1280,7 @@ static bool same_guard(ReassociationInfo info, LirBlockId from, uint32_t start,
     bool same = true;
     while (pending.len && same) {
         GuardPair pair = pending.items[--pending.len];
+        if (pair.before == pair.after) continue;
         uint32_t previous;
         if (u32map_get(&seen, pair.after, &previous)) {
             same = previous == pair.before;
@@ -987,6 +1355,8 @@ static void simplify_integer_expressions(Arena *arena, LirFunc *f, uint32_t firs
 {
     ReassociationInfo info = reassociation_info(arena, f);
     fuse_constant_rotates(f, info);
+    combine_byte_loads(arena, f, info);
+    info = reassociation_info(arena, f);
     if (f->blocks.len < 2) return;
     if (shorten_extrema_feedback(arena, f, f->nvregs, info.defs, info.owner, info.uses))
         info = reassociation_info(arena, f);
@@ -1205,8 +1575,9 @@ static void select_signed_negations(Arena *arena, LirFunc *f, const bool *privat
     }
 }
 
-static void select_pure_diamonds(Arena *arena, LirFunc *f)
+static bool select_pure_diamonds(Arena *arena, LirFunc *f)
 {
+    bool changed = false;
     unsigned n = f->blocks.len;
     /* Allow one fresh select per converted branch. */
     DiamondInputs inputs = diamond_inputs(arena, f, n);
@@ -1256,7 +1627,9 @@ static void select_pure_diamonds(Arena *arena, LirFunc *f)
             tail->term = (LirTerm){.kind = LTERM_UNREACHABLE};
             preds[join.target] = 0;
         }
+        changed = true;
     }
+    return changed;
 }
 
 /* SROA changes both the slot and virtual-register domains. Allocate and
@@ -3017,19 +3390,22 @@ static void opt_func(Arena *arena, LirFunc *f, LirOptStats *stats, ByteSets *set
                     }
                 }
                 if (div_idx < 0) continue;
-                /* Verify qv is only used by this icmp in bb. */
+                /* Verify qv is only used by this icmp across the entire function. */
                 uint32_t uses = 0;
-                for (uint32_t kk = 0; kk < bb->insts.len; kk++) {
-                    const LirInst *kn = &bb->insts.items[kk];
-                    if (kn->a == qv) uses++;
-                    if (kn->b == qv) uses++;
-                    if (lir_has_call_args(kn->op)) {
-                        for (uint32_t m = 0; m < kn->nargs; m++)
-                            if (f->call_args.items[kn->first_arg + m] == qv) uses++;
+                for (uint32_t b2 = 0; b2 < nb && uses <= 1; b2++) {
+                    const LirBlock *bb2 = &f->blocks.items[b2];
+                    for (uint32_t kk = 0; kk < bb2->insts.len && uses <= 1; kk++) {
+                        const LirInst *kn = &bb2->insts.items[kk];
+                        if (kn->a == qv) uses++;
+                        if (kn->b == qv) uses++;
+                        if (lir_has_call_args(kn->op)) {
+                            for (uint32_t m = 0; m < kn->nargs; m++)
+                                if (f->call_args.items[kn->first_arg + m] == qv) uses++;
+                        }
                     }
+                    if (bb2->term.val == qv) uses++;
+                    if (bb2->term.val2 == qv) uses++;
                 }
-                if (bb->term.val == qv) uses++;
-                if (bb->term.val2 == qv) uses++;
                 if (uses == 1) {
                     icmp_div[ii] = div_idx;
                     del_div[div_idx] = true;
@@ -3072,6 +3448,53 @@ static void opt_func(Arena *arena, LirFunc *f, LirOptStats *stats, ByteSets *set
                 } else {
                     vec_push(arena, &out, in);
                 }
+            }
+            bb->insts.items = out.items;
+            bb->insts.len = out.len;
+            bb->insts.cap = out.cap;
+        }
+        /* Pass 4c5: Strength-reduce unsigned division/remainder by a power of 2
+         * (`x / 2^k -> x >> k`, `x % 2^k -> x & (2^k - 1)`). */
+        for (uint32_t bi = 0; bi < nb; bi++) {
+            LirBlock *bb = &f->blocks.items[bi];
+            bool hit = false;
+            for (uint32_t ii = 0; ii < bb->insts.len; ii++) {
+                const LirInst *in = &bb->insts.items[ii];
+                if ((in->op == LI_UDIV || in->op == LI_UREM) &&
+                    (in->ty == LT_I8 || in->ty == LT_I16 || in->ty == LT_I32 || in->ty == LT_I64) &&
+                    in->b && in->b <= nv && v_known_c[in->b]) {
+                    uint64_t C = v_known_v[in->b];
+                    if (C > 0 && (C & (C - 1)) == 0) { hit = true; break; }
+                }
+            }
+            if (!hit) continue;
+            Vec(LirInst) out = {0};
+            for (uint32_t ii = 0; ii < bb->insts.len; ii++) {
+                LirInst in = bb->insts.items[ii];
+                if ((in.op == LI_UDIV || in.op == LI_UREM) &&
+                    (in.ty == LT_I8 || in.ty == LT_I16 || in.ty == LT_I32 || in.ty == LT_I64) &&
+                    in.b && in.b <= nv && v_known_c[in.b]) {
+                    uint64_t C = v_known_v[in.b];
+                    if (C > 0 && (C & (C - 1)) == 0) {
+                        uint64_t rhs = 0;
+                        if (in.op == LI_UREM) {
+                            rhs = C - 1;
+                            in.op = LI_AND;
+                        } else {
+                            uint64_t tmp = C;
+                            while (tmp > 1) { tmp >>= 1; rhs++; }
+                            in.op = LI_LSHR;
+                        }
+                        LirVReg vc = ++f->nvregs;
+                        vec_push(arena, &out, ((LirInst){
+                            .op = LI_CONST, .ty = in.ty, .dst = vc, .imm = rhs,
+                            .file_id = in.file_id, .line = in.line,
+                        }));
+                        in.b = vc;
+                        any_div0 = true;
+                    }
+                }
+                vec_push(arena, &out, in);
             }
             bb->insts.items = out.items;
             bb->insts.len = out.len;
@@ -3148,10 +3571,15 @@ static void opt_func(Arena *arena, LirFunc *f, LirOptStats *stats, ByteSets *set
     /* Pass 5d: Post-CSE block merge and dead-temp LI_MEMCPY forwarding. */
     lir_opt_mem_post_cse_memcpy(arena, f, first_temp_slot, stats);
 
-    simplify_integer_expressions(arena, f, first_temp_slot);
-
     /* Passes 5e & 5f: Countdown and strided signed i32 min/max SIMD vectorizers. */
     lir_opt_vec_i32_minmax(arena, f, stats);
+
+    /* Real SSA phase: mem2reg -> unified interval/diff-bound prover & dominator GVN
+     * -> integer peepholes (rotates, LE/BE byte-load combining) -> phi destruction. */
+    lir_ssa_mem2reg(arena, f, first_temp_slot);
+    lir_ssa_range_and_gvn(arena, f, stats);
+    simplify_integer_expressions(arena, f, first_temp_slot);
+    lir_ssa_phi_destruct(arena, f);
 
     remove_guarded_unwraps(arena, f);
 
@@ -3570,8 +3998,12 @@ static void opt_func(Arena *arena, LirFunc *f, LirOptStats *stats, ByteSets *set
             }
         }
     }
-    select_pure_diamonds(arena, f);
+    bool diamond_merged = select_pure_diamonds(arena, f);
     coalesce_slot_copies(arena, f, first_temp_slot);
+    if (diamond_merged) {
+        SlotAccessInfo post = lir_scan_slot_accesses(arena, f, true);
+        lir_opt_local_cse(arena, f, first_temp_slot, post.eligible, stats);
+    }
     fold_guard_chains(arena, f, sets);
     /* Sink single-use LI_ICMP immediately before its sole LI_SELECT consumer in the same block
      * so ARM64/x86-64 backends fuse `cmp + csel/cmov` without materializing a boolean via cset. */

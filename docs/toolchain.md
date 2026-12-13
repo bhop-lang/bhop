@@ -13,6 +13,7 @@ of spec chapter 10 and the testing library in [std.md](std.md#11-testing).
 | `bhopc test` | implemented | discover `*_test.bhop` modules and run `pub fn test_*()` functions in isolated processes (`--filter`) |
 | `bhopc fetch` | implemented | populate `dep ... git` dependencies into the user-global cache and update `bhop.sum` |
 | `bhopc info` | implemented | query standard library, package, and `info-root` documentation |
+| `bhopc --version` | implemented | print the commit the compiler was built from (`git describe`), or `unknown` |
 | `bhopc fmt` | implemented | format source files to canonical layout ([spec Appendix C](../spec/C-formatting.md)) |
 | `bhopc vet` | planned | report likely mistakes that are not errors |
 

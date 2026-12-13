@@ -40,6 +40,7 @@
 #include "lower.h"
 #include "manifest.h"
 #include "program.h"
+#include "version.h"
 #include "platform.h"
 #include "../../runtime/bhop_stack.h"
 
@@ -77,6 +78,7 @@ static const char usage[] =
     "       bhopc xcode [<dir>]\n"
     "       bhopc runtime-notices [--diagnostics=json]\n"
     "       bhopc help [<command>]\n"
+    "       bhopc --version\n"
     "c-options: -L <dir>, -l <library>, each also with its value joined\n"
     "           (-Ldir), and <file>.c, a C source compiled and linked with\n"
     "           the program\n"
@@ -3460,6 +3462,16 @@ static int bhopc_main(int argc, char **argv)
 {
     if (argc >= 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
         fputs(usage, stdout);
+        return 0;
+    }
+    if (argc >= 2 && strcmp(argv[1], "--version") == 0) {
+        for (int i = 2; i < argc; i++)
+            if (strcmp(argv[i], "--diagnostics=json") != 0)
+                usage_error("unexpected argument to --version: ", argv[i]);
+        if (printf("bhopc %s\n", bhopc_version) < 0 || fflush(stdout) == EOF) {
+            tool_fail("cannot-write", "cannot write the version: %s", strerror(errno));
+            return 2;
+        }
         return 0;
     }
     if (argc >= 2 && strcmp(argv[1], "help") == 0)

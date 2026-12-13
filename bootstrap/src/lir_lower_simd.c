@@ -339,6 +339,45 @@ bool lir_lower_simd_agg(LowerCx *cx, const KirRvalue *rv, TypeId dst_u, LirVReg 
                 return true;
             }
         }
+        /* Fast path: first-class 128-bit SSA NEON/SSE values for i32x4/u32x4 and i64x2/u64x2. */
+        if ((elt == LT_I32 && nl == 4 && desz == 4) || (elt == LT_I64 && nl == 2 && desz == 8)) {
+            if (elt == LT_I32 && (bop == BOP_SHL || (bop == BOP_SHR && !sgn)) && !a_scalar && b_scalar &&
+                o1->kind == KO_CONST) {
+                const ConstValue *cv = &cx->kb->consts.items[o1->konst];
+                if (cv->kind == CV_INT && !cv->neg && cv->mag > 0 && cv->mag < 32) {
+                    LirVReg va = new_vreg(cx), vr = new_vreg(cx);
+                    emit_inst(cx, (LirInst){ .op = LI_LOAD, .ty = LT_V128, .dst = va, .a = pa });
+                    emit_inst(cx, (LirInst){ .op = (bop == BOP_SHL) ? LI_VSHL_I32 : LI_VLSHR_I32,
+                                             .ty = LT_V128, .src_ty = LT_I32, .dst = vr, .a = va, .imm = (uint64_t)cv->mag });
+                    emit_inst(cx, (LirInst){ .op = LI_STORE, .ty = LT_V128, .a = daddr, .b = vr });
+                    return true;
+                }
+            }
+            uint8_t vop = 0;
+            switch (bop) {
+            case BOP_ADD_WRAP: vop = LI_VADD; break;
+            case BOP_SUB_WRAP: vop = LI_VSUB; break;
+            case BOP_MUL_WRAP: vop = LI_VMUL; break;
+            case BOP_BIT_AND:  vop = LI_VAND; break;
+            case BOP_BIT_OR:   vop = LI_VOR;  break;
+            case BOP_BIT_XOR:  vop = LI_VXOR; break;
+            default: break;
+            }
+            if (vop && (besz == 4 || (besz == 8 && vop != LI_VMUL))) {
+                LirVReg va = new_vreg(cx), vb = new_vreg(cx), vr = new_vreg(cx);
+                if (a_scalar)
+                    emit_inst(cx, (LirInst){ .op = LI_VDUP, .ty = LT_V128, .src_ty = (uint8_t)elt, .dst = va, .a = pa });
+                else
+                    emit_inst(cx, (LirInst){ .op = LI_LOAD, .ty = LT_V128, .dst = va, .a = pa });
+                if (b_scalar)
+                    emit_inst(cx, (LirInst){ .op = LI_VDUP, .ty = LT_V128, .src_ty = (uint8_t)elt, .dst = vb, .a = pb });
+                else
+                    emit_inst(cx, (LirInst){ .op = LI_LOAD, .ty = LT_V128, .dst = vb, .a = pb });
+                emit_inst(cx, (LirInst){ .op = vop, .ty = LT_V128, .src_ty = (uint8_t)elt, .dst = vr, .a = va, .b = vb });
+                emit_inst(cx, (LirInst){ .op = LI_STORE, .ty = LT_V128, .a = daddr, .b = vr });
+                return true;
+            }
+        }
         /* Fast path: native 256-bit NEON SIMD for f32x8. */
         if (elt == LT_F32 && nl == 8) {
             int fop = -1;
@@ -500,7 +539,8 @@ bool lir_lower_simd_agg(LowerCx *cx, const KirRvalue *rv, TypeId dst_u, LirVReg 
         emit_inst(cx, (LirInst){ .op = LI_MUL, .ty = LT_I64, .dst = boff, .a = idx, .b = emit_const(cx, LT_I64, esz) });
         emit_inst(cx, (LirInst){ .op = LI_ADD, .ty = LT_PTR, .dst = dst, .a = sptr, .b = boff });
         LirType elt = scalar_lir_type(cx->c, ety);
-        if ((elt == LT_F32 && nl == 4) || (elt == LT_F64 && nl == 2)) {
+        if ((elt == LT_F32 && nl == 4) || (elt == LT_F64 && nl == 2) ||
+            (elt == LT_I32 && nl == 4) || (elt == LT_I64 && nl == 2)) {
             LirVReg v = new_vreg(cx);
             emit_inst(cx, (LirInst){ .op = LI_LOAD, .ty = LT_V128, .dst = v, .a = vaddr });
             emit_inst(cx, (LirInst){ .op = LI_STORE, .ty = LT_V128, .a = dst, .b = v });
@@ -537,7 +577,8 @@ bool lir_lower_simd_agg(LowerCx *cx, const KirRvalue *rv, TypeId dst_u, LirVReg 
         emit_inst(cx, (LirInst){ .op = LI_MUL, .ty = LT_I64, .dst = boff, .a = idx, .b = emit_const(cx, LT_I64, esz) });
         emit_inst(cx, (LirInst){ .op = LI_ADD, .ty = LT_PTR, .dst = src, .a = sptr, .b = boff });
         LirType elt = scalar_lir_type(cx->c, ety);
-        if ((elt == LT_F32 && nl == 4) || (elt == LT_F64 && nl == 2)) {
+        if ((elt == LT_F32 && nl == 4) || (elt == LT_F64 && nl == 2) ||
+            (elt == LT_I32 && nl == 4) || (elt == LT_I64 && nl == 2)) {
             LirVReg v = new_vreg(cx);
             emit_inst(cx, (LirInst){ .op = LI_LOAD, .ty = LT_V128, .dst = v, .a = src });
             emit_inst(cx, (LirInst){ .op = LI_STORE, .ty = LT_V128, .a = daddr, .b = v });
