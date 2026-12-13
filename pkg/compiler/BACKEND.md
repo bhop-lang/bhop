@@ -275,9 +275,28 @@ memory facts. Proven read-only calls can preserve those facts in local CSE and
 loop motion, but observable calls remain barriers and no call is removed.
 Register clobbers are still determined separately by `lir_op_is_call`.
 
-This covers existing KIR operations only. Next add ordered memory operations,
-fences and assembly constraints to both IRs. A summary cannot replace the
-width, alignment, ordering or operand constraints on an individual operation.
+### Stage 3: ordered memory (native IR only)
+
+`Load64` and `Store64` require an address of a naturally aligned 8-byte word.
+The producer must guarantee the alignment and scalar operand types. These are
+not source builtins or VM instructions. A load can be volatile, relaxed,
+acquire or sequentially consistent. A store can be volatile, relaxed, release
+or sequentially consistent. Compiler and hardware fences carry a separate
+order. The optimizer treats all these operations as observable memory barriers,
+not calls. Their individual orders remain on LIR instructions, not just in
+function summaries.
+
+For ordinary cacheable memory ARM64 uses LDR/STR for volatile and relaxed
+accesses, LDAR/STLR for stronger accesses and DMB ISH for hardware fences.
+x86-64 uses MOV, adding MFENCE after sequentially consistent stores and for
+hardware fences. Both conservatively strengthen weaker hardware fences.
+Compiler fences emit no bytes. This does not specify device-memory ordering.
+
+`ordered_test.bhop` checks polling-loop placement, baseline and optimized
+instruction counts on both targets and a single-threaded host round trip.
+It does not test concurrent executions. Other widths, read-modify-write,
+compare-exchange success/failure orders, assembly constraints and source
+integration remain open.
 
 ### Implementation notes
 
