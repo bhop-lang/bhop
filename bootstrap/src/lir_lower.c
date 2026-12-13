@@ -2033,7 +2033,7 @@ void store_operand_into(LowerCx *cx, LirVReg dst_addr, TypeId dst_ty, const KirO
         TypeId du = type_underlying(cx->c, dst_ty);
         if (type_kind(cx->c, du) == TY_VECTOR && sz == 16) {
             LirType elt = scalar_lir_type(cx->c, type_elem(cx->c, du));
-            if (elt == LT_F32 || elt == LT_F64) {
+            if (elt == LT_F32 || elt == LT_F64 || elt == LT_I32) {
                 LirVReg v = new_vreg(cx);
                 emit_inst(cx, (LirInst){ .op = LI_LOAD, .ty = LT_V128, .dst = v, .a = saddr });
                 emit_inst(cx, (LirInst){ .op = LI_STORE, .ty = LT_V128, .a = dst_addr, .b = v });
@@ -3917,7 +3917,16 @@ static void lower_assign(LowerCx *cx, const KirStmt *st)
                 if (rv->nops == 0) {
                     emit_inst(cx, (LirInst){ .op = LI_MEMZERO, .a = daddr, .imm = sz });
                 } else if (rv->nops == 1 && n > 1) {
-                    /* Vector splat: store ops[0] into all n lanes. */
+                    /* Vector splat: use native LI_VDUP for 128-bit i32/u32/f32/f64 vectors. */
+                    LirType elt = scalar_lir_type(cx->c, ety);
+                    if (dk == TY_VECTOR && sz == 16 && (elt == LT_I32 || elt == LT_F32 || elt == LT_F64)) {
+                        LirVReg sv = lower_operand_scalar(cx, &cx->kb->operands.items[rv->first_op]);
+                        if (cx->failed) return;
+                        LirVReg vr = new_vreg(cx);
+                        emit_inst(cx, (LirInst){ .op = LI_VDUP, .ty = LT_V128, .src_ty = (uint8_t)elt, .dst = vr, .a = sv });
+                        emit_inst(cx, (LirInst){ .op = LI_STORE, .ty = LT_V128, .a = daddr, .b = vr });
+                        return;
+                    }
                     for (uint64_t i = 0; i < n; i++) {
                         store_operand_into(cx, emit_add_off(cx, daddr, i * esz), ety,
                                            &cx->kb->operands.items[rv->first_op]);
@@ -7740,6 +7749,15 @@ void lir_dump(const LirProgram *lp, FILE *out)
                 switch (in->op) {
                 case LI_CONST: fprintf(out, "const %" PRIu64 "\n", in->imm); break;
                 case LI_ROR_IMM: fprintf(out, "ror v%u, %" PRIu64 "\n", in->a, in->imm); break;
+                case LI_BSWAP: fprintf(out, "bswap v%u\n", in->a); break;
+                case LI_PHI:
+                    fprintf(out, "phi");
+                    for (uint32_t k = 0; k < in->nargs; k++) {
+                        const LirPhiArg *pa = &f->phi_args.items[in->first_arg + k];
+                        fprintf(out, "%s [bb%u: v%u]", k ? "," : "", pa->pred, pa->val);
+                    }
+                    fprintf(out, "\n");
+                    break;
                 case LI_ROL: fprintf(out, "rol v%u, v%u\n", in->a, in->b); break;
                 case LI_ROR: fprintf(out, "ror v%u, v%u\n", in->a, in->b); break;
                 case LI_RODATA_ADDR: fprintf(out, "rodata_addr +%" PRIu64 "\n", in->imm); break;

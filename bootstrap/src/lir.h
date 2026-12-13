@@ -147,6 +147,7 @@ typedef enum LirOp {
     LI_VADD_OVF,        /* dst(v128) = a(v128) +_ovf b(v128) (checked signed i32x4; traps on any lane overflow) */
     LI_VCMEQ_U8,        /* dst(v128) = (a.16b == b.16b) ? 1 : 0 per byte (cond=1 for !=) */
     LI_ROR_IMM,         /* dst(i32/i64) = rotate a right by imm bits */
+    LI_BSWAP,           /* dst(i32/i64) = byte-swap a */
     LI_ROL,             /* dst(i32/i64) = rotate a left by (b & (bits-1)) bits */
     LI_ROR,             /* dst(i32/i64) = rotate a right by (b & (bits-1)) bits */
     /* Packed integer operations used by the x86-64 late loop vectorizer. */
@@ -157,11 +158,13 @@ typedef enum LirOp {
     LI_VANDNOT,         /* (~a) & b */
     LI_VMAX_I16,        /* signed maximum of eight pairs */
     LI_VLSHR_I32,       /* logical lane-wise right shift by imm bits */
+    LI_VSHL_I32,        /* lane-wise left shift by imm bits */
     LI_VZIP_LO_I16, LI_VZIP_HI_I16, /* interleave low or high halves */
     LI_VLAST_U16,       /* zero-extend the last lane into a scalar */
     LI_VDUP_LAST_I16,   /* broadcast the last word to all lanes */
     LI_VSMINV,          /* dst(i32) = horizontal signed min (cond=0) or max (cond=1) of a(v128) */
     LI_VGATHER4_I32,    /* dst(v128) = [*(i32*)(a + 0), *(i32*)(a + imm), *(i32*)(a + 2*imm), *(i32*)(a + 3*imm)] */
+    LI_PHI,             /* dst(ty) = phi(phi_args[first_arg .. first_arg + nargs]) */
 } LirOp;
 
 enum {
@@ -244,6 +247,7 @@ typedef struct LirSlot {
     uint32_t size;
     uint32_t align;
     int32_t offset;     /* assigned by backend relative to frame pointer */
+    bool is_phi;        /* synthetic slot created by out-of-SSA phi destruction */
 } LirSlot;
 
 typedef enum LirDebugType {
@@ -285,6 +289,11 @@ typedef struct LirDebugVar {
     bool by_ptr;        /* slot holds a pointer to the value */
 } LirDebugVar;
 
+typedef struct LirPhiArg {
+    LirBlockId pred;
+    LirVReg    val;
+} LirPhiArg;
+
 typedef struct LirFunc {
     LirCSignature *c_signature;
     Arm64HfaSignature *arm64_hfas;
@@ -300,6 +309,7 @@ typedef struct LirFunc {
     Vec(LirBlock) blocks;
     Vec(LirVReg) call_args;
     Vec(uint8_t) call_arg_tys;  /* LirType per call argument (for GPR vs FP regs) */
+    Vec(LirPhiArg) phi_args;    /* incoming (pred, val) pairs for LI_PHI instructions */
     uint32_t nvregs;    /* virtual registers 1 .. nvregs */
 } LirFunc;
 

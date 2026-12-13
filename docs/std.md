@@ -106,7 +106,7 @@ the current task scope. Addresses, sockets and connection policy belong in
 | `std/encoding` | `Encoder`, `Decoder`, `Number`, `EncodeError`, `DecodeError`, the type descriptions `Record` and `Variants`: the data model of spec 8.8; codecs of the collections; little- and big-endian integers in bytes (9.4) |
 | `pkg/json` | JSON codec, token stream, dynamic `Value`, `Raw`; `pkg/json/text`: the JSON text of single values |
 | `pkg/toml` | TOML 1.0 decoder and encoder, used for package manifests |
-| `pkg/digest` | MD5, SHA-1, SHA-2, SHA-3, SHAKE and Keccak digests, one-shot and incremental (9.5) |
+| `pkg/digest` | MD5, SHA-1, SHA-2, SHA-3, SHAKE, Keccak, BLAKE2, BLAKE3 and HMAC, one-shot and incremental (9.5) |
 | `std/testing` | assertions with spec-friendly messages, fuzz entry points, deterministic time |
 | `pkg/log` | levelled structured logging: `Logger`, `Level`, `Record`, user-provided `Backend`s, `Text` and `JsonLines` backends, immutable worker context and controller-owned output (10) |
 | `std/sort` | sorting and searching slices |
@@ -3159,10 +3159,11 @@ fn value_len(record: []u8) u32 {
 
 ### 9.5 Message digests
 
-`pkg/digest` computes message digests: the SHA-2 family (FIPS 180-4),
+`pkg/digest` computes message digests and MACs: the SHA-2 family (FIPS 180-4),
 SHA-3 and SHAKE (FIPS 202), the original Keccak that SHA-3 was standardized
-from, and MD5 (RFC 1321) and SHA-1 (FIPS 180-4) for existing formats. It is
-written in BunnyHopper and links no C library, so it works on every target.
+from, BLAKE2b and BLAKE2s (RFC 7693), BLAKE3, HMAC (RFC 2104), and MD5
+(RFC 1321) and SHA-1 (FIPS 180-4) for existing formats. It is written in
+BunnyHopper and links no C library, so it works on every target.
 
 | Function | Result |
 |---|---|
@@ -3170,28 +3171,37 @@ written in BunnyHopper and links no C library, so it works on every target.
 | `sha224(data: []u8) [28]u8`, `sha256` (`[32]u8`), `sha384` (`[48]u8`), `sha512` (`[64]u8`), `sha512_224` (`[28]u8`), `sha512_256` (`[32]u8`) | SHA-2 |
 | `sha3_224(data: []u8) [28]u8`, `sha3_256` (`[32]u8`), `sha3_384` (`[48]u8`), `sha3_512` (`[64]u8`) | SHA-3 |
 | `keccak224(data: []u8) [28]u8`, `keccak256` (`[32]u8`), `keccak384` (`[48]u8`), `keccak512` (`[64]u8`) | Keccak with its original padding, as Ethereum uses: the same permutation and rates as SHA-3, but a different result |
+| `blake2b(data: []u8) [64]u8`, `blake2s(data: []u8) [32]u8` | BLAKE2b and BLAKE2s |
+| `blake3(data: []u8) [32]u8`, `blake3_keyed(key: [32]u8, data: []u8) [32]u8` | BLAKE3 unkeyed digest and 32-byte keyed MAC |
 | `shake128(data: []u8, n: usize) List[u8]`, `shake256(data: []u8, n: usize) List[u8]` | the first `n` bytes of SHAKE128 or SHAKE256 output |
+| `hmac(algorithm: Algorithm, key: []u8, data: []u8) List[u8]`, `hmac_sha256(key: []u8, data: []u8) [32]u8`, `hmac_sha512(key: []u8, data: []u8) [64]u8` | RFC 2104 HMAC over `algorithm` (or SHA-256 / SHA-512) |
 | `hex(data: []u8) str` | `data` as lowercase hexadecimal, two digits a byte |
 
 To hash a message that arrives in pieces, a `Hasher` takes one of the
 fixed-size algorithms, named by the unit enum `Algorithm` (`.Md5`, `.Sha1`,
 `.Sha224`, `.Sha256`, `.Sha384`, `.Sha512`, `.Sha512_224`, `.Sha512_256`,
 `.Sha3_224`, `.Sha3_256`, `.Sha3_384`, `.Sha3_512`, `.Keccak224`,
-`.Keccak256`, `.Keccak384`, `.Keccak512`):
+`.Keccak256`, `.Keccak384`, `.Keccak512`, `.Blake2b`, `.Blake2s`):
 
 | Function | Result |
 |---|---|
 | `Algorithm.size(self) usize` | the digest length in bytes |
-| `Algorithm.block_size(self) usize` | the bytes consumed per compression: 64 for MD5, SHA-1, SHA-224 and SHA-256, 128 for the SHA-512 family, and the sponge rate for SHA-3 and Keccak (`200 - 2 * size`) |
+| `Algorithm.block_size(self) usize` | the bytes consumed per compression: 64 for MD5, SHA-1, SHA-224, SHA-256 and BLAKE2s, 128 for the SHA-512 family and BLAKE2b, and the sponge rate for SHA-3 and Keccak (`200 - 2 * size`) |
 | `Hasher.new(algorithm: Algorithm) Hasher` | a hasher for an empty message |
 | `Hasher.algorithm(self) Algorithm` | the algorithm it computes |
 | `Hasher.update(mut self, data: []u8)` | appends `data` to the message |
 | `Hasher.finish(mut self) List[u8]` | the digest of the message so far, `algorithm().size()` bytes; the hasher then starts a new, empty message |
+| `Hmac.new(algorithm: Algorithm, key: []u8) Hmac` | an HMAC state keyed with `key` |
+| `Hmac.algorithm(self) Algorithm`, `Hmac.update(mut self, data: []u8)`, `Hmac.finish(mut self) List[u8]` | incremental HMAC; `finish` resets for a new message with the same key |
+| `Shake.new128() Shake`, `Shake.new256() Shake` | streaming SHAKE128 or SHAKE256 XOF |
+| `Shake.update(mut self, data: []u8)`, `Shake.squeeze(mut self, out: []mut u8)` | absorb input bytes (must precede `squeeze`) and read output bytes incrementally |
+| `Blake3.new() Blake3`, `Blake3.new_keyed(key: [32]u8) Blake3` | incremental unkeyed or keyed BLAKE3 hasher |
+| `Blake3.update(mut self, data: []u8)`, `Blake3.finish(self) [32]u8`, `Blake3.squeeze(self, out: []mut u8)` | append input, compute 32-byte digest, or read arbitrary-length XOF output without resetting |
 
 However a message is split between `update` calls, `finish` gives what the
-one-shot function gives for the whole message. A `Hasher` holds no
-allocation and is `Plain`: copying one copies the hash state, so the
-digest of a shared prefix is computed once. SHAKE is one-shot only for now.
+one-shot function gives for the whole message. `Hasher`, `Hmac`, `Shake` and
+`Blake3` hold no heap allocation and are `Plain`: copying one copies the
+state, so a shared prefix is computed once.
 
 ```c
 import "pkg/digest";
