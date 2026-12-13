@@ -38,7 +38,13 @@
 #define BHOP_EPOLL 1
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
 #include <sys/event.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #define BHOP_KQUEUE 1
+#endif
+#if defined(__linux__) && defined(__aarch64__) && !defined(BHOP_NATIVE_STACK_GUARDS)
+#include <sys/auxv.h>
 #endif
 #include <sys/wait.h>
 #include <time.h>
@@ -1084,4 +1090,46 @@ void bhop_par_for(size_t count, bhop_par_fn fn, void *ctx)
         }
     }
     pthread_mutex_unlock(&par_dispatch_mu);
+}
+
+/* ---- Runtime CPU crypto feature detection (std/target.has_sha256 / has_sha512) ---- */
+
+uint8_t bhop_cpu_has_sha256(void)
+{
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v >= 0) return (uint8_t)v;
+    int res = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+    int val = 0;
+    size_t sz = sizeof val;
+    if (sysctlbyname("hw.optional.arm.FEAT_SHA256", &val, &sz, NULL, 0) == 0 && val)
+        res = 1;
+#elif defined(__linux__) && defined(__aarch64__)
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    if (hwcap & (1UL << 6)) /* HWCAP_SHA2 */
+        res = 1;
+#endif
+    __atomic_store_n(&cached, res, __ATOMIC_RELAXED);
+    return (uint8_t)res;
+}
+
+uint8_t bhop_cpu_has_sha512(void)
+{
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v >= 0) return (uint8_t)v;
+    int res = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+    int val = 0;
+    size_t sz = sizeof val;
+    if (sysctlbyname("hw.optional.arm.FEAT_SHA512", &val, &sz, NULL, 0) == 0 && val)
+        res = 1;
+#elif defined(__linux__) && defined(__aarch64__)
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    if (hwcap & (1UL << 21)) /* HWCAP_SHA512 */
+        res = 1;
+#endif
+    __atomic_store_n(&cached, res, __ATOMIC_RELAXED);
+    return (uint8_t)res;
 }

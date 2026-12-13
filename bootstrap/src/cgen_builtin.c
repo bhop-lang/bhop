@@ -235,6 +235,12 @@ void emit_intrinsic(Cgen *g, const KirStmt *st, const char *name)
         emit(g, "    _0 = bhop_os_message(_1);\n    return _0;\n");
     } else if (IS("stdout_flush")) {
         emit(g, "    bhop_io_flush();\n    return;\n");
+    } else if (IS("has_sha256") || IS("has_sha512")) {
+        emit(g, "    _0 = 0;\n    return _0;\n");
+    } else if (IS("sha256h") || IS("sha256h2") || IS("sha256su0") || IS("sha256su1") ||
+               IS("sha512h") || IS("sha512h2") || IS("sha512su0") || IS("sha512su1") ||
+               IS("ext_u64x2")) {
+        emit(g, "    __builtin_memset(&_0, 0, sizeof _0);\n    return _0;\n");
     } else if (emit_math(g, st, name, repr(g, t))) {
     } else {
         unsupported(g, name);

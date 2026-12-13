@@ -3144,6 +3144,58 @@ static void lower_assign(LowerCx *cx, const KirStmt *st)
         const KirOperand *ops = &cx->kb->operands.items[rv->first_op];
         if (rv->nops == 0) { lower_fail(cx, "empty call"); return; }
 
+        /* 1-instruction inline for std/target hardware SHA-256 / SHA-512 vector intrinsics (ARM64). */
+        if (rv->kind == KR_CALL && ops[0].kind == KO_FN &&
+            type_kind(cx->c, type_underlying(cx->c, dst_ty)) == TY_VECTOR &&
+            cx->target->arch == TARGET_ARCH_AARCH64 && (rv->nops == 3 || rv->nops == 4)) {
+            const KirBody *ckb = find_body(cx->kp, ops[0].inst);
+            if (ckb && ckb->blocks.len == 1 && ckb->blocks.items[0].stmts.len == 1 &&
+                ckb->blocks.items[0].stmts.items[0].kind == KS_RUNTIME) {
+                const char *rn = sym_text(&cx->c->names, ckb->blocks.items[0].stmts.items[0].format);
+                if (!strncmp(rn, "bhop_x:", 7)) {
+                    const char *xn = rn + 7;
+                    uint8_t cop = 0;
+                    uint32_t want_nops = 0;
+                    if (!strcmp(xn, "sha256h"))        { cop = LI_SHA256H;   want_nops = 4; }
+                    else if (!strcmp(xn, "sha256h2"))  { cop = LI_SHA256H2;  want_nops = 4; }
+                    else if (!strcmp(xn, "sha256su0")) { cop = LI_SHA256SU0; want_nops = 3; }
+                    else if (!strcmp(xn, "sha256su1")) { cop = LI_SHA256SU1; want_nops = 4; }
+                    else if (!strcmp(xn, "sha512h"))   { cop = LI_SHA512H;   want_nops = 4; }
+                    else if (!strcmp(xn, "sha512h2"))  { cop = LI_SHA512H2;  want_nops = 4; }
+                    else if (!strcmp(xn, "sha512su0")) { cop = LI_SHA512SU0; want_nops = 3; }
+                    else if (!strcmp(xn, "sha512su1")) { cop = LI_SHA512SU1; want_nops = 4; }
+                    else if (!strcmp(xn, "ext_u64x2")) { cop = LI_VEXT8;     want_nops = 3; }
+                    if (cop && rv->nops == want_nops &&
+                        (ops[1].kind == KO_COPY || ops[1].kind == KO_MOVE) &&
+                        (ops[2].kind == KO_COPY || ops[2].kind == KO_MOVE) &&
+                        (want_nops == 3 || ops[3].kind == KO_COPY || ops[3].kind == KO_MOVE)) {
+                        LirVReg pa = lower_place_addr(cx, &ops[1].place, NULL);
+                        LirVReg pb = lower_place_addr(cx, &ops[2].place, NULL);
+                        LirVReg pc = (want_nops == 4) ? lower_place_addr(cx, &ops[3].place, NULL) : 0;
+                        LirVReg da = lower_place_addr(cx, &st->place, NULL);
+                        if (cx->failed) return;
+                        LirVReg va = new_vreg(cx), vb = new_vreg(cx), vr = new_vreg(cx);
+                        emit_inst(cx, (LirInst){ .op = LI_LOAD, .ty = LT_V128, .dst = va, .a = pa });
+                        emit_inst(cx, (LirInst){ .op = LI_LOAD, .ty = LT_V128, .dst = vb, .a = pb });
+                        if (want_nops == 4) {
+                            LirVReg vc = new_vreg(cx);
+                            emit_inst(cx, (LirInst){ .op = LI_LOAD, .ty = LT_V128, .dst = vc, .a = pc });
+                            uint32_t first = cx->lf->call_args.len;
+                            vec_push(&cx->c->arena, &cx->lf->call_args, vc);
+                            vec_push(&cx->c->arena, &cx->lf->call_arg_tys, (uint8_t)LT_V128);
+                            emit_inst(cx, (LirInst){
+                                .op = cop, .ty = LT_V128, .dst = vr, .a = va, .b = vb,
+                                .first_arg = first, .nargs = 1,
+                            });
+                        } else {
+                            emit_inst(cx, (LirInst){ .op = cop, .ty = LT_V128, .dst = vr, .a = va, .b = vb });
+                        }
+                        emit_inst(cx, (LirInst){ .op = LI_STORE, .ty = LT_V128, .a = da, .b = vr });
+                        return;
+                    }
+                }
+            }
+        }
         /* 1-instruction inline for std/math hardware FP intrinsics (sqrt, fma, floor, ceil, trunc, round, abs, min, max). */
         if (rv->kind == KR_CALL && ops[0].kind == KO_FN && (dst_lt == LT_F32 || dst_lt == LT_F64)) {
             const KirBody *mkb = find_body(cx->kp, ops[0].inst);

@@ -1840,8 +1840,13 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                     ((in->op == LI_AND || in->op == LI_OR || in->op == LI_XOR ||
                       in->op == LI_ADD || in->op == LI_SUB || in->op == LI_MUL ||
                       in->op == LI_ADD_OVF || in->op == LI_SUB_OVF || in->op == LI_SELECT ||
-                      in->op == LI_SHL || in->op == LI_LSHR || in->op == LI_CLZ || in->op == LI_CTZ) &&
+                      in->op == LI_SHL || in->op == LI_LSHR || in->op == LI_ASHR ||
+                      in->op == LI_ROR_IMM || in->op == LI_BSWAP || in->op == LI_NOT ||
+                      in->op == LI_CLZ || in->op == LI_CTZ) &&
                      in->ty == LT_I32) ||
+                    ((in->op == LI_ROR || in->op == LI_ROL) && in->ty == LT_I32 &&
+                     (!v_is_const[in->b] || (v_imm_val[in->b] & 31u) != 0)) ||
+                    (in->op == LI_CONST && in->ty == LT_I32 && in->imm <= 0xFFFFFFFFull) ||
                     in->op == LI_ICMP || in->op == LI_FCMP) {
                     v_zext32[in->dst] = true;
                 }
@@ -2783,8 +2788,13 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
         bool did_tail_call = false;
         LirVReg sel_fused_v = 0;
         uint32_t sel_fused_cond = 0;
+        uint32_t sched_start = cur_off(cx);
+        uint32_t sched_relocs = cx->obj->relocs.len;
+        uint32_t sched_fixes = fixes.len;
+        uint32_t sched_traps = traps.len;
 
         for (uint32_t ii = 0; ii < emit_len; ii++) {
+            uint32_t inst_start_off = cur_off(cx);
             const LirInst *in = &bb->insts.items[ii];
             if (in->file_id && (in->file_id != last_dbg_file || in->line != last_dbg_line || in->col != last_dbg_col)) {
                 vec_push(&cx->c->arena, &cx->obj->debug_lines, ((NativeLineEntry){
@@ -4441,6 +4451,49 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                 v128_commit(cx, out_q, in->dst);
                 break;
             }
+            case LI_SHA256H:
+            case LI_SHA256H2:
+            case LI_SHA256SU1:
+            case LI_SHA512H:
+            case LI_SHA512H2:
+            case LI_SHA512SU1: {
+                LirVReg cv = f->call_args.items[in->first_arg];
+                uint32_t qa = v128_in(cx, 0, in->a);
+                uint32_t qb = v128_in(cx, 1, in->b);
+                uint32_t qc = v128_in(cx, 2, cv);
+                uint32_t qd = v128_dst(cx, 0, in->dst);
+                uint32_t out_q = (qd == qb || qd == qc) ? 3u : qd;
+                if (out_q != qa) emit_q_mov(cx, out_q, qa);
+                uint32_t vop = in->op == LI_SHA256H   ? 0x5E004000u
+                             : in->op == LI_SHA256H2  ? 0x5E005000u
+                             : in->op == LI_SHA256SU1 ? 0x5E006000u
+                             : in->op == LI_SHA512H   ? 0xCE608000u
+                             : in->op == LI_SHA512H2  ? 0xCE608400u
+                                                      : 0xCE608800u;
+                emit32(cx, vop | (qc << 16) | (qb << 5) | out_q);
+                v128_commit(cx, out_q, in->dst);
+                break;
+            }
+            case LI_SHA256SU0:
+            case LI_SHA512SU0: {
+                uint32_t qa = v128_in(cx, 0, in->a);
+                uint32_t qb = v128_in(cx, 1, in->b);
+                uint32_t qd = v128_dst(cx, 0, in->dst);
+                uint32_t out_q = (qd == qb) ? 3u : qd;
+                if (out_q != qa) emit_q_mov(cx, out_q, qa);
+                uint32_t vop = (in->op == LI_SHA256SU0) ? 0x5E282800u : 0xCEC08000u;
+                emit32(cx, vop | (qb << 5) | out_q);
+                v128_commit(cx, out_q, in->dst);
+                break;
+            }
+            case LI_VEXT8: {
+                uint32_t qa = v128_in(cx, 0, in->a);
+                uint32_t qb = v128_in(cx, 1, in->b);
+                uint32_t qd = v128_dst(cx, 0, in->dst);
+                emit32(cx, 0x6E004000u | (qb << 16) | (qa << 5) | qd); /* EXT Vd.16B, Va.16B, Vb.16B, #8 */
+                v128_commit(cx, qd, in->dst);
+                break;
+            }
             case LI_VF_BINOP: {
                 LirVReg arg_b = f->call_args.items[in->first_arg];
                 bool is_f64 = (in->ty == LT_F64);
@@ -4755,7 +4808,15 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
             default:
                 return false;
             }
+            if (cx->obj->relocs.len != sched_relocs || fixes.len != sched_fixes || traps.len != sched_traps) {
+                arm64_sched_region(cx, sched_start, inst_start_off);
+                sched_start = cur_off(cx);
+                sched_relocs = cx->obj->relocs.len;
+                sched_fixes = fixes.len;
+                sched_traps = traps.len;
+            }
         }
+        arm64_sched_region(cx, sched_start, cur_off(cx));
 
         if (did_tail_call) continue;
         const LirTerm *t = &bb->term;
