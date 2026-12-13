@@ -329,6 +329,23 @@ does not implement a source syntax, instruction encoding, VM support or
 integration with whole-function register allocation. Those remain separate
 from the Stage 3 requirement to preserve constraints through LIR.
 
+### Stage 4: native dependencies (in progress)
+
+`BackendUnit.native_object()` returns the object before serialization. Both
+emitters resolve named references after collecting all definitions, appending
+one undefined symbol per missing name in first-use order. ELF and Mach-O use
+the same zero-based indices; only ELF adds one for its null symbol.
+
+`AOTObject.requirements()` reports each runtime use and unresolved reference
+with its relocation index and optional source span. Classification comes from
+the call producer, not symbol spelling. Runtime uses remain visible even if a
+definition satisfies the name. A shared overflow stub reports the first check
+that requested it. This inventory covers emitted references, not transitive
+requirements of linked libraries. It does not enforce freestanding policy.
+
+Next: section-relative symbols and relocations, independent linkage, alignment,
+zero-fill and retention, then validation against runtime policy.
+
 ### Implementation notes
 
 Recompute summaries after inlining or call-edge changes. Keep CFG,
