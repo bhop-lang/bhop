@@ -164,6 +164,16 @@ typedef enum LirOp {
     LI_VDUP_LAST_I16,   /* broadcast the last word to all lanes */
     LI_VSMINV,          /* dst(i32) = horizontal signed min (cond=0) or max (cond=1) of a(v128) */
     LI_VGATHER4_I32,    /* dst(v128) = [*(i32*)(a + 0), *(i32*)(a + imm), *(i32*)(a + 2*imm), *(i32*)(a + 3*imm)] */
+    /* ARMv8 hardware SHA-256 / SHA-512 vector intrinsics (128-bit LT_V128). */
+    LI_SHA256H,         /* dst(v128) = sha256h(a, b, call_args[first_arg]) (nargs=1) */
+    LI_SHA256H2,        /* dst(v128) = sha256h2(a, b, call_args[first_arg]) (nargs=1) */
+    LI_SHA256SU0,       /* dst(v128) = sha256su0(a, b) */
+    LI_SHA256SU1,       /* dst(v128) = sha256su1(a, b, call_args[first_arg]) (nargs=1) */
+    LI_SHA512H,         /* dst(v128) = sha512h(a, b, call_args[first_arg]) (nargs=1) */
+    LI_SHA512H2,        /* dst(v128) = sha512h2(a, b, call_args[first_arg]) (nargs=1) */
+    LI_SHA512SU0,       /* dst(v128) = sha512su0(a, b) */
+    LI_SHA512SU1,       /* dst(v128) = sha512su1(a, b, call_args[first_arg]) (nargs=1) */
+    LI_VEXT8,           /* dst(v128) = {a[1], b[0]} (NEON EXT.16B #8) */
     LI_PHI,             /* dst(ty) = phi(phi_args[first_arg .. first_arg + nargs]) */
 } LirOp;
 
@@ -181,7 +191,9 @@ static inline bool lir_has_call_args(uint8_t op)
     return op == LI_CALL || op == LI_CALL_INDIRECT ||
            op == LI_V16_BINOP || op == LI_VF_BINOP ||
            op == LI_SELECT || op == LI_FMA ||
-           op == LI_VFMLA || op == LI_VFMLS;
+           op == LI_VFMLA || op == LI_VFMLS ||
+           op == LI_SHA256H || op == LI_SHA256H2 || op == LI_SHA256SU1 ||
+           op == LI_SHA512H || op == LI_SHA512H2 || op == LI_SHA512SU1;
 }
 
 /* C aggregate operands remain addresses in the LIR. The SysV boundary

@@ -1121,6 +1121,7 @@ static bool combine_byte_loads_width(Arena *arena, LirFunc *f, ReassociationInfo
                                      const bool *private_slots, const uint32_t *single_pred,
                                      uint8_t target_ty)
 {
+    uint32_t nv_orig = f->nvregs;
     uint32_t nbytes = (target_ty == LT_I32) ? 4u : 8u;
     uint8_t full_mask = (uint8_t)((1u << nbytes) - 1u);
     bool rebuilt_any = false;
@@ -1167,11 +1168,16 @@ static bool combine_byte_loads_width(Arena *arena, LirFunc *f, ReassociationInfo
             for (uint32_t k = 0; k < nbytes; k++) {
                 LirVReg lv = leaves[k].load_v;
                 if (leaves[k].load_excl && lv && info.owner[lv]) {
-                    LirInst *ld = &f->blocks.items[info.owner[lv] - 1u].insts.items[info.position[lv]];
-                    ld->op = LI_CONST;
-                    ld->a = 0;
-                    ld->b = 0;
-                    ld->imm = 0;
+                    LirBlock *lb = &f->blocks.items[info.owner[lv] - 1u];
+                    uint32_t pos = info.position[lv];
+                    if (pos < lb->insts.len && lb->insts.items[pos].dst == lv &&
+                        lb->insts.items[pos].op == LI_LOAD) {
+                        LirInst *ld = &lb->insts.items[pos];
+                        ld->op = LI_CONST;
+                        ld->a = 0;
+                        ld->b = 0;
+                        ld->imm = 0;
+                    }
                 }
             }
             if (is_le) {
@@ -1208,6 +1214,11 @@ static bool combine_byte_loads_width(Arena *arena, LirFunc *f, ReassociationInfo
             bb->insts.items = out.items;
             bb->insts.len = out.len;
             bb->insts.cap = out.cap;
+            for (uint32_t k = 0; k < bb->insts.len; k++) {
+                LirVReg d = bb->insts.items[k].dst;
+                if (d && d <= nv_orig)
+                    info.position[d] = k;
+            }
         }
     }
     return rebuilt_any;

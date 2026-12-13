@@ -277,3 +277,6 @@ int wmain(int argc, wchar_t **argv)
     return result;
 }
 #endif
+
+uint8_t bhop_cpu_has_sha256(void) { return 0; }
+uint8_t bhop_cpu_has_sha512(void) { return 0; }

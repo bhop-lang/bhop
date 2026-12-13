@@ -65,5 +65,6 @@ static inline uint32_t arm64_lir_type_size(uint8_t ty)
 }
 
 void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t *out_nsaved);
+void arm64_sched_region(Arm64Cx *cx, uint32_t start_off, uint32_t end_off);
 
 #endif /* BHOP_ARM64_INTERNAL_H */
