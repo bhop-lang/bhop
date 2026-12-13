@@ -260,11 +260,28 @@ hooks. General C ABI classification and section/linkage policy remain separate.
 Run `tests/packages/compiler/roots.py build/bhopc-ng` with Python to exercise
 C linkage (using test hooks), implicit drops and no-main failure paths.
 
+### Stage 3: call effects (in progress)
+
+`effects.bhop` computes what a body may do outside its own activation. After
+flow inserts drops, it scans all blocks, then propagates reads, writes, traps
+and observable execution back to callers until the masks stop changing.
+Recursive calls and destructors use the same worklist. Unresolved edges and
+hosted export hooks get the conservative unknown mask. A zero mask does not
+prove termination. Checked and wrapping variants share the conservative mask.
+
+Direct LIR calls inherit the callee mask using the original KIR index. An
+indirect result also writes scratch storage. Unknown calls invalidate cached
+memory facts. Proven read-only calls can preserve those facts in local CSE and
+loop motion, but observable calls remain barriers and no call is removed.
+Register clobbers are still determined separately by `lir_op_is_call`.
+
+This covers existing KIR operations only. Next add ordered memory operations,
+fences and assembly constraints to both IRs. A summary cannot replace the
+width, alignment, ordering or operand constraints on an individual operation.
+
 ### Implementation notes
 
-Start the effect analysis with one exhaustive KIR walker and tests for projected writes,
-helper calls, drops and unknown effects. Build conservative per-body summaries
-from it. Recompute summaries after inlining or call-edge changes. Keep CFG,
+Recompute summaries after inlining or call-edge changes. Keep CFG,
 dominance, use counts, alias proofs and liveness as temporary analysis results:
 edge edits invalidate graph facts; operand edits invalidate use and memory
 facts; allocation cannot survive new calls. Bound expensive proofs and fall back
