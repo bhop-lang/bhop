@@ -1258,6 +1258,7 @@ void lir_opt_local_cse(Arena *arena, LirFunc *f, uint32_t first_temp_slot,
                                 in.op == LI_ADD_OVF || in.op == LI_SUB_OVF || in.op == LI_MUL_OVF ||
                                 in.op == LI_AND || in.op == LI_OR || in.op == LI_XOR ||
                                 in.op == LI_SHL || in.op == LI_LSHR || in.op == LI_ASHR ||
+                                in.op == LI_ROL || in.op == LI_ROR ||
                                 in.op == LI_SEXT || in.op == LI_ZEXT || in.op == LI_TRUNC ||
                                 in.op == LI_ICMP)) {
                         uint64_t folded = 0;
@@ -1274,6 +1275,7 @@ void lir_opt_local_cse(Arena *arena, LirFunc *f, uint32_t first_temp_slot,
                      in.op == LI_MUL || in.op == LI_UMULH || in.op == LI_SMULH ||
                      in.op == LI_AND || in.op == LI_OR || in.op == LI_XOR ||
                      in.op == LI_SHL || in.op == LI_LSHR || in.op == LI_ASHR ||
+                     in.op == LI_ROL || in.op == LI_ROR ||
                      in.op == LI_SEXT || in.op == LI_ZEXT || in.op == LI_TRUNC || in.op == LI_ICMP ||
                      in.op == LI_VDUP);
                 if (is_pure) {

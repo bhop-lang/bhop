@@ -3080,6 +3080,53 @@ static void opt_func(Arena *arena, LirFunc *f, LirOptStats *stats, ByteSets *set
             bb->insts.len = out.len;
             bb->insts.cap = out.cap;
         }
+        /* Pass 4c5: Strength-reduce unsigned division/remainder by a power of 2
+         * (`x / 2^k -> x >> k`, `x % 2^k -> x & (2^k - 1)`). */
+        for (uint32_t bi = 0; bi < nb; bi++) {
+            LirBlock *bb = &f->blocks.items[bi];
+            bool hit = false;
+            for (uint32_t ii = 0; ii < bb->insts.len; ii++) {
+                const LirInst *in = &bb->insts.items[ii];
+                if ((in->op == LI_UDIV || in->op == LI_UREM) &&
+                    (in->ty == LT_I8 || in->ty == LT_I16 || in->ty == LT_I32 || in->ty == LT_I64) &&
+                    in->b && in->b <= nv && v_known_c[in->b]) {
+                    uint64_t C = v_known_v[in->b];
+                    if (C > 0 && (C & (C - 1)) == 0) { hit = true; break; }
+                }
+            }
+            if (!hit) continue;
+            Vec(LirInst) out = {0};
+            for (uint32_t ii = 0; ii < bb->insts.len; ii++) {
+                LirInst in = bb->insts.items[ii];
+                if ((in.op == LI_UDIV || in.op == LI_UREM) &&
+                    (in.ty == LT_I8 || in.ty == LT_I16 || in.ty == LT_I32 || in.ty == LT_I64) &&
+                    in.b && in.b <= nv && v_known_c[in.b]) {
+                    uint64_t C = v_known_v[in.b];
+                    if (C > 0 && (C & (C - 1)) == 0) {
+                        uint64_t rhs = 0;
+                        if (in.op == LI_UREM) {
+                            rhs = C - 1;
+                            in.op = LI_AND;
+                        } else {
+                            uint64_t tmp = C;
+                            while (tmp > 1) { tmp >>= 1; rhs++; }
+                            in.op = LI_LSHR;
+                        }
+                        LirVReg vc = ++f->nvregs;
+                        vec_push(arena, &out, ((LirInst){
+                            .op = LI_CONST, .ty = in.ty, .dst = vc, .imm = rhs,
+                            .file_id = in.file_id, .line = in.line,
+                        }));
+                        in.b = vc;
+                        any_div0 = true;
+                    }
+                }
+                vec_push(arena, &out, in);
+            }
+            bb->insts.items = out.items;
+            bb->insts.len = out.len;
+            bb->insts.cap = out.cap;
+        }
         if (any_div0 && f->nvregs > nv) {
             nv = f->nvregs;
             v_def_slot = arena_alloc(arena, (nv + 1) * sizeof *v_def_slot);

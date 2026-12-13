@@ -5340,26 +5340,30 @@ static void lower_assign(LowerCx *cx, const KirStmt *st)
         }
         case BOP_ROTATE_LEFT:
         case BOP_ROTATE_RIGHT: {
-            uint32_t bits = lir_type_bits(op_lt);
-            LirVReg a64 = a;
-            if (bits < 64) {
-                a64 = new_vreg(cx);
-                emit_inst(cx, (LirInst){ .op = LI_ZEXT, .ty = LT_I64, .src_ty = (uint8_t)op_lt, .dst = a64, .a = a });
+            bool left = rv->op == BOP_ROTATE_LEFT;
+            if (op_lt == LT_I32 || op_lt == LT_I64) {
+                emit_inst(cx, (LirInst){
+                    .op = left ? LI_ROL : LI_ROR,
+                    .ty = (uint8_t)op_lt,
+                    .dst = val,
+                    .a = a,
+                    .b = b,
+                });
+                break;
             }
+            uint32_t bits = lir_type_bits(op_lt);
+            LirVReg a64 = new_vreg(cx);
+            emit_inst(cx, (LirInst){ .op = LI_ZEXT, .ty = LT_I64, .src_ty = (uint8_t)op_lt, .dst = a64, .a = a });
             LirVReg b64 = new_vreg(cx), r = new_vreg(cx), inv0 = new_vreg(cx), inv = new_vreg(cx);
             emit_inst(cx, (LirInst){ .op = LI_ZEXT, .ty = LT_I64, .src_ty = LT_I32, .dst = b64, .a = b });
             emit_inst(cx, (LirInst){ .op = LI_AND, .ty = LT_I64, .dst = r, .a = b64, .b = emit_const(cx, LT_I64, bits - 1) });
             emit_inst(cx, (LirInst){ .op = LI_SUB, .ty = LT_I64, .dst = inv0, .a = emit_const(cx, LT_I64, bits), .b = r });
             emit_inst(cx, (LirInst){ .op = LI_AND, .ty = LT_I64, .dst = inv, .a = inv0, .b = emit_const(cx, LT_I64, bits - 1) });
             LirVReg p1 = new_vreg(cx), p2 = new_vreg(cx), r64 = new_vreg(cx);
-            bool left = rv->op == BOP_ROTATE_LEFT;
             emit_inst(cx, (LirInst){ .op = left ? LI_SHL : LI_LSHR, .ty = LT_I64, .dst = p1, .a = a64, .b = r });
             emit_inst(cx, (LirInst){ .op = left ? LI_LSHR : LI_SHL, .ty = LT_I64, .dst = p2, .a = a64, .b = inv });
             emit_inst(cx, (LirInst){ .op = LI_OR, .ty = LT_I64, .dst = r64, .a = p1, .b = p2 });
-            if (bits < 64)
-                emit_inst(cx, (LirInst){ .op = LI_TRUNC, .ty = (uint8_t)op_lt, .src_ty = LT_I64, .dst = val, .a = r64 });
-            else
-                val = r64;
+            emit_inst(cx, (LirInst){ .op = LI_TRUNC, .ty = (uint8_t)op_lt, .src_ty = LT_I64, .dst = val, .a = r64 });
             break;
         }
         case BOP_EQ: case BOP_NE: case BOP_LT: case BOP_LE: case BOP_GT: case BOP_GE: {
@@ -7736,6 +7740,8 @@ void lir_dump(const LirProgram *lp, FILE *out)
                 switch (in->op) {
                 case LI_CONST: fprintf(out, "const %" PRIu64 "\n", in->imm); break;
                 case LI_ROR_IMM: fprintf(out, "ror v%u, %" PRIu64 "\n", in->a, in->imm); break;
+                case LI_ROL: fprintf(out, "rol v%u, v%u\n", in->a, in->b); break;
+                case LI_ROR: fprintf(out, "ror v%u, v%u\n", in->a, in->b); break;
                 case LI_RODATA_ADDR: fprintf(out, "rodata_addr +%" PRIu64 "\n", in->imm); break;
                 case LI_SLOT_ADDR: fprintf(out, "slot_addr s%u + %" PRIu64 "\n", in->slot, in->imm); break;
                 case LI_LOAD: fprintf(out, "load v%u\n", in->a); break;

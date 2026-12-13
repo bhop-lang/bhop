@@ -2528,6 +2528,63 @@ def case_native_x86_object(compiler, tmp):
         raise Failure(f"unexpected ELF relocations: {out} {err}")
 
 
+def case_native_x86_rotate_and_spills(compiler, tmp):
+    import re
+    import shutil
+    from pathlib import Path
+
+    src = Path(tmp) / "rotmix.bhop"
+    src.write_text(
+        'import "std/io";\n'
+        'fn mix32(x: u32, s: u32) u32 {\n'
+        '    var a: u32 = 0x67452301;\n'
+        '    var b: u32 = 0xefcdab89;\n'
+        '    a = a +% (x ^ b).rotate_left(7);\n'
+        '    b = b +% a.rotate_right(s);\n'
+        '    return a ^ b.rotate_left(s);\n'
+        '}\n'
+        'fn mix64(x: u64, s: u32) u64 {\n'
+        '    return x.rotate_left(13) ^ x.rotate_right(s);\n'
+        '}\n'
+        'pub fn main() {\n'
+        '    io.print("{:x} {:x} {:x} {:x}\\n",\n'
+        '        mix32(0x12345678, 0), mix32(0x12345678, 11),\n'
+        '        mix64(0x0123456789abcdef, 0), mix64(0x0123456789abcdef, 19));\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    status, _, err = tool_output(
+        compiler + ["build", str(src), "--backend=native", "--target=x86_64-linux", "--opt=3", "--emit-obj", "rotmix.o"],
+        tmp,
+    )
+    if status:
+        raise Failure(f"x86-64 emit-obj failed: {err}")
+
+    objdump = shutil.which("llvm-objdump") or shutil.which("objdump")
+    if objdump:
+        status, out, err = tool_output([objdump, "-d", "rotmix.o"], tmp)
+        if status:
+            raise Failure(f"objdump failed: {err}")
+        if "\trol" not in out or "\tror" not in out:
+            raise Failure(f"expected rol/ror instructions in x86-64 disassembly:\n{out[:1200]}")
+        lines = out.splitlines()
+        for prev, cur in zip(lines, lines[1:]):
+            m = re.search(r"\tmovl\s+(%\w+),\s+\1$", cur)
+            if m and re.search(r"\tmovl\s+\$[^,]+,\s+" + re.escape(m.group(1)) + r"$", prev):
+                raise Failure(f"unexpected no-op movl after 32-bit constant:\n{prev}\n{cur}")
+
+    need_native_host()
+    c_exe = build(compiler, tmp, str(src), "rotmix-c", ["--backend=c", "--opt=3"])
+    c_res = tool_output([c_exe], tmp)
+    if c_res[0] != 0:
+        raise Failure(f"c backend failed: {c_res!r}")
+    for opt in (1, 3):
+        n_exe = build(compiler, tmp, str(src), f"rotmix-n{opt}", ["--backend=native", f"--opt={opt}"])
+        n_res = tool_output([n_exe], tmp)
+        if n_res != c_res:
+            raise Failure(f"native --opt={opt} mismatch: got {n_res!r}, want {c_res!r}")
+
+
 def case_native_x86_entry(compiler, tmp):
     if sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"):
         raise Skip("requires a Linux x86-64 host")
@@ -4675,6 +4732,7 @@ CASES = [
     ("relocated-debug-build", case_relocated_debug_build),
     ("native-target-objects", case_native_target_objects),
     ("native-x86-object", case_native_x86_object),
+    ("native-x86-rotate-and-spills", case_native_x86_rotate_and_spills),
     ("native-x86-entry", case_native_x86_entry),
     ("native-range-values", case_native_range_values),
     ("native-logscan", case_native_logscan),

@@ -593,6 +593,18 @@ bool ssa_eval_const_inst(const LirInst *in, uint64_t a, uint64_t b, uint64_t c_a
         if (b >= bits) return false;
         *out = ssa_mask_ty((uint64_t)(ssa_sext_ty(a, ty) >> b), ty);
         return true;
+    case LI_ROL: {
+        uint32_t s = (uint32_t)(b & (bits - 1));
+        uint64_t v = ssa_mask_ty(a, ty);
+        *out = s ? ssa_mask_ty((v << s) | (v >> (bits - s)), ty) : v;
+        return true;
+    }
+    case LI_ROR: {
+        uint32_t s = (uint32_t)(b & (bits - 1));
+        uint64_t v = ssa_mask_ty(a, ty);
+        *out = s ? ssa_mask_ty((v >> s) | (v << (bits - s)), ty) : v;
+        return true;
+    }
     case LI_NOT:  *out = ssa_mask_ty(~a, ty); return true;
     case LI_NEG: {
         if (in->cond) {
@@ -1300,6 +1312,7 @@ void lir_scalar_ssa_opt(Arena *arena, LirFunc *f,
                 } else if (_in->op == LI_ADD || _in->op == LI_SUB || _in->op == LI_MUL || \
                            _in->op == LI_AND || _in->op == LI_OR  || _in->op == LI_XOR || \
                            _in->op == LI_SHL || _in->op == LI_LSHR || _in->op == LI_ASHR || \
+                           _in->op == LI_ROL || _in->op == LI_ROR || \
                            _in->op == LI_ICMP || _in->op == LI_ADD_OVF || _in->op == LI_SUB_OVF || \
                            _in->op == LI_MUL_OVF) { \
                     uint32_t _sa = (_in->a && _in->a <= nv) ? vreg_ssa[_in->a] : 0; \
@@ -1808,6 +1821,7 @@ void lir_scalar_ssa_opt(Arena *arena, LirFunc *f,
                 } else if ((in->op == LI_ADD || in->op == LI_SUB || in->op == LI_MUL ||
                             in->op == LI_AND || in->op == LI_OR  || in->op == LI_XOR ||
                             in->op == LI_SHL || in->op == LI_LSHR || in->op == LI_ASHR ||
+                            in->op == LI_ROL || in->op == LI_ROR ||
                             in->op == LI_ICMP || in->op == LI_ADD_OVF || in->op == LI_SUB_OVF ||
                             in->op == LI_MUL_OVF) && dom_c[sa] && dom_c[sb]) {
                     folded = ssa_eval_const_inst(in, dom_cv[sa], dom_cv[sb], 0, &r);
