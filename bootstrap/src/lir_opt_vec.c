@@ -1063,7 +1063,19 @@ void lir_opt_vec_counted_loops(Arena *arena, LirFunc *f, const bool *slot_ok, Li
                             vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_CONST, .ty = LT_I64, .dst = c64, .imm = 64 }));
                             vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_ADD, .ty = LT_I64, .dst = vni, .a = vi, .b = c64 }));
                             vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_STORE, .ty = LT_I64, .a = pi, .b = vni }));
-                            vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_CONST, .ty = LT_I64, .dst = clim, .imm = end_c - 63u }));
+                            uint64_t vec_lim = end_c - 63u;
+                            if (vec_lim >= 4096u) {
+                                LirSlotId lim_slot = f->slots.len;
+                                vec_push(arena, &f->slots, ((LirSlot){ .size = 8, .align = 8, .offset = 0 }));
+                                LirVReg p_lim0 = ++f->nvregs, c_lim0 = ++f->nvregs, p_lim1 = ++f->nvregs;
+                                vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_CONST, .ty = LT_I64, .dst = c_lim0, .imm = vec_lim }));
+                                vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = p_lim0, .slot = lim_slot }));
+                                vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_STORE, .ty = LT_I64, .a = p_lim0, .b = c_lim0 }));
+                                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = p_lim1, .slot = lim_slot }));
+                                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = LT_I64, .dst = clim, .a = p_lim1 }));
+                            } else {
+                                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_CONST, .ty = LT_I64, .dst = clim, .imm = vec_lim }));
+                            }
                             vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_ICMP, .ty = LT_I8, .src_ty = LT_I64, .cond = LC_ULE, .dst = vgo, .a = vni, .b = clim }));
                             loop_blk.term = (LirTerm){ .kind = LTERM_BR, .val = vgo, .target = b_loop, .other = b_tail };
 
@@ -2566,6 +2578,369 @@ void lir_opt_vec_i32_minmax(Arena *arena, LirFunc *f, LirOptStats *stats)
             vec_push(arena, &f->blocks, red_blk);
             vec_push(arena, &f->blocks, scalar_blk);
             if (stats) stats->loops_vectorized++;
+        }
+    }
+
+    /* Pass 5f: General 4x unrolling of tight single-block bottom-tested strided-store loops:
+     *   do { base[idx] = val; idx += step; } while (idx <= limit);   (or idx < limit, unsigned)
+     * Breaks the 1-taken-branch-per-cycle bottleneck on scalar strided fills (e.g. sieve loops)
+     * and hoists non-zero constant store values into a preheader slot. */
+    {
+        uint32_t nb5f = f->blocks.len;
+        for (uint32_t bi = 0; bi < nb5f; bi++) {
+            const LirBlock *body = &f->blocks.items[bi];
+            if (body->term.kind != LTERM_BR) continue;
+            bool back_on_true = (body->term.target == bi && body->term.other != bi);
+            bool back_on_false = (body->term.other == bi && body->term.target != bi);
+            if (!back_on_true && !back_on_false) continue;
+            uint32_t exit_bb = back_on_true ? body->term.other : body->term.target;
+            uint32_t bn = body->insts.len;
+            if (bn < 8 || bn > 24) continue;
+
+            uint32_t nv = f->nvregs;
+            uint32_t *vdef = arena_alloc(arena, ((size_t)nv + 1) * sizeof *vdef);
+            uint32_t *vsa = arena_alloc(arena, ((size_t)nv + 1) * sizeof *vsa);
+            uint32_t *vld = arena_alloc(arena, ((size_t)nv + 1) * sizeof *vld);
+            bool *visc = arena_alloc(arena, ((size_t)nv + 1) * sizeof *visc);
+            uint64_t *vcv = arena_alloc(arena, ((size_t)nv + 1) * sizeof *vcv);
+            for (uint32_t v = 0; v <= nv; v++) {
+                vdef[v] = UINT32_MAX; vsa[v] = UINT32_MAX; vld[v] = UINT32_MAX;
+                visc[v] = false; vcv[v] = 0;
+            }
+
+            bool ok = true;
+            uint32_t n_slot_st = 0, slot_st_ii = UINT32_MAX;
+            uint32_t n_mem_st = 0, mem_st_ii = UINT32_MAX;
+            for (uint32_t ii = 0; ii < bn; ii++) {
+                const LirInst *in = &body->insts.items[ii];
+                if (in->dst && in->dst <= nv) vdef[in->dst] = ii;
+                if (in->op == LI_SLOT_ADDR && in->imm == 0 && in->dst && in->dst <= nv) {
+                    vsa[in->dst] = in->slot;
+                } else if (in->op == LI_CONST && in->dst && in->dst <= nv) {
+                    visc[in->dst] = true;
+                    vcv[in->dst] = in->imm;
+                } else if (in->op == LI_LOAD) {
+                    if (in->a && in->a <= nv && vsa[in->a] != UINT32_MAX) {
+                        if (in->dst && in->dst <= nv) vld[in->dst] = vsa[in->a];
+                    } else {
+                        ok = false; break;
+                    }
+                } else if (in->op == LI_STORE) {
+                    if (in->a && in->a <= nv && vsa[in->a] != UINT32_MAX) {
+                        n_slot_st++; slot_st_ii = ii;
+                    } else {
+                        n_mem_st++; mem_st_ii = ii;
+                    }
+                } else if (in->op == LI_ADD || in->op == LI_MUL || in->op == LI_SHL || in->op == LI_ICMP) {
+                    /* allowed pure ops */
+                } else {
+                    ok = false; break;
+                }
+            }
+            if (!ok || n_slot_st != 1 || n_mem_st != 1) continue;
+
+            const LirInst *st_idx = &body->insts.items[slot_st_ii];
+            const LirInst *st_mem = &body->insts.items[mem_st_ii];
+            if (st_idx->ty != LT_I64) continue;
+            uint32_t idx_slot = vsa[st_idx->a];
+            uint8_t st_ty = st_mem->ty;
+            uint64_t elem_sz = 0;
+            uint32_t elem_sh = 0;
+            if (st_ty == LT_I8) { elem_sz = 1; elem_sh = 0; }
+            else if (st_ty == LT_I16) { elem_sz = 2; elem_sh = 1; }
+            else if (st_ty == LT_I32) { elem_sz = 4; elem_sh = 2; }
+            else if (st_ty == LT_I64) { elem_sz = 8; elem_sh = 3; }
+            else continue;
+
+            /* idx_next = idx + step */
+            LirVReg idx_next_v = st_idx->b;
+            if (!idx_next_v || idx_next_v > nv || vdef[idx_next_v] == UINT32_MAX) continue;
+            const LirInst *add_idx = &body->insts.items[vdef[idx_next_v]];
+            if (add_idx->op != LI_ADD || add_idx->ty != LT_I64) continue;
+            LirVReg idx_v = 0, step_v = 0;
+            if (add_idx->a <= nv && vld[add_idx->a] == idx_slot) {
+                idx_v = add_idx->a; step_v = add_idx->b;
+            } else if (add_idx->b <= nv && vld[add_idx->b] == idx_slot) {
+                idx_v = add_idx->b; step_v = add_idx->a;
+            } else continue;
+            if (!step_v || step_v > nv) continue;
+            bool step_is_const = visc[step_v];
+            uint64_t step_c = vcv[step_v];
+            uint32_t step_slot = vld[step_v];
+            if (!step_is_const && (step_slot == UINT32_MAX || step_slot == idx_slot)) continue;
+            if (step_is_const && step_c == 0) continue;
+
+            /* st_mem address: base + scale(idx) */
+            LirVReg addr_v = st_mem->a;
+            if (!addr_v || addr_v > nv || vdef[addr_v] == UINT32_MAX) continue;
+            const LirInst *add_addr = &body->insts.items[vdef[addr_v]];
+            if (add_addr->op != LI_ADD) continue;
+            LirVReg base_v = 0, off_v = 0;
+            for (int side = 0; side < 2; side++) {
+                LirVReg cand_base = side == 0 ? add_addr->a : add_addr->b;
+                LirVReg cand_off  = side == 0 ? add_addr->b : add_addr->a;
+                bool base_ok = (cand_base <= nv && (vsa[cand_base] != UINT32_MAX ||
+                                (vld[cand_base] != UINT32_MAX && vld[cand_base] != idx_slot)));
+                bool off_ok = false;
+                if (elem_sz == 1) {
+                    off_ok = (cand_off == idx_v || (cand_off <= nv && vld[cand_off] == idx_slot));
+                } else if (cand_off <= nv && vdef[cand_off] != UINT32_MAX) {
+                    const LirInst *oi = &body->insts.items[vdef[cand_off]];
+                    if (oi->op == LI_MUL && oi->ty == LT_I64) {
+                        if ((oi->a == idx_v || (oi->a <= nv && vld[oi->a] == idx_slot)) &&
+                            oi->b <= nv && visc[oi->b] && vcv[oi->b] == elem_sz) off_ok = true;
+                        else if ((oi->b == idx_v || (oi->b <= nv && vld[oi->b] == idx_slot)) &&
+                            oi->a <= nv && visc[oi->a] && vcv[oi->a] == elem_sz) off_ok = true;
+                    } else if (oi->op == LI_SHL && oi->ty == LT_I64) {
+                        if ((oi->a == idx_v || (oi->a <= nv && vld[oi->a] == idx_slot)) &&
+                            oi->b <= nv && visc[oi->b] && vcv[oi->b] == elem_sh) off_ok = true;
+                    }
+                }
+                if (base_ok && off_ok) { base_v = cand_base; off_v = cand_off; break; }
+            }
+            if (!base_v || !off_v) continue;
+            bool base_is_slot_addr = (vsa[base_v] != UINT32_MAX);
+            uint32_t base_slot = base_is_slot_addr ? vsa[base_v] : vld[base_v];
+
+            /* st_mem value: const or invariant slot load */
+            LirVReg val_v = st_mem->b;
+            if (!val_v || val_v > nv) continue;
+            bool val_is_const = visc[val_v];
+            uint64_t val_c = vcv[val_v];
+            uint32_t val_slot = vld[val_v];
+            if (!val_is_const && (val_slot == UINT32_MAX || val_slot == idx_slot)) continue;
+
+            /* branch condition: unsigned idx_next <= limit or idx_next < limit */
+            LirVReg cv = body->term.val;
+            if (!cv || cv > nv || vdef[cv] == UINT32_MAX) continue;
+            const LirInst *ci = &body->insts.items[vdef[cv]];
+            if (ci->op != LI_ICMP || ci->src_ty != LT_I64) continue;
+            uint8_t cond = ci->cond;
+            LirVReg lim_v = 0;
+            if (ci->a == idx_next_v) {
+                lim_v = ci->b;
+            } else if (ci->b == idx_next_v) {
+                lim_v = ci->a;
+                if (cond == LC_ULT) cond = LC_UGT;
+                else if (cond == LC_ULE) cond = LC_UGE;
+                else if (cond == LC_UGT) cond = LC_ULT;
+                else if (cond == LC_UGE) cond = LC_ULE;
+                else continue;
+            } else continue;
+            if (back_on_false) {
+                if (cond == LC_ULT) cond = LC_UGE;
+                else if (cond == LC_ULE) cond = LC_UGT;
+                else if (cond == LC_UGT) cond = LC_ULE;
+                else if (cond == LC_UGE) cond = LC_ULT;
+                else continue;
+            }
+            if (cond != LC_ULE && cond != LC_ULT) continue;
+            if (!lim_v || lim_v > nv) continue;
+            bool lim_is_const = visc[lim_v];
+            uint64_t lim_c = vcv[lim_v];
+            uint32_t lim_slot = vld[lim_v];
+            if (!lim_is_const && (lim_slot == UINT32_MAX || lim_slot == idx_slot)) continue;
+
+            /* Copy original body as scalar_blk (self-edge retargeted to b_scal). */
+            uint32_t b_chk2 = f->blocks.len;
+            uint32_t b_init = b_chk2 + 1;
+            uint32_t b_loop = b_chk2 + 2;
+            uint32_t b_tail = b_chk2 + 3;
+            uint32_t b_scal = b_chk2 + 4;
+
+            LirBlock scalar_blk = *body;
+            if (scalar_blk.term.target == bi) scalar_blk.term.target = b_scal;
+            if (scalar_blk.term.other == bi) scalar_blk.term.other = b_scal;
+
+            /* Allocate hoisted slots for step2, step3, step4, lim4, and non-zero const val. */
+            LirSlotId s_step2 = f->slots.len;
+            vec_push(arena, &f->slots, ((LirSlot){ .size = 8, .align = 8 }));
+            LirSlotId s_step3 = f->slots.len;
+            vec_push(arena, &f->slots, ((LirSlot){ .size = 8, .align = 8 }));
+            LirSlotId s_step4 = f->slots.len;
+            vec_push(arena, &f->slots, ((LirSlot){ .size = 8, .align = 8 }));
+            LirSlotId s_lim4 = f->slots.len;
+            vec_push(arena, &f->slots, ((LirSlot){ .size = 8, .align = 8 }));
+            bool hoist_val = (val_is_const && val_c != 0);
+            LirSlotId s_val = UINT32_MAX;
+            if (hoist_val) {
+                s_val = f->slots.len;
+                vec_push(arena, &f->slots, ((LirSlot){ .size = (uint32_t)elem_sz, .align = (uint32_t)elem_sz }));
+            }
+
+            /* entry_blk: check limit <= 0x7FFFFFFFFFFFFFFF */
+            LirBlock entry_blk = { 0 };
+            LirVReg elim = ++f->nvregs;
+            if (lim_is_const) {
+                vec_push(arena, &entry_blk.insts, ((LirInst){ .op = LI_CONST, .ty = LT_I64, .dst = elim, .imm = lim_c }));
+            } else {
+                LirVReg ep = ++f->nvregs;
+                vec_push(arena, &entry_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = ep, .slot = lim_slot }));
+                vec_push(arena, &entry_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = LT_I64, .dst = elim, .a = ep }));
+            }
+            LirVReg emax = ++f->nvregs, ecmp = ++f->nvregs;
+            vec_push(arena, &entry_blk.insts, ((LirInst){ .op = LI_CONST, .ty = LT_I64, .dst = emax, .imm = 0x7FFFFFFFFFFFFFFFULL }));
+            vec_push(arena, &entry_blk.insts, ((LirInst){ .op = LI_ICMP, .ty = LT_I8, .src_ty = LT_I64, .cond = LC_ULE, .dst = ecmp, .a = elim, .b = emax }));
+            entry_blk.term = (LirTerm){ .kind = LTERM_BR, .val = ecmp, .target = b_chk2, .other = b_scal };
+
+            /* chk2_blk: check step <= (limit >> 2) */
+            LirBlock chk2_blk = { 0 };
+            LirVReg clim = ++f->nvregs, cstep = ++f->nvregs;
+            if (lim_is_const) {
+                vec_push(arena, &chk2_blk.insts, ((LirInst){ .op = LI_CONST, .ty = LT_I64, .dst = clim, .imm = lim_c }));
+            } else {
+                LirVReg cp = ++f->nvregs;
+                vec_push(arena, &chk2_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = cp, .slot = lim_slot }));
+                vec_push(arena, &chk2_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = LT_I64, .dst = clim, .a = cp }));
+            }
+            if (step_is_const) {
+                vec_push(arena, &chk2_blk.insts, ((LirInst){ .op = LI_CONST, .ty = LT_I64, .dst = cstep, .imm = step_c }));
+            } else {
+                LirVReg cp = ++f->nvregs;
+                vec_push(arena, &chk2_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = cp, .slot = step_slot }));
+                vec_push(arena, &chk2_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = LT_I64, .dst = cstep, .a = cp }));
+            }
+            LirVReg c2 = ++f->nvregs, cq = ++f->nvregs, ccmp = ++f->nvregs;
+            vec_push(arena, &chk2_blk.insts, ((LirInst){ .op = LI_CONST, .ty = LT_I64, .dst = c2, .imm = 2 }));
+            vec_push(arena, &chk2_blk.insts, ((LirInst){ .op = LI_LSHR, .ty = LT_I64, .dst = cq, .a = clim, .b = c2 }));
+            vec_push(arena, &chk2_blk.insts, ((LirInst){ .op = LI_ICMP, .ty = LT_I8, .src_ty = LT_I64, .cond = LC_ULE, .dst = ccmp, .a = cstep, .b = cq }));
+            chk2_blk.term = (LirTerm){ .kind = LTERM_BR, .val = ccmp, .target = b_init, .other = b_scal };
+
+            /* init_blk: compute step2/3/4, lim4 = limit - step3, hoist val, check idx <=/< lim4 */
+            LirBlock init_blk = { 0 };
+            LirVReg ilim = ++f->nvregs, istep = ++f->nvregs;
+            if (lim_is_const) {
+                vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_CONST, .ty = LT_I64, .dst = ilim, .imm = lim_c }));
+            } else {
+                LirVReg ip = ++f->nvregs;
+                vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = ip, .slot = lim_slot }));
+                vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = LT_I64, .dst = ilim, .a = ip }));
+            }
+            if (step_is_const) {
+                vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_CONST, .ty = LT_I64, .dst = istep, .imm = step_c }));
+            } else {
+                LirVReg ip = ++f->nvregs;
+                vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = ip, .slot = step_slot }));
+                vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = LT_I64, .dst = istep, .a = ip }));
+            }
+            LirVReg is2 = ++f->nvregs, is3 = ++f->nvregs, is4 = ++f->nvregs, ilim4 = ++f->nvregs;
+            LirVReg ips2 = ++f->nvregs, ips3 = ++f->nvregs, ips4 = ++f->nvregs, ipl4 = ++f->nvregs;
+            vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_ADD, .ty = LT_I64, .dst = is2, .a = istep, .b = istep }));
+            vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_ADD, .ty = LT_I64, .dst = is3, .a = is2, .b = istep }));
+            vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_ADD, .ty = LT_I64, .dst = is4, .a = is2, .b = is2 }));
+            vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_SUB, .ty = LT_I64, .dst = ilim4, .a = ilim, .b = is3 }));
+            vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = ips2, .slot = s_step2 }));
+            vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_STORE, .ty = LT_I64, .a = ips2, .b = is2 }));
+            vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = ips3, .slot = s_step3 }));
+            vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_STORE, .ty = LT_I64, .a = ips3, .b = is3 }));
+            vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = ips4, .slot = s_step4 }));
+            vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_STORE, .ty = LT_I64, .a = ips4, .b = is4 }));
+            vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = ipl4, .slot = s_lim4 }));
+            vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_STORE, .ty = LT_I64, .a = ipl4, .b = ilim4 }));
+            if (hoist_val) {
+                LirVReg ivc = ++f->nvregs, ipv = ++f->nvregs;
+                vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_CONST, .ty = st_ty, .dst = ivc, .imm = val_c }));
+                vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = ipv, .slot = s_val }));
+                vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_STORE, .ty = st_ty, .a = ipv, .b = ivc }));
+            }
+            LirVReg ipi = ++f->nvregs, iidx = ++f->nvregs, icmp = ++f->nvregs;
+            vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = ipi, .slot = idx_slot }));
+            vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = LT_I64, .dst = iidx, .a = ipi }));
+            vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_ICMP, .ty = LT_I8, .src_ty = LT_I64, .cond = cond, .dst = icmp, .a = iidx, .b = ilim4 }));
+            init_blk.term = (LirTerm){ .kind = LTERM_BR, .val = icmp, .target = b_loop, .other = b_scal };
+
+            /* loop_blk: 4x unrolled strided stores with parallel index offsets */
+            LirBlock loop_blk = { 0 };
+            LirVReg lpi = ++f->nvregs, lidx = ++f->nvregs;
+            vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = lpi, .slot = idx_slot }));
+            vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = LT_I64, .dst = lidx, .a = lpi }));
+            LirVReg lbase = ++f->nvregs;
+            if (base_is_slot_addr) {
+                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = lbase, .slot = base_slot }));
+            } else {
+                LirVReg lpb = ++f->nvregs;
+                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = lpb, .slot = base_slot }));
+                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = LT_PTR, .dst = lbase, .a = lpb }));
+            }
+            LirVReg lval = ++f->nvregs;
+            if (hoist_val) {
+                LirVReg lpv = ++f->nvregs;
+                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = lpv, .slot = s_val }));
+                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = st_ty, .dst = lval, .a = lpv }));
+            } else if (val_is_const) {
+                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_CONST, .ty = st_ty, .dst = lval, .imm = val_c }));
+            } else {
+                LirVReg lpv = ++f->nvregs;
+                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = lpv, .slot = val_slot }));
+                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = st_ty, .dst = lval, .a = lpv }));
+            }
+            LirVReg lstep1 = ++f->nvregs;
+            if (step_is_const) {
+                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_CONST, .ty = LT_I64, .dst = lstep1, .imm = step_c }));
+            } else {
+                LirVReg lps1 = ++f->nvregs;
+                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = lps1, .slot = step_slot }));
+                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = LT_I64, .dst = lstep1, .a = lps1 }));
+            }
+            LirVReg lps2 = ++f->nvregs, lstep2 = ++f->nvregs;
+            LirVReg lps3 = ++f->nvregs, lstep3 = ++f->nvregs;
+            LirVReg lps4 = ++f->nvregs, lstep4 = ++f->nvregs;
+            vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = lps2, .slot = s_step2 }));
+            vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = LT_I64, .dst = lstep2, .a = lps2 }));
+            vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = lps3, .slot = s_step3 }));
+            vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = LT_I64, .dst = lstep3, .a = lps3 }));
+            vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = lps4, .slot = s_step4 }));
+            vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = LT_I64, .dst = lstep4, .a = lps4 }));
+            LirVReg lsz = 0;
+            if (elem_sz > 1) {
+                lsz = ++f->nvregs;
+                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_CONST, .ty = LT_I64, .dst = lsz, .imm = elem_sz }));
+            }
+            LirVReg lsteps[3] = { lstep1, lstep2, lstep3 };
+            for (int k = 0; k < 4; k++) {
+                LirVReg ik = lidx;
+                if (k > 0) {
+                    ik = ++f->nvregs;
+                    vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_ADD, .ty = LT_I64, .dst = ik, .a = lidx, .b = lsteps[k - 1] }));
+                }
+                LirVReg offk = ik;
+                if (elem_sz > 1) {
+                    offk = ++f->nvregs;
+                    vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_MUL, .ty = LT_I64, .dst = offk, .a = ik, .b = lsz }));
+                }
+                LirVReg ptrk = ++f->nvregs;
+                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_ADD, .ty = LT_PTR, .dst = ptrk, .a = lbase, .b = offk }));
+                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_STORE, .ty = st_ty, .a = ptrk, .b = lval }));
+            }
+            LirVReg lnext = ++f->nvregs, lpl4 = ++f->nvregs, llim4 = ++f->nvregs, lgo = ++f->nvregs;
+            vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_ADD, .ty = LT_I64, .dst = lnext, .a = lidx, .b = lstep4 }));
+            vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_STORE, .ty = LT_I64, .a = lpi, .b = lnext }));
+            vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = lpl4, .slot = s_lim4 }));
+            vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = LT_I64, .dst = llim4, .a = lpl4 }));
+            vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_ICMP, .ty = LT_I8, .src_ty = LT_I64, .cond = cond, .dst = lgo, .a = lnext, .b = llim4 }));
+            loop_blk.term = (LirTerm){ .kind = LTERM_BR, .val = lgo, .target = b_loop, .other = b_tail };
+
+            /* tail_blk: check idx <=/< limit -> b_scal else exit_bb */
+            LirBlock tail_blk = { 0 };
+            LirVReg tpi = ++f->nvregs, tidx = ++f->nvregs, tlim = ++f->nvregs, tgo = ++f->nvregs;
+            vec_push(arena, &tail_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = tpi, .slot = idx_slot }));
+            vec_push(arena, &tail_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = LT_I64, .dst = tidx, .a = tpi }));
+            if (lim_is_const) {
+                vec_push(arena, &tail_blk.insts, ((LirInst){ .op = LI_CONST, .ty = LT_I64, .dst = tlim, .imm = lim_c }));
+            } else {
+                LirVReg tpl = ++f->nvregs;
+                vec_push(arena, &tail_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = tpl, .slot = lim_slot }));
+                vec_push(arena, &tail_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = LT_I64, .dst = tlim, .a = tpl }));
+            }
+            vec_push(arena, &tail_blk.insts, ((LirInst){ .op = LI_ICMP, .ty = LT_I8, .src_ty = LT_I64, .cond = cond, .dst = tgo, .a = tidx, .b = tlim }));
+            tail_blk.term = (LirTerm){ .kind = LTERM_BR, .val = tgo, .target = b_scal, .other = exit_bb };
+
+            f->blocks.items[bi] = entry_blk;
+            vec_push(arena, &f->blocks, chk2_blk);
+            vec_push(arena, &f->blocks, init_blk);
+            vec_push(arena, &f->blocks, loop_blk);
+            vec_push(arena, &f->blocks, tail_blk);
+            vec_push(arena, &f->blocks, scalar_blk);
         }
     }
 

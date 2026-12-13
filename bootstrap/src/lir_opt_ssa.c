@@ -1724,7 +1724,91 @@ void lir_scalar_ssa_opt(Arena *arena, LirFunc *f,
                     if (!non_inc) { bounded = false; break; }
                 }
             }
-            if (bounded && has_fwd && mx < ub[p->ssa_id]) ub[p->ssa_id] = mx;
+            if (bounded && has_fwd && mx < ub[p->ssa_id]) {
+                ub[p->ssa_id] = mx;
+            } else if (!bounded && has_fwd && mx < UINT64_MAX && p->ty == LT_I64) {
+                /* Counting-up loop induction phi: `p` starts at `<= mx` and every
+                 * backedge increments by 1 under a guard `p != C` (or `p + 1 < C`).
+                 * By induction, `p <= C` on every iteration of `bi`. */
+                uint64_t up_bound = 0;
+                bool up_ok = true;
+                for (uint32_t k = 0; k < p->nin && up_ok; k++) {
+                    uint32_t e = phi_in_edge.items[p->first_in + k];
+                    if (!edge_exec[e]) continue;
+                    uint32_t src_b = edge_from[e];
+                    if (rpo_num[src_b] < rpo_num[bi]) continue;
+                    uint32_t iv = ssa_alias[phi_in_val.items[p->first_in + k]];
+                    if (iv == 0 || iv > nv || v_def_id[iv] >= total_insts) { up_ok = false; break; }
+                    uint32_t did = v_def_id[iv];
+                    const LirInst *di = &f->blocks.items[inst_bi[did]].insts.items[inst_ii[did]];
+                    if (!((di->op == LI_ADD || (di->op == LI_ADD_OVF && !di->cond)) &&
+                          di->ty == LT_I64 && di->a && di->b && di->a <= nv && di->b <= nv)) {
+                        up_ok = false; break;
+                    }
+                    uint32_t da = ssa_alias[vreg_ssa[di->a]], db = ssa_alias[vreg_ssa[di->b]];
+                    bool step1 = (da == p->ssa_id && dom_c[db] && dom_cv[db] == 1) ||
+                                 (db == p->ssa_id && dom_c[da] && dom_cv[da] == 1);
+                    if (!step1) { up_ok = false; break; }
+
+                    bool edge_ok = false;
+                    uint64_t eb = 0;
+                    const LirBlock *lb = &f->blocks.items[src_b];
+                    /* Case 1: latch branches directly on `iv < C` or `iv <= C` back to `bi`. */
+                    if (lb->term.kind == LTERM_BR && lb->term.val && lb->term.val <= nv &&
+                        v_def_id[lb->term.val] < total_insts &&
+                        (lb->term.target == bi || lb->term.other == bi)) {
+                        static const uint8_t inv_c[10] = { LC_NE, LC_EQ, LC_SGE, LC_SGT, LC_SLE, LC_SLT, LC_UGE, LC_UGT, LC_ULE, LC_ULT };
+                        uint32_t cid = v_def_id[lb->term.val];
+                        const LirInst *ci = &f->blocks.items[inst_bi[cid]].insts.items[inst_ii[cid]];
+                        if (ci->op == LI_ICMP && ci->src_ty == LT_I64 && ci->a && ci->b &&
+                            ci->a <= nv && ci->b <= nv) {
+                            uint32_t ca = ssa_alias[vreg_ssa[ci->a]], cb = ssa_alias[vreg_ssa[ci->b]];
+                            uint8_t cc = (lb->term.target == bi) ? ci->cond : (ci->cond < 10 ? inv_c[ci->cond] : 255);
+                            if (cc == LC_ULT && ca == iv && dom_c[cb] && dom_cv[cb] > mx) {
+                                eb = dom_cv[cb] - 1; edge_ok = true;
+                            } else if (cc == LC_ULE && ca == iv && dom_c[cb] && dom_cv[cb] >= mx) {
+                                eb = dom_cv[cb]; edge_ok = true;
+                            }
+                        }
+                    }
+                    /* Case 2: latch has a single executable predecessor `gb` branching on `p == C` (false -> latch)
+                     * or `p != C` (true -> latch), the canonical `for (i in lo..=C)` latch shape. */
+                    if (!edge_ok) {
+                        uint32_t nexec_p = 0, gb_id = UINT32_MAX;
+                        for (uint32_t pi = poff[src_b]; pi < poff[src_b + 1]; pi++) {
+                            if (edge_exec[pred_edge[pi]]) { nexec_p++; gb_id = preds[pi]; }
+                        }
+                        if (nexec_p == 1 && gb_id < nb) {
+                            const LirBlock *gb = &f->blocks.items[gb_id];
+                            if (gb->term.kind == LTERM_BR && gb->term.val && gb->term.val <= nv &&
+                                v_def_id[gb->term.val] < total_insts &&
+                                (gb->term.target == src_b || gb->term.other == src_b)) {
+                                static const uint8_t inv_c[10] = { LC_NE, LC_EQ, LC_SGE, LC_SGT, LC_SLE, LC_SLT, LC_UGE, LC_UGT, LC_ULE, LC_ULT };
+                                uint32_t cid = v_def_id[gb->term.val];
+                                const LirInst *ci = &f->blocks.items[inst_bi[cid]].insts.items[inst_ii[cid]];
+                                if (ci->op == LI_ICMP && ci->src_ty == LT_I64 && ci->a && ci->b &&
+                                    ci->a <= nv && ci->b <= nv) {
+                                    uint32_t ca = ssa_alias[vreg_ssa[ci->a]], cb = ssa_alias[vreg_ssa[ci->b]];
+                                    uint8_t cc = (gb->term.target == src_b) ? ci->cond : (ci->cond < 10 ? inv_c[ci->cond] : 255);
+                                    if (cc == LC_NE) {
+                                        if (ca == p->ssa_id && dom_c[cb] && dom_cv[cb] >= mx) {
+                                            eb = dom_cv[cb]; edge_ok = true;
+                                        } else if (cb == p->ssa_id && dom_c[ca] && dom_cv[ca] >= mx) {
+                                            eb = dom_cv[ca]; edge_ok = true;
+                                        }
+                                    } else if (cc == LC_ULT && ca == p->ssa_id && dom_c[cb] && dom_cv[cb] >= mx) {
+                                        eb = dom_cv[cb]; edge_ok = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!edge_ok) { up_ok = false; break; }
+                    if (eb > up_bound) up_bound = eb;
+                }
+                if (up_ok && up_bound >= mx && up_bound < ub[p->ssa_id])
+                    ub[p->ssa_id] = up_bound;
+            }
         }
 
         /* Scan and rewrite instructions in `bi` using SCCP + scoped branch-edge facts. */

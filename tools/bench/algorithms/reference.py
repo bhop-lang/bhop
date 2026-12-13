@@ -1,5 +1,6 @@
 """Regenerate the fixed workload answers independently of either timed binary."""
 from functools import cache
+import hashlib
 from heapq import heappop, heappush
 
 
@@ -85,4 +86,9 @@ def answers():
     values["held-karp"] = tour(0, (1 << 13)-1)
     # Known counts: pi(250000) and all solutions (including symmetries) for 12 queens.
     values.update({"primes": 22044, "n-queens": 14200})
+    chunk = bytes(((i * 31 + 17) & 0xff) for i in range(4096))
+    h = hashlib.md5()
+    for _ in range(256):
+        h.update(chunk)
+    values["md5"] = int.from_bytes(h.digest()[:4], "little") & 0x7fffffff
     return values
