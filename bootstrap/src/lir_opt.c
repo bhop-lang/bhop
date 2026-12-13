@@ -1205,8 +1205,9 @@ static void select_signed_negations(Arena *arena, LirFunc *f, const bool *privat
     }
 }
 
-static void select_pure_diamonds(Arena *arena, LirFunc *f)
+static bool select_pure_diamonds(Arena *arena, LirFunc *f)
 {
+    bool changed = false;
     unsigned n = f->blocks.len;
     /* Allow one fresh select per converted branch. */
     DiamondInputs inputs = diamond_inputs(arena, f, n);
@@ -1256,7 +1257,9 @@ static void select_pure_diamonds(Arena *arena, LirFunc *f)
             tail->term = (LirTerm){.kind = LTERM_UNREACHABLE};
             preds[join.target] = 0;
         }
+        changed = true;
     }
+    return changed;
 }
 
 /* SROA changes both the slot and virtual-register domains. Allocate and
@@ -3620,8 +3623,12 @@ static void opt_func(Arena *arena, LirFunc *f, LirOptStats *stats, ByteSets *set
             }
         }
     }
-    select_pure_diamonds(arena, f);
+    bool diamond_merged = select_pure_diamonds(arena, f);
     coalesce_slot_copies(arena, f, first_temp_slot);
+    if (diamond_merged) {
+        SlotAccessInfo post = lir_scan_slot_accesses(arena, f, true);
+        lir_opt_local_cse(arena, f, first_temp_slot, post.eligible, stats);
+    }
     fold_guard_chains(arena, f, sets);
     /* Sink single-use LI_ICMP immediately before its sole LI_SELECT consumer in the same block
      * so ARM64/x86-64 backends fuse `cmp + csel/cmov` without materializing a boolean via cset. */

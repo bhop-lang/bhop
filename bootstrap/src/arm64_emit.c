@@ -149,10 +149,21 @@ static bool addr_def_is_recent(const Arm64Cx *cx, const LirBlock *bb, uint32_t i
 {
     uint8_t rb = (base_v && cx->vreg_reg) ? cx->vreg_reg[base_v] : 0;
     uint8_t ri = (idx_v && cx->vreg_reg) ? cx->vreg_reg[idx_v] : 0;
-    for (uint32_t back = 1; back <= 5 && back <= ii; back++) {
+    if (!rb && base_v && cx->vreg_is_remat_add && cx->vreg_is_remat_add[base_v])
+        rb = cx->vreg_remat_add_reg[base_v];
+    if (!ri && idx_v && cx->vreg_is_remat_add && cx->vreg_is_remat_add[idx_v])
+        ri = cx->vreg_remat_add_reg[idx_v];
+    for (uint32_t back = 1; back <= 24 && back <= ii; back++) {
         const LirInst *prev = &bb->insts.items[ii - back];
         if (prev->dst == v) return true;
-        if (prev->op != LI_SLOT_ADDR && prev->op != LI_CONST) return false;
+        if (prev->op == LI_CALL || prev->op == LI_CALL_INDIRECT ||
+            prev->op == LI_MEMCPY || prev->op == LI_MEMZERO)
+            return false;
+        if (prev->op == LI_STORE && prev->a && cx->vreg_slot_alias &&
+            cx->vreg_slot_alias[prev->a] != UINT32_MAX) {
+            uint8_t sr = cx->slot_reg[cx->vreg_slot_alias[prev->a]];
+            if (sr && (sr == rb || sr == ri)) return false;
+        }
         if (prev->dst && cx->vreg_reg) {
             uint8_t pr = cx->vreg_reg[prev->dst];
             if (pr && (pr == rb || pr == ri)) return false;
@@ -420,6 +431,28 @@ static uint32_t enc_b(int32_t imm26_words)
 static uint32_t enc_brk(uint16_t imm16)
 {
     return 0xD4200000u | ((uint32_t)imm16 << 5);
+}
+
+static uint32_t enc_ccmp_reg(bool sf, uint32_t rn, uint32_t rm, uint32_t nzcv, uint32_t cond)
+{
+    return (sf ? 0xFA400000u : 0x7A400000u) | (rm << 16) | (cond << 12) | (rn << 5) | (nzcv & 0xFu);
+}
+
+static uint32_t arm64_nzcv_false(uint32_t cond)
+{
+    switch (cond) {
+    case 0x0: return 0x0; /* EQ (Z==1) -> false when Z=0 */
+    case 0x1: return 0x4; /* NE (Z==0) -> false when Z=1 */
+    case 0x2: return 0x0; /* CS/HS (C==1) -> false when C=0 */
+    case 0x3: return 0x2; /* CC/LO (C==0) -> false when C=1 */
+    case 0x8: return 0x4; /* HI (C==1 && Z==0) -> false when Z=1 */
+    case 0x9: return 0x2; /* LS (C==0 || Z==1) -> false when C=1, Z=0 */
+    case 0xA: return 0x8; /* GE (N==V) -> false when N=1, V=0 */
+    case 0xB: return 0x0; /* LT (N!=V) -> false when N=0, V=0 */
+    case 0xC: return 0x4; /* GT (Z==0 && N==V) -> false when Z=1 */
+    case 0xD: return 0x0; /* LE (Z==1 || N!=V) -> false when Z=0, N=0, V=0 */
+    default:  return 0x0;
+    }
 }
 
 /* ---- ARM64 FP encoders ---- */
@@ -1969,10 +2002,15 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
             const LirInst *in = &bb->insts.items[ii];
             if (in->a) {
                 v_use_cnt[in->a]++;
+                uint32_t sh_a_tmp = 0;
                 bool a_const_folded = (in->op == LI_CHECK_BOUNDS && v_is_imm[in->a] && !v_is_imm[in->b]) ||
                     (in->op == LI_ADD && v_is_imm[in->a] && !v_is_imm[in->b]) ||
                     (in->op == LI_SUB && v_is_imm[in->a] && v_imm_val[in->a] == 0) ||
                     (in->op == LI_ADD_OVF && (in->ty == LT_I32 || in->ty == LT_I64) && v_is_imm[in->a] && !v_is_imm[in->b]) ||
+                    (in->op == LI_MUL && (in->ty == LT_I32 || in->ty == LT_I64) && v_is_imm[in->a] && !v_is_imm[in->b] &&
+                     (is_pow2_shift(v_imm_val[in->a], &sh_a_tmp) ||
+                      v_imm_val[in->a] == 3 || v_imm_val[in->a] == 5 || v_imm_val[in->a] == 7 ||
+                      v_imm_val[in->a] == 9 || v_imm_val[in->a] == 10)) ||
                     (in->op == LI_SELECT && v_is_imm[in->a] &&
                      (v_imm_val[in->a] == 0 || (v_imm_val[in->a] == 1 && v_is_imm[in->b] && v_imm_val[in->b] == 0)));
                 if (!a_const_folded) v_const_needed[in->a] = true;
@@ -2008,10 +2046,11 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                        in->cond != LC_SLT && in->cond != LC_SLE && in->cond != LC_SGT && in->cond != LC_SGE))) ||
                     (in->op == LI_MUL && (in->ty == LT_I32 || in->ty == LT_I64) && v_is_imm[in->b] &&
                      (is_pow2_shift(v_imm_val[in->b], &sh_tmp) ||
-                      v_imm_val[in->b] == 3 || v_imm_val[in->b] == 5 ||
+                      v_imm_val[in->b] == 3 || v_imm_val[in->b] == 5 || v_imm_val[in->b] == 7 ||
                       v_imm_val[in->b] == 9 || v_imm_val[in->b] == 10)) ||
                     ((in->op == LI_SHL || in->op == LI_LSHR || in->op == LI_ASHR) && (in->ty == LT_I32 || in->ty == LT_I64) &&
                      v_is_imm[in->b] && v_imm_val[in->b] >= 1 && v_imm_val[in->b] < (in->ty == LT_I64 ? 64u : 32u)) ||
+                    ((in->op == LI_ROL || in->op == LI_ROR) && (in->ty == LT_I32 || in->ty == LT_I64) && v_is_const[in->b]) ||
                     (in->op == LI_AND && (in->ty == LT_I32 || in->ty == LT_I64) && v_is_const[in->b] &&
                      enc_and_imm(in->ty == LT_I64, 0, 0, v_imm_val[in->b], &and_tmp)) ||
                     (in->op == LI_STORE && cx->vreg_slot_alias[in->a] == UINT32_MAX && v_is_imm[in->b] && v_imm_val[in->b] == 0) ||
@@ -2720,6 +2759,95 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                 last_dbg_col = in->col;
             }
             bool sf = (in->ty == LT_I64 || in->ty == LT_PTR);
+            /* General nested-select critical-path shortening via ARM64 CCMP:
+             *   i0: c_in  = icmp(A, B, cc_in)
+             *   i1: inner = select(c_in, A, B)  [or select(c_in, B, A)]
+             *   i2: c_out = icmp(P, Q, cc_out)
+             *   i3: dst   = select(c_out, X, inner) [or select(c_out, inner, X)]
+             * Lowered as: cmp P, Q; csel x11, X, B, cc_x; ccmp A, B, #false(cc_in), !cc_x; csel dst, A, x11, cc_in.
+             * Reduces the latency chain through A from 3 cycles (cmp->csel->csel) to 2 cycles (ccmp->csel). */
+            if (!sel_fused_v && in->op == LI_ICMP &&
+                (in->src_ty == LT_I32 || in->src_ty == LT_I64) &&
+                in->dst && v_use_cnt[in->dst] == 1 && !v_is_imm[in->a] && !v_is_imm[in->b]) {
+                uint32_t k1 = ii + 1;
+                while (k1 < emit_len &&
+                       ((bb->insts.items[k1].op == LI_SLOT_ADDR && v_use_cnt[bb->insts.items[k1].dst] == 0) ||
+                        (bb->insts.items[k1].op == LI_CONST && v_is_const[bb->insts.items[k1].dst] && !v_const_needed[bb->insts.items[k1].dst])))
+                    k1++;
+                uint32_t k2 = k1 + 1;
+                while (k2 < emit_len &&
+                       ((bb->insts.items[k2].op == LI_SLOT_ADDR && v_use_cnt[bb->insts.items[k2].dst] == 0) ||
+                        (bb->insts.items[k2].op == LI_CONST && v_is_const[bb->insts.items[k2].dst] && !v_const_needed[bb->insts.items[k2].dst])))
+                    k2++;
+                uint32_t k3 = k2 + 1;
+                while (k3 < emit_len &&
+                       ((bb->insts.items[k3].op == LI_SLOT_ADDR && v_use_cnt[bb->insts.items[k3].dst] == 0) ||
+                        (bb->insts.items[k3].op == LI_CONST && v_is_const[bb->insts.items[k3].dst] && !v_const_needed[bb->insts.items[k3].dst])))
+                    k3++;
+                if (k3 < emit_len) {
+                    const LirInst *i1 = &bb->insts.items[k1];
+                    const LirInst *i2 = &bb->insts.items[k2];
+                    const LirInst *i3 = &bb->insts.items[k3];
+                    bool i1_direct = (i1->a == in->a && i1->b == in->b);
+                    bool i1_swapped = (i1->a == in->b && i1->b == in->a);
+                    bool i3_b_inner = (i3->b == i1->dst && i3->a != i1->dst);
+                    bool i3_a_inner = (i3->a == i1->dst && i3->b != i1->dst);
+                    LirVReg x_reg = i3_b_inner ? i3->a : i3->b;
+                    if (i1->op == LI_SELECT && i1->ty == in->src_ty && i1->nargs == 1 &&
+                        f->call_args.items[i1->first_arg] == in->dst &&
+                        (i1_direct || i1_swapped) && i1->dst && v_use_cnt[i1->dst] == 1 &&
+                        i2->op == LI_ICMP &&
+                        (i2->src_ty == LT_I8 || i2->src_ty == LT_I16 || i2->src_ty == LT_I32 ||
+                         i2->src_ty == LT_I64 || i2->src_ty == LT_PTR) &&
+                        i2->dst && v_use_cnt[i2->dst] == 1 &&
+                        i2->a != i1->dst && i2->b != i1->dst &&
+                        i3->op == LI_SELECT && i3->ty == i1->ty && i3->nargs == 1 &&
+                        f->call_args.items[i3->first_arg] == i2->dst &&
+                        (i3_b_inner || i3_a_inner) && !v_is_imm[x_reg]) {
+                        bool sf_in = (in->src_ty == LT_I64);
+                        bool sf_out = (i2->src_ty == LT_I64 || i2->src_ty == LT_PTR);
+                        bool sgn_out = (i2->cond == LC_SLT || i2->cond == LC_SLE ||
+                                        i2->cond == LC_SGT || i2->cond == LC_SGE);
+                        uint32_t cc_in = lir_cond_to_arm64(in->cond) ^ (i1_swapped ? 1u : 0u);
+                        uint32_t cc_x = lir_cond_to_arm64(i2->cond) ^ (i3_a_inner ? 1u : 0u);
+                        uint32_t rp = vreg_in(cx, 9, i2->a);
+                        if ((i2->src_ty == LT_I32 || i2->src_ty == LT_I64 || i2->src_ty == LT_PTR) && v_is_imm[i2->b]) {
+                            emit32(cx, enc_subs_imm(sf_out, 31, rp, (uint32_t)v_imm_val[i2->b]));
+                        } else if ((i2->src_ty == LT_I8 || i2->src_ty == LT_I16) && !sgn_out && v_is_imm[i2->b]) {
+                            if (!(i2->src_ty == LT_I8 && v_zext8[i2->a])) {
+                                emit_ext(cx, 9, rp, i2->src_ty, false);
+                                rp = 9;
+                            }
+                            uint32_t imm = (uint32_t)(v_imm_val[i2->b] & (i2->src_ty == LT_I8 ? 0xFFu : 0xFFFFu));
+                            emit32(cx, enc_subs_imm(false, 31, rp, imm));
+                        } else {
+                            uint32_t rq = vreg_in(cx, 10, i2->b);
+                            if (i2->src_ty == LT_I8 || i2->src_ty == LT_I16) {
+                                if (!(!sgn_out && i2->src_ty == LT_I8 && v_zext8[i2->a])) {
+                                    emit_ext(cx, 9, rp, i2->src_ty, sgn_out);
+                                    rp = 9;
+                                }
+                                if (!(!sgn_out && i2->src_ty == LT_I8 && v_zext8[i2->b])) {
+                                    emit_ext(cx, 10, rq, i2->src_ty, sgn_out);
+                                    rq = 10;
+                                }
+                            }
+                            emit32(cx, enc_subs_reg(sf_out, 31, rp, rq));
+                        }
+                        uint32_t rx = vreg_in(cx, 9, x_reg);
+                        uint32_t rb = vreg_in(cx, 10, in->b);
+                        emit32(cx, enc_csel(sf_in, 11, rx, rb, cc_x));
+                        uint32_t ra = vreg_in(cx, 9, in->a);
+                        uint32_t rb2 = vreg_in(cx, 10, in->b);
+                        emit32(cx, enc_ccmp_reg(sf_in, ra, rb2, arm64_nzcv_false(cc_in), cc_x ^ 1u));
+                        uint32_t rd = vreg_dst(cx, 9, i3->dst);
+                        emit32(cx, enc_csel(sf_in, rd, ra, 11, cc_in));
+                        vreg_commit(cx, rd, i3->dst);
+                        ii = k3;
+                        continue;
+                    }
+                }
+            }
             switch (in->op) {
             case LI_CONST: {
                 if (v_is_const[in->dst] && !v_const_needed[in->dst])
@@ -3200,7 +3328,7 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
             case LI_MUL: {
                 if (v_sh_val[in->dst] && !v_sh_needed[in->dst])
                     break;
-                uint32_t ra = vreg_in(cx, 9, in->a), rd = vreg_dst(cx, 9, in->dst);
+                uint32_t rd = vreg_dst(cx, 9, in->dst);
                 /* Helper: find the next real instruction after skipping zero-cost promoted-slot/const/zext no-ops. */
                 uint32_t fuse_jj = ii + 1;
                 if (v_use_cnt[in->dst] == 1) {
@@ -3226,20 +3354,29 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                     }
                 }
                 uint32_t sh = 0;
-                if ((in->ty == LT_I32 || in->ty == LT_I64) && v_is_imm[in->b] && is_pow2_shift(v_imm_val[in->b], &sh)) {
+                bool mul_a_imm = (!v_is_imm[in->b] && v_is_imm[in->a]);
+                LirVReg mul_x = mul_a_imm ? in->b : in->a;
+                LirVReg mul_k = mul_a_imm ? in->a : in->b;
+                if ((in->ty == LT_I32 || in->ty == LT_I64) && v_is_imm[mul_k] && is_pow2_shift(v_imm_val[mul_k], &sh)) {
+                    uint32_t rx = vreg_in(cx, 9, mul_x);
                     if (sh == 0) {
-                        if (rd != ra) emit32(cx, enc_orr(sf, rd, 31, ra));
+                        if (rd != rx) emit32(cx, enc_orr(sf, rd, 31, rx));
                     } else {
-                        emit32(cx, enc_lsl_imm(sf, rd, ra, sh));
+                        emit32(cx, enc_lsl_imm(sf, rd, rx, sh));
                     }
-                } else if ((in->ty == LT_I32 || in->ty == LT_I64) && v_is_imm[in->b] &&
-                           (v_imm_val[in->b] == 3 || v_imm_val[in->b] == 5 ||
-                            v_imm_val[in->b] == 9 || v_imm_val[in->b] == 10)) {
-                    uint64_t mv = v_imm_val[in->b];
-                    if (mv == 3) emit32(cx, enc_add_lsl(sf, rd, ra, ra, 1));
-                    else if (mv == 5) emit32(cx, enc_add_lsl(sf, rd, ra, ra, 2));
-                    else if (mv == 9) emit32(cx, enc_add_lsl(sf, rd, ra, ra, 3));
+                } else if ((in->ty == LT_I32 || in->ty == LT_I64) && v_is_imm[mul_k] &&
+                           (v_imm_val[mul_k] == 3 || v_imm_val[mul_k] == 5 || v_imm_val[mul_k] == 7 ||
+                            v_imm_val[mul_k] == 9 || v_imm_val[mul_k] == 10)) {
+                    uint32_t rx = vreg_in(cx, 9, mul_x);
+                    uint64_t mv = v_imm_val[mul_k];
+                    if (mv == 3) emit32(cx, enc_add_lsl(sf, rd, rx, rx, 1));
+                    else if (mv == 5) emit32(cx, enc_add_lsl(sf, rd, rx, rx, 2));
+                    else if (mv == 7) {
+                        emit32(cx, enc_lsl_imm(sf, 10, rx, 3));
+                        emit32(cx, enc_sub_reg(sf, rd, 10, rx));
+                    } else if (mv == 9) emit32(cx, enc_add_lsl(sf, rd, rx, rx, 3));
                     else { /* 10 = (x * 5) << 1; fuse single-use `x * 10 + y` -> `add tmp, x, x, lsl #2; add dst, y, tmp, lsl #1` */
+                        uint32_t ra = rx;
                         if (fuse_jj < emit_len && v_use_cnt[in->dst] == 1) {
                             const LirInst *nx = &bb->insts.items[fuse_jj];
                             if (nx->op == LI_ADD && nx->ty == in->ty &&
@@ -3262,6 +3399,7 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                         emit32(cx, enc_lsl_imm(sf, rd, rd, 1));
                     }
                 } else {
+                    uint32_t ra = vreg_in(cx, 9, in->a);
                     /* Fuse single-use LI_MUL followed by LI_ADD/LI_SUB (skipping zero-cost no-ops) into MADD/MSUB. */
                     if (fuse_jj < emit_len && (in->ty == LT_I32 || in->ty == LT_I64) &&
                         v_use_cnt[in->dst] == 1) {
@@ -3596,7 +3734,7 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
             case LI_ROR: {
                 uint32_t ra = vreg_in(cx, 9, in->a), rd = vreg_dst(cx, 9, in->dst);
                 uint32_t bits = sf ? 64u : 32u;
-                if (v_is_imm[in->b]) {
+                if (v_is_const[in->b]) {
                     uint32_t amt = (uint32_t)(v_imm_val[in->b] & (bits - 1));
                     if (in->op == LI_ROL) amt = (bits - amt) & (bits - 1);
                     if (amt == 0) {
