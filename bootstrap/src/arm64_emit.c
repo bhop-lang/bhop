@@ -1886,7 +1886,7 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
         const LirBlock *bb = &f->blocks.items[bi];
         for (uint32_t ii = 0; ii < bb->insts.len; ii++) {
             const LirInst *in = &bb->insts.items[ii];
-            if (in->op == LI_ADD && (in->ty == LT_PTR || in->ty == LT_I64)) {
+            if (in->op == LI_ADD && (in->ty == LT_PTR || in->ty == LT_I64) && !cx->vreg_is_remat_fp[in->dst]) {
                 /* Scan forward in the same block for a LI_LOAD/LI_STORE consumer, stopping on calls
                  * or stores that overwrite a promoted-slot register used as base/index. */
                 const LirInst *nx = NULL;
@@ -3126,6 +3126,12 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                             uint32_t ri = vreg_in(cx, 11, v_addr_idx[in->a]);
                             uint32_t rd = vreg_dst(cx, 10, in->dst);
                             emit_mem_load_idx(cx, in->ty, rd, rb, ri);
+                            vreg_commit(cx, rd, in->dst);
+                        } else if (cx->vreg_is_remat_add[in->a] &&
+                                   (cx->vreg_remat_add_imm[in->a] % arm64_lir_type_size(in->ty)) == 0 &&
+                                   (cx->vreg_remat_add_imm[in->a] / arm64_lir_type_size(in->ty)) < 4096) {
+                            uint32_t rd = vreg_dst(cx, 10, in->dst);
+                            emit_mem_load_off(cx, in->ty, rd, cx->vreg_remat_add_reg[in->a], cx->vreg_remat_add_imm[in->a]);
                             vreg_commit(cx, rd, in->dst);
                         } else {
                             uint32_t ra = vreg_in(cx, 9, in->a);

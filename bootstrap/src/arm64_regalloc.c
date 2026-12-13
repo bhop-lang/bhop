@@ -1076,6 +1076,8 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
      * and dedicated FP registers d16..d31 (caller-saved when !has_v16) + d8..d15 (callee-saved). */
     uint32_t reg_end[32];
     memset(reg_end, 0, sizeof reg_end);
+    LirVReg reg_owner[32];
+    memset(reg_owner, 0, sizeof reg_owner);
     uint32_t freg_end[32];
     memset(freg_end, 0, sizeof freg_end);
     uint32_t spill_end[256];
@@ -1257,6 +1259,25 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
             }
             continue;
         }
+        /* Fold constant-offset pointer adds (&stack_arr[c] and &readonly_slot_ptr[c]) directly
+         * into ARM64 [sp/x29/base, #imm] addressing instead of burning registers on address temps. */
+        if (din->op == LI_ADD && din->ty == LT_PTR) {
+            if (ls_fp_slot[v] != UINT32_MAX) {
+                cx->vreg_is_remat_fp[v] = true;
+                continue;
+            }
+            if (din->a && din->a <= nv && din->b && din->b <= nv &&
+                ls_is_const[din->b] && ls_const_val[din->b] <= 4095) {
+                uint8_t ar = cx->vreg_reg[din->a];
+                if (ar && reg_is_slot[ar] && !reg_has_slot_write[ar] &&
+                    (ar >= 19 || !cross_call[v])) {
+                    cx->vreg_is_remat_add[v] = true;
+                    cx->vreg_remat_add_reg[v] = ar;
+                    cx->vreg_remat_add_imm[v] = (uint32_t)ls_const_val[din->b];
+                    continue;
+                }
+            }
+        }
         uint8_t chosen = 0;
         if (!cross_call[v]) {
             for (uint32_t r = 12; r <= 15; r++) {
@@ -1277,6 +1298,7 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
         if (chosen) {
             cx->vreg_reg[v] = chosen;
             reg_end[chosen] = u;
+            reg_owner[chosen] = v;
             if (chosen >= 19) used_callee_mask |= (1u << chosen);
         } else if (din->op == LI_SLOT_ADDR ||
                    (din->op == LI_ADD && ls_fp_slot[v] != UINT32_MAX)) {
@@ -1291,27 +1313,57 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
                    (din->ty == LT_PTR || din->ty == LT_I64) &&
                    din->a && din->a <= nv &&
                    din->b && din->b <= nv &&
-                   cx->vreg_reg[din->a] >= 19 &&
-                   cx->vreg_reg[din->a] <= 28 &&
+                   cx->vreg_reg[din->a] &&
+                   reg_is_slot[cx->vreg_reg[din->a]] &&
                    !reg_has_slot_write[cx->vreg_reg[din->a]] &&
-                   (reg_is_slot[cx->vreg_reg[din->a]] ||
-                    (use_pos[din->a] >= u && live_start[din->a] < d)) &&
+                   (cx->vreg_reg[din->a] >= 19 || !cross_call[v]) &&
                    ls_is_const[din->b] &&
                    ls_const_val[din->b] <= 4095) {
-            /* Rematerialize spilled `callee_saved_reg + imm12` at use sites (single ADD) instead of spilling. */
+            /* Rematerialize spilled `readonly_slot_reg + imm12` at use sites (single ADD) instead of spilling. */
             cx->vreg_is_remat_add[v] = true;
             cx->vreg_remat_add_reg[v] = cx->vreg_reg[din->a];
             cx->vreg_remat_add_imm[v] = (uint32_t)ls_const_val[din->b];
         } else {
-            uint32_t si = UINT32_MAX;
-            for (uint32_t k = 0; k < nspills; k++) {
-                if (spill_end[k] <= d) { si = k; spill_end[k] = u; break; }
+            /* Furthest-end-point eviction: if a currently-active linear-scan vreg dies
+             * strictly later than `v`, evict it to a fresh spill slot so short-lived
+             * intermediates stay in registers under pressure. */
+            uint8_t evict_r = 0;
+            uint32_t best_end = u;
+            if (!cross_call[v]) {
+                for (uint32_t r = 12; r <= 15; r++) {
+                    if (reg_owner[r] && reg_end[r] > best_end) { best_end = reg_end[r]; evict_r = (uint8_t)r; }
+                }
+                if (!used_at_call[v]) {
+                    for (uint32_t r = 1; r <= 7; r++) {
+                        if (reg_owner[r] && reg_end[r] > best_end) { best_end = reg_end[r]; evict_r = (uint8_t)r; }
+                    }
+                }
             }
-            if (si == UINT32_MAX) {
-                if (nspills < 256) { si = nspills++; spill_end[si] = u; }
+            for (uint32_t r = next_callee; r <= 28; r++) {
+                if (reg_owner[r] && reg_end[r] > best_end) { best_end = reg_end[r]; evict_r = (uint8_t)r; }
+            }
+            if (evict_r) {
+                LirVReg ev = reg_owner[evict_r];
+                cx->vreg_reg[ev] = 0;
+                uint32_t si;
+                if (nspills < 256) { si = nspills++; spill_end[si] = reg_end[evict_r]; }
                 else si = 256u + extra_spills++;
+                v_spill_idx[ev] = si;
+                cx->vreg_reg[v] = evict_r;
+                reg_end[evict_r] = u;
+                reg_owner[evict_r] = v;
+                if (evict_r >= 19) used_callee_mask |= (1u << evict_r);
+            } else {
+                uint32_t si = UINT32_MAX;
+                for (uint32_t k = 0; k < nspills; k++) {
+                    if (spill_end[k] <= d) { si = k; spill_end[k] = u; break; }
+                }
+                if (si == UINT32_MAX) {
+                    if (nspills < 256) { si = nspills++; spill_end[si] = u; }
+                    else si = 256u + extra_spills++;
+                }
+                v_spill_idx[v] = si;
             }
-            v_spill_idx[v] = si;
         }
     }
 

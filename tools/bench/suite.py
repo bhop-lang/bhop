@@ -8,6 +8,7 @@ import sys
 
 RUNNERS = {
     "algorithms": "algorithm_compare.py",
+    "digest": "digest_compare.py",
     "graph": "graph_compare.py",
     "json": "json_compare.py",
     "regex": "re_compare.py",
