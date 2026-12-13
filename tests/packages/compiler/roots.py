@@ -52,6 +52,20 @@ fn Token.drop(mut self) {}
     assert 'missing-main' in build('--emit-obj', obj, expected=1)
     source.write_text('@export("same") fn a() {}\n@export("same") fn b() {}\n')
     assert 'duplicate' in build('--emit-obj', obj, expected=1)
-    source.write_text('@used var table: u32 = 1;\n')
-    assert 'unsupported-lowering' in build('--emit-obj', obj, expected=1)
-    assert obj.read_bytes() == data
+    source.write_text('''@used var table: u32 = 0x12345678;
+@used var workspace: u64 = 0;
+@used let delta: i16 = -123;
+@used let enabled: bool = true;
+var ignored: u32 = 7;
+''')
+    for target in ('x86_64-linux', 'aarch64-linux', 'aarch64-macos'):
+        build('--target=' + target, '--emit-obj', obj)
+        data = obj.read_bytes()
+        assert all(name in data for name in (b'table', b'workspace', b'delta', b'enabled'))
+        assert b'ignored' not in data and b'bhop_' not in data
+        assert b'\x78\x56\x34\x12' in data and b'\x85\xff' in data
+    for unsupported in ('@used once let answer: i32 = 1;',
+                        '@used var table: [2]u32 = [_]u32{ 1, 2 };'):
+        source.write_text(unsupported + '\n')
+        assert 'unsupported-lowering' in build('--emit-obj', obj, expected=1)
+        assert obj.read_bytes() == data

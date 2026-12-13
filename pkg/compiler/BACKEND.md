@@ -253,9 +253,8 @@ visited set deduplicates all bodies. Device readers see all KIR, but CPU LIR
 starts with just the host prefix and appends its own overflow variants. A CPU
 variant index can equal a device-only KIR index; use `LirOrigin` for identity.
 
-Selection does not implement indirect calls, retained data sections or linker
-retention. Unsupported lowering fails rather than silently dropping retained
-data. Hosted scalar exports preserve their C labels and use runtime attachment
+Selection does not implement indirect calls or guarantee linker retention.
+Unsupported lowering fails rather than silently dropping retained data. Hosted scalar exports preserve their C labels and use runtime attachment
 hooks. General C ABI classification and section/linkage policy remain separate.
 Run `tests/packages/compiler/roots.py build/bhopc-ng` with Python to exercise
 C linkage (using test hooks), implicit drops and no-main failure paths.
@@ -343,8 +342,32 @@ definition satisfies the name. A shared overflow stub reports the first check
 that requested it. This inventory covers emitted references, not transitive
 requirements of linked libraries. It does not enforce freestanding policy.
 
-Next: section-relative symbols and relocations, independent linkage, alignment,
-zero-fill and retention, then validation against runtime policy.
+### Stage 4: section-aware objects (in progress)
+
+`AOTObject.sections` owns code, read-only data, writable data and zero-fill.
+Section zero holds native code. Definitions and relocation sites use offsets
+relative to their own section. Resolve symbols after collecting definitions:
+locals precede globals and imports. ELF adds a null symbol and uses one RELA
+table per relocated section. Mach-O adds the section address to each defined
+symbol value. Both support native calls and absolute 64-bit data references;
+use zero-filled pointer slots and zero addends for portable data references.
+
+The shared layout requires power-of-two byte alignment and puts zero-fill last.
+Zero-fill contributes to memory size only. Section retention maps to
+SHF_GNU_RETAIN or S_ATTR_NO_DEAD_STRIP; it is not per-symbol retention.
+The host package test links an initialized pointer to a local constant and
+checks aligned, writable zero-fill. Cross-target serialization does not prove
+linker retention or execution on those targets.
+
+`static_data.bhop` lowers explicitly retained global scalars through KIR and
+LIR. It accepts boolean literals and integer expressions supported by the
+checked wide-integer evaluator up to 64-bit storage. Immutable values use
+read-only storage; mutable zero values use zero-fill. These definitions are
+local, naturally aligned and grouped into retained sections by storage class.
+No executable initialization code or runtime dependency is introduced.
+
+Global accesses, aggregate initializers, once and task-local storage, custom
+placement and runtime policy remain open.
 
 ### Implementation notes
 
