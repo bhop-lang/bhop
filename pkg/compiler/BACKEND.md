@@ -1,0 +1,257 @@
+# The bhopc-ng backend boundary
+
+The aim is to add native optimizations and device emitters without making one
+backend depend on the representation chosen by another. Bootstrap already has
+an important ordering constraint: `bootstrap/src/main.c` calls
+`kernel_emit_table_c` **before** `kir_opt_program`. A device needs typed places,
+helper calls and workgroup storage. Host lowering can erase all three. Conversely,
+a GPU should never need to understand host stack slots or a host calling convention.
+
+## What runs now
+
+`cmd/bhopc-ng/main.bhop` resolves a `BackendPlan` before loading source. Its
+loader methods keep the selected target, runtime profile, output mode and
+optimization policy on `Program` and `CheckedProgram`. Standalone loader
+functions default to the host. A different plan cannot reuse checked bodies.
+`cmd/bhopc-ng/build.bhop` checks the executable and validates main. It passes
+`Program` (source and ASTs) and its matching `CheckedProgram` (types, symbols,
+resolved expressions and selected bodies) to `BackendPlan.compile_host`.
+`BackendPlan.compile` is the library path for a host plus device jobs. Both use
+`backend.bhop`:
+
+```
+source + checked body order
+  -> lower_program_to_kir -> flow checks and drop elaboration
+  -> typed control-flow graph (KirModule)
+       | borrow for zero or more device jobs -> owned KernelArtifact list
+       | move to host after last borrow
+       v
+     lower_kir_with_sources -> CPU LirModule -> optional optimize_lir
+       + validated TargetSpec + device artifacts = BackendUnit
+       -> emit_object (host code and relocations -> Mach-O or ELF bytes)
+       -> driver installs object or links with hosted runtime
+```
+
+A source error returns null with `DiagBag` populated. Target or emitter failure
+returns an error, never a partial unit. The driver owns paths, link arguments,
+runtime discovery and installing the executable. It does **not** request devices
+or embed artifacts yet. `emit_object` serializes only the CPU product. The device
+callback in `backend_test.bhop` tests the boundary, not a shader compiler.
+
+The host runs the existing local propagation, CFG simplification, loop-invariant
+code motion, local common-subexpression elimination and dead-code cleanup in
+`lir_opt.bhop`. `optimize = false` bypasses these, not flow checks, drops or
+language semantics. This is not a mapping of bootstrap's optimization levels.
+The current AOT emitters use frame slots; the separate VM JIT paths use
+`regalloc.bhop`. Sharing LIR does not imply identical entry, trap or frame ABIs.
+
+## Information that must survive
+
+| Producer | Consumer and invariant |
+| --- | --- |
+| Body selection | `body_order` gives KIR indices. Resolve requests via `sym_to_fn_idx`, not name or declaration order. Calls and destructor edges refer to this same graph. The executable selector starts at main; future manifest roots must enter selection **before** lowering, including dependencies not reachable from main. A missing body is an error today. |
+| Checked files | Keep `mod_id`, symbol and file identity alongside types, fields, variants, modes and source spans. The device callback borrows all tables synchronously. Do not copy the AST into a job or infer a type from emitted text. |
+| Typed KIR | Keep local and projection identity, copy vs move, drop flags, workgroup address space and call operands until their last semantic consumer. An entry is `kernel fn`; `kernel? fn` helpers inherit overflow policy. Host and device are not mutually exclusive uses of a body. |
+| Host lowering | `LirFunc.fn_idx` is the **output** index. `LirOrigin` records the input KIR index, symbol and effective wrapping policy, including appended wrapping helpers. A JIT function may have no origin. Never parse `.wrapping` suffixes. Keep the existing source path and instruction location through rewrites; cross-file inlining will need per-site file identity too. |
+| Target selection | Keep the host spec attached to the unit through object emission. Accept ARM64 Darwin/Mach-O, ARM64 Linux/ELF and SysV x86-64 Linux/ELF only. A descriptor alone does not provide a writer, linker or cross-target semantic layout. Device kind/version/exactness are independent of host CPU features. |
+| Device emission | A request names one resolved symbol and one variant. The caller expands versions and resolves duplicates. Validate all roots first, then emit in request order. Only `Unsupported` on an optional job may be skipped. Return owned bytes (length, not a C string), grid rank, buffer count, argument size, group limit and map kind. Keep source name and variant with the payload for `runtime/bhop_kernel_table.h`. Do not cast language records to that C layout. |
+
+Indices are compilation-local, not incremental cache keys. Cache a body by
+stable instance and dependency fingerprints, including arithmetic policy, target
+and relevant options. A device variant also depends on reachable helpers,
+version and exactness. Never reuse a host-optimized body as the device input.
+
+## Bootstrap map and integration order
+
+The following describes the **C reference**, not features already ported. File
+names in this section are relative to `bootstrap/src/`.
+
+### Host
+
+1. **Semantic transformations** (`kplace.c`, `kir_opt.c`). Classify effects on
+   projected places before flattening aggregates. Propagate possible concurrency
+   over call edges; cleanup and control-flow rewrites are not universally safe
+   across task boundaries. Last-use retain-to-move, drop elaboration, retain/drop
+   cancellation, destination propagation and tagged unwrap folding interact.
+   Bottom-up inlining can expose new opportunities, so rerun affected cleanup.
+   Put these mutations after the device fork, never in the shared check path.
+2. **Representation and call summaries** (`lir_lower.c`, `lir_lower_builtin.c`,
+   `lir_lower_simd.c`). Bootstrap computes readonly and argument-memory facts to
+   a fixed point across calls. Escape and mutation facts govern direct aggregate
+   returns, return-slot reuse and immutable aliases. Carry proven effects onto
+   calls, not just a source `pure` bit. Unknown calls invalidate cached memory;
+   a SIMD lane store writes memory. Preserve width, sign, checked vs modular
+   arithmetic, trap site, alignment, by-reference arguments and hidden results.
+   ng currently flattens aggregates into words. Before expanding ABI coverage,
+   use one target-aware layout and call classification for caller and callee;
+   `layout.bhop` now uses the selected OS for zero-sized layouts.
+3. **CPU-independent optimization** (`lir_opt*.c`, `lir_ssa_ir.c`). Split
+   nonescaping aggregate fields, forward loads/copies and eliminate dead stores.
+   Promote eligible slots to single static assignment (SSA) values for sparse
+   constant propagation. Dominance, loop and difference-bound proofs enable
+   check removal and hoisting; counted and strided loops have specific SIMD
+   transforms. A later explicit SSA round combines ranges with global value
+   numbering, then resolves phi nodes into edge copies before final cleanup.
+   ng vregs can be redefined. Do not assume one definition per vreg, or remove
+   an unused checked operation just because its value is dead.
+4. **Machine preparation** (`lir_liveness.c`, `arm64_regalloc.c`,
+   `x86_64_emit.c`). Share CFG-based loop depth, cold blocks and spill weights;
+   distinguish addressable slots from virtual values. Compute live ranges after
+   the last CFG rewrite. Keep register classes, reserved scratch registers,
+   call clobbers, stack alignment and saved-register sets target specific.
+   Bootstrap's x86 emitter uses the shared stack-slot coloring helper.
+5. **Machine-specific choices.** ARM64 promotes scalar/vector slots, coalesces
+   copies and allocates temporaries. `arm64_sched.c` schedules critical paths
+   **after** allocation within safe machine regions. Flags, memory dependencies,
+   calls, traps, branches, fixups and relocations constrain movement. x86-64
+   exploits dying operands for two-address instructions and has fixed-register
+   constraints such as SHA-NI's implicit XMM0. `x86_64_scan.c` runs at O3 before
+   allocation: it guards narrow SIMD lanes and resumes the scalar loop on a
+   failed guard. Neither transformation belongs in generic LIR cleanup. Keep
+   feature probing distinct from lowering ARM SHA-256/512 and x86 SHA intrinsics.
+6. **Packaging** (`native.h`, `macho_emit.c`, `elf_emit.c`, `coff_emit.c`).
+   Preserve symbol visibility, section offsets, relocations and debug ranges
+   until code layout is final. Bootstrap also has a C generator and COFF writer;
+   neither is an ng fallback. A future C path should consume semantic IR, not
+   reverse-engineer machine LIR.
+
+### Devices
+
+`kernel_target.c` handles manifest scope, explicit vs opportunistic requests,
+version floors and table construction. Keep eligibility and specialization in
+individual emitters. An optimization legal for one version must not mutate KIR
+seen by another. Share analyses only where the proof assumptions match.
+
+| Reference | Approach and required inputs |
+| --- | --- |
+| `msl_emit.c` (Metal) | Walk reachable helpers for workgroup storage, pass that storage into inline helpers, reconstruct structured branches/loops with a block-dispatch fallback. Preserve subgroup IDs, barriers, tile shape and scratch lifetime for SIMD-group operations and reductions. |
+| `ptx_emit.c` | Specialize reachable blocks using target queries, inline helpers, keep 64-bit index and slice length semantics. Dominators, affine indices, bounds and loop cost drive check hoisting and selective unrolling. Tile register eligibility, storage coloring and adjacent multiply/add fusion need use counts, shapes and target capabilities. |
+| `hlsl_emit.c` (D3D12) | Restricted u32/f32 scalar maps and indexed f32 kernels. The host chooses physical group shape. Preserve logical IDs, buffer bindings and checked failure before invalid accesses. Do not infer collective support from a map signature. |
+| `ane_emit.c` | Lower a restricted elementwise graph with one to eight f16/f32 inputs. Convert simple diamonds with a common join to selects. Reject unsupported control flow rather than treating ANE like a general GPU. |
+
+## Freestanding design constraints
+
+Antti's boot experiment (#13) needed hosted runtime stubs even for unused
+library functions. That is a useful acceptance test: an object exporting one
+entry that uses streaming digest code should need neither main nor an allocator
+just because the same module contains allocating helpers. The following are
+**design decisions for future work**, not implemented flags or settled language
+syntax. Keep the CPU/device fork: an OS kernel is a CPU program, not a compute
+`kernel fn`. Here the CPU target need not be the machine running the compiler.
+
+### Resolve the build before loading source (#13, #28, #31)
+
+- Separate machine and data layout (architecture, ABI, object format), execution
+  environment (hosted services or explicit hooks), output (object or linked
+  program) and code generation policy. A hosted object is valid too. Do not
+  infer a runtime from ELF, or assume a freestanding build is Unix.
+- The driver now resolves the target before file suffix selection, `@when`,
+  imports, layout and checking, lowering and emission. `_unix` explicitly
+  selects Linux and macOS. Current profiles are little-endian and 64-bit.
+  `--emit-obj` bypasses linking, not hosted runtime assumptions. Freestanding
+  code generation is rejected until the policy and hook guarantees below exist.
+  Include these inputs in future cache keys at the first phase they affect.
+- Check unavailable OS modules at import time. For mixed modules, account for
+  services used by reachable code, not every declaration. Fixed-buffer formatting
+  and explicit allocation are library choices; do not make all collections or
+  formatting synonymous with an ambient heap. Keep task-runtime availability
+  separate from hardware atomic support.
+
+### Plan roots, symbols and runtime requirements (#13, #28, #30)
+
+- Generalize main-based selection to a set of roots: optional startup, exported
+  entries, retained data/functions and requested device entries. Follow function
+  addresses, global initializers and drop edges as well as calls. Keep device-only
+  reachability distinct from the CPU emission set even when both share KIR.
+- Record linkage, external name, definition vs import, section, alignment,
+  retention and zero-fill separately from source names. Move `bhop_main`
+  rewriting out of generic symbol spelling. Replace the single text buffer with
+  sections and section-relative symbols/relocations before implementing placement.
+  Compiler retention alone cannot guarantee linker retention: use format-specific
+  retention or an explicit linker-script contract. Share field offsets between
+  constant evaluation, foreign ABI classification and lowering.
+- Track compiler-required services with the originating span. Check after
+  optimization and again against the actual object's undefined references,
+  distinguishing declared foreign dependencies from implicit helpers. Even
+  scalar code can acquire `bhop_aot_integer_cast` in `kir.bhop` or
+  `bhop_aot_arithmetic` in `aot.bhop`. Skipping the linker is insufficient.
+  Preserve checked traps via permitted hooks or native lowering; diagnose
+  unsupported requirements rather than silently dropping checks. The final hook
+  ABI is open. Object output must not require the hosted runtime archive.
+
+### Give each function a machine contract (#27, #28, #30)
+
+Carry the calling convention, permitted register classes, stack/red-zone and
+probe policy, and required CPU features through specialization and inlining.
+Keep the code model available to address selection and relocations. Distinguish
+features guaranteed by the target, instructions allowed in a specialized body,
+and runtime detection. A runtime test does not raise the baseline. Do not inline
+specialized code into an incompatible caller. A ban on implicit SIMD applies to
+copies, zeroing, register allocation and spills, not just vectorization. Reject
+unsupported calling conventions rather than emitting an ordinary frame. Keep
+whole assembly files and their include dependencies in the driver build graph.
+
+### Preserve effects through scheduling (#14, #15, #27, #29, #30)
+
+The GCC-style draft (#14) and structured alternative (#27) need not choose the
+IR syntax. Normalize either into typed operand lists with explicit uses, defs,
+ties, early/late writes, fixed registers, classes, immediate alternatives,
+memory places and clobbers (including flags). Use a side table for variable
+operands, not the single `LirInst.dst` or an opaque call. Allocation must see
+these constraints before choosing registers. A C fallback is not available in
+ng and must not silently bypass machine policy.
+
+Keep these properties independent in KIR and LIR:
+
+- Address, width, guaranteed alignment and read/write footprint. Unaligned is
+  not synonymous with volatile.
+- Observable execution: a volatile access must occur exactly once at its width
+  and in volatile order, even for an unused result. It is not a hardware fence.
+- Atomic operation and ordering, including separate success/failure orders for
+  compare-exchange. Distinguish compiler barriers from hardware fences.
+- Register clobbers and actual calls. PR #15 uses pseudo-calls conservatively;
+  ng's `lir_op_is_call` also affects register allocation. An observable read
+  need not clobber caller-saved registers. A readonly function can still contain
+  an observable operation, so readonly alone cannot authorize call elimination.
+
+Test at optimized and baseline settings: inspect undefined symbols and retained
+sections of a no-main object, select target-specific files on a different host,
+check instruction classes for aggregate copies, and verify that a polling loop
+reloads and adjacent volatile stores survive. Test both CPU emitters; an object
+inspection is not a boot test.
+
+## Development checklist
+
+- [x] Establish the backend skeleton and test the host/device boundary.
+- [x] **1. Compilation environment.** Resolve the target before loading source.
+  Propagate layout, runtime policy, code generation restrictions and output mode
+  through checking and emission without changing hosted defaults.
+- [ ] **2. Reachability.** Support exports, retained symbols, data initializers,
+  function addresses, drops and independent device roots without requiring main.
+- [ ] **3. Effects.** Build KIR call summaries and preserve volatile accesses,
+  atomic ordering, fences and assembly constraints through LIR.
+- [ ] **4. Runtime and objects.** Track implicit dependencies and emit sections
+  with explicit linkage, alignment, retention and relocations.
+- [ ] **5. Optimization and emission.** Integrate shared optimizations, target
+  lowering and register allocation under per-function ABI and feature constraints.
+  Integrate device emitters at the KIR fork.
+- [ ] **Acceptance.** Run hosted regressions, inspect a no-main digest object for
+  unintended dependencies and prohibited instructions, then boot the #13 demo
+  in QEMU.
+
+### Implementation notes
+
+Start the effect analysis with one exhaustive KIR walker and tests for projected writes,
+helper calls, drops and unknown effects. Build conservative per-body summaries
+from it. Recompute summaries after inlining or call-edge changes. Keep CFG,
+dominance, use counts, alias proofs and liveness as temporary analysis results:
+edge edits invalidate graph facts; operand edits invalidate use and memory
+facts; allocation cannot survive new calls. Bound expensive proofs and fall back
+to unchanged code on budget exhaustion. Avoid a global pass cache until a
+measured cost justifies tracking invalidation.
+
+Then compare optimized and baseline native runs for identical results, panic
+sites and cleanup order. For devices, first add explicit roots and a single
+scalar-map emitter plus table round-trip; test two versions of one kernel and
+compare with the CPU kernel before adding tile or loop optimizations. Object
+serialization tests on another host do not establish native execution parity.

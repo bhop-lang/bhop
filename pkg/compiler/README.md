@@ -2,6 +2,19 @@
 
 `bhopc-ng check` accepts a file or module directory. `bhopc-ng build <input> -o <executable>` type-checks the program and runs KIR flow analysis, LIR optimization, native object emission and host linking. The build currently uses the runtime archive under `bootstrap/build/runtime` in the distribution containing `lib/std`. Scalar calls and control flow work on the supported host targets. The executable body plan starts at the root module’s main function, follows resolved references and destructors into imported modules, and assigns the selected bodies their KIR function indices. Application bodies are type-checked before selection.
 
+## Selecting the compilation target
+
+`check` and `build` default to the host. Pass `--target=<arch>-<os>` to select source files, conditional imports and declarations, and layout before checking. `build -o` links only for the host. To produce a relocatable object without running a linker:
+
+```sh
+build/bhopc-ng check --target=x86_64-linux path/to/module
+build/bhopc-ng build --target=x86_64-linux --emit-obj program.o path/to/module
+```
+
+The object writers support `aarch64-macos` (Mach-O), `aarch64-linux` and `x86_64-linux` (ELF). `aarch64-windows` and `x86_64-macos` are check-only. Object builds still select bodies from `main` and can reference hosted runtime helpers. They are **not freestanding**. Do not combine `--emit-obj` with `-o`, linker flags or C inputs.
+
+See [the backend architecture](BACKEND.md) for the host/device split, stage contracts, bootstrap optimization map and remaining integration work.
+
 ## Reproducing the front-end measurement
 
 From the repository root, with the bootstrap compiler built:
