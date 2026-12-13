@@ -1063,7 +1063,19 @@ void lir_opt_vec_counted_loops(Arena *arena, LirFunc *f, const bool *slot_ok, Li
                             vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_CONST, .ty = LT_I64, .dst = c64, .imm = 64 }));
                             vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_ADD, .ty = LT_I64, .dst = vni, .a = vi, .b = c64 }));
                             vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_STORE, .ty = LT_I64, .a = pi, .b = vni }));
-                            vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_CONST, .ty = LT_I64, .dst = clim, .imm = end_c - 63u }));
+                            uint64_t vec_lim = end_c - 63u;
+                            if (vec_lim >= 4096u) {
+                                LirSlotId lim_slot = f->slots.len;
+                                vec_push(arena, &f->slots, ((LirSlot){ .size = 8, .align = 8, .offset = 0 }));
+                                LirVReg p_lim0 = ++f->nvregs, c_lim0 = ++f->nvregs, p_lim1 = ++f->nvregs;
+                                vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_CONST, .ty = LT_I64, .dst = c_lim0, .imm = vec_lim }));
+                                vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = p_lim0, .slot = lim_slot }));
+                                vec_push(arena, &init_blk.insts, ((LirInst){ .op = LI_STORE, .ty = LT_I64, .a = p_lim0, .b = c_lim0 }));
+                                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = p_lim1, .slot = lim_slot }));
+                                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_LOAD, .ty = LT_I64, .dst = clim, .a = p_lim1 }));
+                            } else {
+                                vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_CONST, .ty = LT_I64, .dst = clim, .imm = vec_lim }));
+                            }
                             vec_push(arena, &loop_blk.insts, ((LirInst){ .op = LI_ICMP, .ty = LT_I8, .src_ty = LT_I64, .cond = LC_ULE, .dst = vgo, .a = vni, .b = clim }));
                             loop_blk.term = (LirTerm){ .kind = LTERM_BR, .val = vgo, .target = b_loop, .other = b_tail };
 

@@ -1021,6 +1021,7 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
                                   in->op == LI_LOAD || in->op == LI_SELECT) &&
                                  (in->ty == LT_I64 || in->ty == LT_PTR);
                     bool ok_32 = (in->op == LI_ADD || in->op == LI_SUB || in->op == LI_MUL ||
+                                  in->op == LI_ADD_OVF || in->op == LI_SUB_OVF ||
                                   in->op == LI_AND || in->op == LI_OR || in->op == LI_XOR ||
                                   in->op == LI_SHL || in->op == LI_LSHR || in->op == LI_ASHR ||
                                   in->op == LI_ROR_IMM || in->op == LI_ROL || in->op == LI_ROR ||
@@ -1267,7 +1268,8 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
                 }
             }
         }
-        if (!chosen) {
+        if (!chosen && !(din->op == LI_CONST && din->imm == 0 &&
+                         din->ty != LT_F32 && din->ty != LT_F64 && cross_call[v])) {
             for (uint32_t r = next_callee; r <= 28; r++) {
                 if (reg_end[r] <= d) { chosen = (uint8_t)r; break; }
             }

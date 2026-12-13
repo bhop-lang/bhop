@@ -335,6 +335,16 @@ static uint32_t enc_orn(bool sf, uint32_t rd, uint32_t rn, uint32_t rm)
     return (sf ? 0xAA200000u : 0x2A200000u) | (rm << 16) | (rn << 5) | rd;
 }
 
+static uint32_t enc_bic(bool sf, uint32_t rd, uint32_t rn, uint32_t rm)
+{
+    return (sf ? 0x8A200000u : 0x0A200000u) | (rm << 16) | (rn << 5) | rd;
+}
+
+static uint32_t enc_eon(bool sf, uint32_t rd, uint32_t rn, uint32_t rm)
+{
+    return (sf ? 0xCA200000u : 0x4A200000u) | (rm << 16) | (rn << 5) | rd;
+}
+
 static uint32_t enc_lslv(bool sf, uint32_t rd, uint32_t rn, uint32_t rm)
 {
     return (sf ? 0x9AC02000u : 0x1AC02000u) | (rm << 16) | (rn << 5) | rd;
@@ -1960,6 +1970,8 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
             if (in->a) {
                 v_use_cnt[in->a]++;
                 bool a_const_folded = (in->op == LI_CHECK_BOUNDS && v_is_imm[in->a] && !v_is_imm[in->b]) ||
+                    (in->op == LI_ADD && v_is_imm[in->a] && !v_is_imm[in->b]) ||
+                    (in->op == LI_SUB && v_is_imm[in->a] && v_imm_val[in->a] == 0) ||
                     (in->op == LI_ADD_OVF && (in->ty == LT_I32 || in->ty == LT_I64) && v_is_imm[in->a] && !v_is_imm[in->b]) ||
                     (in->op == LI_SELECT && v_is_imm[in->a] &&
                      (v_imm_val[in->a] == 0 || (v_imm_val[in->a] == 1 && v_is_imm[in->b] && v_imm_val[in->b] == 0)));
@@ -2052,6 +2064,42 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
             const LirInst *in = &bb->insts.items[ii];
             if (in->dst && v_addr_kind[in->dst] == 4 && v_addr_idx[in->dst] != in->b && v_sh_needed[in->b])
                 v_addr_needed[in->dst] = true;
+        }
+    }
+
+    /* Fold single-use LI_NOT feeding LI_AND/LI_OR/LI_XOR in the same block into ARM64 bic/orn/eon. */
+    LirVReg *v_not_src = arena_alloc(&cx->c->arena, (f->nvregs + 1) * sizeof *v_not_src);
+    bool *v_not_folded = arena_alloc(&cx->c->arena, (f->nvregs + 1) * sizeof *v_not_folded);
+    memset(v_not_src, 0, (f->nvregs + 1) * sizeof *v_not_src);
+    memset(v_not_folded, 0, (f->nvregs + 1) * sizeof *v_not_folded);
+    for (uint32_t bi = 0; bi < f->blocks.len; bi++) {
+        const LirBlock *bb = &f->blocks.items[bi];
+        for (uint32_t ii = 0; ii < bb->insts.len; ii++) {
+            const LirInst *in = &bb->insts.items[ii];
+            if (in->op != LI_NOT || !in->dst || !in->a ||
+                (in->ty != LT_I32 && in->ty != LT_I64) || v_use_cnt[in->dst] != 1)
+                continue;
+            uint8_t src_r = (in->a <= f->nvregs) ? cx->vreg_reg[in->a] : 0;
+            for (uint32_t jj = ii + 1; jj < bb->insts.len && jj <= ii + 8; jj++) {
+                const LirInst *cand = &bb->insts.items[jj];
+                if ((cand->op == LI_AND || cand->op == LI_OR || cand->op == LI_XOR) &&
+                    cand->ty == in->ty &&
+                    (cand->a == in->dst || cand->b == in->dst) &&
+                    !(cand->a == in->dst && cand->b == in->dst)) {
+                    v_not_src[in->dst] = in->a;
+                    v_not_folded[in->dst] = true;
+                    break;
+                }
+                if (cand->op == LI_CALL || cand->op == LI_CALL_INDIRECT)
+                    break;
+                if (src_r) {
+                    if (cand->op == LI_STORE && cand->a && cx->vreg_slot_alias[cand->a] != UINT32_MAX) {
+                        if (cx->slot_reg[cx->vreg_slot_alias[cand->a]] == src_r) break;
+                    }
+                    if (cand->dst && cand->dst <= f->nvregs && cx->vreg_reg[cand->dst] == src_r)
+                        break;
+                }
+            }
         }
     }
 
@@ -3109,13 +3157,19 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                     break;
                 if ((v_addr_kind[in->dst] == 1 || v_addr_kind[in->dst] == 4) && !v_addr_needed[in->dst])
                     break;
-                uint32_t ra = vreg_in(cx, 9, in->a), rd = vreg_dst(cx, 9, in->dst);
+                uint32_t rd = vreg_dst(cx, 9, in->dst);
                 if (v_is_imm[in->b]) {
+                    uint32_t ra = vreg_in(cx, 9, in->a);
                     emit32(cx, enc_add_imm(sf, rd, ra, (uint32_t)v_imm_val[in->b]));
+                } else if (v_is_imm[in->a]) {
+                    uint32_t rb = vreg_in(cx, 10, in->b);
+                    emit32(cx, enc_add_imm(sf, rd, rb, (uint32_t)v_imm_val[in->a]));
                 } else if (v_sh_val[in->b] && !v_sh_needed[in->b] && ii > 0 && bb->insts.items[ii - 1].dst == in->b) {
+                    uint32_t ra = vreg_in(cx, 9, in->a);
                     uint32_t ridx = vreg_in(cx, 10, v_sh_src[in->b]);
                     emit32(cx, enc_add_lsl(sf, rd, ra, ridx, v_sh_val[in->b]));
                 } else {
+                    uint32_t ra = vreg_in(cx, 9, in->a);
                     uint32_t rb = vreg_in(cx, 10, in->b);
                     emit32(cx, enc_add_reg(sf, rd, ra, rb));
                 }
@@ -3125,12 +3179,18 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                 break;
             }
             case LI_SUB: {
-                uint32_t ra = vreg_in(cx, 9, in->a), rd = vreg_dst(cx, 9, in->dst);
-                if (v_is_imm[in->b]) {
-                    emit32(cx, enc_sub_imm(sf, rd, ra, (uint32_t)v_imm_val[in->b]));
-                } else {
+                uint32_t rd = vreg_dst(cx, 9, in->dst);
+                if (v_is_imm[in->a] && v_imm_val[in->a] == 0 && !v_is_imm[in->b]) {
                     uint32_t rb = vreg_in(cx, 10, in->b);
-                    emit32(cx, enc_sub_reg(sf, rd, ra, rb));
+                    emit32(cx, enc_sub_reg(sf, rd, 31, rb));
+                } else {
+                    uint32_t ra = vreg_in(cx, 9, in->a);
+                    if (v_is_imm[in->b]) {
+                        emit32(cx, enc_sub_imm(sf, rd, ra, (uint32_t)v_imm_val[in->b]));
+                    } else {
+                        uint32_t rb = vreg_in(cx, 10, in->b);
+                        emit32(cx, enc_sub_reg(sf, rd, ra, rb));
+                    }
                 }
                 if (in->ty == LT_I8 && v_zext8[in->dst])
                     emit_ext(cx, rd, rd, LT_I8, false);
@@ -3505,13 +3565,22 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                 break;
             }
             case LI_AND: {
-                uint32_t ra = vreg_in(cx, 9, in->a), rd = vreg_dst(cx, 9, in->dst), enc = 0;
-                if ((in->ty == LT_I32 || in->ty == LT_I64) && v_is_const[in->b] &&
-                    enc_and_imm(sf, rd, ra, v_imm_val[in->b], &enc)) {
-                    emit32(cx, enc);
+                uint32_t rd = vreg_dst(cx, 9, in->dst), enc = 0;
+                if (v_not_folded[in->b]) {
+                    uint32_t ra = vreg_in(cx, 9, in->a), rb = vreg_in(cx, 10, v_not_src[in->b]);
+                    emit32(cx, enc_bic(sf, rd, ra, rb));
+                } else if (v_not_folded[in->a]) {
+                    uint32_t ra = vreg_in(cx, 9, in->b), rb = vreg_in(cx, 10, v_not_src[in->a]);
+                    emit32(cx, enc_bic(sf, rd, ra, rb));
                 } else {
-                    uint32_t rb = vreg_in(cx, 10, in->b);
-                    emit32(cx, enc_and(sf, rd, ra, rb));
+                    uint32_t ra = vreg_in(cx, 9, in->a);
+                    if ((in->ty == LT_I32 || in->ty == LT_I64) && v_is_const[in->b] &&
+                        enc_and_imm(sf, rd, ra, v_imm_val[in->b], &enc)) {
+                        emit32(cx, enc);
+                    } else {
+                        uint32_t rb = vreg_in(cx, 10, in->b);
+                        emit32(cx, enc_and(sf, rd, ra, rb));
+                    }
                 }
                 vreg_commit(cx, rd, in->dst);
                 break;
@@ -3548,13 +3617,33 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                 break;
             }
             case LI_OR: {
-                uint32_t ra = vreg_in(cx, 9, in->a), rb = vreg_in(cx, 10, in->b), rd = vreg_dst(cx, 9, in->dst);
-                emit32(cx, enc_orr(sf, rd, ra, rb)); vreg_commit(cx, rd, in->dst);
+                uint32_t rd = vreg_dst(cx, 9, in->dst);
+                if (v_not_folded[in->b]) {
+                    uint32_t ra = vreg_in(cx, 9, in->a), rb = vreg_in(cx, 10, v_not_src[in->b]);
+                    emit32(cx, enc_orn(sf, rd, ra, rb));
+                } else if (v_not_folded[in->a]) {
+                    uint32_t ra = vreg_in(cx, 9, in->b), rb = vreg_in(cx, 10, v_not_src[in->a]);
+                    emit32(cx, enc_orn(sf, rd, ra, rb));
+                } else {
+                    uint32_t ra = vreg_in(cx, 9, in->a), rb = vreg_in(cx, 10, in->b);
+                    emit32(cx, enc_orr(sf, rd, ra, rb));
+                }
+                vreg_commit(cx, rd, in->dst);
                 break;
             }
             case LI_XOR: {
-                uint32_t ra = vreg_in(cx, 9, in->a), rb = vreg_in(cx, 10, in->b), rd = vreg_dst(cx, 9, in->dst);
-                emit32(cx, enc_eor(sf, rd, ra, rb)); vreg_commit(cx, rd, in->dst);
+                uint32_t rd = vreg_dst(cx, 9, in->dst);
+                if (v_not_folded[in->b]) {
+                    uint32_t ra = vreg_in(cx, 9, in->a), rb = vreg_in(cx, 10, v_not_src[in->b]);
+                    emit32(cx, enc_eon(sf, rd, ra, rb));
+                } else if (v_not_folded[in->a]) {
+                    uint32_t ra = vreg_in(cx, 9, in->b), rb = vreg_in(cx, 10, v_not_src[in->a]);
+                    emit32(cx, enc_eon(sf, rd, ra, rb));
+                } else {
+                    uint32_t ra = vreg_in(cx, 9, in->a), rb = vreg_in(cx, 10, in->b);
+                    emit32(cx, enc_eor(sf, rd, ra, rb));
+                }
+                vreg_commit(cx, rd, in->dst);
                 break;
             }
             case LI_SHL: {
@@ -3626,6 +3715,7 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                 break;
             }
             case LI_NOT: {
+                if (v_not_folded[in->dst]) break;
                 uint32_t ra = vreg_in(cx, 9, in->a), rd = vreg_dst(cx, 9, in->dst);
                 emit32(cx, enc_orn(sf, rd, 31, ra));
                 vreg_commit(cx, rd, in->dst);
