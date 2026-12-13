@@ -7667,7 +7667,8 @@ LirProgram *lir_lower_program(Compiler *c, const KirProgram *kp, const TargetSpe
                 if (st->rv.kind == KR_BUF) {
                     ro = false; ash = false;
                 }
-                if (st->rv.kind == KR_GPU_OP) {
+                if (st->rv.kind == KR_GPU_OP ||
+                    (st->rv.kind == KR_LANES && st->rv.op == KL_STORE)) {
                     ro = false; amo = false; ash = false;
                 }
                 if (st->rv.kind == KR_CALL) {
