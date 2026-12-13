@@ -2912,6 +2912,23 @@ static void select_operands(X86 *x, LirFunc *f, unsigned incoming_slots, const i
                 owner[in->a] == b + 1 && x->uses[in->a] == 1 && defs[in->a]->ty != LT_I32 && x->addresses[in->a].base)
                 x->folded[in->a] = true;
         }
+        /* Fold multi-use pure `base + disp` addresses when every use is a load/store
+         * address in the same block (e.g. Keccak state row pointers `base + 0x30`). */
+        for (unsigned i = 0; i < bb->insts.len; i++) {
+            const LirInst *in = &bb->insts.items[i];
+            LirVReg v = in->dst;
+            if (!v || x->folded[v] || owner[v] != b + 1 || x->uses[v] < 2 ||
+                in->ty == LT_I32 || !x->addresses[v].base || x->addresses[v].index)
+                continue;
+            unsigned mem_uses = 0;
+            for (unsigned j = i + 1; j < bb->insts.len; j++) {
+                const LirInst *u = &bb->insts.items[j];
+                if ((u->op == LI_LOAD || u->op == LI_STORE) && u->a == v && u->b != v)
+                    mem_uses++;
+            }
+            if (mem_uses == x->uses[v])
+                x->folded[v] = true;
+        }
         /* Fold a single-use load into the adjacent integer ALU instruction.
          * Only rematerialized constants and addresses can intervene. Direct
          * slot reads may later acquire a register home of their own. */
@@ -3234,6 +3251,213 @@ static unsigned assign_registers(X86 *x, LirFunc *f, LiveRange **out_ranges)
         }
     }
     unsigned used = promoted;
+    /* Global multi-block GPR allocation: keep hot cross-block SSA vregs (loop counters,
+     * loop-invariant bases/bounds) in free callee-saved (or barrier-free caller-saved)
+     * registers instead of unconditionally spilling them to stack. */
+    if (f->blocks.len > 1 && f->blocks.len <= 512) {
+        unsigned nb = f->blocks.len;
+        unsigned nwords = (nb + 63u) / 64u;
+        /* Track single-def block/inst and use-block bitsets for cross-block candidates. */
+        unsigned *def_blk = arena_alloc(&x->c->arena, n * sizeof *def_blk);
+        unsigned *def_idx = arena_alloc(&x->c->arena, n * sizeof *def_idx);
+        memset(def_blk, 0, n * sizeof *def_blk);
+        memset(def_idx, 0, n * sizeof *def_idx);
+        bool *blk_bar = arena_alloc(&x->c->arena, nb * sizeof *blk_bar);
+        unsigned *blk_last_bar = arena_alloc(&x->c->arena, nb * sizeof *blk_last_bar);
+        memset(blk_bar, 0, nb * sizeof *blk_bar);
+        memset(blk_last_bar, 0, nb * sizeof *blk_last_bar);
+        for (unsigned b = 0; b < nb; b++) {
+            const LirBlock *bb = &f->blocks.items[b];
+            for (unsigned i = 0; i < bb->insts.len; i++) {
+                const LirInst *in = &bb->insts.items[i];
+                if (!temporary_registers_available(in)) {
+                    blk_bar[b] = true;
+                    blk_last_bar[b] = i;
+                }
+                if (in->dst) {
+                    if (!def_blk[in->dst]) { def_blk[in->dst] = b + 1u; def_idx[in->dst] = i; }
+                    else def_blk[in->dst] = UINT_MAX;
+                }
+            }
+        }
+        /* Collect top 64 cross-block scalar SSA vregs sorted by spill cost descending. */
+        LirVReg gcands[64];
+        unsigned ngc = 0;
+        for (LirVReg v = 1; v < n; v++) {
+            LiveRange *r = &ranges[v];
+            if (x->phys[v] || !r->defined || x->remat[v] || x->folded[v]) continue;
+            if (!def_blk[v] || def_blk[v] == UINT_MAX) continue;
+            if (r->block != UINT_MAX && !r->second_block) continue;
+            if (x->uses[v] < 2u) continue;
+            uint32_t vc = x->v_spill_cost ? x->v_spill_cost[v] : 1u;
+            if (vc <= 2u) continue;
+            if (ngc < 64u) {
+                gcands[ngc++] = v;
+            } else {
+                unsigned mi = 0;
+                uint32_t mc = x->v_spill_cost ? x->v_spill_cost[gcands[0]] : 1u;
+                for (unsigned k = 1; k < 64u; k++) {
+                    uint32_t kc = x->v_spill_cost ? x->v_spill_cost[gcands[k]] : 1u;
+                    if (kc < mc) { mc = kc; mi = k; }
+                }
+                if (vc > mc) gcands[mi] = v;
+            }
+        }
+        if (ngc > 0) {
+            for (unsigned i = 1; i < ngc; i++) {
+                LirVReg kv = gcands[i];
+                uint32_t kc = x->v_spill_cost ? x->v_spill_cost[kv] : 1u;
+                unsigned j = i;
+                while (j > 0 && (x->v_spill_cost ? x->v_spill_cost[gcands[j - 1]] : 1u) < kc) {
+                    gcands[j] = gcands[j - 1];
+                    j--;
+                }
+                gcands[j] = kv;
+            }
+            int8_t *v_gidx = arena_alloc(&x->c->arena, n * sizeof *v_gidx);
+            memset(v_gidx, -1, n * sizeof *v_gidx);
+            for (unsigned gi = 0; gi < ngc; gi++) v_gidx[gcands[gi]] = (int8_t)gi;
+            uint64_t *use_blks = arena_alloc(&x->c->arena, (size_t)ngc * nwords * sizeof *use_blks);
+            memset(use_blks, 0, (size_t)ngc * nwords * sizeof *use_blks);
+            #define MARK_GUSE(v_, b_) do { \
+                LirVReg _gv = (v_); \
+                if (_gv && _gv < n && v_gidx[_gv] >= 0) \
+                    use_blks[(size_t)v_gidx[_gv] * nwords + ((b_) >> 6)] |= (UINT64_C(1) << ((b_) & 63u)); \
+            } while (0)
+            for (unsigned b = 0; b < nb; b++) {
+                const LirBlock *bb = &f->blocks.items[b];
+                for (unsigned i = 0; i < bb->insts.len; i++) {
+                    const LirInst *in = &bb->insts.items[i];
+                    Address addr = x->addresses[in->dst];
+                    if ((in->op == LI_LOAD || in->op == LI_STORE) && x->folded[in->a])
+                        addr = x->addresses[in->a];
+                    if (x->load_operand[in->a].base) addr = x->load_operand[in->a];
+                    if (x->load_operand[in->b].base) addr = x->load_operand[in->b];
+                    MARK_GUSE(addr.base, b);
+                    MARK_GUSE(addr.index, b);
+                    MARK_GUSE(in->a, b);
+                    MARK_GUSE(in->b, b);
+                    if (x->vror16_src && x->vror16_src[in->dst])
+                        MARK_GUSE(x->vror16_src[in->dst], b);
+                    if (in->op == LI_ICMP && x->tests) {
+                        MARK_GUSE(x->tests[in->dst].value, b);
+                        MARK_GUSE(x->tests[in->dst].mask, b);
+                    }
+                    if (in->op == LI_SELECT && x->tests) {
+                        LirVReg cv = f->call_args.items[in->first_arg];
+                        MARK_GUSE(x->tests[cv].value, b);
+                        MARK_GUSE(x->tests[cv].mask, b);
+                    }
+                    for (unsigned k = 0; k < in->nargs; k++)
+                        MARK_GUSE(f->call_args.items[in->first_arg + k], b);
+                }
+                MARK_GUSE(bb->term.val, b);
+                MARK_GUSE(bb->term.val2, b);
+                if (bb->term.val && x->tests) {
+                    MARK_GUSE(x->tests[bb->term.val].value, b);
+                    MARK_GUSE(x->tests[bb->term.val].mask, b);
+                }
+            }
+            #undef MARK_GUSE
+            /* Build predecessor lists for reverse BFS. */
+            unsigned *pcnt = arena_alloc(&x->c->arena, (nb + 1u) * sizeof *pcnt);
+            memset(pcnt, 0, (nb + 1u) * sizeof *pcnt);
+            for (unsigned b = 0; b < nb; b++) {
+                const LirTerm *t = &f->blocks.items[b].term;
+                if (t->kind == LTERM_JMP && t->target < nb) pcnt[t->target]++;
+                else if (t->kind == LTERM_BR) {
+                    if (t->target < nb) pcnt[t->target]++;
+                    if (t->other < nb) pcnt[t->other]++;
+                }
+            }
+            unsigned *poff = arena_alloc(&x->c->arena, (nb + 2u) * sizeof *poff);
+            poff[0] = 0;
+            for (unsigned b = 0; b < nb; b++) poff[b + 1u] = poff[b] + pcnt[b];
+            unsigned *preds = arena_alloc(&x->c->arena, (poff[nb] + 1u) * sizeof *preds);
+            unsigned *pcur = arena_alloc(&x->c->arena, (nb + 1u) * sizeof *pcur);
+            memcpy(pcur, poff, nb * sizeof *pcur);
+            for (unsigned b = 0; b < nb; b++) {
+                const LirTerm *t = &f->blocks.items[b].term;
+                if (t->kind == LTERM_JMP && t->target < nb) preds[pcur[t->target]++] = b;
+                else if (t->kind == LTERM_BR) {
+                    if (t->target < nb) preds[pcur[t->target]++] = b;
+                    if (t->other < nb) preds[pcur[t->other]++] = b;
+                }
+            }
+            unsigned *bfs_q = arena_alloc(&x->c->arena, (nb + 1u) * sizeof *bfs_q);
+            uint64_t live_b[8]; /* 8 * 64 = 512 blocks */
+            static const unsigned g_caller[] = {7, 6, 8, 9};
+            for (unsigned gi = 0; gi < ngc; gi++) {
+                LirVReg v = gcands[gi];
+                unsigned db = def_blk[v] - 1u;
+                memset(live_b, 0, nwords * sizeof(uint64_t));
+                unsigned qh = 0, qt = 0;
+                const uint64_t *ub = use_blks + (size_t)gi * nwords;
+                for (unsigned b = 0; b < nb; b++) {
+                    if (ub[b >> 6] & (UINT64_C(1) << (b & 63u))) {
+                        live_b[b >> 6] |= (UINT64_C(1) << (b & 63u));
+                        if (b != db) bfs_q[qt++] = b;
+                    }
+                }
+                live_b[db >> 6] |= (UINT64_C(1) << (db & 63u));
+                while (qh < qt) {
+                    unsigned cur = bfs_q[qh++];
+                    for (unsigned pi = poff[cur]; pi < poff[cur + 1u]; pi++) {
+                        unsigned pr = preds[pi];
+                        if (!(live_b[pr >> 6] & (UINT64_C(1) << (pr & 63u)))) {
+                            live_b[pr >> 6] |= (UINT64_C(1) << (pr & 63u));
+                            if (pr != db) bfs_q[qt++] = pr;
+                        }
+                    }
+                }
+                unsigned blocked_mask = 0;
+                bool crosses_bar = false;
+                uint8_t v_depth = x->v_max_depth ? x->v_max_depth[v] : 0;
+                bool starves_deeper = false;
+                for (unsigned b = 0; b < nb; b++) {
+                    if (!(live_b[b >> 6] & (UINT64_C(1) << (b & 63u)))) continue;
+                    if (x->loop_depth[b] > v_depth) { starves_deeper = true; break; }
+                    blocked_mask |= x->block_slot_regs[b];
+                    if (b == db) {
+                        if (blk_bar[b] && blk_last_bar[b] > def_idx[v]) crosses_bar = true;
+                    } else if (blk_bar[b]) {
+                        crosses_bar = true;
+                    }
+                }
+                if (starves_deeper) continue;
+                unsigned chosen = 0;
+                if (!crosses_bar) {
+                    /* Preserve at least 1 caller-saved temp in {rdi,rsi,r8,r9} (plus r10,r11)
+                     * so inner loops always have >= 3 temp registers. */
+                    unsigned caller_used = 0;
+                    for (unsigned k = 0; k < sizeof g_caller / sizeof *g_caller; k++) {
+                        if (blocked_mask & (1u << g_caller[k])) caller_used++;
+                    }
+                    if (caller_used < 3u) {
+                        for (unsigned k = 0; k < sizeof g_caller / sizeof *g_caller; k++) {
+                            if (!(blocked_mask & (1u << g_caller[k]))) { chosen = g_caller[k]; break; }
+                        }
+                    }
+                }
+                if (!chosen) {
+                    for (unsigned k = 0; k < 5u; k++) {
+                        if (!(blocked_mask & (1u << saved_regs[k]))) {
+                            chosen = saved_regs[k];
+                            if (used <= k) used = k + 1u;
+                            break;
+                        }
+                    }
+                }
+                if (chosen) {
+                    x->phys[v] = (uint8_t)chosen;
+                    for (unsigned b = 0; b < nb; b++) {
+                        if (live_b[b >> 6] & (UINT64_C(1) << (b & 63u)))
+                            x->block_slot_regs[b] |= (1u << chosen);
+                    }
+                }
+            }
+        }
+    }
     for (unsigned b = 0; b < f->blocks.len; b++) {
         static const unsigned temps[] = {10, 11, 8, 9, 6, 7};
         unsigned available[5] = {0}, volatile_free[sizeof temps / sizeof *temps] = {0};
