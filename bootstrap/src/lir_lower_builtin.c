@@ -697,9 +697,21 @@ bool lir_lower_runtime_stmt(LowerCx *cx, const KirStmt *st)
             }
             emit_inst(cx, (LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = r0, .slot = cx->local_slot[0] });
             emit_inst(cx, (LirInst){ .op = LI_STORE, .ty = LT_I8, .a = r0, .b = r });
+        } else if (!strcmp(xn, "has_x86_sha")) {
+            LirVReg r0 = new_vreg(cx), r = 0;
+            if (cx->target->arch == TARGET_ARCH_X86_64) {
+                r = new_vreg(cx);
+                emit_call(cx, LT_I8, r, "bhop_cpu_has_x86_sha", NULL, NULL, 0);
+            } else {
+                r = emit_const(cx, LT_I8, 0);
+            }
+            emit_inst(cx, (LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = r0, .slot = cx->local_slot[0] });
+            emit_inst(cx, (LirInst){ .op = LI_STORE, .ty = LT_I8, .a = r0, .b = r });
         } else if (!strcmp(xn, "sha256h") || !strcmp(xn, "sha256h2") || !strcmp(xn, "sha256su0") || !strcmp(xn, "sha256su1") ||
                    !strcmp(xn, "sha512h") || !strcmp(xn, "sha512h2") || !strcmp(xn, "sha512su0") || !strcmp(xn, "sha512su1") ||
-                   !strcmp(xn, "ext_u64x2")) {
+                   !strcmp(xn, "ext_u64x2") ||
+                   !strcmp(xn, "x86_sha256rnds2") || !strcmp(xn, "x86_sha256msg1") ||
+                   !strcmp(xn, "x86_sha256msg2") || !strcmp(xn, "x86_palignr4")) {
             LirVReg r0 = new_vreg(cx);
             emit_inst(cx, (LirInst){ .op = LI_SLOT_ADDR, .ty = LT_PTR, .dst = r0, .slot = cx->local_slot[0] });
             emit_inst(cx, (LirInst){ .op = LI_MEMZERO, .a = r0, .imm = 16 });

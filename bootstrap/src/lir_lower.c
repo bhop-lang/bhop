@@ -3144,10 +3144,11 @@ static void lower_assign(LowerCx *cx, const KirStmt *st)
         const KirOperand *ops = &cx->kb->operands.items[rv->first_op];
         if (rv->nops == 0) { lower_fail(cx, "empty call"); return; }
 
-        /* 1-instruction inline for std/target hardware SHA-256 / SHA-512 vector intrinsics (ARM64). */
+        /* 1-instruction inline for std/target hardware SHA-256 / SHA-512 vector intrinsics (ARM64 & x86-64). */
         if (rv->kind == KR_CALL && ops[0].kind == KO_FN &&
             type_kind(cx->c, type_underlying(cx->c, dst_ty)) == TY_VECTOR &&
-            cx->target->arch == TARGET_ARCH_AARCH64 && (rv->nops == 3 || rv->nops == 4)) {
+            (cx->target->arch == TARGET_ARCH_AARCH64 || cx->target->arch == TARGET_ARCH_X86_64) &&
+            (rv->nops == 3 || rv->nops == 4)) {
             const KirBody *ckb = find_body(cx->kp, ops[0].inst);
             if (ckb && ckb->blocks.len == 1 && ckb->blocks.items[0].stmts.len == 1 &&
                 ckb->blocks.items[0].stmts.items[0].kind == KS_RUNTIME) {
@@ -3156,15 +3157,22 @@ static void lower_assign(LowerCx *cx, const KirStmt *st)
                     const char *xn = rn + 7;
                     uint8_t cop = 0;
                     uint32_t want_nops = 0;
-                    if (!strcmp(xn, "sha256h"))        { cop = LI_SHA256H;   want_nops = 4; }
-                    else if (!strcmp(xn, "sha256h2"))  { cop = LI_SHA256H2;  want_nops = 4; }
-                    else if (!strcmp(xn, "sha256su0")) { cop = LI_SHA256SU0; want_nops = 3; }
-                    else if (!strcmp(xn, "sha256su1")) { cop = LI_SHA256SU1; want_nops = 4; }
-                    else if (!strcmp(xn, "sha512h"))   { cop = LI_SHA512H;   want_nops = 4; }
-                    else if (!strcmp(xn, "sha512h2"))  { cop = LI_SHA512H2;  want_nops = 4; }
-                    else if (!strcmp(xn, "sha512su0")) { cop = LI_SHA512SU0; want_nops = 3; }
-                    else if (!strcmp(xn, "sha512su1")) { cop = LI_SHA512SU1; want_nops = 4; }
-                    else if (!strcmp(xn, "ext_u64x2")) { cop = LI_VEXT8;     want_nops = 3; }
+                    if (cx->target->arch == TARGET_ARCH_AARCH64) {
+                        if (!strcmp(xn, "sha256h"))        { cop = LI_SHA256H;   want_nops = 4; }
+                        else if (!strcmp(xn, "sha256h2"))  { cop = LI_SHA256H2;  want_nops = 4; }
+                        else if (!strcmp(xn, "sha256su0")) { cop = LI_SHA256SU0; want_nops = 3; }
+                        else if (!strcmp(xn, "sha256su1")) { cop = LI_SHA256SU1; want_nops = 4; }
+                        else if (!strcmp(xn, "sha512h"))   { cop = LI_SHA512H;   want_nops = 4; }
+                        else if (!strcmp(xn, "sha512h2"))  { cop = LI_SHA512H2;  want_nops = 4; }
+                        else if (!strcmp(xn, "sha512su0")) { cop = LI_SHA512SU0; want_nops = 3; }
+                        else if (!strcmp(xn, "sha512su1")) { cop = LI_SHA512SU1; want_nops = 4; }
+                        else if (!strcmp(xn, "ext_u64x2")) { cop = LI_VEXT8;     want_nops = 3; }
+                    } else if (cx->target->arch == TARGET_ARCH_X86_64) {
+                        if (!strcmp(xn, "x86_sha256rnds2"))     { cop = LI_X86_SHA256RNDS2; want_nops = 4; }
+                        else if (!strcmp(xn, "x86_sha256msg1")) { cop = LI_X86_SHA256MSG1;  want_nops = 3; }
+                        else if (!strcmp(xn, "x86_sha256msg2")) { cop = LI_X86_SHA256MSG2;  want_nops = 3; }
+                        else if (!strcmp(xn, "x86_palignr4"))   { cop = LI_X86_PALIGNR4;    want_nops = 3; }
+                    }
                     if (cop && rv->nops == want_nops &&
                         (ops[1].kind == KO_COPY || ops[1].kind == KO_MOVE) &&
                         (ops[2].kind == KO_COPY || ops[2].kind == KO_MOVE) &&

@@ -174,6 +174,11 @@ typedef enum LirOp {
     LI_SHA512SU0,       /* dst(v128) = sha512su0(a, b) */
     LI_SHA512SU1,       /* dst(v128) = sha512su1(a, b, call_args[first_arg]) (nargs=1) */
     LI_VEXT8,           /* dst(v128) = {a[1], b[0]} (NEON EXT.16B #8) */
+    /* x86-64 SHA-NI + SSSE3 vector intrinsics (128-bit LT_V128). */
+    LI_X86_SHA256RNDS2, /* dst(v128) = sha256rnds2(a, b, call_args[first_arg]) (nargs=1) */
+    LI_X86_SHA256MSG1,  /* dst(v128) = sha256msg1(a, b) */
+    LI_X86_SHA256MSG2,  /* dst(v128) = sha256msg2(a, b) */
+    LI_X86_PALIGNR4,    /* dst(v128) = palignr(a, b, 4) */
     LI_PHI,             /* dst(ty) = phi(phi_args[first_arg .. first_arg + nargs]) */
 } LirOp;
 
@@ -193,7 +198,8 @@ static inline bool lir_has_call_args(uint8_t op)
            op == LI_SELECT || op == LI_FMA ||
            op == LI_VFMLA || op == LI_VFMLS ||
            op == LI_SHA256H || op == LI_SHA256H2 || op == LI_SHA256SU1 ||
-           op == LI_SHA512H || op == LI_SHA512H2 || op == LI_SHA512SU1;
+           op == LI_SHA512H || op == LI_SHA512H2 || op == LI_SHA512SU1 ||
+           op == LI_X86_SHA256RNDS2;
 }
 
 /* C aggregate operands remain addresses in the LIR. The SysV boundary
@@ -451,6 +457,17 @@ static inline bool lir_magic_s64(uint64_t d, LirMagicS64 *out)
     }
     return false;
 }
+
+/* Target-independent cold-block, loop-depth, and spill-cost analysis (lir_liveness.c). */
+typedef struct LirLiveness {
+    uint8_t *loop_depth;    /* [nblks] natural loop nesting depth */
+    bool *loop_headers;     /* [nblks] */
+    bool *is_cold;          /* [nblks] trap/cold-call-only blocks */
+    uint32_t *v_spill_cost; /* [nv+1] loop-weighted def+use count */
+    uint8_t *v_max_depth;   /* [nv+1] max non-cold loop depth of any def/use */
+} LirLiveness;
+
+LirLiveness lir_compute_liveness_weights(Arena *arena, const LirFunc *f);
 
 /* Prints a human-readable dump of LIR (for `--dump-lir`). */
 void lir_dump(const LirProgram *lp, FILE *out);
