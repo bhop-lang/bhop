@@ -469,6 +469,15 @@ typedef struct LirLiveness {
 
 LirLiveness lir_compute_liveness_weights(Arena *arena, const LirFunc *f);
 
+/* Target-independent stack-slot coloring for non-escaping temporary slots.
+ * Assigns negative frame-pointer offsets (`f->slots.items[i].offset`) for all
+ * slots where `slot_needs_frame[i]` is true, packing non-interfering slots
+ * with `i >= first_temp_slot` and `align <= max_color_align` into shared frame
+ * buckets. Updates `*io_frame`. Returns false on invalid alignment or overflow. */
+bool lir_color_stack_slots(Arena *arena, LirFunc *f, uint32_t first_temp_slot,
+                           const bool *slot_needs_frame, uint32_t max_color_align,
+                           uint64_t *io_frame);
+
 /* Prints a human-readable dump of LIR (for `--dump-lir`). */
 void lir_dump(const LirProgram *lp, FILE *out);
 

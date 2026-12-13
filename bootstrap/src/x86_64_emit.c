@@ -2355,8 +2355,11 @@ static unsigned promote_slots(X86 *x, LirFunc *f, bool vector)
             const LirInst *addr = x->remat[in->a];
             if (addr && addr->op == LI_SLOT_ADDR &&
                 (in->op == LI_LOAD || in->op == LI_STORE) &&
-                (vector ? in->ty == LT_V128 : scalar(in->ty)))
-                score[addr->slot] += weight;
+                (vector ? in->ty == LT_V128 : scalar(in->ty))) {
+                unsigned mult = (in->op == LI_LOAD && in->dst && x->uses && x->uses[in->dst] > 1u)
+                    ? (x->uses[in->dst] > 32u ? 32u : x->uses[in->dst]) : 1u;
+                score[addr->slot] += (uint64_t)weight * mult;
+            }
         }
     }
     /* Bound the dataflow work to one machine word per block. The hottest
@@ -3193,22 +3196,37 @@ static unsigned assign_registers(X86 *x, LirFunc *f, LiveRange **out_ranges)
             if (!reg) continue;
             if (in->op == LI_STORE) {
                 unsigned write = i;
-                /* Compute directly in a promoted slot when the store follows
-                 * its producer. Move the clobber back to the producer too:
-                 * earlier loads that need the old value must take a copy. */
-                unsigned p = i;
-                while (p && x->remat[bb->insts.items[p - 1].dst]) p--;
-                if (p && ranges[in->b].block == b + 1 && !ranges[in->b].second_block &&
+                /* Compute directly in a promoted slot when the producer is in the
+                 * same block and nothing between producer and store reads/writes
+                 * the slot's register (or crosses a barrier for caller-saved regs). */
+                if (in->b && !x->phys[in->b] && !x->folded[in->b] &&
+                    ranges[in->b].block == b + 1 && !ranges[in->b].second_block &&
                     ranges[in->b].last <= next_store[reg] &&
                     ((reg == 3 || reg >= 12) || ranges[in->b].last < next_barrier)) {
-                    const LirInst *src = &bb->insts.items[p - 1];
-                    if (src->dst == in->b && src->ty == in->ty && !x->folded[src->dst] &&
-                        (src->op == LI_LOAD || src->op == LI_SELECT ||
-                         x->addresses[src->dst].base || commutative_alu(src->op) ||
-                         src->op == LI_SUB || src->op == LI_ROR_IMM || src->op == LI_BSWAP ||
-                         src->op == LI_NOT || src->op == LI_NEG)) {
-                        x->phys[src->dst] = reg;
-                        write = p - 1;
+                    unsigned limit = i > 32 ? i - 32 : 0;
+                    for (unsigned p = i; p > limit; p--) {
+                        const LirInst *src = &bb->insts.items[p - 1];
+                        if (src->dst == in->b) {
+                            if (src->ty == in->ty &&
+                                (src->op == LI_LOAD || src->op == LI_SELECT ||
+                                 x->addresses[src->dst].base || commutative_alu(src->op) ||
+                                 src->op == LI_SUB || src->op == LI_ROR_IMM || src->op == LI_BSWAP ||
+                                 src->op == LI_NOT || src->op == LI_NEG ||
+                                 ((src->op == LI_ROR || src->op == LI_ROL || src->op == LI_SHL ||
+                                   src->op == LI_LSHR || src->op == LI_ASHR) &&
+                                  src->b && x->remat[src->b] && x->remat[src->b]->op == LI_CONST))) {
+                                x->phys[src->dst] = reg;
+                                write = p - 1;
+                            }
+                            break;
+                        }
+                        if (!(reg == 3 || reg >= 12) && !temporary_registers_available(src)) break;
+                        const LirInst *sa = x->remat[src->a];
+                        if (sa && sa->op == LI_SLOT_ADDR &&
+                            (src->op == LI_LOAD || src->op == LI_STORE) &&
+                            x->slot_phys[sa->slot] == reg)
+                            break;
+                        if (src->dst && x->phys[src->dst] == reg) break;
                     }
                 }
                 next_store[reg] = write;
@@ -3224,12 +3242,21 @@ static unsigned assign_registers(X86 *x, LirFunc *f, LiveRange **out_ranges)
                         ((bb->term.kind == LTERM_JMP && bb->term.target == b2) ||
                          (bb->term.kind == LTERM_BR && (bb->term.target == b2 || bb->term.other == b2)));
                     if (is_succ) {
-                        /* Only reuse across the edge if no other slot shares `reg`
-                         * and `b2` does not store to `reg` before the last use. */
+                        /* Only reuse across the edge if `b` is the unique predecessor of `b2`
+                         * (no detour path `b -> ... -> b2` where `reg` might not be reserved),
+                         * no other slot shares `reg`, and `b2` does not store to `reg` before the last use. */
+                        unsigned n_preds = 0;
+                        for (unsigned pb = 0; pb < f->blocks.len; pb++) {
+                            const LirTerm *pt = &f->blocks.items[pb].term;
+                            if ((pt->kind == LTERM_JMP && pt->target == b2) ||
+                                (pt->kind == LTERM_BR && (pt->target == b2 || pt->other == b2))) {
+                                if (++n_preds > 1) break;
+                            }
+                        }
                         unsigned owners = 0;
                         for (unsigned s = 0; s < f->slots.len; s++)
                             if (x->slot_phys[s] == reg) owners++;
-                        bool clobbered = owners != 1;
+                        bool clobbered = (n_preds != 1) || (owners != 1);
                         if (!clobbered) {
                             const LirBlock *sb = &f->blocks.items[b2];
                             unsigned lim = ranges[in->dst].second_last;
@@ -3243,8 +3270,10 @@ static unsigned assign_registers(X86 *x, LirFunc *f, LiveRange **out_ranges)
                                 }
                             }
                         }
-                        if (!clobbered)
+                        if (!clobbered) {
                             x->phys[in->dst] = reg;
+                            x->block_slot_regs[b2] |= (1u << reg);
+                        }
                     }
                 }
             }
@@ -3521,9 +3550,10 @@ static unsigned assign_registers(X86 *x, LirFunc *f, LiveRange **out_ranges)
             }
             if (x->phys[v]) continue;
             /* Chaitin-Briggs spill-cost-density eviction: compare `spill_cost / remaining_len`
-             * so multi-use values (like Keccak d0..d4) outrank 1-use temporaries while short
-             * intermediates still evict cold long-lived ranges. */
-            uint32_t best_cost = x->v_spill_cost ? x->v_spill_cost[v] : 1u;
+             * so multi-use values (like Keccak d0..d4 or loop base pointers) outrank 1-use
+             * temporaries while short intermediates still evict cold long-lived ranges. */
+            uint32_t v_cost = x->v_spill_cost ? x->v_spill_cost[v] : 1u;
+            uint32_t best_cost = v_cost;
             uint32_t best_len = (r->last > i) ? (r->last - i) : 1u;
             unsigned best_last = r->last;
             int best_temp = -1, best_saved = -1;
@@ -3718,16 +3748,11 @@ static bool emit_function(X86 *x, LirFunc *f)
             }
         }
     }
-    for (unsigned i = 0; i < f->slots.len; i++) {
-        if (i >= incoming_slots && !used_slots[i]) continue;
-        LirSlot *s = &f->slots.items[i];
-        if (!s->align || (s->align & (s->align - 1))) return false;
-        frame += s->size;
-        if (s->align > 16) frame += s->align - 1;
-        else frame = (frame + s->align - 1) & -(uint64_t)s->align;
-        if (frame > INT32_MAX) return false;
-        s->offset = -(int32_t)frame;
-    }
+    bool *slot_needs_frame = arena_alloc(&x->c->arena, ((size_t)f->slots.len + 1u) * sizeof *slot_needs_frame);
+    for (unsigned i = 0; i < f->slots.len; i++)
+        slot_needs_frame[i] = (i < incoming_slots) || used_slots[i];
+    if (!lir_color_stack_slots(&x->c->arena, f, incoming_slots, slot_needs_frame, 16u, &frame))
+        return false;
     CValue result = {0};
     CValue *params = NULL;
     if (f->c_signature) {
