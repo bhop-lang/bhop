@@ -11,7 +11,13 @@ build/bhopc-ng check --target=x86_64-linux path/to/module
 build/bhopc-ng build --target=x86_64-linux --emit-obj program.o path/to/module
 ```
 
-The object writers support `aarch64-macos` (Mach-O), `aarch64-linux` and `x86_64-linux` (ELF). `aarch64-windows` and `x86_64-macos` are check-only. Object builds still select bodies from `main` and can reference hosted runtime helpers. They are **not freestanding**. Do not combine `--emit-obj` with `-o`, linker flags or C inputs.
+The object writers support `aarch64-macos` (Mach-O), `aarch64-linux` and `x86_64-linux` (ELF). `aarch64-windows` and `x86_64-macos` are check-only. Object builds can omit `main` when a function is marked `@export("symbol")` or `@used`. `pub` alone does not request emission. For example:
+
+```bhop
+@export("answer") pub fn answer_impl() i64 { return 42; }
+```
+
+Native exports currently support register-passed scalar integer and boolean arguments and scalar integer, boolean or void returns. They call hosted runtime attachment hooks. `@used` selects a function for emission, not protection against linker garbage collection. Retained global data cannot yet be emitted. Objects can reference hosted runtime helpers. They are **not freestanding**. Do not combine `--emit-obj` with `-o`, linker flags or C inputs.
 
 See [the backend architecture](BACKEND.md) for the host/device split, stage contracts, bootstrap optimization map and remaining integration work.
 

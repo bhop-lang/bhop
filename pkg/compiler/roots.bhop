@@ -1,0 +1,189 @@
+// Body selection runs after application checking, before KIR has assigned
+// indices. Module IDs refer to the loaded program, not mangled names.
+pub struct DeviceRoot {
+    pub mod_id: u32;
+    pub name: str;
+}
+
+pub fn check_with_device_roots(prog: Program, roots: []DeviceRoot, diags: mut DiagBag) CheckedProgram {
+    return check_files(prog, .Executable, roots, mut diags);
+}
+
+struct BodyPlan {
+    order: List[u32];
+    host_count: usize = 0;
+    devices: List[u32];
+    data: List[u32];
+}
+
+fn BodyPlan.new() BodyPlan {
+    return BodyPlan{ order = List[u32].new(), devices = List[u32].new(), data = List[u32].new() };
+}
+
+fn export_label(ast: AstModule, attr: AstAttr) ?str {
+    if (attr.args.len != 1) { return null; }
+    let id = ast.args[attr.args.start as usize].expr;
+    if (id == AST_NONE || ast.exprs[id as usize].kind != .StrLit) { return null; }
+    let bytes = decode_str_lit_bytes(ast.exprs[id as usize].name);
+    if (bytes.len() == 0) { return null; }
+    for (b in bytes) { if (b == 0) { return null; } }
+    return str.from_utf8(bytes[..]) catch null;
+}
+
+fn Checker.plan_bodies(mut self, prog: Program, files: mut List[CheckedFile], roots: []DeviceRoot,
+plan: mut BodyPlan, diags: mut DiagBag) {
+    var work = List[u32].new();
+    var seen = Map[u32, bool].new();
+    var labels = Map[str, bool].new();
+    for (i in 0..self.syms.len()) {
+        let sym = self.syms[i];
+        if (sym.decl_id == AST_NONE || (sym.kind != .Fn && sym.kind != .Method && sym.kind != .Global)) { continue; }
+        let attrs = prog.modules[sym.mod_id as usize].asts[sym.file_idx as usize].decls[sym.decl_id as usize].attrs;
+        for (j in 0..attrs.len) {
+            let attr = prog.modules[sym.mod_id as usize].asts[sym.file_idx as usize].attrs[(attrs.start + j) as usize];
+            if (attr.name == "used") {
+                self.syms[i].retained = true;
+                work.push(sym.id);
+            } else if (attr.name == "export" && sym.kind == .Fn) {
+                let name = export_label(prog.modules[sym.mod_id as usize].asts[sym.file_idx as usize], attr);
+                if (name == null) {
+                    diags.error("invalid-attribute-argument", "export needs a nonempty symbol name", attr.span);
+                    return;
+                }
+                let label = name!;
+                if (labels.insert(label, true) != null || self.syms[i].export_name != null) {
+                    diags.error("duplicate-declaration", "duplicate exported symbol", attr.span);
+                    return;
+                }
+                self.syms[i].export_name = label;
+                work.push(sym.id);
+            }
+        }
+    }
+    // LIFO: keep main at index zero when present. Finish the CPU closure
+    // before appending device-only bodies, sharing already selected helpers.
+    let main_id = self.find_module_sym(0, "main");
+    if (main_id != SYM_NONE) {
+        let entry = self.syms[main_id as usize];
+        if (self.types.items[entry.ret_ty as usize].kind == .ErrUnion) {
+            diags.error("unsupported-lowering", "native entry point cannot yet report a fallible main result", entry.span);
+            return;
+        }
+        work.push(main_id);
+    } else if (prog.plan.output is .Executable || (work.len() == 0 && roots.len() == 0)) {
+        let message = if (prog.plan.output is .Executable) "program has no main function" else "object needs main, an export or a retained declaration";
+        diags.error("missing-main", message, Span.new(0, 0, 0));
+        return;
+    }
+    self.follow_roots(prog, mut files, mut work, mut seen, mut plan, mut diags);
+    plan.host_count = plan.order.len();
+    for (root in roots) {
+        let id = self.find_module_sym(root.mod_id, root.name);
+        if (id == SYM_NONE) {
+            diags.error("undefined-name", "unknown device entry", Span.new(0, 0, 0));
+            return;
+        }
+        let sym = self.syms[id as usize];
+        if (sym.kind != .Fn || (sym.fn_mods & FN_MOD_KERNEL) == 0 || (sym.fn_mods & FN_MOD_KERNEL_OPT) != 0) {
+            diags.error("unsupported-lowering", "device entry must be a kernel fn", sym.span);
+            return;
+        }
+        plan.devices.push(id);
+        work.push(id);
+    }
+    self.follow_roots(prog, mut files, mut work, mut seen, mut plan, mut diags);
+}
+
+// Resolve references in an initializer in its declaring file, without
+// carrying locals over from the last checked function.
+fn Checker.collect_initializer(mut self, ast: AstModule, sym: Symbol, diags: mut DiagBag) {
+    let expr = ast.decls[sym.decl_id as usize].expr;
+    if (expr == AST_NONE) { return; }
+    self.locals.clear();
+    self.active_decl = sym.id;
+    let start = self.body_dependencies.len() as u32;
+    _ = self.check_expr(ast, expr, sym.ty, mut diags);
+    self.syms[sym.id as usize].dependencies = AstRange{ start = start, len = self.body_dependencies.len() as u32 - start };
+}
+
+// Check standard-library bodies lazily. The shared visited set also breaks
+// recursion and preserves indices when both backends reach the same body.
+fn Checker.follow_roots(mut self, prog: Program, files: mut List[CheckedFile], work: mut List[u32],
+seen: mut Map[u32, bool], plan: mut BodyPlan, diags: mut DiagBag) {
+    while (work.len() != 0 && !diags.has_errors()) {
+        let id = work.pop()!;
+        if let (done = seen.get_ref(id)) { if (*done) { continue; } }
+        _ = seen.insert(id, true);
+        let sym = self.syms[id as usize];
+        if (sym.kind != .Fn && sym.kind != .Method && sym.kind != .Global) { continue; }
+        if (sym.decl_id == AST_NONE) { continue; }
+        let body = prog.modules[sym.mod_id as usize].asts[sym.file_idx as usize].decls[sym.decl_id as usize].body;
+        if (sym.kind == .Global) {
+            plan.data.push(id);
+        } else {
+            if (body == AST_NONE) { continue; }
+            plan.order.push(id);
+        }
+        if (sym.kind == .Global || prog.modules[sym.mod_id as usize].import_path.starts_with("std/")) {
+            var fi = files.len();
+            for (i, file in files) {
+                if (file.mod_id == sym.mod_id && file.file_idx == sym.file_idx) { fi = i; break; }
+            }
+            self.select_file(prog.modules[sym.mod_id as usize], sym.file_idx as usize);
+            if (fi == files.len()) {
+                self.prepare_file(prog.modules[sym.mod_id as usize].asts[sym.file_idx as usize]);
+                files.push(self.capture_file());
+            }
+            self.expressions = take(mut files[fi].expressions);
+            self.stmt_locals = take(mut files[fi].stmt_locals);
+            if (sym.kind == .Global) {
+                self.collect_initializer(prog.modules[sym.mod_id as usize].asts[sym.file_idx as usize], sym, mut diags);
+                self.queue_destructor(sym.ty, mut work);
+            } else {
+                self.check_one_body(prog.modules[sym.mod_id as usize].asts[sym.file_idx as usize], id as usize, mut diags);
+            }
+            files[fi] = self.capture_file();
+        }
+        let fn_sym = self.syms[id as usize];
+        for (i in 0..(fn_sym.dependencies.len as usize)) {
+            work.push(self.body_dependencies[(fn_sym.dependencies.start as usize) + i]);
+        }
+        for (i in 0..(fn_sym.local_len as usize)) {
+            let local = self.fn_locals[(fn_sym.local_start as usize) + i];
+            self.queue_destructor(local.ty, mut work);
+        }
+    }
+}
+
+// The native scalar path has no C aggregate classifier or FP argument bank.
+fn validate_export(checked: CheckedProgram, sym: Symbol) void ! KirLowerError {
+    let limit: u32 = if (checked.plan.target.arch is .X86_64) 6 else 8;
+    if (sym.mod_id == 0 && sym.name == "main") {
+        fail KirLowerError{ span = sym.span, message = "cannot rename the hosted entry point" };
+    }
+    if (sym.param_len > limit || sym.gen_param_len != 0 || sym.has_pack ||
+        (sym.ret_ty != TY_VOID && integer_cast_type(sym.ret_ty) == 0)) {
+        fail KirLowerError{ span = sym.span, message = "unsupported native export signature" };
+    }
+    for (i in 0..sym.param_len) {
+        let pi = (sym.param_start + i) as usize;
+        if (checked.fn_param_modes[pi] != .Default || integer_cast_type(checked.fn_params[pi]) == 0) {
+            fail KirLowerError{ span = sym.span, message = "native exports require scalar integer arguments" };
+        }
+    }
+}
+
+fn LirFunc.enter_export(mut self, body: KirBody, token: u32, block: mut LirBlock, next: mut u32) {
+    let empty = List[u32].new();
+    self.external_call("bhop_export_enter", token, empty[..], mut block);
+    // C callers need not extend narrow integers to a full native slot.
+    for (i, local in body.locals) {
+        if (!local.is_param) { continue; }
+        let code = integer_cast_type(local.ty);
+        if ((code & 255) == 64) { continue; }
+        let ty = block.define(.ConstI64, code, mut next);
+        let zero = block.define(.ConstI64, 0, mut next);
+        let args = [_]u32{ i as u32, ty, ty, zero, zero, zero };
+        self.external_call("bhop_aot_integer_cast", i as u32, args[..], mut block);
+    }
+}

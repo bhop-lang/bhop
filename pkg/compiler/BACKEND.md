@@ -13,7 +13,7 @@ a GPU should never need to understand host stack slots or a host calling convent
 loader methods keep the selected target, runtime profile, output mode and
 optimization policy on `Program` and `CheckedProgram`. Standalone loader
 functions default to the host. A different plan cannot reuse checked bodies.
-`cmd/bhopc-ng/build.bhop` checks the executable and validates main. It passes
+`cmd/bhopc-ng/build.bhop` asks the checker to select roots for the requested output. It passes
 `Program` (source and ASTs) and its matching `CheckedProgram` (types, symbols,
 resolved expressions and selected bodies) to `BackendPlan.compile_host`.
 `BackendPlan.compile` is the library path for a host plus device jobs. Both use
@@ -49,7 +49,7 @@ The current AOT emitters use frame slots; the separate VM JIT paths use
 
 | Producer | Consumer and invariant |
 | --- | --- |
-| Body selection | `body_order` gives KIR indices. Resolve requests via `sym_to_fn_idx`, not name or declaration order. Calls and destructor edges refer to this same graph. The executable selector starts at main; future manifest roots must enter selection **before** lowering, including dependencies not reachable from main. A missing body is an error today. |
+| Body selection | `body_order` gives KIR indices. Resolve requests via `sym_to_fn_idx`, not name or declaration order. Calls and destructor edges refer to this same graph. The first `host_count` bodies form the complete CPU closure. Device roots extend the order **before** lowering without changing CPU indices. |
 | Checked files | Keep `mod_id`, symbol and file identity alongside types, fields, variants, modes and source spans. The device callback borrows all tables synchronously. Do not copy the AST into a job or infer a type from emitted text. |
 | Typed KIR | Keep local and projection identity, copy vs move, drop flags, workgroup address space and call operands until their last semantic consumer. An entry is `kernel fn`; `kernel? fn` helpers inherit overflow policy. Host and device are not mutually exclusive uses of a body. |
 | Host lowering | `LirFunc.fn_idx` is the **output** index. `LirOrigin` records the input KIR index, symbol and effective wrapping policy, including appended wrapping helpers. A JIT function may have no origin. Never parse `.wrapping` suffixes. Keep the existing source path and instruction location through rewrites; cross-file inlining will need per-site file identity too. |
@@ -226,7 +226,7 @@ inspection is not a boot test.
 - [x] **1. Compilation environment.** Resolve the target before loading source.
   Propagate layout, runtime policy, code generation restrictions and output mode
   through checking and emission without changing hosted defaults.
-- [ ] **2. Reachability.** Support exports, retained symbols, data initializers,
+- [x] **2. Reachability.** Support exports, retained symbols, data initializers,
   function addresses, drops and independent device roots without requiring main.
 - [ ] **3. Effects.** Build KIR call summaries and preserve volatile accesses,
   atomic ordering, fences and assembly constraints through LIR.
@@ -238,6 +238,27 @@ inspection is not a boot test.
 - [ ] **Acceptance.** Run hosted regressions, inspect a no-main digest object for
   unintended dependencies and prohibited instructions, then boot the #13 demo
   in QEMU.
+
+### Stage 2: selection versus emission
+
+`roots.bhop` starts with `main` (required for executables), `@export` functions
+and `@used` declarations. Public visibility alone does not select a body.
+The worklist follows resolved references, including function values, reachable
+initializers and local drops. `data_order` records reached globals. Application
+bodies still receive diagnostics; standard library bodies are checked on demand.
+
+Use `check_with_device_roots` with module IDs and source names. The resulting
+`device_entries` gives symbol IDs in request order for `KernelRequest`. One
+visited set deduplicates all bodies. Device readers see all KIR, but CPU LIR
+starts with just the host prefix and appends its own overflow variants. A CPU
+variant index can equal a device-only KIR index; use `LirOrigin` for identity.
+
+Selection does not implement indirect calls, retained data sections or linker
+retention. Unsupported lowering fails rather than silently dropping retained
+data. Hosted scalar exports preserve their C labels and use runtime attachment
+hooks. General C ABI classification and section/linkage policy remain separate.
+Run `tests/packages/compiler/roots.py build/bhopc-ng` with Python to exercise
+C linkage (using test hooks), implicit drops and no-main failure paths.
 
 ### Implementation notes
 
@@ -251,7 +272,7 @@ to unchanged code on budget exhaustion. Avoid a global pass cache until a
 measured cost justifies tracking invalidation.
 
 Then compare optimized and baseline native runs for identical results, panic
-sites and cleanup order. For devices, first add explicit roots and a single
+sites and cleanup order. For devices, next add a single
 scalar-map emitter plus table round-trip; test two versions of one kernel and
 compare with the CPU kernel before adding tile or loop optimizations. Object
 serialization tests on another host do not establish native execution parity.
