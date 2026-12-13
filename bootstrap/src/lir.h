@@ -164,6 +164,7 @@ typedef enum LirOp {
     LI_VDUP_LAST_I16,   /* broadcast the last word to all lanes */
     LI_VSMINV,          /* dst(i32) = horizontal signed min (cond=0) or max (cond=1) of a(v128) */
     LI_VGATHER4_I32,    /* dst(v128) = [*(i32*)(a + 0), *(i32*)(a + imm), *(i32*)(a + 2*imm), *(i32*)(a + 3*imm)] */
+    LI_PHI,             /* dst(ty) = phi(phi_args[first_arg .. first_arg + nargs]) */
 } LirOp;
 
 enum {
@@ -246,6 +247,7 @@ typedef struct LirSlot {
     uint32_t size;
     uint32_t align;
     int32_t offset;     /* assigned by backend relative to frame pointer */
+    bool is_phi;        /* synthetic slot created by out-of-SSA phi destruction */
 } LirSlot;
 
 typedef enum LirDebugType {
@@ -287,6 +289,11 @@ typedef struct LirDebugVar {
     bool by_ptr;        /* slot holds a pointer to the value */
 } LirDebugVar;
 
+typedef struct LirPhiArg {
+    LirBlockId pred;
+    LirVReg    val;
+} LirPhiArg;
+
 typedef struct LirFunc {
     LirCSignature *c_signature;
     Arm64HfaSignature *arm64_hfas;
@@ -302,6 +309,7 @@ typedef struct LirFunc {
     Vec(LirBlock) blocks;
     Vec(LirVReg) call_args;
     Vec(uint8_t) call_arg_tys;  /* LirType per call argument (for GPR vs FP regs) */
+    Vec(LirPhiArg) phi_args;    /* incoming (pred, val) pairs for LI_PHI instructions */
     uint32_t nvregs;    /* virtual registers 1 .. nvregs */
 } LirFunc;
 

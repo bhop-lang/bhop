@@ -7750,6 +7750,14 @@ void lir_dump(const LirProgram *lp, FILE *out)
                 case LI_CONST: fprintf(out, "const %" PRIu64 "\n", in->imm); break;
                 case LI_ROR_IMM: fprintf(out, "ror v%u, %" PRIu64 "\n", in->a, in->imm); break;
                 case LI_BSWAP: fprintf(out, "bswap v%u\n", in->a); break;
+                case LI_PHI:
+                    fprintf(out, "phi");
+                    for (uint32_t k = 0; k < in->nargs; k++) {
+                        const LirPhiArg *pa = &f->phi_args.items[in->first_arg + k];
+                        fprintf(out, "%s [bb%u: v%u]", k ? "," : "", pa->pred, pa->val);
+                    }
+                    fprintf(out, "\n");
+                    break;
                 case LI_ROL: fprintf(out, "rol v%u, v%u\n", in->a, in->b); break;
                 case LI_ROR: fprintf(out, "ror v%u, v%u\n", in->a, in->b); break;
                 case LI_RODATA_ADDR: fprintf(out, "rodata_addr +%" PRIu64 "\n", in->imm); break;

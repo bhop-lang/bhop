@@ -172,5 +172,8 @@ void lir_opt_local_cse(Arena *arena, LirFunc *f, uint32_t first_temp_slot,
 void lir_opt_mem_post_cse_memcpy(Arena *arena, LirFunc *f, uint32_t first_temp_slot,
                                  LirOptStats *stats);
 void lir_apply_vreg_remap(LirFunc *f, LirVReg *remap, uint32_t nv);
+void lir_ssa_mem2reg(Arena *arena, LirFunc *f, uint32_t first_temp_slot);
+void lir_ssa_range_and_gvn(Arena *arena, LirFunc *f, LirOptStats *stats);
+void lir_ssa_phi_destruct(Arena *arena, LirFunc *f);
 
 #endif /* BHOP_LIR_OPT_INTERNAL_H */

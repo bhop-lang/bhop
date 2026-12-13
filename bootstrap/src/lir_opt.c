@@ -219,8 +219,13 @@ bool *lir_private_register_slots(Arena *arena, const LirFunc *f, const LirInst *
                  lir_type_size(in->ty) != f->slots.items[addr->slot].size))
                 eligible[addr->slot] = false;
             reject_slot_address(eligible, defs[in->b]);
-            for (unsigned k = 0; k < in->nargs; k++)
-                reject_slot_address(eligible, defs[f->call_args.items[in->first_arg + k]]);
+            if (in->op == LI_PHI) {
+                for (unsigned k = 0; k < in->nargs; k++)
+                    reject_slot_address(eligible, defs[f->phi_args.items[in->first_arg + k].val]);
+            } else if (lir_has_call_args(in->op)) {
+                for (unsigned k = 0; k < in->nargs; k++)
+                    reject_slot_address(eligible, defs[f->call_args.items[in->first_arg + k]]);
+            }
         }
         reject_slot_address(eligible, defs[bb->term.val]);
         reject_slot_address(eligible, defs[bb->term.val2]);
@@ -288,7 +293,11 @@ static void coalesce_slot_copies(Arena *arena, LirFunc *f, unsigned first_temp)
                 seen[in->dst] = 1;
             }
             uses[in->a]++; uses[in->b]++;
-            for (unsigned k = 0; k < in->nargs; k++) uses[f->call_args.items[in->first_arg + k]]++;
+            if (in->op == LI_PHI) {
+                for (unsigned k = 0; k < in->nargs; k++) uses[f->phi_args.items[in->first_arg + k].val]++;
+            } else if (lir_has_call_args(in->op)) {
+                for (unsigned k = 0; k < in->nargs; k++) uses[f->call_args.items[in->first_arg + k]]++;
+            }
         }
         uses[bb->term.val]++; uses[bb->term.val2]++;
     }
@@ -582,7 +591,11 @@ static ReassociationInfo reassociation_info(Arena *arena, const LirFunc *f)
                 position[in->dst] = i;
             }
             uses[in->a]++; uses[in->b]++;
-            for (uint32_t k = 0; k < in->nargs; k++) uses[f->call_args.items[in->first_arg + k]]++;
+            if (in->op == LI_PHI) {
+                for (uint32_t k = 0; k < in->nargs; k++) uses[f->phi_args.items[in->first_arg + k].val]++;
+            } else if (lir_has_call_args(in->op)) {
+                for (uint32_t k = 0; k < in->nargs; k++) uses[f->call_args.items[in->first_arg + k]]++;
+            }
         }
         uses[bb->term.val]++; uses[bb->term.val2]++;
     }
@@ -1256,6 +1269,7 @@ static bool same_guard(ReassociationInfo info, LirBlockId from, uint32_t start,
     bool same = true;
     while (pending.len && same) {
         GuardPair pair = pending.items[--pending.len];
+        if (pair.before == pair.after) continue;
         uint32_t previous;
         if (u32map_get(&seen, pair.after, &previous)) {
             same = previous == pair.before;
@@ -3546,10 +3560,15 @@ static void opt_func(Arena *arena, LirFunc *f, LirOptStats *stats, ByteSets *set
     /* Pass 5d: Post-CSE block merge and dead-temp LI_MEMCPY forwarding. */
     lir_opt_mem_post_cse_memcpy(arena, f, first_temp_slot, stats);
 
-    simplify_integer_expressions(arena, f, first_temp_slot);
-
     /* Passes 5e & 5f: Countdown and strided signed i32 min/max SIMD vectorizers. */
     lir_opt_vec_i32_minmax(arena, f, stats);
+
+    /* Real SSA phase: mem2reg -> unified interval/diff-bound prover & dominator GVN
+     * -> integer peepholes (rotates, LE/BE byte-load combining) -> phi destruction. */
+    lir_ssa_mem2reg(arena, f, first_temp_slot);
+    lir_ssa_range_and_gvn(arena, f, stats);
+    simplify_integer_expressions(arena, f, first_temp_slot);
+    lir_ssa_phi_destruct(arena, f);
 
     remove_guarded_unwraps(arena, f);
 

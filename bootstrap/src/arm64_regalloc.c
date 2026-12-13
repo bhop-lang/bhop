@@ -1194,6 +1194,28 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
             alloc_v[j] = kv;
         }
     }
+    uint8_t *v_max_depth = arena_alloc(&cx->c->arena, (nv + 1) * sizeof *v_max_depth);
+    memset(v_max_depth, 0, (nv + 1) * sizeof *v_max_depth);
+    for (uint32_t bi = 0; bi < f->blocks.len; bi++) {
+        if (is_cold[bi]) continue;
+        uint8_t bd = loop_depth[bi];
+        if (!bd) continue;
+        const LirBlock *bb = &f->blocks.items[bi];
+        for (uint32_t ii = 0; ii < bb->insts.len; ii++) {
+            const LirInst *in = &bb->insts.items[ii];
+            if (in->dst && in->dst <= nv && bd > v_max_depth[in->dst]) v_max_depth[in->dst] = bd;
+            if (in->a && in->a <= nv && bd > v_max_depth[in->a]) v_max_depth[in->a] = bd;
+            if (in->b && in->b <= nv && bd > v_max_depth[in->b]) v_max_depth[in->b] = bd;
+            if (lir_has_call_args(in->op)) {
+                for (uint32_t k = 0; k < in->nargs; k++) {
+                    LirVReg av = f->call_args.items[in->first_arg + k];
+                    if (av && av <= nv && bd > v_max_depth[av]) v_max_depth[av] = bd;
+                }
+            }
+        }
+        if (bb->term.val && bb->term.val <= nv && bd > v_max_depth[bb->term.val]) v_max_depth[bb->term.val] = bd;
+        if (bb->term.val2 && bb->term.val2 <= nv && bd > v_max_depth[bb->term.val2]) v_max_depth[bb->term.val2] = bd;
+    }
     for (uint32_t ai = 0; ai < nalloc; ai++) {
         LirVReg v = alloc_v[ai];
         const LirInst *din = &f->blocks.items[def_bb[v]].insts.items[def_ii[v]];
@@ -1369,24 +1391,29 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
             cx->vreg_remat_add_reg[v] = cx->vreg_reg[din->a];
             cx->vreg_remat_add_imm[v] = (uint32_t)ls_const_val[din->b];
         } else {
-            /* Furthest-end-point eviction: if a currently-active linear-scan vreg dies
-             * strictly later than `v`, evict it to a fresh spill slot so short-lived
-             * intermediates stay in registers under pressure. */
+            /* Loop-depth-aware furthest-end-point eviction: never evict a deeper-loop
+             * vreg for a shallower one; among candidates with depth <= v's depth, evict
+             * the shallowest (breaking ties by furthest end-point). */
             uint8_t evict_r = 0;
+            uint8_t best_depth = v_max_depth[v];
             uint32_t best_end = u;
+            #define TRY_EVICT_GPR(r) do { \
+                LirVReg _ev = reg_owner[(r)]; \
+                if (_ev) { \
+                    uint8_t _ed = v_max_depth[_ev]; \
+                    if (_ed < best_depth || (_ed == best_depth && reg_end[(r)] > best_end)) { \
+                        best_depth = _ed; best_end = reg_end[(r)]; evict_r = (uint8_t)(r); \
+                    } \
+                } \
+            } while (0)
             if (!cross_call[v]) {
-                for (uint32_t r = 12; r <= 15; r++) {
-                    if (reg_owner[r] && reg_end[r] > best_end) { best_end = reg_end[r]; evict_r = (uint8_t)r; }
-                }
+                for (uint32_t r = 12; r <= 15; r++) TRY_EVICT_GPR(r);
                 if (!used_at_call[v]) {
-                    for (uint32_t r = 1; r <= 7; r++) {
-                        if (reg_owner[r] && reg_end[r] > best_end) { best_end = reg_end[r]; evict_r = (uint8_t)r; }
-                    }
+                    for (uint32_t r = 1; r <= 7; r++) TRY_EVICT_GPR(r);
                 }
             }
-            for (uint32_t r = next_callee; r <= 28; r++) {
-                if (reg_owner[r] && reg_end[r] > best_end) { best_end = reg_end[r]; evict_r = (uint8_t)r; }
-            }
+            for (uint32_t r = next_callee; r <= 28; r++) TRY_EVICT_GPR(r);
+            #undef TRY_EVICT_GPR
             if (evict_r) {
                 LirVReg ev = reg_owner[evict_r];
                 cx->vreg_reg[ev] = 0;
