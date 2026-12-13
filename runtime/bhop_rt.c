@@ -1133,3 +1133,26 @@ uint8_t bhop_cpu_has_sha512(void)
     __atomic_store_n(&cached, res, __ATOMIC_RELAXED);
     return (uint8_t)res;
 }
+
+uint8_t bhop_cpu_has_x86_sha(void)
+{
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v >= 0) return (uint8_t)v;
+    int res = 0;
+#if defined(__x86_64__)
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0u), "c"(0u));
+    if (eax >= 7u) {
+        unsigned int eax1 = 0, ebx1 = 0, ecx1 = 0, edx1 = 0;
+        __asm__ __volatile__("cpuid" : "=a"(eax1), "=b"(ebx1), "=c"(ecx1), "=d"(edx1) : "a"(1u), "c"(0u));
+        unsigned int eax7 = 0, ebx7 = 0, ecx7 = 0, edx7 = 0;
+        __asm__ __volatile__("cpuid" : "=a"(eax7), "=b"(ebx7), "=c"(ecx7), "=d"(edx7) : "a"(7u), "c"(0u));
+        /* Require SSSE3 (leaf 1 ECX bit 9) and SHA-NI (leaf 7 EBX bit 29). */
+        if ((ecx1 & (1u << 9)) && (ebx7 & (1u << 29)))
+            res = 1;
+    }
+#endif
+    __atomic_store_n(&cached, res, __ATOMIC_RELAXED);
+    return (uint8_t)res;
+}

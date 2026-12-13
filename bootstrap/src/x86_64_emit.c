@@ -40,6 +40,7 @@ typedef struct X86 {
     const LirInst **conditions;
     FlagTest *tests;
     bool *folded;
+    LirVReg *vror16_src;
     uint8_t *clean_width; /* width to which a GPR result was zero-extended */
     unsigned *mask_slots;
     unsigned *mask_group;
@@ -50,6 +51,9 @@ typedef struct X86 {
     uint8_t *xmm_phys;
     uint8_t *slot_phys, *vector_slot_phys;
     const uint8_t *loop_depth;
+    const bool *is_cold;
+    const uint32_t *v_spill_cost;
+    const uint8_t *v_max_depth;
     unsigned *block_slot_regs, *block_vector_regs;
     int32_t *spill_disp;
     int32_t *vec_disp;
@@ -1154,6 +1158,13 @@ static void xmm_op(X86 *x, unsigned prefix, unsigned opcode, unsigned dst, unsig
     byte(x, 0x0f); byte(x, opcode); byte(x, 0xc0 | ((dst & 7) << 3) | (src & 7));
 }
 
+static void xmm_op3(X86 *x, unsigned prefix, unsigned esc, unsigned opcode, unsigned dst, unsigned src)
+{
+    if (prefix) byte(x, prefix);
+    if (dst >= 8 || src >= 8) byte(x, 0x40 | ((dst >> 3) << 2) | (src >> 3));
+    byte(x, 0x0f); byte(x, esc); byte(x, opcode); byte(x, 0xc0 | ((dst & 7) << 3) | (src & 7));
+}
+
 static void xmm_slot(X86 *x, unsigned xmm, LirVReg v, bool load)
 {
     unsigned reg = x->xmm_phys[v];
@@ -1509,9 +1520,65 @@ static bool vector_value(X86 *x, const LirInst *in)
             return true;
         }
     }
-    if (opcode) {
+    if ((in->op == LI_VLSHR_I32 || in->op == LI_VSHL_I32) && x->folded && x->folded[in->dst])
+        return true;
+    if (in->op == LI_VOR && x->vror16_src && x->vror16_src[in->dst]) {
+        xmm_slot(x, dst, x->vror16_src[in->dst], true);
+        xmm_op(x, 0xf2, 0x70, dst, dst); byte(x, 0xb1); /* pshuflw dst, dst, 0xb1 */
+        xmm_op(x, 0xf3, 0x70, dst, dst); byte(x, 0xb1); /* pshufhw dst, dst, 0xb1 */
+        if (!dst) xmm_slot(x, 0, in->dst, false);
+        return true;
+    }
+    if (in->op == LI_X86_SHA256RNDS2) {
+        LirVReg cv = x->fn->call_args.items[in->first_arg];
+        unsigned out = dst ? dst : 2u;
+        unsigned rb = x->xmm_phys[in->b];
+        unsigned src = rb;
+        if (rb == out && x->xmm_phys[in->a] != out) {
+            xmm_op(x, 0x66, 0x6f, 1, rb);
+            src = 1;
+        }
+        xmm_slot(x, out, in->a, true);
+        if (!src) src = vector_input(x, in->b, 1);
+        xmm_slot(x, 0, cv, true); /* implicit xmm0 = wk */
+        xmm_op3(x, 0, 0x38, 0xcb, out, src); /* sha256rnds2 out, src, xmm0 */
+        if (!dst) xmm_slot(x, out, in->dst, false);
+        return true;
+    }
+    if (in->op == LI_X86_SHA256MSG1 || in->op == LI_X86_SHA256MSG2 || in->op == LI_X86_PALIGNR4) {
+        unsigned rb = x->xmm_phys[in->b];
+        unsigned src = rb;
+        if (dst && rb == dst && x->xmm_phys[in->a] != dst) {
+            xmm_op(x, 0x66, 0x6f, 1, rb);
+            src = 1;
+        }
         xmm_slot(x, dst, in->a, true);
-        xmm_op(x, prefix, opcode, dst, vector_input(x, in->b, 1));
+        if (!src) src = vector_input(x, in->b, 1);
+        if (in->op == LI_X86_PALIGNR4) {
+            xmm_op3(x, 0x66, 0x3a, 0x0f, dst, src); byte(x, 4); /* palignr dst, src, 4 */
+        } else {
+            xmm_op3(x, 0, 0x38, in->op == LI_X86_SHA256MSG1 ? 0xcc : 0xcd, dst, src);
+        }
+        if (!dst) xmm_slot(x, 0, in->dst, false);
+        return true;
+    }
+    if (opcode) {
+        LirVReg lhs = in->a, rhs = in->b;
+        bool comm = (in->op == LI_VADD || in->op == LI_VAND || in->op == LI_VOR ||
+                     in->op == LI_VXOR || in->op == LI_VFADD || in->op == LI_VFMUL);
+        unsigned rb = x->xmm_phys[rhs];
+        if (dst && rb == dst && x->xmm_phys[lhs] != dst) {
+            if (comm) {
+                LirVReg tmp = lhs; lhs = rhs; rhs = tmp;
+            } else {
+                xmm_op(x, 0x66, 0x6f, 1, rb);
+                xmm_slot(x, dst, lhs, true);
+                xmm_op(x, prefix, opcode, dst, 1);
+                return true;
+            }
+        }
+        xmm_slot(x, dst, lhs, true);
+        xmm_op(x, prefix, opcode, dst, vector_input(x, rhs, 1));
     } else if (in->op == LI_VDUP_LAST_I16) {
         xmm_slot(x, dst, in->a, true);
         xmm_op(x, 0xf3, 0x70, dst, dst); byte(x, 0xff); /* pshufhw */
@@ -2279,6 +2346,7 @@ static unsigned promote_slots(X86 *x, LirFunc *f, bool vector)
     memset(homes, 0, n);
     unsigned nb = f->blocks.len;
     for (unsigned b = 0; b < nb; b++) {
+        if (x->is_cold && x->is_cold[b]) continue;
         const LirBlock *bb = &f->blocks.items[b];
         unsigned d = x->loop_depth[b] > 3 ? 3 : x->loop_depth[b];
         unsigned weight = 1u << (2 * d);
@@ -2287,8 +2355,11 @@ static unsigned promote_slots(X86 *x, LirFunc *f, bool vector)
             const LirInst *addr = x->remat[in->a];
             if (addr && addr->op == LI_SLOT_ADDR &&
                 (in->op == LI_LOAD || in->op == LI_STORE) &&
-                (vector ? in->ty == LT_V128 : scalar(in->ty)))
-                score[addr->slot] += weight;
+                (vector ? in->ty == LT_V128 : scalar(in->ty))) {
+                unsigned mult = (in->op == LI_LOAD && in->dst && x->uses && x->uses[in->dst] > 1u)
+                    ? (x->uses[in->dst] > 32u ? 32u : x->uses[in->dst]) : 1u;
+                score[addr->slot] += (uint64_t)weight * mult;
+            }
         }
     }
     /* Bound the dataflow work to one machine word per block. The hottest
@@ -2734,6 +2805,8 @@ static void select_operands(X86 *x, LirFunc *f, unsigned incoming_slots, const i
     memset(x->addresses, 0, n * sizeof *x->addresses);
     x->folded = arena_alloc(&x->c->arena, n);
     memset(x->folded, 0, n);
+    x->vror16_src = arena_alloc(&x->c->arena, n * sizeof *x->vror16_src);
+    memset(x->vror16_src, 0, n * sizeof *x->vror16_src);
     x->uses = arena_alloc(&x->c->arena, n * sizeof *x->uses);
     memset(x->uses, 0, n * sizeof *x->uses);
     typedef struct CopySite { unsigned block, index; } CopySite;
@@ -2763,7 +2836,10 @@ static void select_operands(X86 *x, LirFunc *f, unsigned incoming_slots, const i
         if (!in || owner[v] == UINT_MAX || in->ty < LT_I8 || in->ty > LT_I32) continue;
         if (in->op == LI_ICMP) x->clean_width[v] = 1;
         else if (in->op == LI_LOAD || (in->ty == LT_I32 &&
-            (commutative_alu(in->op) || in->op == LI_SUB || in->op == LI_SUB_OVF || in->op == LI_SELECT)))
+            (commutative_alu(in->op) || in->op == LI_SUB || in->op == LI_SUB_OVF || in->op == LI_SELECT ||
+             in->op == LI_ROR_IMM || in->op == LI_ROR || in->op == LI_ROL || in->op == LI_BSWAP ||
+             in->op == LI_SHL || in->op == LI_LSHR || in->op == LI_ASHR ||
+             in->op == LI_NOT || in->op == LI_NEG)))
             x->clean_width[v] = width_bits(in->ty);
     }
     for (unsigned b = 0; b < f->blocks.len; b++) {
@@ -2772,6 +2848,18 @@ static void select_operands(X86 *x, LirFunc *f, unsigned incoming_slots, const i
         for (unsigned i = 0; i < bb->insts.len; i++) {
             const LirInst *in = &bb->insts.items[i];
             if (!scalar_scratch_only(in)) first = in + 1;
+            if (in->op == LI_VOR && in->ty == LT_V128 && in->dst && in->a && in->b &&
+                owner[in->a] == b + 1 && owner[in->b] == b + 1 &&
+                x->uses[in->a] == 1 && x->uses[in->b] == 1) {
+                const LirInst *da = defs[in->a], *db = defs[in->b];
+                if (da && db && da->a && da->a == db->a && da->imm == 16 && db->imm == 16 &&
+                    ((da->op == LI_VLSHR_I32 && db->op == LI_VSHL_I32) ||
+                     (da->op == LI_VSHL_I32 && db->op == LI_VLSHR_I32))) {
+                    x->vror16_src[in->dst] = da->a;
+                    x->folded[in->a] = true;
+                    x->folded[in->b] = true;
+                }
+            }
             if (in->op == LI_SELECT && (scalar(in->ty) || fp(in->ty)))
                 select_condition(x, f->call_args.items[in->first_arg], b, owner, defs, first, in);
             unsigned shift, odd;
@@ -2826,6 +2914,23 @@ static void select_operands(X86 *x, LirFunc *f, unsigned incoming_slots, const i
             if ((in->op == LI_LOAD || in->op == LI_STORE) &&
                 owner[in->a] == b + 1 && x->uses[in->a] == 1 && defs[in->a]->ty != LT_I32 && x->addresses[in->a].base)
                 x->folded[in->a] = true;
+        }
+        /* Fold multi-use pure `base + disp` addresses when every use is a load/store
+         * address in the same block (e.g. Keccak state row pointers `base + 0x30`). */
+        for (unsigned i = 0; i < bb->insts.len; i++) {
+            const LirInst *in = &bb->insts.items[i];
+            LirVReg v = in->dst;
+            if (!v || x->folded[v] || owner[v] != b + 1 || x->uses[v] < 2 ||
+                in->ty == LT_I32 || !x->addresses[v].base || x->addresses[v].index)
+                continue;
+            unsigned mem_uses = 0;
+            for (unsigned j = i + 1; j < bb->insts.len; j++) {
+                const LirInst *u = &bb->insts.items[j];
+                if ((u->op == LI_LOAD || u->op == LI_STORE) && u->a == v && u->b != v)
+                    mem_uses++;
+            }
+            if (mem_uses == x->uses[v])
+                x->folded[v] = true;
         }
         /* Fold a single-use load into the adjacent integer ALU instruction.
          * Only rematerialized constants and addresses can intervene. Direct
@@ -2887,6 +2992,7 @@ static bool temporary_registers_available(const LirInst *in)
     case LI_LOAD: case LI_STORE: case LI_VZERO: case LI_VDUP:
     case LI_VADD: case LI_VADD_OVF: case LI_VSUB: case LI_VMUL:
     case LI_VAND: case LI_VOR: case LI_VXOR: case LI_VCMEQ_U8:
+    case LI_X86_SHA256RNDS2: case LI_X86_SHA256MSG1: case LI_X86_SHA256MSG2: case LI_X86_PALIGNR4:
     case LI_VSMIN: case LI_VSMAX: case LI_VFADD: case LI_VFSUB:
     case LI_VFMUL: case LI_VFDIV: case LI_VFSQRT: case LI_VFABS:
     case LI_VFMIN: case LI_VFMAX: case LI_VZIP1: case LI_VZIP2:
@@ -2902,42 +3008,113 @@ static void assign_vector_registers(X86 *x, const LirFunc *f, const LiveRange *r
     memset(x->xmm_phys, 0, n);
     for (unsigned b = 0; b < f->blocks.len; b++) {
         const LirBlock *bb = &f->blocks.items[b];
+        /* Pre-pass: coalesce in-block LI_LOAD from / LI_STORE to promoted vector slots
+         * directly into their home XMM register whenever the slot is not clobbered. */
+        if (x->vector_slot_phys) {
+            unsigned next_store[16];
+            unsigned next_barrier = UINT_MAX;
+            for (unsigned k = 0; k < 16; k++) next_store[k] = UINT_MAX;
+            for (unsigned end = bb->insts.len; end > 0; end--) {
+                unsigned i = end - 1;
+                const LirInst *in = &bb->insts.items[i];
+                if (!temporary_registers_available(in)) next_barrier = i;
+                if (in->ty != LT_V128) continue;
+                const LirInst *addr = x->remat[in->a];
+                if (!addr || addr->op != LI_SLOT_ADDR) continue;
+                unsigned reg = x->vector_slot_phys[addr->slot];
+                if (!reg) continue;
+                if (in->op == LI_STORE) {
+                    unsigned write = i;
+                    unsigned p = i;
+                    while (p && x->remat[bb->insts.items[p - 1].dst]) p--;
+                    if (p && ranges[in->b].block == b + 1 && !ranges[in->b].second_block &&
+                        ranges[in->b].last <= next_store[reg] && ranges[in->b].last < next_barrier) {
+                        const LirInst *src = &bb->insts.items[p - 1];
+                        if (src->dst == in->b && src->ty == LT_V128 && !x->xmm_phys[src->dst] &&
+                            temporary_registers_available(src) && src->op != LI_VDUP && src->op != LI_VGATHER4_I32) {
+                            x->xmm_phys[src->dst] = (uint8_t)reg;
+                            write = p - 1;
+                        }
+                    }
+                    next_store[reg] = write;
+                } else if (in->op == LI_LOAD && in->dst && !x->xmm_phys[in->dst] &&
+                           ranges[in->dst].block == b + 1 && !ranges[in->dst].second_block &&
+                           ranges[in->dst].last <= next_store[reg] &&
+                           ranges[in->dst].last < next_barrier) {
+                    x->xmm_phys[in->dst] = (uint8_t)reg;
+                }
+            }
+        }
+        bool has_fminmax = false;
+        for (unsigned i = 0; i < bb->insts.len; i++) {
+            uint8_t op = bb->insts.items[i].op;
+            if (op == LI_FMIN || op == LI_FMAX || op == LI_VFMIN || op == LI_VFMAX) {
+                has_fminmax = true;
+                break;
+            }
+        }
+        unsigned min_vec_reg = has_fminmax ? 6u : 3u;
         unsigned available[16] = {0}, fence = 0;
+        LirVReg owner[16] = {0};
         for (unsigned i = 0; i < bb->insts.len; i++) {
             const LirInst *in = &bb->insts.items[i];
             if (in->ty != LT_V128 || !in->dst || x->xmm_phys[in->dst]) continue;
             const LiveRange *range = &ranges[in->dst];
             if (range->block != b + 1 || range->second_block) continue;
-            /* A read/modify/write of a promoted slot can use its home as
-             * the destructive SSE2 destination throughout the update. */
-            if (in->op == LI_LOAD && x->vector_slot_phys && i + 2 < bb->insts.len) {
-                const LirInst *addr = x->remat[in->a];
-                const LirInst *op = &bb->insts.items[i + 1];
-                const LirInst *store = &bb->insts.items[i + 2];
-                if (addr && addr->op == LI_SLOT_ADDR && x->vector_slot_phys[addr->slot] &&
-                    op->ty == LT_V128 && op->dst && op->a == in->dst && temporary_registers_available(op) &&
-                    store->op == LI_STORE && store->ty == LT_V128 && store->a == in->a && store->b == op->dst &&
-                    x->uses[in->dst] == 1 && x->uses[op->dst] == 1 &&
-                    ranges[op->dst].block == b + 1 && !ranges[op->dst].second_block) {
-                    x->xmm_phys[in->dst] = x->xmm_phys[op->dst] = x->vector_slot_phys[addr->slot];
-                    continue;
-                }
-            }
             if (fence < i) fence = i;
             while (fence < bb->insts.len && temporary_registers_available(&bb->insts.items[fence]))
                 fence++;
             if (range->last >= fence) continue;
-            unsigned lhs = x->xmm_phys[in->a];
-            if (lhs && ranges[in->a].last == i) {
-                x->xmm_phys[in->dst] = lhs;
+            unsigned blocked = x->block_vector_regs ? x->block_vector_regs[b] : 0u;
+            /* Two-address dying-source coalescing (check lhs, then rhs for commutative ops). */
+            LirVReg tied = in->a;
+            bool comm = (in->op == LI_VADD || in->op == LI_VAND || in->op == LI_VOR ||
+                         in->op == LI_VXOR || in->op == LI_VFADD || in->op == LI_VFMUL);
+            if (comm && in->b && x->xmm_phys[in->b] && ranges[in->b].last == i &&
+                !(blocked & (1u << x->xmm_phys[in->b])) &&
+                (!tied || !x->xmm_phys[tied] || ranges[tied].last != i || (blocked & (1u << x->xmm_phys[tied]))))
+                tied = in->b;
+            unsigned lhs = tied ? x->xmm_phys[tied] : 0u;
+            if (lhs >= min_vec_reg && lhs < x->first_broadcast_reg &&
+                ranges[tied].last == i && !(blocked & (1u << lhs))) {
+                x->xmm_phys[in->dst] = (uint8_t)lhs;
                 available[lhs] = range->last + 1;
+                owner[lhs] = in->dst;
                 continue;
             }
-            for (unsigned reg = 6; reg < x->first_broadcast_reg; reg++) {
-                if (available[reg] > i || (x->block_vector_regs && (x->block_vector_regs[b] & (1u << reg)))) continue;
-                x->xmm_phys[in->dst] = reg;
+            for (unsigned reg = min_vec_reg; reg < x->first_broadcast_reg; reg++) {
+                if (available[reg] > i || (blocked & (1u << reg))) continue;
+                x->xmm_phys[in->dst] = (uint8_t)reg;
                 available[reg] = range->last + 1;
+                owner[reg] = in->dst;
                 break;
+            }
+            if (x->xmm_phys[in->dst]) continue;
+            /* Chaitin-Briggs spill-cost-density eviction for XMM temporaries. */
+            uint32_t best_cost = x->v_spill_cost ? x->v_spill_cost[in->dst] : 1u;
+            uint32_t best_len = (range->last > i) ? (range->last - i) : 1u;
+            unsigned best_last = range->last;
+            int best_reg = -1;
+            for (unsigned reg = min_vec_reg; reg < x->first_broadcast_reg; reg++) {
+                if (blocked & (1u << reg)) continue;
+                LirVReg ow = owner[reg];
+                if (!ow || available[reg] <= i) continue;
+                uint32_t oc = x->v_spill_cost ? x->v_spill_cost[ow] : 1u;
+                uint32_t ol = (ranges[ow].last > i) ? (ranges[ow].last - i) : 1u;
+                uint64_t lhs_w = (uint64_t)oc * (uint64_t)best_len;
+                uint64_t rhs_w = (uint64_t)best_cost * (uint64_t)ol;
+                if (lhs_w < rhs_w || (lhs_w == rhs_w && ranges[ow].last > best_last)) {
+                    best_cost = oc;
+                    best_len = ol;
+                    best_last = ranges[ow].last;
+                    best_reg = (int)reg;
+                }
+            }
+            if (best_reg >= 0) {
+                x->xmm_phys[owner[best_reg]] = 0;
+                x->xmm_phys[in->dst] = (uint8_t)best_reg;
+                owner[best_reg] = in->dst;
+                available[best_reg] = range->last + 1;
             }
         }
     }
@@ -2980,6 +3157,8 @@ static unsigned assign_registers(X86 *x, LirFunc *f, LiveRange **out_ranges)
             if (in->op == LI_ICMP) touch_condition(x, ranges, in->dst, b, i);
             if (in->op == LI_SELECT)
                 touch_condition(x, ranges, f->call_args.items[in->first_arg], b, i);
+            if (x->vror16_src && x->vror16_src[in->dst])
+                touch(ranges, x->vror16_src[in->dst], b, i);
             touch(ranges, addr.base, b, i);
             touch(ranges, addr.index, b, i);
             touch(ranges, in->a, b, i);
@@ -3017,20 +3196,37 @@ static unsigned assign_registers(X86 *x, LirFunc *f, LiveRange **out_ranges)
             if (!reg) continue;
             if (in->op == LI_STORE) {
                 unsigned write = i;
-                /* Compute directly in a promoted slot when the store follows
-                 * its producer. Move the clobber back to the producer too:
-                 * earlier loads that need the old value must take a copy. */
-                unsigned p = i;
-                while (p && x->remat[bb->insts.items[p - 1].dst]) p--;
-                if (p && ranges[in->b].block == b + 1 && !ranges[in->b].second_block &&
+                /* Compute directly in a promoted slot when the producer is in the
+                 * same block and nothing between producer and store reads/writes
+                 * the slot's register (or crosses a barrier for caller-saved regs). */
+                if (in->b && !x->phys[in->b] && !x->folded[in->b] &&
+                    ranges[in->b].block == b + 1 && !ranges[in->b].second_block &&
                     ranges[in->b].last <= next_store[reg] &&
                     ((reg == 3 || reg >= 12) || ranges[in->b].last < next_barrier)) {
-                    const LirInst *src = &bb->insts.items[p - 1];
-                    if (src->dst == in->b && src->ty == in->ty && !x->folded[src->dst] &&
-                        (src->op == LI_LOAD || src->op == LI_SELECT ||
-                         x->addresses[src->dst].base || commutative_alu(src->op))) {
-                        x->phys[src->dst] = reg;
-                        write = p - 1;
+                    unsigned limit = i > 32 ? i - 32 : 0;
+                    for (unsigned p = i; p > limit; p--) {
+                        const LirInst *src = &bb->insts.items[p - 1];
+                        if (src->dst == in->b) {
+                            if (src->ty == in->ty &&
+                                (src->op == LI_LOAD || src->op == LI_SELECT ||
+                                 x->addresses[src->dst].base || commutative_alu(src->op) ||
+                                 src->op == LI_SUB || src->op == LI_ROR_IMM || src->op == LI_BSWAP ||
+                                 src->op == LI_NOT || src->op == LI_NEG ||
+                                 ((src->op == LI_ROR || src->op == LI_ROL || src->op == LI_SHL ||
+                                   src->op == LI_LSHR || src->op == LI_ASHR) &&
+                                  src->b && x->remat[src->b] && x->remat[src->b]->op == LI_CONST))) {
+                                x->phys[src->dst] = reg;
+                                write = p - 1;
+                            }
+                            break;
+                        }
+                        if (!(reg == 3 || reg >= 12) && !temporary_registers_available(src)) break;
+                        const LirInst *sa = x->remat[src->a];
+                        if (sa && sa->op == LI_SLOT_ADDR &&
+                            (src->op == LI_LOAD || src->op == LI_STORE) &&
+                            x->slot_phys[sa->slot] == reg)
+                            break;
+                        if (src->dst && x->phys[src->dst] == reg) break;
                     }
                 }
                 next_store[reg] = write;
@@ -3046,12 +3242,21 @@ static unsigned assign_registers(X86 *x, LirFunc *f, LiveRange **out_ranges)
                         ((bb->term.kind == LTERM_JMP && bb->term.target == b2) ||
                          (bb->term.kind == LTERM_BR && (bb->term.target == b2 || bb->term.other == b2)));
                     if (is_succ) {
-                        /* Only reuse across the edge if no other slot shares `reg`
-                         * and `b2` does not store to `reg` before the last use. */
+                        /* Only reuse across the edge if `b` is the unique predecessor of `b2`
+                         * (no detour path `b -> ... -> b2` where `reg` might not be reserved),
+                         * no other slot shares `reg`, and `b2` does not store to `reg` before the last use. */
+                        unsigned n_preds = 0;
+                        for (unsigned pb = 0; pb < f->blocks.len; pb++) {
+                            const LirTerm *pt = &f->blocks.items[pb].term;
+                            if ((pt->kind == LTERM_JMP && pt->target == b2) ||
+                                (pt->kind == LTERM_BR && (pt->target == b2 || pt->other == b2))) {
+                                if (++n_preds > 1) break;
+                            }
+                        }
                         unsigned owners = 0;
                         for (unsigned s = 0; s < f->slots.len; s++)
                             if (x->slot_phys[s] == reg) owners++;
-                        bool clobbered = owners != 1;
+                        bool clobbered = (n_preds != 1) || (owners != 1);
                         if (!clobbered) {
                             const LirBlock *sb = &f->blocks.items[b2];
                             unsigned lim = ranges[in->dst].second_last;
@@ -3065,14 +3270,223 @@ static unsigned assign_registers(X86 *x, LirFunc *f, LiveRange **out_ranges)
                                 }
                             }
                         }
-                        if (!clobbered)
+                        if (!clobbered) {
                             x->phys[in->dst] = reg;
+                            x->block_slot_regs[b2] |= (1u << reg);
+                        }
                     }
                 }
             }
         }
     }
     unsigned used = promoted;
+    /* Global multi-block GPR allocation: keep hot cross-block SSA vregs (loop counters,
+     * loop-invariant bases/bounds) in free callee-saved (or barrier-free caller-saved)
+     * registers instead of unconditionally spilling them to stack. */
+    if (f->blocks.len > 1 && f->blocks.len <= 512) {
+        unsigned nb = f->blocks.len;
+        unsigned nwords = (nb + 63u) / 64u;
+        /* Track single-def block/inst and use-block bitsets for cross-block candidates. */
+        unsigned *def_blk = arena_alloc(&x->c->arena, n * sizeof *def_blk);
+        unsigned *def_idx = arena_alloc(&x->c->arena, n * sizeof *def_idx);
+        memset(def_blk, 0, n * sizeof *def_blk);
+        memset(def_idx, 0, n * sizeof *def_idx);
+        bool *blk_bar = arena_alloc(&x->c->arena, nb * sizeof *blk_bar);
+        unsigned *blk_last_bar = arena_alloc(&x->c->arena, nb * sizeof *blk_last_bar);
+        memset(blk_bar, 0, nb * sizeof *blk_bar);
+        memset(blk_last_bar, 0, nb * sizeof *blk_last_bar);
+        for (unsigned b = 0; b < nb; b++) {
+            const LirBlock *bb = &f->blocks.items[b];
+            for (unsigned i = 0; i < bb->insts.len; i++) {
+                const LirInst *in = &bb->insts.items[i];
+                if (!temporary_registers_available(in)) {
+                    blk_bar[b] = true;
+                    blk_last_bar[b] = i;
+                }
+                if (in->dst) {
+                    if (!def_blk[in->dst]) { def_blk[in->dst] = b + 1u; def_idx[in->dst] = i; }
+                    else def_blk[in->dst] = UINT_MAX;
+                }
+            }
+        }
+        /* Collect top 64 cross-block scalar SSA vregs sorted by spill cost descending. */
+        LirVReg gcands[64];
+        unsigned ngc = 0;
+        for (LirVReg v = 1; v < n; v++) {
+            LiveRange *r = &ranges[v];
+            if (x->phys[v] || !r->defined || x->remat[v] || x->folded[v]) continue;
+            if (!def_blk[v] || def_blk[v] == UINT_MAX) continue;
+            if (r->block != UINT_MAX && !r->second_block) continue;
+            if (x->uses[v] < 2u) continue;
+            uint32_t vc = x->v_spill_cost ? x->v_spill_cost[v] : 1u;
+            if (vc <= 2u) continue;
+            if (ngc < 64u) {
+                gcands[ngc++] = v;
+            } else {
+                unsigned mi = 0;
+                uint32_t mc = x->v_spill_cost ? x->v_spill_cost[gcands[0]] : 1u;
+                for (unsigned k = 1; k < 64u; k++) {
+                    uint32_t kc = x->v_spill_cost ? x->v_spill_cost[gcands[k]] : 1u;
+                    if (kc < mc) { mc = kc; mi = k; }
+                }
+                if (vc > mc) gcands[mi] = v;
+            }
+        }
+        if (ngc > 0) {
+            for (unsigned i = 1; i < ngc; i++) {
+                LirVReg kv = gcands[i];
+                uint32_t kc = x->v_spill_cost ? x->v_spill_cost[kv] : 1u;
+                unsigned j = i;
+                while (j > 0 && (x->v_spill_cost ? x->v_spill_cost[gcands[j - 1]] : 1u) < kc) {
+                    gcands[j] = gcands[j - 1];
+                    j--;
+                }
+                gcands[j] = kv;
+            }
+            int8_t *v_gidx = arena_alloc(&x->c->arena, n * sizeof *v_gidx);
+            memset(v_gidx, -1, n * sizeof *v_gidx);
+            for (unsigned gi = 0; gi < ngc; gi++) v_gidx[gcands[gi]] = (int8_t)gi;
+            uint64_t *use_blks = arena_alloc(&x->c->arena, (size_t)ngc * nwords * sizeof *use_blks);
+            memset(use_blks, 0, (size_t)ngc * nwords * sizeof *use_blks);
+            #define MARK_GUSE(v_, b_) do { \
+                LirVReg _gv = (v_); \
+                if (_gv && _gv < n && v_gidx[_gv] >= 0) \
+                    use_blks[(size_t)v_gidx[_gv] * nwords + ((b_) >> 6)] |= (UINT64_C(1) << ((b_) & 63u)); \
+            } while (0)
+            for (unsigned b = 0; b < nb; b++) {
+                const LirBlock *bb = &f->blocks.items[b];
+                for (unsigned i = 0; i < bb->insts.len; i++) {
+                    const LirInst *in = &bb->insts.items[i];
+                    Address addr = x->addresses[in->dst];
+                    if ((in->op == LI_LOAD || in->op == LI_STORE) && x->folded[in->a])
+                        addr = x->addresses[in->a];
+                    if (x->load_operand[in->a].base) addr = x->load_operand[in->a];
+                    if (x->load_operand[in->b].base) addr = x->load_operand[in->b];
+                    MARK_GUSE(addr.base, b);
+                    MARK_GUSE(addr.index, b);
+                    MARK_GUSE(in->a, b);
+                    MARK_GUSE(in->b, b);
+                    if (x->vror16_src && x->vror16_src[in->dst])
+                        MARK_GUSE(x->vror16_src[in->dst], b);
+                    if (in->op == LI_ICMP && x->tests) {
+                        MARK_GUSE(x->tests[in->dst].value, b);
+                        MARK_GUSE(x->tests[in->dst].mask, b);
+                    }
+                    if (in->op == LI_SELECT && x->tests) {
+                        LirVReg cv = f->call_args.items[in->first_arg];
+                        MARK_GUSE(x->tests[cv].value, b);
+                        MARK_GUSE(x->tests[cv].mask, b);
+                    }
+                    for (unsigned k = 0; k < in->nargs; k++)
+                        MARK_GUSE(f->call_args.items[in->first_arg + k], b);
+                }
+                MARK_GUSE(bb->term.val, b);
+                MARK_GUSE(bb->term.val2, b);
+                if (bb->term.val && x->tests) {
+                    MARK_GUSE(x->tests[bb->term.val].value, b);
+                    MARK_GUSE(x->tests[bb->term.val].mask, b);
+                }
+            }
+            #undef MARK_GUSE
+            /* Build predecessor lists for reverse BFS. */
+            unsigned *pcnt = arena_alloc(&x->c->arena, (nb + 1u) * sizeof *pcnt);
+            memset(pcnt, 0, (nb + 1u) * sizeof *pcnt);
+            for (unsigned b = 0; b < nb; b++) {
+                const LirTerm *t = &f->blocks.items[b].term;
+                if (t->kind == LTERM_JMP && t->target < nb) pcnt[t->target]++;
+                else if (t->kind == LTERM_BR) {
+                    if (t->target < nb) pcnt[t->target]++;
+                    if (t->other < nb) pcnt[t->other]++;
+                }
+            }
+            unsigned *poff = arena_alloc(&x->c->arena, (nb + 2u) * sizeof *poff);
+            poff[0] = 0;
+            for (unsigned b = 0; b < nb; b++) poff[b + 1u] = poff[b] + pcnt[b];
+            unsigned *preds = arena_alloc(&x->c->arena, (poff[nb] + 1u) * sizeof *preds);
+            unsigned *pcur = arena_alloc(&x->c->arena, (nb + 1u) * sizeof *pcur);
+            memcpy(pcur, poff, nb * sizeof *pcur);
+            for (unsigned b = 0; b < nb; b++) {
+                const LirTerm *t = &f->blocks.items[b].term;
+                if (t->kind == LTERM_JMP && t->target < nb) preds[pcur[t->target]++] = b;
+                else if (t->kind == LTERM_BR) {
+                    if (t->target < nb) preds[pcur[t->target]++] = b;
+                    if (t->other < nb) preds[pcur[t->other]++] = b;
+                }
+            }
+            unsigned *bfs_q = arena_alloc(&x->c->arena, (nb + 1u) * sizeof *bfs_q);
+            uint64_t live_b[8]; /* 8 * 64 = 512 blocks */
+            static const unsigned g_caller[] = {7, 6, 8, 9};
+            for (unsigned gi = 0; gi < ngc; gi++) {
+                LirVReg v = gcands[gi];
+                unsigned db = def_blk[v] - 1u;
+                memset(live_b, 0, nwords * sizeof(uint64_t));
+                unsigned qh = 0, qt = 0;
+                const uint64_t *ub = use_blks + (size_t)gi * nwords;
+                for (unsigned b = 0; b < nb; b++) {
+                    if (ub[b >> 6] & (UINT64_C(1) << (b & 63u))) {
+                        live_b[b >> 6] |= (UINT64_C(1) << (b & 63u));
+                        if (b != db) bfs_q[qt++] = b;
+                    }
+                }
+                live_b[db >> 6] |= (UINT64_C(1) << (db & 63u));
+                while (qh < qt) {
+                    unsigned cur = bfs_q[qh++];
+                    for (unsigned pi = poff[cur]; pi < poff[cur + 1u]; pi++) {
+                        unsigned pr = preds[pi];
+                        if (!(live_b[pr >> 6] & (UINT64_C(1) << (pr & 63u)))) {
+                            live_b[pr >> 6] |= (UINT64_C(1) << (pr & 63u));
+                            if (pr != db) bfs_q[qt++] = pr;
+                        }
+                    }
+                }
+                unsigned blocked_mask = 0;
+                bool crosses_bar = false;
+                uint8_t v_depth = x->v_max_depth ? x->v_max_depth[v] : 0;
+                bool starves_deeper = false;
+                for (unsigned b = 0; b < nb; b++) {
+                    if (!(live_b[b >> 6] & (UINT64_C(1) << (b & 63u)))) continue;
+                    if (x->loop_depth[b] > v_depth) { starves_deeper = true; break; }
+                    blocked_mask |= x->block_slot_regs[b];
+                    if (b == db) {
+                        if (blk_bar[b] && blk_last_bar[b] > def_idx[v]) crosses_bar = true;
+                    } else if (blk_bar[b]) {
+                        crosses_bar = true;
+                    }
+                }
+                if (starves_deeper) continue;
+                unsigned chosen = 0;
+                if (!crosses_bar) {
+                    /* Preserve at least 1 caller-saved temp in {rdi,rsi,r8,r9} (plus r10,r11)
+                     * so inner loops always have >= 3 temp registers. */
+                    unsigned caller_used = 0;
+                    for (unsigned k = 0; k < sizeof g_caller / sizeof *g_caller; k++) {
+                        if (blocked_mask & (1u << g_caller[k])) caller_used++;
+                    }
+                    if (caller_used < 3u) {
+                        for (unsigned k = 0; k < sizeof g_caller / sizeof *g_caller; k++) {
+                            if (!(blocked_mask & (1u << g_caller[k]))) { chosen = g_caller[k]; break; }
+                        }
+                    }
+                }
+                if (!chosen) {
+                    for (unsigned k = 0; k < 5u; k++) {
+                        if (!(blocked_mask & (1u << saved_regs[k]))) {
+                            chosen = saved_regs[k];
+                            if (used <= k) used = k + 1u;
+                            break;
+                        }
+                    }
+                }
+                if (chosen) {
+                    x->phys[v] = (uint8_t)chosen;
+                    for (unsigned b = 0; b < nb; b++) {
+                        if (live_b[b >> 6] & (UINT64_C(1) << (b & 63u)))
+                            x->block_slot_regs[b] |= (1u << chosen);
+                    }
+                }
+            }
+        }
+    }
     for (unsigned b = 0; b < f->blocks.len; b++) {
         static const unsigned temps[] = {10, 11, 8, 9, 6, 7};
         unsigned available[5] = {0}, volatile_free[sizeof temps / sizeof *temps] = {0};
@@ -3135,30 +3549,48 @@ static unsigned assign_registers(X86 *x, LirFunc *f, LiveRange **out_ranges)
                 break;
             }
             if (x->phys[v]) continue;
-            /* Linear-scan spill heuristic: if all registers are busy, evict
-             * the active temporary whose live range ends furthest in the future
-             * (when strictly further than `r->last`) so short-lived intermediates
-             * stay in registers. */
+            /* Chaitin-Briggs spill-cost-density eviction: compare `spill_cost / remaining_len`
+             * so multi-use values (like Keccak d0..d4 or loop base pointers) outrank 1-use
+             * temporaries while short intermediates still evict cold long-lived ranges. */
+            uint32_t v_cost = x->v_spill_cost ? x->v_spill_cost[v] : 1u;
+            uint32_t best_cost = v_cost;
+            uint32_t best_len = (r->last > i) ? (r->last - i) : 1u;
             unsigned best_last = r->last;
             int best_temp = -1, best_saved = -1;
             if (can_temp) {
                 for (unsigned k = 0; k < sizeof temps / sizeof *temps; k++) {
                     if (x->block_slot_regs[b] & (1u << temps[k])) continue;
                     LirVReg ow = volatile_owner[k];
-                    if (ow && volatile_free[k] > i && ranges[ow].last > best_last) {
-                        best_last = ranges[ow].last;
-                        best_temp = (int)k;
-                        best_saved = -1;
+                    if (ow && volatile_free[k] > i) {
+                        uint32_t oc = x->v_spill_cost ? x->v_spill_cost[ow] : 1u;
+                        uint32_t ol = (ranges[ow].last > i) ? (ranges[ow].last - i) : 1u;
+                        uint64_t lhs_w = (uint64_t)oc * (uint64_t)best_len;
+                        uint64_t rhs_w = (uint64_t)best_cost * (uint64_t)ol;
+                        if (lhs_w < rhs_w || (lhs_w == rhs_w && ranges[ow].last > best_last)) {
+                            best_cost = oc;
+                            best_len = ol;
+                            best_last = ranges[ow].last;
+                            best_temp = (int)k;
+                            best_saved = -1;
+                        }
                     }
                 }
             }
             for (unsigned k = 0; k < 5; k++) {
                 if (x->block_slot_regs[b] & (1u << saved_regs[k])) continue;
                 LirVReg ow = saved_owner[k];
-                if (ow && available[k] > i && ranges[ow].last > best_last) {
-                    best_last = ranges[ow].last;
-                    best_saved = (int)k;
-                    best_temp = -1;
+                if (ow && available[k] > i) {
+                    uint32_t oc = x->v_spill_cost ? x->v_spill_cost[ow] : 1u;
+                    uint32_t ol = (ranges[ow].last > i) ? (ranges[ow].last - i) : 1u;
+                    uint64_t lhs_w = (uint64_t)oc * (uint64_t)best_len;
+                    uint64_t rhs_w = (uint64_t)best_cost * (uint64_t)ol;
+                    if (lhs_w < rhs_w || (lhs_w == rhs_w && ranges[ow].last > best_last)) {
+                        best_cost = oc;
+                        best_len = ol;
+                        best_last = ranges[ow].last;
+                        best_saved = (int)k;
+                        best_temp = -1;
+                    }
                 }
             }
             if (best_temp >= 0) {
@@ -3246,7 +3678,16 @@ static bool emit_function(X86 *x, LirFunc *f)
     }
     bool *loop_headers;
     int32_t *idom = NULL;
-    x->loop_depth = lir_loop_depths(&x->c->arena, f, has_memory_vectors ? &idom : NULL, &loop_headers);
+    LirLiveness lv = lir_compute_liveness_weights(&x->c->arena, f);
+    if (has_memory_vectors) {
+        x->loop_depth = lir_loop_depths(&x->c->arena, f, &idom, &loop_headers);
+    } else {
+        x->loop_depth = lv.loop_depth;
+        loop_headers = lv.loop_headers;
+    }
+    x->is_cold = lv.is_cold;
+    x->v_spill_cost = lv.v_spill_cost;
+    x->v_max_depth = lv.v_max_depth;
     x->broadcast_slot = x->broadcast_use = NULL;
     x->first_broadcast_reg = 16;
     select_operands(x, f, incoming_slots, idom);
@@ -3307,16 +3748,11 @@ static bool emit_function(X86 *x, LirFunc *f)
             }
         }
     }
-    for (unsigned i = 0; i < f->slots.len; i++) {
-        if (i >= incoming_slots && !used_slots[i]) continue;
-        LirSlot *s = &f->slots.items[i];
-        if (!s->align || (s->align & (s->align - 1))) return false;
-        frame += s->size;
-        if (s->align > 16) frame += s->align - 1;
-        else frame = (frame + s->align - 1) & -(uint64_t)s->align;
-        if (frame > INT32_MAX) return false;
-        s->offset = -(int32_t)frame;
-    }
+    bool *slot_needs_frame = arena_alloc(&x->c->arena, ((size_t)f->slots.len + 1u) * sizeof *slot_needs_frame);
+    for (unsigned i = 0; i < f->slots.len; i++)
+        slot_needs_frame[i] = (i < incoming_slots) || used_slots[i];
+    if (!lir_color_stack_slots(&x->c->arena, f, incoming_slots, slot_needs_frame, 16u, &frame))
+        return false;
     CValue result = {0};
     CValue *params = NULL;
     if (f->c_signature) {

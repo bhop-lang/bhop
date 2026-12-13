@@ -86,41 +86,13 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
         }
     }
 
-    /* Compute exact loop nesting depth via natural loop discovery + cold-block detection
-     * (blocks that only lead to LI_TRAP / LTERM_UNREACHABLE get weight 1 even inside loops). */
+    /* Compute exact loop nesting depth, cold blocks, and spill costs via shared lir_liveness.c. */
     uint32_t nblks = f->blocks.len;
-    uint8_t *loop_depth = lir_loop_depths(&cx->c->arena, f, NULL, &cx->loop_headers);
+    LirLiveness lv = lir_compute_liveness_weights(&cx->c->arena, f);
+    uint8_t *loop_depth = lv.loop_depth;
     cx->loop_depth = loop_depth;
-    bool *is_cold = arena_alloc(&cx->c->arena, (nblks + 1) * sizeof *is_cold);
-    memset(is_cold, 0, (nblks + 1) * sizeof *is_cold);
-    {
-        for (uint32_t bi = 0; bi < nblks; bi++) {
-            const LirBlock *bb = &f->blocks.items[bi];
-            if (bb->term.kind == LTERM_UNREACHABLE) { is_cold[bi] = true; continue; }
-            for (uint32_t ii = 0; ii < bb->insts.len; ii++) {
-                const LirInst *in = &bb->insts.items[ii];
-                if (in->op == LI_TRAP || (in->op == LI_CALL && lir_is_cold_callee(in->callee))) {
-                    is_cold[bi] = true;
-                    break;
-                }
-            }
-        }
-        for (int pass = 0; pass < 4; pass++) {
-            bool ch = false;
-            for (uint32_t bi = 0; bi < nblks; bi++) {
-                if (is_cold[bi]) continue;
-                const LirTerm *t = &f->blocks.items[bi].term;
-                if (t->kind == LTERM_JMP && t->target < nblks && is_cold[t->target]) {
-                    is_cold[bi] = true; ch = true;
-                } else if (t->kind == LTERM_BR &&
-                           t->target < nblks && is_cold[t->target] &&
-                           t->other < nblks && is_cold[t->other]) {
-                    is_cold[bi] = true; ch = true;
-                }
-            }
-            if (!ch) break;
-        }
-    }
+    cx->loop_headers = lv.loop_headers;
+    bool *is_cold = lv.is_cold;
     static const uint32_t depth_wt[4] = { 1u, 16u, 256u, 4096u };
     /* Track each slot's deepest non-cold enclosing loop so that at nesting depth > 3,
      * outer-loop init/exit accesses (depth k-1) are still discounted relative to the
@@ -1272,48 +1244,8 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
             alloc_v[j] = kv;
         }
     }
-    uint8_t *v_max_depth = arena_alloc(&cx->c->arena, (nv + 1) * sizeof *v_max_depth);
-    memset(v_max_depth, 0, (nv + 1) * sizeof *v_max_depth);
-    uint32_t *v_spill_cost = arena_alloc(&cx->c->arena, (nv + 1) * sizeof *v_spill_cost);
-    memset(v_spill_cost, 0, (nv + 1) * sizeof *v_spill_cost);
-    for (uint32_t bi = 0; bi < f->blocks.len; bi++) {
-        if (is_cold[bi]) continue;
-        uint8_t bd = loop_depth[bi];
-        uint32_t bw = depth_wt[bd > 3 ? 3 : bd];
-        const LirBlock *bb = &f->blocks.items[bi];
-        for (uint32_t ii = 0; ii < bb->insts.len; ii++) {
-            const LirInst *in = &bb->insts.items[ii];
-            if (in->dst && in->dst <= nv) {
-                if (bd > v_max_depth[in->dst]) v_max_depth[in->dst] = bd;
-                if (v_spill_cost[in->dst] < UINT32_MAX - bw) v_spill_cost[in->dst] += bw;
-            }
-            if (in->a && in->a <= nv) {
-                if (bd > v_max_depth[in->a]) v_max_depth[in->a] = bd;
-                if (v_spill_cost[in->a] < UINT32_MAX - bw) v_spill_cost[in->a] += bw;
-            }
-            if (in->b && in->b <= nv) {
-                if (bd > v_max_depth[in->b]) v_max_depth[in->b] = bd;
-                if (v_spill_cost[in->b] < UINT32_MAX - bw) v_spill_cost[in->b] += bw;
-            }
-            if (lir_has_call_args(in->op)) {
-                for (uint32_t k = 0; k < in->nargs; k++) {
-                    LirVReg av = f->call_args.items[in->first_arg + k];
-                    if (av && av <= nv) {
-                        if (bd > v_max_depth[av]) v_max_depth[av] = bd;
-                        if (v_spill_cost[av] < UINT32_MAX - bw) v_spill_cost[av] += bw;
-                    }
-                }
-            }
-        }
-        if (bb->term.val && bb->term.val <= nv) {
-            if (bd > v_max_depth[bb->term.val]) v_max_depth[bb->term.val] = bd;
-            if (v_spill_cost[bb->term.val] < UINT32_MAX - bw) v_spill_cost[bb->term.val] += bw;
-        }
-        if (bb->term.val2 && bb->term.val2 <= nv) {
-            if (bd > v_max_depth[bb->term.val2]) v_max_depth[bb->term.val2] = bd;
-            if (v_spill_cost[bb->term.val2] < UINT32_MAX - bw) v_spill_cost[bb->term.val2] += bw;
-        }
-    }
+    uint8_t *v_max_depth = lv.v_max_depth;
+    uint32_t *v_spill_cost = lv.v_spill_cost;
     for (uint32_t ai = 0; ai < nalloc; ai++) {
         LirVReg v = alloc_v[ai];
         const LirInst *din = &f->blocks.items[def_bb[v]].insts.items[def_ii[v]];
