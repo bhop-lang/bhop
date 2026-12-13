@@ -277,8 +277,10 @@ Register clobbers are still determined separately by `lir_op_is_call`.
 
 ### Stage 3: ordered memory (native IR only)
 
-`Load64` and `Store64` require an address of a naturally aligned 8-byte word.
-The producer must guarantee the alignment and scalar operand types. These are
+`OrderedLoad`, `OrderedStore` and `Update` operate on naturally aligned
+unsigned 8-, 16-, 32- or 64-bit words. Reads zero-extend to a register and
+writes use only the low bits. The IR producer guarantees alignment and
+scalar operand types. These are
 not source builtins or VM instructions. A load can be volatile, relaxed,
 acquire or sequentially consistent. A store can be volatile, relaxed, release
 or sequentially consistent. Compiler and hardware fences carry a separate
@@ -292,11 +294,20 @@ x86-64 uses MOV, adding MFENCE after sequentially consistent stores and for
 hardware fences. Both conservatively strengthen weaker hardware fences.
 Compiler fences emit no bytes. This does not specify device-memory ordering.
 
-`ordered_test.bhop` checks polling-loop placement, baseline and optimized
-instruction counts on both targets and a single-threaded host round trip.
-It does not test concurrent executions. Other widths, read-modify-write,
-compare-exchange success/failure orders, assembly constraints and source
-integration remain open.
+Atomic exchange, wrapping fetch-add and strong compare-exchange return the
+old word. Compare-exchange takes the expected value as a third input. Use
+`CasOrders.checked` to reject failure orders stronger than success. ARM64
+uses exclusive retry loops without requiring LSE. The success order can
+strengthen the unsuccessful load. x86-64 uses memory XCHG, LOCK XADD and
+LOCK CMPXCHG. Updates are never discarded for having an unused result.
+
+`ordered_test.bhop` and `atomic_test.bhop` check instruction selection on
+both targets. Host execution covers neighboring bytes, zero extension,
+wraparound, CAS mismatch, four contending workers and a release/acquire
+publication handshake. These stress tests do not prove the memory model.
+
+Next: represent assembly operand constraints and clobbers separately from
+memory effects. Source integration and VM support remain open.
 
 ### Implementation notes
 
