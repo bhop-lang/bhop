@@ -1516,10 +1516,12 @@ static bool vector_value(X86 *x, const LirInst *in)
         xmm_slot(x, dst, in->a, true);
         xmm_op(x, 0xf3, 0x70, dst, dst); byte(x, 0xff); /* pshufhw */
         xmm_op(x, 0x66, 0x70, dst, dst); byte(x, 0xff); /* pshufd */
-    } else if (in->op == LI_VSHL_BYTES || in->op == LI_VSHR_BYTES || in->op == LI_VLSHR_I32) {
-        unsigned group = in->op == LI_VSHL_BYTES ? 7 : in->op == LI_VSHR_BYTES ? 3 : 2;
+    } else if (in->op == LI_VSHL_BYTES || in->op == LI_VSHR_BYTES ||
+               in->op == LI_VLSHR_I32 || in->op == LI_VSHL_I32) {
+        unsigned group = in->op == LI_VSHL_BYTES ? 7 : in->op == LI_VSHR_BYTES ? 3
+                       : in->op == LI_VSHL_I32 ? 6 : 2;
         xmm_slot(x, dst, in->a, true);
-        xmm_op(x, 0x66, in->op == LI_VLSHR_I32 ? 0x72 : 0x73, group, dst);
+        xmm_op(x, 0x66, (in->op == LI_VLSHR_I32 || in->op == LI_VSHL_I32) ? 0x72 : 0x73, group, dst);
         byte(x, in->imm);
     } else if (in->op == LI_VCMEQ_U8) {
         xmm_slot(x, dst, in->a, true);
@@ -2036,6 +2038,15 @@ static bool instruction(X86 *x, const LirBlock *bb, unsigned ii, const LirInst *
         if (!dst) spill(x, 0, in->dst, false);
         return true;
     }
+    case LI_BSWAP: {
+        unsigned dst = x->phys[in->dst];
+        spill(x, dst, in->a, true);
+        reg_prefix(x, in->ty, 0, dst);
+        byte(x, 0x0f);
+        byte(x, 0xc8 | (dst & 7));
+        if (!dst) spill(x, 0, in->dst, false);
+        return true;
+    }
     case LI_CHECK_BOUNDS:
         check(x, in, scalar_compare(x, in->a, in->b, LT_I64, LC_ULT), "index-out-of-bounds");
         break;
@@ -2401,7 +2412,7 @@ static bool scalar_scratch_only(const LirInst *in)
     case LI_MUL: case LI_MUL_OVF: case LI_SMULH: case LI_UMULH:
     case LI_SDIV: case LI_UDIV: case LI_SREM: case LI_UREM:
     case LI_AND: case LI_OR: case LI_XOR: case LI_NOT: case LI_NEG:
-    case LI_SHL: case LI_LSHR: case LI_ASHR: case LI_ROR_IMM: case LI_ROL: case LI_ROR: case LI_ICMP: case LI_SELECT:
+    case LI_SHL: case LI_LSHR: case LI_ASHR: case LI_ROR_IMM: case LI_BSWAP: case LI_ROL: case LI_ROR: case LI_ICMP: case LI_SELECT:
     case LI_SEXT: case LI_ZEXT: case LI_TRUNC: case LI_BITCAST:
     case LI_CHECK_BOUNDS: case LI_CHECK_SOME:
     case LI_V16_BINOP: case LI_VF_BINOP: case LI_V16_ANY: case LI_V16_ALL: case LI_V16_BITMASK:
@@ -2871,7 +2882,7 @@ static bool temporary_registers_available(const LirInst *in)
                                    in->op == LI_VLAST_U16 || in->op == LI_VSIGN_MASK_I32;
     switch (in->op) {
     case LI_VSHL_BYTES: case LI_VSHR_BYTES: case LI_VPACK_I32_I16:
-    case LI_VEQ_I32: case LI_VANDNOT: case LI_VMAX_I16: case LI_VLSHR_I32:
+    case LI_VEQ_I32: case LI_VANDNOT: case LI_VMAX_I16: case LI_VLSHR_I32: case LI_VSHL_I32:
     case LI_VZIP_LO_I16: case LI_VZIP_HI_I16: case LI_VDUP_LAST_I16:
     case LI_LOAD: case LI_STORE: case LI_VZERO: case LI_VDUP:
     case LI_VADD: case LI_VADD_OVF: case LI_VSUB: case LI_VMUL:

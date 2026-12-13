@@ -298,25 +298,27 @@ static uint32_t enc_ldr64_byte_index(uint32_t rt, uint32_t rn, uint32_t rm)
     return 0xF8606800u | (rm << 16) | (rn << 5) | rt;
 }
 
-static void emit_mem_load_idx(Arm64Cx *cx, uint8_t ty, uint32_t rt, uint32_t rn, uint32_t rm)
+static void emit_mem_load_idx(Arm64Cx *cx, uint8_t ty, uint32_t rt, uint32_t rn, uint32_t rm, bool scaled)
 {
+    uint32_t sbit = scaled ? 0x1000u : 0u;
     switch (ty) {
     case LT_I8:  emit32(cx, 0x38606800u | (rm << 16) | (rn << 5) | rt); break;
-    case LT_I16: emit32(cx, 0x78607800u | (rm << 16) | (rn << 5) | rt); break;
+    case LT_I16: emit32(cx, (0x78606800u | sbit) | (rm << 16) | (rn << 5) | rt); break;
     case LT_I32:
-    case LT_F32: emit32(cx, 0xB8607800u | (rm << 16) | (rn << 5) | rt); break;
-    default:     emit32(cx, 0xF8607800u | (rm << 16) | (rn << 5) | rt); break;
+    case LT_F32: emit32(cx, (0xB8606800u | sbit) | (rm << 16) | (rn << 5) | rt); break;
+    default:     emit32(cx, (0xF8606800u | sbit) | (rm << 16) | (rn << 5) | rt); break;
     }
 }
 
-static void emit_mem_store_idx(Arm64Cx *cx, uint8_t ty, uint32_t rt, uint32_t rn, uint32_t rm)
+static void emit_mem_store_idx(Arm64Cx *cx, uint8_t ty, uint32_t rt, uint32_t rn, uint32_t rm, bool scaled)
 {
+    uint32_t sbit = scaled ? 0x1000u : 0u;
     switch (ty) {
     case LT_I8:  emit32(cx, 0x38206800u | (rm << 16) | (rn << 5) | rt); break;
-    case LT_I16: emit32(cx, 0x78207800u | (rm << 16) | (rn << 5) | rt); break;
+    case LT_I16: emit32(cx, (0x78206800u | sbit) | (rm << 16) | (rn << 5) | rt); break;
     case LT_I32:
-    case LT_F32: emit32(cx, 0xB8207800u | (rm << 16) | (rn << 5) | rt); break;
-    default:     emit32(cx, 0xF8207800u | (rm << 16) | (rn << 5) | rt); break;
+    case LT_F32: emit32(cx, (0xB8206800u | sbit) | (rm << 16) | (rn << 5) | rt); break;
+    default:     emit32(cx, (0xF8206800u | sbit) | (rm << 16) | (rn << 5) | rt); break;
     }
 }
 
@@ -1927,11 +1929,13 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                         v_addr_kind[in->dst] = 4;
                         v_addr_base[in->dst] = in->a;
                         v_addr_idx[in->dst] = in->b;
+                        v_addr_off[in->dst] = 0; /* unscaled */
                     } else if (nx->ty != LT_V128 && ii > 0 && bb->insts.items[ii - 1].dst == in->b &&
                                v_sh_val[in->b] == lir_type_shift(nx->ty) && v_sh_val[in->b] > 0) {
                         v_addr_kind[in->dst] = 4;
                         v_addr_base[in->dst] = in->a;
                         v_addr_idx[in->dst] = v_sh_src[in->b];
+                        v_addr_off[in->dst] = (int32_t)v_sh_val[in->b]; /* scaled */
                     }
                 }
             }
@@ -2023,7 +2027,10 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                         if (((uint32_t)v_addr_off[in->a] % sc) == 0 && ((uint32_t)v_addr_off[in->a] / sc) < 4096)
                             a_folded = true;
                     }
-                    else if ((v_addr_kind[in->a] == 1 || v_addr_kind[in->a] == 4) &&
+                    else if ((v_addr_kind[in->a] == 1 ||
+                              (v_addr_kind[in->a] == 4 &&
+                               (v_addr_off[in->a] == 0 ||
+                                (in->ty != LT_V128 && lir_type_shift(in->ty) == (uint32_t)v_addr_off[in->a])))) &&
                              addr_def_is_recent(cx, bb, ii, in->a, v_addr_base[in->a],
                                                 v_addr_kind[in->a] == 4 ? v_addr_idx[in->a] : 0)) a_folded = true;
                 }
@@ -2138,6 +2145,35 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                     if (cand->dst && cand->dst <= f->nvregs && cx->vreg_reg[cand->dst] == src_r)
                         break;
                 }
+            }
+        }
+    }
+
+    /* Fuse single-use LI_VLSHR_I32(x, r) | LI_VSHL_I32(x, l) where r + l == 32
+     * into NEON REV32.8H (for r == 16) or USHR.4S + SLI.4S. */
+    bool *v_vror_skip = arena_alloc(&cx->c->arena, (f->nvregs + 1) * sizeof *v_vror_skip);
+    LirVReg *v_vror_src = arena_alloc(&cx->c->arena, (f->nvregs + 1) * sizeof *v_vror_src);
+    uint8_t *v_vror_r = arena_alloc(&cx->c->arena, (f->nvregs + 1) * sizeof *v_vror_r);
+    memset(v_vror_skip, 0, (f->nvregs + 1) * sizeof *v_vror_skip);
+    memset(v_vror_src, 0, (f->nvregs + 1) * sizeof *v_vror_src);
+    memset(v_vror_r, 0, (f->nvregs + 1) * sizeof *v_vror_r);
+    for (uint32_t bi = 0; bi < f->blocks.len; bi++) {
+        const LirBlock *bb = &f->blocks.items[bi];
+        for (uint32_t ii = 0; ii + 2 < bb->insts.len; ii++) {
+            const LirInst *i0 = &bb->insts.items[ii];
+            const LirInst *i1 = &bb->insts.items[ii + 1];
+            const LirInst *i2 = &bb->insts.items[ii + 2];
+            if (i2->op == LI_VOR && i2->dst && i0->dst && i1->dst &&
+                v_use_cnt[i0->dst] == 1 && v_use_cnt[i1->dst] == 1 &&
+                ((i2->a == i0->dst && i2->b == i1->dst) || (i2->a == i1->dst && i2->b == i0->dst)) &&
+                i0->a == i1->a &&
+                ((i0->op == LI_VLSHR_I32 && i1->op == LI_VSHL_I32 && i0->imm + i1->imm == 32) ||
+                 (i0->op == LI_VSHL_I32 && i1->op == LI_VLSHR_I32 && i0->imm + i1->imm == 32))) {
+                uint8_t r_amt = (uint8_t)(i0->op == LI_VLSHR_I32 ? i0->imm : i1->imm);
+                v_vror_skip[i0->dst] = true;
+                v_vror_skip[i1->dst] = true;
+                v_vror_src[i2->dst] = i0->a;
+                v_vror_r[i2->dst] = r_amt;
             }
         }
     }
@@ -3125,7 +3161,7 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                             uint32_t rb = vreg_in(cx, 9, v_addr_base[in->a]);
                             uint32_t ri = vreg_in(cx, 11, v_addr_idx[in->a]);
                             uint32_t rd = vreg_dst(cx, 10, in->dst);
-                            emit_mem_load_idx(cx, in->ty, rd, rb, ri);
+                            emit_mem_load_idx(cx, in->ty, rd, rb, ri, v_addr_off[in->a] != 0);
                             vreg_commit(cx, rd, in->dst);
                         } else if (cx->vreg_is_remat_add[in->a] &&
                                    (cx->vreg_remat_add_imm[in->a] % arm64_lir_type_size(in->ty)) == 0 &&
@@ -3161,7 +3197,7 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                     uint32_t rb = vreg_in(cx, 9, v_addr_base[in->a]);
                     uint32_t ri = vreg_in(cx, 11, v_addr_idx[in->a]);
                     uint32_t rd = vreg_dst(cx, 10, in->dst);
-                    emit_mem_load_idx(cx, in->ty, rd, rb, ri);
+                    emit_mem_load_idx(cx, in->ty, rd, rb, ri, v_addr_off[in->a] != 0);
                     vreg_commit(cx, rd, in->dst);
                 } else if (cx->vreg_is_remat_add[in->a] &&
                            (cx->vreg_remat_add_imm[in->a] % arm64_lir_type_size(in->ty)) == 0 &&
@@ -3274,7 +3310,7 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                     uint32_t rbase = vreg_in(cx, 9, v_addr_base[in->a]);
                     uint32_t ridx = vreg_in(cx, 11, v_addr_idx[in->a]);
                     uint32_t rb = (v_is_imm[in->b] && v_imm_val[in->b] == 0) ? 31u : vreg_in(cx, 10, in->b);
-                    emit_mem_store_idx(cx, in->ty, rb, rbase, ridx);
+                    emit_mem_store_idx(cx, in->ty, rb, rbase, ridx, v_addr_off[in->a] != 0);
                 } else if (cx->vreg_is_remat_add[in->a] &&
                            (cx->vreg_remat_add_imm[in->a] % arm64_lir_type_size(in->ty)) == 0 &&
                            (cx->vreg_remat_add_imm[in->a] / arm64_lir_type_size(in->ty)) < 4096) {
@@ -3736,6 +3772,12 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                 vreg_commit(cx, rd, in->dst);
                 break;
             }
+            case LI_BSWAP: {
+                uint32_t rn = vreg_in(cx, 9, in->a), rd = vreg_dst(cx, 9, in->dst);
+                emit32(cx, (sf ? 0xDAC00C00u : 0x5AC00800u) | (rn << 5) | rd); /* REV Xd/Wd, Xn/Wn */
+                vreg_commit(cx, rd, in->dst);
+                break;
+            }
             case LI_ROL:
             case LI_ROR: {
                 uint32_t ra = vreg_in(cx, 9, in->a), rd = vreg_dst(cx, 9, in->dst);
@@ -4174,6 +4216,21 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
             case LI_VXOR:
             case LI_VSMIN:
             case LI_VSMAX: {
+                if (in->op == LI_VOR && v_vror_src[in->dst]) {
+                    uint32_t qa = v128_in(cx, 0, v_vror_src[in->dst]);
+                    uint32_t qd = v128_dst(cx, 1, in->dst);
+                    uint32_t r = v_vror_r[in->dst];
+                    if (r == 16) {
+                        emit32(cx, 0x6E600800u | (qa << 5) | qd); /* REV32 Vd.8H, Va.8H */
+                    } else {
+                        uint32_t qt = (qd == qa) ? 2u : qd;
+                        emit32(cx, 0x6F000400u | ((64u - r) << 16) | (qa << 5) | qt); /* USHR Vt.4S, Va.4S, #r */
+                        emit32(cx, 0x6F005400u | ((32u + (32u - r)) << 16) | (qa << 5) | qt); /* SLI Vt.4S, Va.4S, #(32-r) */
+                        qd = qt;
+                    }
+                    v128_commit(cx, qd, in->dst);
+                    break;
+                }
                 uint32_t qa = v128_in(cx, 0, in->a);
                 uint32_t qb = v128_in(cx, 1, in->b);
                 uint32_t qd = v128_dst(cx, 0, in->dst);
@@ -4188,6 +4245,19 @@ static bool emit_func(Arm64Cx *cx, LirFunc *f)
                              : in->op == LI_VSMAX ? 0x4EA06400u
                                                   : 0x6E201C00u;
                 emit32(cx, vop | (qb << 16) | (qa << 5) | qd);
+                v128_commit(cx, qd, in->dst);
+                break;
+            }
+            case LI_VSHL_I32:
+            case LI_VLSHR_I32: {
+                if (v_vror_skip[in->dst]) break;
+                uint32_t qa = v128_in(cx, 0, in->a);
+                uint32_t qd = v128_dst(cx, 0, in->dst);
+                uint32_t k = (uint32_t)(in->imm & 31u);
+                if (in->op == LI_VSHL_I32)
+                    emit32(cx, 0x4F005400u | ((32u + k) << 16) | (qa << 5) | qd); /* SHL Vd.4S, Va.4S, #k */
+                else
+                    emit32(cx, 0x6F000400u | ((64u - k) << 16) | (qa << 5) | qd); /* USHR Vd.4S, Va.4S, #k */
                 v128_commit(cx, qd, in->dst);
                 break;
             }

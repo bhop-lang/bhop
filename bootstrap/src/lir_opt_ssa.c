@@ -1416,6 +1416,7 @@ void lir_scalar_ssa_opt(Arena *arena, LirFunc *f,
      *    SCCP constant/branch/bounds/ovf rewriting.
      * Use op=255 tombstones so original flat instruction indices remain exact for Step 11! */
     uint64_t *ub = arena_alloc(arena, (nssa + 1) * sizeof *ub);
+    uint64_t *lb = arena_alloc(arena, (nssa + 1) * sizeof *lb);
     bool *dom_c = arena_alloc(arena, (nssa + 1) * sizeof *dom_c);
     uint64_t *dom_cv = arena_alloc(arena, (nssa + 1) * sizeof *dom_cv);
     uint32_t *ssa_alias = arena_alloc(arena, (nssa + 1) * sizeof *ssa_alias);
@@ -1423,6 +1424,7 @@ void lir_scalar_ssa_opt(Arena *arena, LirFunc *f,
         dom_c[i] = (lat[i] == 1);
         dom_cv[i] = lat_val[i];
         ub[i] = (lat[i] == 1) ? lat_val[i] : UINT64_MAX;
+        lb[i] = (lat[i] == 1) ? lat_val[i] : 0ULL;
         ssa_alias[i] = i;
     }
 
@@ -1649,6 +1651,7 @@ void lir_scalar_ssa_opt(Arena *arena, LirFunc *f,
             bool bounded = true;
             bool has_fwd = false;
             uint64_t mx = 0;
+            uint64_t mn = UINT64_MAX;
             for (uint32_t k = 0; k < p->nin; k++) {
                 uint32_t e = phi_in_edge.items[p->first_in + k];
                 if (!edge_exec[e]) continue;
@@ -1656,6 +1659,7 @@ void lir_scalar_ssa_opt(Arena *arena, LirFunc *f,
                 if (rpo_num[edge_from[e]] < rpo_num[bi]) {
                     has_fwd = true;
                     if (ub[iv] > mx) mx = ub[iv];
+                    if (lb[iv] < mn) mn = lb[iv];
                 } else {
                     /* Backedge: if `iv` is monotonically non-increasing from `p->ssa_id`
                      * (unsigned SUB_OVF, UDIV, LSHR, or AND), it cannot raise `ub[p]`. */
@@ -1803,11 +1807,48 @@ void lir_scalar_ssa_opt(Arena *arena, LirFunc *f,
                             }
                         }
                     }
+                    /* Case 3: unrotated `for (i in lo..C)` loop: header `bi` branches on
+                     * `p < C` (or `p <= C`) into `body_b`, and `src_b` is dominated by `body_b`. */
+                    if (!edge_ok && f->blocks.items[bi].term.kind == LTERM_BR) {
+                        const LirBlock *hb = &f->blocks.items[bi];
+                        if (hb->term.val && hb->term.val <= nv && v_def_id[hb->term.val] < total_insts) {
+                            static const uint8_t inv_c[10] = { LC_NE, LC_EQ, LC_SGE, LC_SGT, LC_SLE, LC_SLT, LC_UGE, LC_UGT, LC_ULE, LC_ULT };
+                            uint32_t cid = v_def_id[hb->term.val];
+                            const LirInst *ci = &f->blocks.items[inst_bi[cid]].insts.items[inst_ii[cid]];
+                            if (ci->op == LI_ICMP && ci->src_ty == LT_I64 && ci->a && ci->b &&
+                                ci->a <= nv && ci->b <= nv) {
+                                uint32_t ca = ssa_alias[vreg_ssa[ci->a]], cb = ssa_alias[vreg_ssa[ci->b]];
+                                uint32_t succs[2] = { hb->term.target, hb->term.other };
+                                for (int si = 0; si < 2 && !edge_ok; si++) {
+                                    uint32_t body_b = succs[si];
+                                    if (body_b >= nb || body_b == bi) continue;
+                                    /* Check if `body_b` dominates `src_b`. */
+                                    uint32_t cur_d = src_b;
+                                    bool dom_ok = false;
+                                    for (uint32_t step = 0; step < nb; step++) {
+                                        if (cur_d == body_b) { dom_ok = true; break; }
+                                        if (cur_d == bi || cur_d == 0 || idom[cur_d] < 0 || (uint32_t)idom[cur_d] == cur_d) break;
+                                        cur_d = (uint32_t)idom[cur_d];
+                                    }
+                                    if (!dom_ok) continue;
+                                    uint8_t cc = (si == 0) ? ci->cond : (ci->cond < 10 ? inv_c[ci->cond] : 255);
+                                    if (cc == LC_ULT && ca == p->ssa_id && dom_c[cb] && dom_cv[cb] >= mx) {
+                                        eb = dom_cv[cb]; edge_ok = true;
+                                    } else if (cc == LC_ULE && ca == p->ssa_id && dom_c[cb] && dom_cv[cb] < UINT64_MAX && dom_cv[cb] + 1 >= mx) {
+                                        eb = dom_cv[cb] + 1; edge_ok = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (!edge_ok) { up_ok = false; break; }
                     if (eb > up_bound) up_bound = eb;
                 }
-                if (up_ok && up_bound >= mx && up_bound < ub[p->ssa_id])
+                if (up_ok && up_bound >= mx && up_bound < ub[p->ssa_id]) {
                     ub[p->ssa_id] = up_bound;
+                    if (mn < UINT64_MAX && up_bound < UINT64_MAX && mn > lb[p->ssa_id])
+                        lb[p->ssa_id] = mn;
+                }
             }
         }
 
@@ -2014,6 +2055,11 @@ void lir_scalar_ssa_opt(Arena *arena, LirFunc *f,
                        (ub[sb] == 0 || ub[sa] <= UINT64_MAX / ub[sb])) {
                 ub[in->dst] = ub[sa] * ub[sb];
             } else if (in->op == LI_SUB_OVF && !in->cond && in->ty == LT_I64) {
+                if (dom_c[sb] && lb[sa] >= dom_cv[sb]) {
+                    in->op = LI_SUB;
+                    in->cond = 0;
+                    lb[in->dst] = lb[sa] - dom_cv[sb];
+                }
                 if (dom_c[sb])
                     ub[in->dst] = (ub[sa] >= dom_cv[sb]) ? (ub[sa] - dom_cv[sb]) : 0ULL;
                 else

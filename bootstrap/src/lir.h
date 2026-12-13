@@ -147,6 +147,7 @@ typedef enum LirOp {
     LI_VADD_OVF,        /* dst(v128) = a(v128) +_ovf b(v128) (checked signed i32x4; traps on any lane overflow) */
     LI_VCMEQ_U8,        /* dst(v128) = (a.16b == b.16b) ? 1 : 0 per byte (cond=1 for !=) */
     LI_ROR_IMM,         /* dst(i32/i64) = rotate a right by imm bits */
+    LI_BSWAP,           /* dst(i32/i64) = byte-swap a */
     LI_ROL,             /* dst(i32/i64) = rotate a left by (b & (bits-1)) bits */
     LI_ROR,             /* dst(i32/i64) = rotate a right by (b & (bits-1)) bits */
     /* Packed integer operations used by the x86-64 late loop vectorizer. */
@@ -157,6 +158,7 @@ typedef enum LirOp {
     LI_VANDNOT,         /* (~a) & b */
     LI_VMAX_I16,        /* signed maximum of eight pairs */
     LI_VLSHR_I32,       /* logical lane-wise right shift by imm bits */
+    LI_VSHL_I32,        /* lane-wise left shift by imm bits */
     LI_VZIP_LO_I16, LI_VZIP_HI_I16, /* interleave low or high halves */
     LI_VLAST_U16,       /* zero-extend the last lane into a scalar */
     LI_VDUP_LAST_I16,   /* broadcast the last word to all lanes */

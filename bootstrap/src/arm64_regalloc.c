@@ -257,7 +257,7 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
             const LirInst *in = &bb->insts.items[ii];
             if (in->op == LI_V16_BINOP || in->op == LI_V16_ANY || in->op == LI_V16_ALL || in->op == LI_V16_BITMASK)
                 has_v16 = true;
-            if (in->op == LI_CALL || in->op == LI_CALL_INDIRECT)
+            if (!is_cold[bi] && (in->op == LI_CALL || in->op == LI_CALL_INDIRECT))
                 fn_has_call_ra = true;
             if (in->dst && (in->ty == LT_F32 || in->ty == LT_F64))
                 v_is_fp[in->dst] = true;
@@ -665,15 +665,20 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
                     }
                     if (!safe_s || min_bi == UINT32_MAX) continue;
                     for (uint32_t bi = min_bi; bi <= max_bi; bi++) {
+                        if (is_cold[bi]) continue;
                         if (blk_has_call[bi]) { safe_s = false; break; }
                         const LirTerm *t = &f->blocks.items[bi].term;
                         if (bi < max_bi) {
-                            if (t->kind == LTERM_JMP && (t->target < min_bi || t->target > max_bi))
+                            if (t->kind == LTERM_JMP && (t->target < min_bi || t->target > max_bi) &&
+                                !(t->target < f->blocks.len && is_cold[t->target]))
                                 safe_s = false;
-                            else if (t->kind == LTERM_BR &&
-                                     ((t->target < min_bi || t->target > max_bi) ||
-                                      (t->other < min_bi || t->other > max_bi)))
-                                safe_s = false;
+                            else if (t->kind == LTERM_BR) {
+                                bool bad_t = (t->target < min_bi || t->target > max_bi) &&
+                                             !(t->target < f->blocks.len && is_cold[t->target]);
+                                bool bad_o = (t->other < min_bi || t->other > max_bi) &&
+                                             !(t->other < f->blocks.len && is_cold[t->other]);
+                                if (bad_t || bad_o) safe_s = false;
+                            }
                         }
                     }
                     if (!safe_s) continue;
@@ -702,7 +707,7 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
                 vq_cand[j] = key;
             }
             uint32_t next_q = 16;
-            for (uint32_t i = 0; i < nvq_cand && next_q <= 27; i++) {
+            for (uint32_t i = 0; i < nvq_cand && next_q <= 31; i++) {
                 cx->slot_freg[vq_cand[i]] = (uint8_t)(1u + next_q++);
             }
         }
@@ -1017,14 +1022,14 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
                                   in->op == LI_ADD_OVF || in->op == LI_SUB_OVF ||
                                   in->op == LI_AND || in->op == LI_OR || in->op == LI_XOR ||
                                   in->op == LI_SHL || in->op == LI_LSHR || in->op == LI_ASHR ||
-                                  in->op == LI_ROR_IMM || in->op == LI_ROL || in->op == LI_ROR ||
+                                  in->op == LI_ROR_IMM || in->op == LI_BSWAP || in->op == LI_ROL || in->op == LI_ROR ||
                                   in->op == LI_LOAD || in->op == LI_SELECT) &&
                                  (in->ty == LT_I64 || in->ty == LT_PTR);
                     bool ok_32 = (in->op == LI_ADD || in->op == LI_SUB || in->op == LI_MUL ||
                                   in->op == LI_ADD_OVF || in->op == LI_SUB_OVF ||
                                   in->op == LI_AND || in->op == LI_OR || in->op == LI_XOR ||
                                   in->op == LI_SHL || in->op == LI_LSHR || in->op == LI_ASHR ||
-                                  in->op == LI_ROR_IMM || in->op == LI_ROL || in->op == LI_ROR ||
+                                  in->op == LI_ROR_IMM || in->op == LI_BSWAP || in->op == LI_ROL || in->op == LI_ROR ||
                                   in->op == LI_LOAD || in->op == LI_SELECT) &&
                                  in->ty == LT_I32;
                     bool ok_8 = (in->op == LI_ICMP || (in->op == LI_LOAD && in->ty == LT_I8));
@@ -1058,13 +1063,28 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
                             if (safe) cx->vreg_reg[in->dst] = sr;
                         }
                     } else if (in->ty == LT_V128 && ii + 1 < bb->insts.len && !cx->vreg_freg[in->dst]) {
+                        uint32_t st_step = 1;
                         const LirInst *nx = &bb->insts.items[ii + 1];
+                        if (nx->op == LI_SLOT_ADDR && nx->dst && cx->vreg_slot_alias[nx->dst] != UINT32_MAX &&
+                            ii + 2 < bb->insts.len) {
+                            nx = &bb->insts.items[ii + 2];
+                            st_step = 2;
+                        }
                         if (nx->op == LI_STORE && nx->ty == LT_V128 && nx->b == in->dst && nx->a &&
                             cx->vreg_slot_alias[nx->a] != UINT32_MAX &&
                             cx->slot_freg[cx->vreg_slot_alias[nx->a]] &&
                             def_pos[in->dst] == q && def_bb[in->dst] == bi &&
-                            !cross_bb[in->dst] && use_pos[in->dst] == q + 1) {
-                            cx->vreg_freg[in->dst] = cx->slot_freg[cx->vreg_slot_alias[nx->a]];
+                            !cross_bb[in->dst] && use_pos[in->dst] <= p) {
+                            uint8_t sf = cx->slot_freg[cx->vreg_slot_alias[nx->a]];
+                            bool safe = !cross_call[in->dst];
+                            if (use_pos[in->dst] > q + st_step) {
+                                for (uint32_t k = 0; k < nstores && safe; k++) {
+                                    if (cx->slot_freg[store_slot[k]] == sf &&
+                                        store_pos[k] > q + st_step && store_pos[k] < use_pos[in->dst])
+                                        safe = false;
+                                }
+                            }
+                            if (safe) cx->vreg_freg[in->dst] = sf;
                         }
                     }
                 }
@@ -1079,7 +1099,9 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
     LirVReg reg_owner[32];
     memset(reg_owner, 0, sizeof reg_owner);
     uint32_t freg_end[32];
+    LirVReg freg_owner[32];
     memset(freg_end, 0, sizeof freg_end);
+    memset(freg_owner, 0, sizeof freg_owner);
     uint32_t spill_end[256];
     uint32_t nspills = 0;
     uint32_t *v_spill_idx = arena_alloc(&cx->c->arena, (nv + 1) * sizeof *v_spill_idx);
@@ -1217,16 +1239,39 @@ void arm64_regalloc_func(Arm64Cx *cx, LirFunc *f, uint32_t *out_saved, uint32_t 
             if (fchosen) {
                 cx->vreg_freg[v] = (uint8_t)(1u + fchosen);
                 freg_end[fchosen] = u;
+                freg_owner[fchosen] = v;
             } else {
-                uint32_t si = UINT32_MAX;
-                for (uint32_t k = 0; k < n128_spills; k++) {
-                    if (v128_spill_end[k] <= d) { si = k; v128_spill_end[k] = u; break; }
+                uint8_t evict_f = 0;
+                uint32_t best_end = u;
+                if (!cross_call[v] && !has_v16) {
+                    for (uint32_t r = 16; r <= 31; r++) {
+                        if (freg_owner[r] && freg_end[r] > best_end) { best_end = freg_end[r]; evict_f = (uint8_t)r; }
+                    }
+                    for (uint32_t r = 4; r <= 7; r++) {
+                        if (freg_owner[r] && freg_end[r] > best_end) { best_end = freg_end[r]; evict_f = (uint8_t)r; }
+                    }
                 }
-                if (si == UINT32_MAX) {
-                    if (n128_spills < 128) { si = n128_spills++; v128_spill_end[si] = u; }
+                if (evict_f) {
+                    LirVReg ev = freg_owner[evict_f];
+                    cx->vreg_freg[ev] = 0;
+                    uint32_t si;
+                    if (n128_spills < 128) { si = n128_spills++; v128_spill_end[si] = freg_end[evict_f]; }
                     else si = 128u + extra_v128_spills++;
+                    v128_spill_idx[ev] = si;
+                    cx->vreg_freg[v] = (uint8_t)(1u + evict_f);
+                    freg_end[evict_f] = u;
+                    freg_owner[evict_f] = v;
+                } else {
+                    uint32_t si = UINT32_MAX;
+                    for (uint32_t k = 0; k < n128_spills; k++) {
+                        if (v128_spill_end[k] <= d) { si = k; v128_spill_end[k] = u; break; }
+                    }
+                    if (si == UINT32_MAX) {
+                        if (n128_spills < 128) { si = n128_spills++; v128_spill_end[si] = u; }
+                        else si = 128u + extra_v128_spills++;
+                    }
+                    v128_spill_idx[v] = si;
                 }
-                v128_spill_idx[v] = si;
             }
             continue;
         }
