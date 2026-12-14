@@ -1,0 +1,149 @@
+// May-effects visible outside a KIR activation. A zero mask is not proof
+// of termination, nor permission to remove calls. Unknown is the lattice top.
+pub const EFFECT_READ: u32 = 1;
+pub const EFFECT_WRITE: u32 = 2;
+pub const EFFECT_TRAP: u32 = 4;
+pub const EFFECT_OBSERVABLE: u32 = 8;
+pub const EFFECT_VOLATILE: u32 = 16;
+pub const EFFECT_ATOMIC: u32 = 32;
+pub const EFFECT_COMPILER_FENCE: u32 = 64;
+pub const EFFECT_HARDWARE_FENCE: u32 = 128;
+pub const EFFECT_UNKNOWN: u32 = 0xFFFFFFFF;
+
+// A projection into a value local stays private. A dereference or dynamic
+// index may escape it. Include the pointer/index read and potential trap.
+fn place_effects(body: KirBody, place: KirPlace, access: u32) u32 {
+    var result: u32 = 0;
+    if (place.base_kind == .Global) {
+        result = access;
+    } else {
+        if ((place.base as usize) >= body.locals.len()) { return EFFECT_UNKNOWN; }
+        let local = body.locals[place.base as usize];
+        if (local.is_workgroup || (local.is_param && local.is_mut)) { result = access; }
+    }
+    for (i in 0..place.nproj) {
+        let p = body.projs[(place.first_proj + i) as usize];
+        if (p.kind == .Deref || p.kind == .Index) { result |= access | EFFECT_READ | EFFECT_TRAP; }
+    }
+    return result;
+}
+
+fn operand_effects(body: KirBody, op: KirOperand) u32 {
+    return match (op) {
+        .Copy(c) => place_effects(body, c.place, EFFECT_READ),
+        .Move(m) => place_effects(body, m.place, EFFECT_READ | EFFECT_WRITE),
+        .ConstInt(_), .ConstBool(_) => 0,
+    };
+}
+
+fn argument_effects(body: KirBody, start: u32, count: u32) u32 {
+    var result: u32 = 0;
+    for (i in 0..count) { result |= operand_effects(body, body.call_args[(start + i) as usize]); }
+    return result;
+}
+
+fn rvalue_effects(body: KirBody, value: KirRvalue) u32 {
+    return match (value) {
+        .Update(u) => {
+            var mask = EFFECT_READ | EFFECT_WRITE | EFFECT_OBSERVABLE | EFFECT_ATOMIC;
+            mask |= operand_effects(body, u.address) | operand_effects(body, u.value);
+            if let (.CompareExchange(c) = u.action) { mask |= operand_effects(body, c.expected); }
+            mask
+        },
+        .OnceBegin => EFFECT_UNKNOWN,
+        .StaticAddr(g) => if (g.task) EFFECT_UNKNOWN else 0,
+        .OrderedLoad(l) => operand_effects(body, l.address) | EFFECT_READ | EFFECT_OBSERVABLE |
+            (if (l.mode is .Volatile) EFFECT_VOLATILE else EFFECT_ATOMIC),
+        .Use(u) => operand_effects(body, u.op),
+        .Aggregate(a) => argument_effects(body, a.fields_start, a.fields_len),
+        .Cast(c) => operand_effects(body, c.val) | EFFECT_TRAP,
+        .Unary(u) => operand_effects(body, u.val) | (if (u.op == .Minus) EFFECT_TRAP else 0),
+        .Binary(b) => {
+            // Checked is conservative for helpers shared with wrapping kernels.
+            let extra: u32 = match (b.op) {
+                .PlusPct, .MinusPct, .StarPct, .Amp, .Pipe, .Caret,
+                .EqEq, .BangEq, .Lt, .LtEq, .Gt, .GtEq => 0,
+                .Plus, .Minus, .Star, .Slash, .Percent, .Shl, .Shr => EFFECT_TRAP,
+                _ => EFFECT_UNKNOWN,
+            };
+            operand_effects(body, b.lhs) | operand_effects(body, b.rhs) | extra
+        },
+    };
+}
+
+fn record_edge(callers: mut List[List[usize]], caller: usize, target: u32) u32 {
+    if ((target as usize) >= callers.len()) { return EFFECT_UNKNOWN; }
+    callers[target as usize].push(caller);
+    return 0;
+}
+
+fn local_effects(body: KirBody, caller: usize, callers: mut List[List[usize]]) u32 {
+    var result: u32 = 0;
+    for (block in body.blocks) {
+        for (stmt in block.stmts) {
+            match (stmt.kind) {
+                .Assign(a) => {
+                    result |= place_effects(body, a.dst, EFFECT_WRITE);
+                    result |= rvalue_effects(body, a.rvalue);
+                },
+                .OnceEnd => { result |= EFFECT_UNKNOWN; },
+                .Assembly(site) => { result |= site.effects(body); },
+                .OrderedStore(s) => {
+                    result |= operand_effects(body, s.address) | operand_effects(body, s.value);
+                    result |= EFFECT_WRITE | EFFECT_OBSERVABLE | (if (s.mode is .Volatile) EFFECT_VOLATILE else EFFECT_ATOMIC);
+                },
+                .Fence(f) => {
+                    result |= EFFECT_OBSERVABLE | (if (f.hardware) EFFECT_HARDWARE_FENCE else EFFECT_COMPILER_FENCE);
+                },
+                .Kprint(k) => {
+                    result |= EFFECT_OBSERVABLE | EFFECT_WRITE | EFFECT_READ | EFFECT_TRAP;
+                    result |= argument_effects(body, k.args_start, k.args_len);
+                },
+                .Drop(d) => {
+                    result |= place_effects(body, d.place, EFFECT_READ | EFFECT_WRITE);
+                    result |= record_edge(mut callers, caller, d.drop_fn);
+                },
+            }
+        }
+        match (block.term) {
+            .Call(c) => {
+                result |= place_effects(body, c.dst, EFFECT_WRITE);
+                result |= argument_effects(body, c.args_start, c.args_len);
+                result |= record_edge(mut callers, caller, c.callee_fn);
+            },
+            .Branch(b) => { result |= operand_effects(body, b.cond); },
+            .Unreachable => { result |= EFFECT_TRAP; },
+            .Return, .Goto(_) => {},
+        }
+    }
+    return result;
+}
+
+// Rebuild after flow elaboration or any KIR edit. Scan each body once;
+// propagate only growing masks over reverse call edges, including cycles.
+pub fn analyze_kir_effects(kir: mut KirModule) {
+    let n = kir.bodies.len();
+    var callers = List[List[usize]].with_capacity(n);
+    var work = List[usize].new();
+    var queued = List[bool].with_capacity(n);
+    for (_ in 0..n) { callers.push(List[usize].new()); }
+    for (i in 0..n) {
+        var mask = local_effects(kir.bodies[i], i, mut callers);
+        // Hosted entry/exit hooks access runtime state outside the source body.
+        if (kir.bodies[i].host_hooks) { mask = EFFECT_UNKNOWN; }
+        kir.bodies[i].effects = mask;
+        queued.push(mask != 0);
+        if (mask != 0) { work.push(i); }
+    }
+    while (work.len() != 0) {
+        let callee = work.pop()!;
+        queued[callee] = false;
+        let mask = kir.bodies[callee].effects;
+        for (caller in callers[callee]) {
+            let before = kir.bodies[caller].effects;
+            if ((before | mask) == before) { continue; }
+            kir.bodies[caller].effects = before | mask;
+            if (!queued[caller]) { queued[caller] = true; work.push(caller); }
+        }
+    }
+}

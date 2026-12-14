@@ -2,6 +2,33 @@
 
 `bhopc-ng check` accepts a file or module directory. `bhopc-ng build <input> -o <executable>` type-checks the program and runs KIR flow analysis, LIR optimization, native object emission and host linking. The build currently uses the runtime archive under `bootstrap/build/runtime` in the distribution containing `lib/std`. Scalar calls and control flow work on the supported host targets. The executable body plan starts at the root module’s main function, follows resolved references and destructors into imported modules, and assigns the selected bodies their KIR function indices. Application bodies are type-checked before selection.
 
+## Selecting the compilation target
+
+`check` and `build` default to the host. Pass `--target=<arch>-<os>` to select source files, conditional imports and declarations, and layout before checking. `build -o` links only for the host. To produce a relocatable object without running a linker:
+
+```sh
+build/bhopc-ng check --target=x86_64-linux path/to/module
+build/bhopc-ng build --target=x86_64-linux --emit-obj program.o path/to/module
+```
+
+The object writers support `aarch64-macos` (Mach-O), `aarch64-linux` and `x86_64-linux` (ELF). `aarch64-windows` and `x86_64-macos` are check-only. Object builds can omit `main` when a function is marked `@export("symbol")` or `@used`, or when `@used` retains supported static data. `pub` alone does not request emission. For example:
+
+```bhop
+@export("answer") pub fn answer_impl() i64 { return 42; }
+```
+
+Native exports currently support register-passed scalar integer and boolean arguments and scalar integer, boolean or void returns. By default they call hosted runtime attachment hooks. `--emit-obj` alone does not remove hosted dependencies. To require a runtime-independent object:
+
+```sh
+build/bhopc-ng build --target=x86_64-linux --freestanding --emit-obj answer.o answer.bhop
+```
+
+This mode skips thread attachment and rejects implicit runtime helpers, including helpers introduced by checked arithmetic or narrow argument conversions. It does not provide startup code, a linker script, or a target-specific interrupt ABI. Do not combine `--emit-obj` with `-o`, linker flags or C inputs.
+
+`@used` selects a declaration and requests linker retention of its section. Data symbols stay local. The native backend supports scalar integer and boolean global reads and writes, hosted scalar `once let` and `task_local var`, and static images for explicit arrays, tuples, records and exported function pointers. `@section("name")` selects a custom data section; it does not select a root. See `BACKEND.md` for limits.
+
+See [the backend architecture](BACKEND.md) for the host/device split, stage contracts, bootstrap optimization map and remaining integration work.
+
 ## Reproducing the front-end measurement
 
 From the repository root, with the bootstrap compiler built:

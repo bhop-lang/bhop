@@ -1375,7 +1375,14 @@ void lir_ssa_phi_destruct(Arena *arena, LirFunc *f)
                     }
                     if (bb->term.val == ps->phi_dst || bb->term.val2 == ps->phi_dst) ok = false;
                 }
-                if (ok) insert_at[k] = def_idx + 1;
+                if (ok) {
+                    /* A call and LI_GET_RET1 form one definition. Capture both
+                     * ABI result registers before storing either phi input. */
+                    uint32_t after = def_idx + 1;
+                    if (after < bb->insts.len && bb->insts.items[after].op == LI_GET_RET1)
+                        after++;
+                    insert_at[k] = after;
+                }
             }
         }
         Vec(LirInst) out = { 0 };

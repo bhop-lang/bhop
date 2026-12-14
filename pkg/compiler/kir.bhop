@@ -90,7 +90,18 @@ fn KirOperand.value_type(self) TypeId {
     };
 }
 
+// Naturally aligned unsigned scalar accesses. Separate modes exclude
+// release loads, acquire stores and relaxed fences by construction.
+pub enum AccessWidth: u8 { Byte; Half; Word; Double; }
+pub enum LoadMode { Volatile; Relaxed; Acquire; SeqCst; }
+pub enum StoreMode { Volatile; Relaxed; Release; SeqCst; }
+pub enum FenceOrder { Acquire; Release; AcqRel; SeqCst; }
+
 pub enum KirRvalue {
+    StaticAddr{ sym: u32; task: bool; }
+    OnceBegin;
+    Update{ address: KirOperand; value: KirOperand; width: AccessWidth; action: AtomicUpdate; }
+    OrderedLoad{ address: KirOperand; mode: LoadMode; width: AccessWidth; }
     Use{ op: KirOperand; }
     Binary{ op: TokKind; lhs: KirOperand; rhs: KirOperand; ty: TypeId; }
     Unary{ op: TokKind; val: KirOperand; ty: TypeId; }
@@ -99,6 +110,10 @@ pub enum KirRvalue {
 }
 
 pub enum KirStmtKind {
+    OnceEnd;
+    Assembly(AsmSite);
+    OrderedStore{ address: KirOperand; value: KirOperand; mode: StoreMode; width: AccessWidth; }
+    Fence{ hardware: bool; order: FenceOrder; }
     Kprint{ literal: str; args_start: u32; args_len: u32; }
     Assign{ dst: KirPlace; rvalue: KirRvalue; }
     Drop{ place: KirPlace; drop_fn: u32; }
@@ -132,6 +147,8 @@ pub fn KirBlock.new(id: u32) KirBlock {
 }
 
 pub struct KirBody {
+    pub effects: u32 = EFFECT_UNKNOWN;
+    host_hooks: bool = false;
     pub fn_idx: u32;
     pub sym_id: u32;
     pub mod_id: u32;
@@ -145,12 +162,15 @@ pub struct KirBody {
     pub is_hermetic: bool;
     pub locals: List[KirLocal];
     pub projs: List[KirProj];
+    pub asm_operands: List[AsmOperand];
     pub blocks: List[KirBlock];
     pub call_args: List[KirOperand];
     pub enum_tags: List[u64];
 }
 
 pub struct KirModule {
+    pub statics: List[StaticData];
+    pub host_count: usize;
     pub bodies: List[KirBody];
     pub sym_to_fn_idx: List[u32];
 }
@@ -301,16 +321,19 @@ fn lower_one_body(
 ) KirBody ! KirLowerError {
     let sym = syms[si];
     let d = ast.decls[sym.decl_id as usize];
+    let getter = sym.kind == .Global && sym.is_once;
+    let result_ty = if (getter) default_concrete_type(sym.ty) else sym.ret_ty;
 
     var s2f = List[u32].with_capacity(sym_to_fn.len());
     for (v in sym_to_fn) { s2f.push(v); }
 
     var body = KirBody{
+        host_hooks = sym.export_name != null,
         fn_idx = fidx,
         sym_id = sym.id,
         mod_id = sym.mod_id,
-        name = kir_mangled_name(sym),
-        ret_ty = sym.ret_ty,
+        name = if (getter) once_label(sym, "get") else kir_mangled_name(sym),
+        ret_ty = result_ty,
         num_params = sym.param_len,
         inherits_overflow = (d.mods & FN_MOD_KERNEL_OPT) != 0,
         is_kernel = (d.mods & (FN_MOD_KERNEL | FN_MOD_KERNEL_OPT)) != 0,
@@ -319,6 +342,7 @@ fn lower_one_body(
         is_hermetic = (d.mods & FN_MOD_HERMETIC) != 0,
         locals = List[KirLocal].new(),
         projs = List[KirProj].new(),
+        asm_operands = List[AsmOperand].new(),
         blocks = List[KirBlock].new(),
         call_args = List[KirOperand].new(),
         enum_tags = List[u64].new(),
@@ -329,7 +353,7 @@ fn lower_one_body(
     body.locals.push(KirLocal{
         id = 0,
         name = "_ret",
-        ty = sym.ret_ty,
+        ty = result_ty,
         is_param = false,
         is_mut = true,
         is_move_param = false,
@@ -363,6 +387,27 @@ fn lower_one_body(
         sym_to_fn_idx = move s2f,
     };
 
+    if (getter) {
+        // The runtime serializes initialization and detects recursive reads.
+        let width = try static_width(result_ty, sym.span);
+        let run = KirPlace.local(kl.new_temp(TY_BOOL), TY_BOOL);
+        kl.emit_assign(run, .OnceBegin, sym.span);
+        let init = kl.new_block();
+        let ready = kl.new_block();
+        kl.set_term(.Branch{ cond = .Copy{ place = run }, true_bb = init, false_bb = ready });
+        kl.cur_bb = init;
+        let value = try kl.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, d.expr);
+        let storage = kl.static_address(sym.id, false, sym.span);
+        kl.body.blocks[kl.cur_bb as usize].stmts.push(KirStmt{ span = sym.span,
+        kind = .OrderedStore{ address = storage, value = value, mode = .Volatile, width = width } });
+        kl.body.blocks[kl.cur_bb as usize].stmts.push(KirStmt{ span = sym.span, kind = .OnceEnd });
+        kl.set_term(.Goto{ target = ready });
+        kl.cur_bb = ready;
+        let addr = kl.static_address(sym.id, false, sym.span);
+        kl.emit_assign(KirPlace.local(0, result_ty), .OrderedLoad{ address = addr, width = width, mode = .Volatile }, sym.span);
+        kl.set_term(.Return);
+        return move kl.body;
+    }
     try kl.lower_stmt(ast, types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, d.body);
     if (kl.term_is_open() && sym.ret_ty == TY_VOID) {
         kl.set_term(.Return);
@@ -404,20 +449,61 @@ pub fn lower_to_kir(ast: AstModule, checked: CheckedModule) KirModule ! KirLower
         ));
     }
 
-    return KirModule{ bodies = move bodies, sym_to_fn_idx = move sym_to_fn };
+    return KirModule{ statics = List[StaticData].new(), host_count = next_fn as usize, bodies = move bodies, sym_to_fn_idx = move sym_to_fn };
 }
 
 /// Lower the checked body plan into one KIR module, using the same function indices for calls and drops.
 pub fn lower_program_to_kir(prog: Program, checked: CheckedProgram) KirModule ! KirLowerError {
+    if (!prog.plan.matches(checked.plan)) {
+        fail KirLowerError{ span = Span.new(0, 0, 0), message = "compilation environment mismatch" };
+    }
+    var labels = Map[str, bool].new();
+    var statics = List[StaticData].new();
+    var placements = Map[str, bool].new();
+    var order = List[u32].new();
+    for (id in checked.body_order[..checked.host_count]) { order.push(id); }
+    for (id in checked.data_order[..checked.host_data]) {
+        let global = checked.syms[id as usize];
+        if (global.kind == .Global) {
+            let item = try static_data(prog, checked, global);
+            if (labels.insert(item.name, true) != null) {
+                fail KirLowerError{ span = global.span, message = "duplicate native symbol" };
+            }
+            if let (name = item.placement) {
+                if let (prior = placements.insert(name, item.read_only())) {
+                    if (prior != item.read_only()) { fail KirLowerError{ span = global.span, message = "incompatible section permissions" }; }
+                }
+                if (placements.len() > 250) { fail KirLowerError{ span = global.span, message = "too many custom sections" }; }
+            }
+            if (item.lazy) {
+                order.push(id);
+                let guard = once_label(global, "guard");
+                if (labels.insert(guard, true) != null) { fail KirLowerError{ span = global.span, message = "duplicate once guard" }; }
+                // bhop_once in runtime/bhop_rt.h: two u32s and five pointers.
+                statics.push(StaticData{ sym_id = id, name = guard, ty = TY_NONE, mutable = true,
+                retained = item.retained, width = 48, alignment = 8, parts = List[StaticPart].new() });
+            }
+            statics.push(move item);
+        }
+    }
+    let host_count = order.len();
+    for (id in checked.body_order[checked.host_count..]) { order.push(id); }
     var sym_to_fn = List[u32].with_capacity(checked.syms.len());
     for (_ in 0..checked.syms.len()) { sym_to_fn.push(SYM_NONE); }
-    for (i, id in checked.body_order) { sym_to_fn[id as usize] = i as u32; }
+    for (i, id in order) { sym_to_fn[id as usize] = i as u32; }
 
     var bodies = List[KirBody].new();
-    for (i, id in checked.body_order) {
+    for (i, id in order) {
         let si = id as usize;
         let fidx = i as u32;
         let sym = checked.syms[si];
+        if (i < host_count) {
+            if (sym.export_name != null) { try validate_export(checked, sym); }
+            let label = if (sym.is_once) once_label(sym, "get") else (sym.export_name ?? aot_symbol_name(kir_mangled_name(sym)));
+            if (labels.insert(label, true) != null) {
+                fail KirLowerError{ span = sym.span, message = "duplicate native symbol" };
+            }
+        }
         var cf_idx = checked.files.len();
         for (fi in 0..checked.files.len()) {
             if (checked.files[fi].mod_id == sym.mod_id && checked.files[fi].file_idx == sym.file_idx) {
@@ -441,9 +527,37 @@ pub fn lower_program_to_kir(prog: Program, checked: CheckedProgram) KirModule ! 
             si,
             fidx,
         ));
+        if (checked.plan.runtime is .Freestanding) { bodies[i].host_hooks = false; }
     }
 
-    return KirModule{ bodies = move bodies, sym_to_fn_idx = move sym_to_fn };
+    return KirModule{ statics = move statics, host_count = host_count, bodies = move bodies, sym_to_fn_idx = move sym_to_fn };
+}
+
+// Only resolve a direct binding, never a local shadow or a projected place.
+fn static_binding(ast: AstModule, expressions: []CheckedExpr, syms: []Symbol, eid: u32) ?u32 {
+    let id = ast.unparenthesized(eid) as usize;
+    if (id >= expressions.len() || expressions[id].local_id != LOCAL_NONE) { return null; }
+    let e = ast.exprs[id];
+    let sym = expressions[id].sym;
+    if ((e.kind == .Ident || e.kind == .Field) && (sym as usize) < syms.len() && syms[sym as usize].kind == .Global) { return sym; }
+    return null;
+}
+
+fn static_width(ty: TypeId, span: Span) AccessWidth ! KirLowerError {
+    if (ty == TY_BOOL) { return .Byte; }
+    if (!type_is_int(ty)) { fail KirLowerError{ span = span, message = "expected scalar global access" }; }
+    return match (int_byte_width(ty)) {
+        1 => .Byte, 2 => .Half, 4 => .Word, 8 => .Double,
+        _ => fail KirLowerError{ span = span, message = "expected scalar global access" },
+    };
+}
+
+fn once_label(sym: Symbol, role: str) str { return fmt.str("once.{}.{}", role, kir_mangled_name(sym)); }
+
+fn KirLower.static_address(mut self, id: u32, task: bool, span: Span) KirOperand {
+    let place = KirPlace.local(self.new_temp(TY_USIZE), TY_USIZE);
+    self.emit_assign(place, .StaticAddr{ sym = id, task = task }, span);
+    return .Copy{ place = place };
 }
 
 fn KirLower.lower_place(
@@ -580,7 +694,19 @@ fn KirLower.lower_stmt(
 
     if (s.kind == .ExprStmt) {
         if (s.op != .Eof) {
-            if let (dst = self.lower_place(ast, types, syms, sym_fields, expressions, s.expr)) {
+            let global = static_binding(ast, expressions, syms, s.expr);
+            var destination = self.lower_place(ast, types, syms, sym_fields, expressions, s.expr);
+            if let (id = global) {
+                let ty = syms[id as usize].ty;
+                let width = try static_width(ty, s.span);
+                let tmp = KirPlace.local(self.new_temp(ty), ty);
+                if (s.op != .Eq) {
+                    let addr = self.static_address(id, syms[id as usize].is_task_local, s.span);
+                    self.emit_assign(tmp, .OrderedLoad{ address = addr, width = width, mode = .Volatile }, s.span);
+                }
+                destination = tmp;
+            }
+            if let (dst = destination) {
                 let rhs_op = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, s.rhs);
                 if (s.op == .Eq) {
                     self.emit_assign(dst, .Use{ op = rhs_op }, s.span);
@@ -601,6 +727,12 @@ fn KirLower.lower_stmt(
                     try check_shift_amount(bin_op, types.underlying(rhs_op.value_type()), s.span);
                     try check_integer_arithmetic(bin_op, types.underlying(dst.ty), s.span);
                     self.emit_assign(dst, .Binary{ op = bin_op, lhs = .Copy{ place = dst }, rhs = rhs_op, ty = dst.ty }, s.span);
+                }
+                if let (id = global) {
+                    let addr = self.static_address(id, syms[id as usize].is_task_local, s.span);
+                    let width = try static_width(dst.ty, s.span);
+                    self.body.blocks[self.cur_bb as usize].stmts.push(KirStmt{ span = s.span,
+                    kind = .OrderedStore{ address = addr, value = .Copy{ place = dst }, width = width, mode = .Volatile } });
                 }
             } else {
                 fail KirLowerError{ span = s.span, message = "unsupported assignment destination" };
@@ -706,6 +838,9 @@ fn KirLower.lower_expr(
 ) KirOperand ! KirLowerError {
     if (eid == AST_NONE) { fail KirLowerError{ span = self.body.locals[0].span, message = "missing expression" }; }
     let e = ast.exprs[eid as usize];
+    if (e.kind == .UnsafeBlock && e.range.len == 0) {
+        return try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, e.a);
+    }
     let ty = default_concrete_type(expressions[eid as usize].ty);
 
     if let (size = expressions[eid as usize].folded_usize) {
@@ -789,6 +924,19 @@ fn KirLower.lower_expr(
             else (if (e.name == "MIN") 0 else mask);
             return .ConstInt{ val = unsafe { bitcast[i64](bits) }, ty = ty };
         }
+    }
+    if let (id = static_binding(ast, expressions, syms, eid)) {
+        let width = try static_width(ty, e.span);
+        let slot = KirPlace.local(self.new_temp(ty), ty);
+        if (syms[id as usize].is_once && self.sym_to_fn_idx[id as usize] != SYM_NONE) {
+            let next = self.new_block();
+            self.set_term(.Call{ callee_fn = self.sym_to_fn_idx[id as usize], args_start = 0, args_len = 0, dst = slot, next_bb = next });
+            self.cur_bb = next;
+            return .Copy{ place = slot };
+        }
+        let addr = self.static_address(id, syms[id as usize].is_task_local, e.span);
+        self.emit_assign(slot, .OrderedLoad{ address = addr, width = width, mode = .Volatile }, e.span);
+        return .Copy{ place = slot };
     }
     if (e.kind == .Ident || e.kind == .Field || e.kind == .TupleIndex) {
         if let (p = self.lower_place(ast, types, syms, sym_fields, expressions, eid)) {
@@ -986,6 +1134,10 @@ fn KirLower.lower_expr(
         }
         for (i in 0..(e.range.len as usize)) {
             let arg = ast.args[(e.range.start as usize) + i];
+            if (i + p_off < csym.param_len as usize && fn_param_modes[(csym.param_start as usize) + i + p_off] == .Mut &&
+                static_binding(ast, expressions, syms, arg.expr) != null) {
+                fail KirLowerError{ span = e.span, message = "global mut argument needs copy-back lowering" };
+            }
             var aop = try self.lower_expr(ast, types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, arg.expr);
             if (i + p_off < (csym.param_len as usize) && fn_param_modes[(csym.param_start as usize) + i + p_off] == .Move) {
                 if let (.Copy(cp) = aop) { aop = .Move{ place = cp.place }; }
@@ -1126,6 +1278,15 @@ fn flow_transfer_block(
         match (st.kind) {
             .Assign(a) => {
                 match (a.rvalue) {
+                    .Update(u) => {
+                        flow_check_operand(body, slots, local_slot_start, local_slot_count, mut state, u.address, st.span, emit_diags, mut diags);
+                        flow_check_operand(body, slots, local_slot_start, local_slot_count, mut state, u.value, st.span, emit_diags, mut diags);
+                        if let (.CompareExchange(c) = u.action) {
+                            flow_check_operand(body, slots, local_slot_start, local_slot_count, mut state, c.expected, st.span, emit_diags, mut diags);
+                        }
+                    },
+                    .OnceBegin, .StaticAddr(_) => {},
+                    .OrderedLoad(l) => flow_check_operand(body, slots, local_slot_start, local_slot_count, mut state, l.address, st.span, emit_diags, mut diags),
                     .Use(u) => flow_check_operand(body, slots, local_slot_start, local_slot_count, mut state, u.op, st.span, emit_diags, mut diags),
                     .Unary(u) => flow_check_operand(body, slots, local_slot_start, local_slot_count, mut state, u.val, st.span, emit_diags, mut diags),
                     .Cast(c) => flow_check_operand(body, slots, local_slot_start, local_slot_count, mut state, c.val, st.span, emit_diags, mut diags),
@@ -1149,7 +1310,28 @@ fn flow_transfer_block(
                     body.call_args[(k.args_start as usize) + i], st.span, emit_diags, mut diags);
                 }
             },
-            .Drop(_) => {},
+            .OnceEnd => {},
+            .OrderedStore(s) => {
+                flow_check_operand(body, slots, local_slot_start, local_slot_count, mut state, s.address, st.span, emit_diags, mut diags);
+                flow_check_operand(body, slots, local_slot_start, local_slot_count, mut state, s.value, st.span, emit_diags, mut diags);
+            },
+            .Assembly(site) => {
+                // All inputs refer to the state before any outputs are defined.
+                for (i in 0..site.operands.len) {
+                    let op = body.asm_operands[(site.operands.start + i) as usize];
+                    if (op.role is .Input || op.role is .Address) {
+                        flow_check_operand(body, slots, local_slot_start, local_slot_count, mut state,
+                        .Copy{ place = KirPlace.local(op.reg, op.ty) }, st.span, emit_diags, mut diags);
+                    }
+                }
+                for (i in 0..site.operands.len) {
+                    let op = body.asm_operands[(site.operands.start + i) as usize];
+                    if (op.role is .Output && local_slot_count[op.reg as usize] != 0) {
+                        state[local_slot_start[op.reg as usize]] = FLOW_LIVE;
+                    }
+                }
+            },
+            .Fence(_), .Drop(_) => {},
         }
     }
     match (body.blocks[bb].term) {
@@ -1177,6 +1359,7 @@ pub fn check_and_elaborate_kir_flow(
     sym_fields: []SymField,
     diags: mut DiagBag
 ) {
+    for (body in kir.bodies) { if (!validate_assembly(body, mut diags)) { return; } }
     for (bi in 0..kir.bodies.len()) {
         let nb = kir.bodies[bi].blocks.len();
         if (nb == 0) { continue; }
@@ -1442,6 +1625,7 @@ pub fn check_and_elaborate_kir_flow(
             }
         }
     }
+    analyze_kir_effects(mut kir);
 }
 
 // =========================================================================
@@ -1551,11 +1735,12 @@ fn native_location(span: Span, kb: KirBody, modules: []LoadedModule, syms: []Sym
 fn integer_inst(op: LirOp, dst: u32, a: u32, b: u32, ty: TypeId, span: Span, kb: KirBody,
 modules: []LoadedModule, syms: []Symbol) LirInst {
     var inst = LirInst.make(op, dst, a, b, integer_cast_type(ty));
+    inst.source_span = span;
     inst.location = native_location(span, kb, modules, syms);
     return inst;
 }
 
-fn lower_kprint(kb: KirBody, types: TypeStore, syms: []Symbol, sym_fields: []SymField,
+fn lower_kprint(span: Span, kb: KirBody, types: TypeStore, syms: []Symbol, sym_fields: []SymField,
 local_vreg_base: []u32, raw: str, args_start: u32, args_len: u32,
 lf: mut LirFunc, lb: mut LirBlock, next_vreg: mut u32) {
     let bytes = decode_str_lit_bytes(raw);
@@ -1578,14 +1763,27 @@ lf: mut LirFunc, lb: mut LirBlock, next_vreg: mut u32) {
         lb.insts.push(LirInst.make(.StoreOff, VREG_NONE, args_ptr, vr, (i * 48 + 16) as i64));
     }
     let args = [_]u32{ fmt_ptr, fmt_len, args_ptr, nargs };
-    lf.external_call("bhop_kprint", VREG_NONE, args[..], mut lb);
+    lf.runtime_call(span, "bhop_kprint", VREG_NONE, args[..], mut lb);
 }
 
-fn LirFunc.external_call(mut self, name: str, dst: u32, args: []u32, lb: mut LirBlock) {
+fn LirFunc.once_guard(mut self, body: KirBody, syms: []Symbol, span: Span, block: mut LirBlock, next: mut u32) u32 {
+    let index = self.extern_names.len();
+    self.extern_names.push(once_label(syms[body.sym_id as usize], "guard"));
+    let reg = next;
+    next += 1;
+    var inst = LirInst.make(.StaticAddr, reg, VREG_NONE, VREG_NONE, index as i64);
+    inst.source_span = span;
+    block.insts.push(inst);
+    return reg;
+}
+
+fn LirFunc.runtime_call(mut self, span: Span, name: str, dst: u32, args: []u32, lb: mut LirBlock) {
     var symbol = self.extern_names.len();
     for (i, existing in self.extern_names) { if (existing == name) { symbol = i; break; } }
     if (symbol == self.extern_names.len()) { self.extern_names.push(name); }
     var call = LirInst.make(.CallExternal, dst, VREG_NONE, VREG_NONE, symbol as i64);
+    call.runtime_call = true;
+    call.source_span = span;
     call.extra_a = self.call_args.len() as u32;
     call.extra_b = args.len() as u32;
     for (arg in args) { self.call_args.push(arg); }
@@ -1634,13 +1832,14 @@ pub fn lower_kir_to_lir_typed(kir: KirModule, types: TypeStore, syms: []Symbol, 
 
 pub fn lower_kir_with_sources(kir: KirModule, types: TypeStore, syms: []Symbol, sym_fields: []SymField, modules: []LoadedModule) LirModule {
     var lm = LirModule.new(0);
+    for (item in kir.statics) { lm.statics.push(item.copy_image()); }
     var order = List[u32].new();
     var variants = List[u32].new();
-    for (body in kir.bodies) { order.push(body.fn_idx); variants.push(SYM_NONE); }
+    for (i in 0..kir.host_count) { order.push(kir.bodies[i].fn_idx); variants.push(SYM_NONE); }
     while (lm.fns.len() < order.len()) {
         let index = lm.fns.len();
         let source = order[index] as usize;
-        lm.fns.push(lower_lir_body(kir.bodies[source], index, index >= kir.bodies.len(), kir, types, syms,
+        lm.fns.push(lower_lir_body(kir.bodies[source], index, index >= kir.host_count, kir, types, syms,
         sym_fields, modules, mut order, mut variants));
     }
     return move lm;
@@ -1666,18 +1865,83 @@ syms: []Symbol, sym_fields: []SymField, modules: []LoadedModule, order: mut List
     if (indirect_result) { local_vreg_base[0] = next_vreg; next_vreg += result_words; }
     let name = if (variant) fmt.str("{}.wrapping", kb.name) else kb.name;
     var lf = LirFunc.new(name, index as u32, next_vreg, flat_params, next_vreg);
+    lf.origin = LirOrigin{ kir_index = kb.fn_idx, sym_id = kb.sym_id, wraps = wraps };
 
+    if (!variant && (kb.sym_id as usize) < syms.len()) {
+        lf.export_name = syms[kb.sym_id as usize].export_name;
+        lf.retained = syms[kb.sym_id as usize].retained;
+        lf.internal = syms[kb.sym_id as usize].is_once;
+    }
+    var attachment = VREG_NONE;
+    if (lf.export_name != null && kb.host_hooks) { attachment = next_vreg; next_vreg += 1; }
     if (modules.len() != 0) {
         lf.source_path = modules[kb.mod_id as usize].sources[syms[kb.sym_id as usize].file_idx as usize].path;
     }
     for (kblk in kb.blocks) {
         var lb = LirBlock.new(kblk.id);
+        if (lf.export_name != null && kblk.id == 0) {
+            lf.enter_export(kb, attachment, mut lb, mut next_vreg);
+        }
 
         for (st in kblk.stmts) {
             match (st.kind) {
                 .Assign(a) => {
                     let (dst_v, dst_cnt) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], a.dst);
                     match (a.rvalue) {
+                        .Update(u) => {
+                            let addr = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], u.address, mut lb, mut next_vreg);
+                            let value = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], u.value, mut lb, mut next_vreg);
+                            var inst = LirInst.make(.Exchange, dst_v, addr, value, 0);
+                            inst.width = u.width;
+                            inst.location = native_location(st.span, kb, modules, syms);
+                            match (u.action) {
+                                .Exchange(order) => { inst.update_order = order; },
+                                .FetchAdd(order) => { inst.op = .FetchAdd; inst.update_order = order; },
+                                .CompareExchange(c) => {
+                                    inst.op = .CompareExchange;
+                                    inst.update_order = c.orders.success;
+                                    inst.failure_order = c.orders.failure;
+                                    inst.extra_a = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], c.expected, mut lb, mut next_vreg);
+                                },
+                            }
+                            lb.insts.push(inst);
+                        },
+                        .OnceBegin => {
+                            let guard = lf.once_guard(kb, syms, st.span, mut lb, mut next_vreg);
+                            let path = lb.define(.SourceAddr, 0, mut next_vreg);
+                            let loc = native_location(st.span, kb, modules, syms);
+                            let line = lb.define(.ConstI64, loc.line as i64, mut next_vreg);
+                            let col = lb.define(.ConstI64, loc.col as i64, mut next_vreg);
+                            let raw = next_vreg;
+                            next_vreg += 1;
+                            lf.runtime_call(st.span, "bhop_once_begin", raw, [_]u32{ guard, path, line, col }, mut lb);
+                            let one = lb.define(.ConstI64, 1, mut next_vreg);
+                            lb.insts.push(integer_inst(.BitAnd, dst_v, raw, one, TY_U64, st.span, kb, modules, syms));
+                        },
+                        .StaticAddr(g) => {
+                            let index = lf.extern_names.len();
+                            lf.extern_names.push(aot_symbol_name(kir_mangled_name(syms[g.sym as usize])));
+                            let sym = syms[g.sym as usize];
+                            var image = dst_v;
+                            if (sym.is_task_local) { image = next_vreg; next_vreg += 1; }
+                            var inst = LirInst.make(.StaticAddr, image, VREG_NONE, VREG_NONE, index as i64);
+                            inst.source_span = st.span;
+                            lb.insts.push(inst);
+                            if (sym.is_task_local) {
+                                let width = if (sym.ty == TY_BOOL) 1 else int_byte_width(sym.ty) as i64;
+                                let size = lb.define(.ConstI64, width, mut next_vreg);
+                                lf.runtime_call(st.span, "bhop_native_task_locals", dst_v, [_]u32{ image, size, size }, mut lb);
+                            }
+                        },
+                        .OrderedLoad(l) => {
+                            let addr = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], l.address, mut lb, mut next_vreg);
+                            var inst = LirInst.make(.OrderedLoad, dst_v, addr, VREG_NONE, 0);
+                            inst.load_mode = l.mode;
+                            inst.signed_load = type_is_signed_int(a.dst.ty);
+                            inst.width = l.width;
+                            inst.location = native_location(st.span, kb, modules, syms);
+                            lb.insts.push(inst);
+                        },
                         .Use(u) => {
                             match (u.op) {
                                 .Copy(c) => {
@@ -1777,7 +2041,7 @@ syms: []Symbol, sym_fields: []SymField, modules: []LoadedModule, order: mut List
                             if let (tags = c.tags) {
                                 let converted = next_vreg;
                                 next_vreg += 1;
-                                lf.external_call("bhop_aot_integer_cast", converted, args[..], mut lb);
+                                lf.runtime_call(st.span, "bhop_aot_integer_cast", converted, args[..], mut lb);
                                 var bytes = List[u8].new();
                                 for (i in 0..tags.len) {
                                     let tag = kb.enum_tags[(tags.start + i) as usize];
@@ -1787,14 +2051,38 @@ syms: []Symbol, sym_fields: []SymField, modules: []LoadedModule, order: mut List
                                 lf.literals.push(move bytes);
                                 let count = lb.define(.ConstI64, tags.len as i64, mut next_vreg);
                                 let check = [_]u32{ converted, ptr, count, path, line, col };
-                                lf.external_call("bhop_aot_enum_cast", dst_v, check[..], mut lb);
+                                lf.runtime_call(st.span, "bhop_aot_enum_cast", dst_v, check[..], mut lb);
                             } else {
-                                lf.external_call("bhop_aot_integer_cast", dst_v, args[..], mut lb);
+                                lf.runtime_call(st.span, "bhop_aot_integer_cast", dst_v, args[..], mut lb);
                             }
                         },
                     }
                 },
-                .Kprint(k) => lower_kprint(kb, types, syms, sym_fields, local_vreg_base[..], k.literal, k.args_start, k.args_len, mut lf, mut lb, mut next_vreg),
+                .OnceEnd => {
+                    let guard = lf.once_guard(kb, syms, st.span, mut lb, mut next_vreg);
+                    lf.runtime_call(st.span, "bhop_once_end", VREG_NONE, [_]u32{ guard }, mut lb);
+                },
+                .OrderedStore(s) => {
+                    let addr = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], s.address, mut lb, mut next_vreg);
+                    let value = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], s.value, mut lb, mut next_vreg);
+                    var inst = LirInst.make(.OrderedStore, VREG_NONE, addr, value, 0);
+                    inst.store_mode = s.mode;
+                    inst.width = s.width;
+                    inst.location = native_location(st.span, kb, modules, syms);
+                    lb.insts.push(inst);
+                },
+                .Fence(f) => {
+                    var inst = LirInst.make(if (f.hardware).HardwareFence else .CompilerFence, VREG_NONE, VREG_NONE, VREG_NONE, 0);
+                    inst.fence_order = f.order;
+                    inst.location = native_location(st.span, kb, modules, syms);
+                    lb.insts.push(inst);
+                },
+                .Assembly(site) => {
+                    var inst = lf.lower_assembly(kb, site, local_vreg_base[..]);
+                    inst.location = native_location(st.span, kb, modules, syms);
+                    lb.insts.push(inst);
+                },
+                .Kprint(k) => lower_kprint(st.span, kb, types, syms, sym_fields, local_vreg_base[..], k.literal, k.args_start, k.args_len, mut lf, mut lb, mut next_vreg),
                 .Drop(dr) => {
                     let (sv, sc) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], dr.place);
                     let astart = lf.call_args.len() as u32;
@@ -1805,6 +2093,7 @@ syms: []Symbol, sym_fields: []SymField, modules: []LoadedModule, order: mut List
                     var ci = LirInst.make(.CallDirect, dummy_dst, VREG_NONE, VREG_NONE, target as i64);
                     ci.extra_a = astart;
                     ci.extra_b = sc;
+                    ci.call_effects = kir.bodies[dr.drop_fn as usize].effects;
                     lb.insts.push(ci);
                 },
             }
@@ -1853,6 +2142,8 @@ syms: []Symbol, sym_fields: []SymField, modules: []LoadedModule, order: mut List
                 var ci = LirInst.make(.CallDirect, if (words > 1) VREG_NONE else dst_v, VREG_NONE, VREG_NONE, target as i64);
                 ci.extra_a = astart;
                 ci.extra_b = total_flat_args;
+                ci.call_effects = kir.bodies[cl.callee_fn as usize].effects;
+                if (words > 1) { ci.call_effects |= EFFECT_WRITE; }
                 lb.insts.push(ci);
                 if (words > 1) {
                     for (i in 0..words) {
@@ -1862,6 +2153,9 @@ syms: []Symbol, sym_fields: []SymField, modules: []LoadedModule, order: mut List
                 lb.term = .Br{ target = cl.next_bb };
             },
             .Return => {
+                if (attachment != VREG_NONE) {
+                    lf.runtime_call(kb.locals[0].span, "bhop_export_leave", VREG_NONE, [_]u32{ attachment } [..], mut lb);
+                }
                 // The runtime uses bhop_main's return register as the process exit status.
                 if (kb.ret_ty == TY_VOID) { lb.insts.push(LirInst.make(.ConstI64, 0, VREG_NONE, VREG_NONE, 0)); }
                 if (indirect_result) {
