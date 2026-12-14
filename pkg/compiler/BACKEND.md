@@ -148,8 +148,8 @@ syntax. Keep the CPU/device fork: an OS kernel is a CPU program, not a compute
 - The driver now resolves the target before file suffix selection, `@when`,
   imports, layout and checking, lowering and emission. `_unix` explicitly
   selects Linux and macOS. Current profiles are little-endian and 64-bit.
-  `--emit-obj` bypasses linking, not hosted runtime assumptions. Freestanding
-  code generation is rejected until the policy and hook guarantees below exist.
+  `--emit-obj` bypasses linking, not hosted runtime assumptions. Add
+  `--freestanding` for the object-only, no-implicit-runtime profile.
   Include these inputs in future cache keys at the first phase they affect.
 - Check unavailable OS modules at import time. For mixed modules, account for
   services used by reachable code, not every declaration. Fixed-buffer formatting
@@ -230,7 +230,7 @@ inspection is not a boot test.
   function addresses, drops and independent device roots without requiring main.
 - [x] **3. Effects (IR infrastructure).** Build KIR call summaries and preserve volatile accesses,
   atomic ordering, fences and assembly constraints through LIR.
-- [ ] **4. Runtime and objects.** Track implicit dependencies and emit sections
+- [x] **4. Runtime and objects.** Track implicit dependencies and emit sections
   with explicit linkage, alignment, retention and relocations.
 - [ ] **5. Optimization and emission.** Integrate shared optimizations, target
   lowering and register allocation under per-function ABI and feature constraints.
@@ -328,7 +328,7 @@ does not implement a source syntax, instruction encoding, VM support or
 integration with whole-function register allocation. Those remain separate
 from the Stage 3 requirement to preserve constraints through LIR.
 
-### Stage 4: native dependencies (in progress)
+### Stage 4: native dependencies
 
 `BackendUnit.native_object()` returns the object before serialization. Both
 emitters resolve named references after collecting all definitions, appending
@@ -340,9 +340,17 @@ with its relocation index and optional source span. Classification comes from
 the call producer, not symbol spelling. Runtime uses remain visible even if a
 definition satisfies the name. A shared overflow stub reports the first check
 that requested it. This inventory covers emitted references, not transitive
-requirements of linked libraries. It does not enforce freestanding policy.
+requirements of linked libraries.
 
-### Stage 4: section-aware objects (in progress)
+`--freestanding` requires `--emit-obj`. Exports omit hosted attachment, not
+argument normalization or checked traps. The backend checks optimized LIR for
+runtime calls, then checks the native relocation inventory for runtime uses
+and unresolved internal references. Foreign references are distinct. Failure
+reports `freestanding-runtime` before installation, preserving any prior output.
+This profile does not validate machine feature restrictions, OS imports,
+foreign code, or a final link. Those are not implied by a clean object.
+
+### Stage 4: section-aware objects
 
 `AOTObject.sections` owns code, read-only data, writable data and zero-fill.
 Section zero holds native code. Definitions and relocation sites use offsets
@@ -354,20 +362,36 @@ use zero-filled pointer slots and zero addends for portable data references.
 
 The shared layout requires power-of-two byte alignment and puts zero-fill last.
 Zero-fill contributes to memory size only. Section retention maps to
-SHF_GNU_RETAIN or S_ATTR_NO_DEAD_STRIP; it is not per-symbol retention.
+SHF_GNU_RETAIN or S_ATTR_NO_DEAD_STRIP. Mach-O BSS uses N_NO_DEAD_STRIP on
+its symbols so readers see an unmodified S_ZEROFILL type. Retention is coarse:
+`@used` on a function retains the shared text section.
 The host package test links an initialized pointer to a local constant and
 checks aligned, writable zero-fill. Cross-target serialization does not prove
 linker retention or execution on those targets.
 
-`static_data.bhop` lowers explicitly retained global scalars through KIR and
-LIR. It accepts boolean literals and integer expressions supported by the
-checked wide-integer evaluator up to 64-bit storage. Immutable values use
-read-only storage; mutable zero values use zero-fill. These definitions are
-local, naturally aligned and grouped into retained sections by storage class.
-No executable initialization code or runtime dependency is introduced.
+`static_data.bhop` builds sparse images from the host data closure only.
+The checker supplies target layouts for explicit array, tuple and non-generic
+record literals. Integer expressions up to 64 bits, boolean literals and
+addresses of exported functions are supported. Padding is zero. Mutable zero
+images use BSS unless explicitly placed. Relocated pointers use writable
+storage. `@section("name")` groups data with compatible permissions; Mach-O
+names are limited to 16 bytes. Function placement, omitted record defaults,
+zero-sized images and file-backed images over 64 MiB are not supported.
 
-Global accesses, aggregate initializers, once and task-local storage, custom
-placement and runtime policy remain open.
+Global scalar accesses materialize a local address with RIP-relative PC32
+or an ADRP/ADD relocation pair. They conservatively use ordered memory
+operations with the declared width and signed extension. This is not a
+language-level atomicity guarantee. Aggregate access and mutable argument
+copy-back still need richer place/ABI lowering; static images alone do not
+provide them.
+
+Hosted task-local reads/writes ask `bhop_native_task_locals` for the current
+task's copy of the image. A static `once let` needs no code. For a dynamic
+scalar initializer, a private getter branches on `bhop_once_begin`, stores
+before `bhop_once_end`, and loads only after publication. Guards follow the
+64-bit `bhop_once` layout in `runtime/bhop_rt.h`. Getter indices follow the
+original CPU body prefix and precede device-only bodies. Runtime-dependent
+forms are rejected by the freestanding profile.
 
 ### Implementation notes
 

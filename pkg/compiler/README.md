@@ -11,13 +11,21 @@ build/bhopc-ng check --target=x86_64-linux path/to/module
 build/bhopc-ng build --target=x86_64-linux --emit-obj program.o path/to/module
 ```
 
-The object writers support `aarch64-macos` (Mach-O), `aarch64-linux` and `x86_64-linux` (ELF). `aarch64-windows` and `x86_64-macos` are check-only. Object builds can omit `main` when a function is marked `@export("symbol")` or `@used`, or when `@used` retains supported scalar data. `pub` alone does not request emission. For example:
+The object writers support `aarch64-macos` (Mach-O), `aarch64-linux` and `x86_64-linux` (ELF). `aarch64-windows` and `x86_64-macos` are check-only. Object builds can omit `main` when a function is marked `@export("symbol")` or `@used`, or when `@used` retains supported static data. `pub` alone does not request emission. For example:
 
 ```bhop
 @export("answer") pub fn answer_impl() i64 { return 42; }
 ```
 
-Native exports currently support register-passed scalar integer and boolean arguments and scalar integer, boolean or void returns. They call hosted runtime attachment hooks. `@used` selects a function for emission, not protection against linker garbage collection. `@used` scalar globals with static integer (up to 64 bits) or boolean literal initializers are emitted as local symbols in retained sections. This does not give them C linkage or implement global loads and stores. Objects can reference hosted runtime helpers. They are **not freestanding**. Do not combine `--emit-obj` with `-o`, linker flags or C inputs.
+Native exports currently support register-passed scalar integer and boolean arguments and scalar integer, boolean or void returns. By default they call hosted runtime attachment hooks. `--emit-obj` alone does not remove hosted dependencies. To require a runtime-independent object:
+
+```sh
+build/bhopc-ng build --target=x86_64-linux --freestanding --emit-obj answer.o answer.bhop
+```
+
+This mode skips thread attachment and rejects implicit runtime helpers, including helpers introduced by checked arithmetic or narrow argument conversions. It does not provide startup code, a linker script, or a target-specific interrupt ABI. Do not combine `--emit-obj` with `-o`, linker flags or C inputs.
+
+`@used` selects a declaration and requests linker retention of its section. Data symbols stay local. The native backend supports scalar integer and boolean global reads and writes, hosted scalar `once let` and `task_local var`, and static images for explicit arrays, tuples, records and exported function pointers. `@section("name")` selects a custom data section; it does not select a root. See `BACKEND.md` for limits.
 
 See [the backend architecture](BACKEND.md) for the host/device split, stage contracts, bootstrap optimization map and remaining integration work.
 
