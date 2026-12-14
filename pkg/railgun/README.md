@@ -1,3 +1,12 @@
+### Editing prompts
+
+Edit the Markdown files in `prompts/` and rebuild Railgun. `@embed_str` includes
+these files in the binary; they are not read from the workspace at runtime.
+The agent joins `intro.md` (`{{cwd}}`), `system.md`, and optional
+`workspace.md` (`{{workspace}}`) with blank lines. Compaction uses
+`handover-system.md` (`{{cwd}}`) and appends the transcript to
+`handover-request.md`.
+
 ### Local Bash guardrails
 
 Railgun checks Bash calls locally before execution. It does not ask a second
