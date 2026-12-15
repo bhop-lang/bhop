@@ -1,0 +1,187 @@
+// pkg/compiler: Built-in `Format` vtable & thunk generation and `io.print` / `io.eprint`
+// lowering against `libbhop_rt.a` (`bhop_io_print`, `bhop_io_eprint`, `bhop_fmt_*`).
+import "std/fmt";
+
+fn lir_fmt_builtin_tag(types: TypeStore, syms: []Symbol, ty: TypeId) ?str {
+    let u = types.underlying(ty);
+    if (u == TY_BOOL) { return "bool"; }
+    if (u == TY_CHAR) { return "char"; }
+    if (u == TY_STR) { return "str"; }
+    if (type_is_int(u) && int_byte_width(u) <= 8 && int_byte_width(u) > 0) {
+        let s = if (type_is_signed_int(u)) "i" else "u";
+        let bits = int_byte_width(u) * 8;
+        return fmt.str("{}{}", s, bits);
+    }
+    if ((u as usize) < types.items.len() && types.items[u as usize].kind == .Enum) {
+        let esym = syms[types.items[u as usize].a as usize];
+        if (esym.enum_backing != TY_NONE && int_byte_width(esym.enum_backing) <= 8) {
+            return lir_fmt_builtin_tag(types, syms, esym.enum_backing);
+        }
+    }
+    return null;
+}
+
+fn ensure_fmt_vtable(
+    statics: mut List[StaticData],
+    extra_fns: mut List[LirFunc],
+    seen_vt: mut Map[str, bool],
+    types: TypeStore,
+    syms: []Symbol,
+    ty: TypeId
+) ?str {
+    let tag = lir_fmt_builtin_tag(types, syms, ty) ?? return null;
+    let vt_name = fmt.str("__bhop_vt_fmt_{}", tag);
+    if let (exists = seen_vt.get_ref(vt_name)) {
+        if (*exists) { return vt_name; }
+    }
+    _ = seen_vt.insert(vt_name, true);
+    let thunk_name = fmt.str("__bhop_fmt_thunk_{}", tag);
+
+    // Emit 1-slot vtable { thunk_name } in static data.
+    var parts = List[StaticPart].new();
+    parts.push(StaticPart{ offset = 0, width = 8, bits = 0, symbol = thunk_name, span = Span.new(0, 0, 0) });
+    statics.push(StaticData{
+        sym_id = SYM_NONE,
+        name = vt_name,
+        ty = TY_NONE,
+        mutable = false,
+        retained = false,
+        relocated = true,
+        width = 8,
+        alignment = 8,
+        parts = move parts,
+    });
+
+    // Emit thunk `fn(self_ptr: *void, fmt_ptr: *bhop_fmt)` calling `bhop_fmt_*`.
+    var tf = LirFunc.new(thunk_name, 0, 3, 2, 3);
+    tf.internal = true;
+    var next: u32 = 3;
+    var lb = LirBlock.new(0);
+    let self_ptr: u32 = 1;
+    let fmt_ptr: u32 = 2;
+    let sp = Span.new(0, 0, 0);
+
+    if (tag == "str") {
+        // AAPCS64 passes 24-byte bhop_str by pointer in x1.
+        tf.runtime_call(sp, "bhop_fmt_str", VREG_NONE, [_]u32{ fmt_ptr, self_ptr }[..], mut lb);
+    } else if (tag == "bool") {
+        let v = next; next += 1;
+        var li = LirInst.make(.Load, v, self_ptr, VREG_NONE, 0);
+        li.width = .Byte;
+        lb.insts.push(li);
+        tf.runtime_call(sp, "bhop_fmt_bool", VREG_NONE, [_]u32{ fmt_ptr, v }[..], mut lb);
+    } else if (tag == "char") {
+        let v = next; next += 1;
+        var li = LirInst.make(.Load, v, self_ptr, VREG_NONE, 0);
+        li.width = .Word;
+        lb.insts.push(li);
+        tf.runtime_call(sp, "bhop_fmt_char", VREG_NONE, [_]u32{ fmt_ptr, v }[..], mut lb);
+    } else {
+        let u = types.underlying(ty);
+        let signed = kir_type_is_signed_scalar(types, syms, u);
+        let lo = next; next += 1;
+        var li = LirInst.make(.Load, lo, self_ptr, VREG_NONE, 0);
+        li.width = kir_type_width(types, syms, u);
+        li.signed_load = signed;
+        lb.insts.push(li);
+        var hi: u32 = 0;
+        if (signed) {
+            let sh = lb.define(.ConstI64, 63, mut next);
+            hi = next; next += 1;
+            var shr = LirInst.make(.ShiftRight, hi, lo, sh, 64);
+            lb.insts.push(shr);
+        } else {
+            hi = lb.define(.ConstI64, 0, mut next);
+        }
+        // Darwin ARM64 PCS and x86-64 SysV pass (bhop_fmt *, __int128) in (arg0, arg1=lo, arg2=hi).
+        let callee = if (signed) "bhop_fmt_i128" else "bhop_fmt_u128";
+        tf.runtime_call(sp, callee, VREG_NONE, [_]u32{ fmt_ptr, lo, hi }[..], mut lb);
+    }
+
+    lb.term = .Ret{ val = VREG_NONE };
+    tf.blocks.push(move lb);
+    tf.num_vregs = next;
+    tf.frame_regs = next;
+    extra_fns.push(move tf);
+    return vt_name;
+}
+
+fn lower_io_print(
+    span: Span,
+    stderr: bool,
+    fmt_op: KirOperand,
+    args_start: u32,
+    args_len: u32,
+    kb: KirBody,
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    local_vreg: []u32,
+    local_is_ptr: []bool,
+    local_slot: []u32,
+    statics: mut List[StaticData],
+    extra_fns: mut List[LirFunc],
+    seen_vt: mut Map[str, bool],
+    lf: mut LirFunc,
+    lb: mut LirBlock,
+    next_vreg: mut u32
+) {
+    // Format string address (24B bhop_str passed by pointer in x0 on AAPCS64).
+    let fmt_p = match (fmt_op) {
+        .Copy(c) => c.place,
+        .Move(m) => m.place,
+        _ => panic("expected str place for io.print format"),
+    };
+    let fmt_addr = kir_place_addr(kb, types, syms, sym_fields, local_vreg, local_is_ptr, local_slot, fmt_p, mut lb, mut next_vreg);
+
+    var dyn_ptr: u32 = 0;
+    if (args_len == 0) {
+        dyn_ptr = lb.define(.ConstI64, 0, mut next_vreg);
+    } else {
+        let dyn_slot = lf.add_slot(args_len * 16, 8, true);
+        dyn_ptr = next_vreg;
+        next_vreg += 1;
+        var dsi = LirInst.make(.SlotAddr, dyn_ptr, VREG_NONE, VREG_NONE, 0);
+        dsi.extra_a = dyn_slot;
+        lb.insts.push(dsi);
+
+        for (i in 0..(args_len as usize)) {
+            let aop = kb.call_args[(args_start as usize) + i];
+            let aty = aop.value_type();
+            let vt_name = ensure_fmt_vtable(mut statics, mut extra_fns, mut seen_vt, types, syms, aty) ?? panic("unsupported io.print format argument type");
+            var data_ptr: u32 = 0;
+            if (!kir_type_is_scalar_reg(types, syms, aty)) {
+                let ap = match (aop) { .Copy(c) => c.place, .Move(m) => m.place, _ => panic("expected aggregate arg") };
+                data_ptr = kir_place_addr(kb, types, syms, sym_fields, local_vreg, local_is_ptr, local_slot, ap, mut lb, mut next_vreg);
+            } else {
+                let lay = kir_type_layout(types, syms, sym_fields, aty);
+                let sz: u32 = if (lay.size == 0) 1 else lay.size as u32;
+                let aslot = lf.add_slot(sz, lay.align as u32, true);
+                data_ptr = next_vreg;
+                next_vreg += 1;
+                var asi = LirInst.make(.SlotAddr, data_ptr, VREG_NONE, VREG_NONE, 0);
+                asi.extra_a = aslot;
+                lb.insts.push(asi);
+                let val = kir_op_to_vreg(kb, types, syms, sym_fields, local_vreg, local_is_ptr, local_slot, aop, mut lb, mut next_vreg);
+                var ast_i = LirInst.make(.Store, VREG_NONE, data_ptr, val, 0);
+                ast_i.width = kir_type_width(types, syms, aty);
+                lb.insts.push(ast_i);
+            }
+            let vt_idx = lf.extern_names.len();
+            lf.extern_names.push(vt_name);
+            let vt_ptr = next_vreg;
+            next_vreg += 1;
+            var vti = LirInst.make(.StaticAddr, vt_ptr, VREG_NONE, VREG_NONE, vt_idx as i64);
+            vti.source_span = span;
+            lb.insts.push(vti);
+
+            let off = (i * 16) as i64;
+            lb.insts.push(LirInst.make(.Store, VREG_NONE, dyn_ptr, data_ptr, off));
+            lb.insts.push(LirInst.make(.Store, VREG_NONE, dyn_ptr, vt_ptr, off + 8));
+        }
+    }
+
+    let nargs_v = lb.define(.ConstI64, args_len as i64, mut next_vreg);
+    let callee = if (stderr) "bhop_io_eprint" else "bhop_io_print";
+    lf.runtime_call(span, callee, VREG_NONE, [_]u32{ fmt_addr, dyn_ptr, nargs_v }[..], mut lb);
+}
