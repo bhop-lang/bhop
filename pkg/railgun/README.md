@@ -37,6 +37,39 @@ Use your terminal’s normal paste shortcut for text. In a terminal with bracket
 paste, the entire paste stays editable, including blank lines and a final line
 break. Press **Enter** separately when ready to send.
 
+From an empty prompt, **Up** opens history. While the title shows **History**,
+**Up/Down** step through whole prompts, even multiline ones. Up stops at the
+oldest entry; Down past the newest returns to the empty prompt.
+
+Use **Left/Right**, **Home/End**, or an editing command to make a recalled
+prompt your draft. The title returns to **Prompt**. **Up/Down** now move
+between visible rows, including wrapped text, and stop at either edge. Clear
+the draft to browse history again.
+
+**Home/Ctrl+A** and **End/Ctrl+E** move to the start and end of the current
+line. **Ctrl+U** cuts back to its start; **Ctrl+K** cuts to its end, or removes
+just the newline if already at the end. **Ctrl+Y** restores the last cut.
+
+### Workspace history
+
+Each new TUI loads up to 200 recent prompts (4 MiB total) from the canonical
+working directory's workspace under `$RAILGUN_HOME/workspaces/` (default
+`~/.railgun/workspaces/`). Open windows keep their own snapshot plus their
+own submissions. Recall does not populate the model's conversation context.
+
+- `prompts/` stores submitted text, including `--prompt` and original slash
+  requests, not images, expanded skills or unsent drafts. Each prompt is
+  published by renaming a private temporary file. Leftover `.tmp` files are
+  ignored. Earlier transcripts are not imported into recall.
+- `transcripts/<id>.txt` and `logs/<id>.log` belong to one conversation.
+  A fresh run or `/clear` starts a new ID. Concurrent runs never append to
+  each other's files. A killed run can leave a partial transcript or log.
+
+Files are local plaintext and may contain sensitive text. The recall limit
+bounds startup loading, not disk retention. `/clear` does not delete files.
+To forget saved recall, remove that workspace's `prompts/` directory with
+Railgun stopped; transcripts and logs are separate.
+
 ### Images in the prompt
 
 Copy a screenshot, focus Railgun’s prompt, and press **Ctrl+V**. Railgun reads the
