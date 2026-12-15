@@ -1,0 +1,557 @@
+// pkg/compiler: KIR -> LIR lowering.
+import "std/fmt";
+
+// =========================================================================
+// KIR -> LIR Lowering with Scalar Replacement of Aggregates (SROA)
+// =========================================================================
+
+fn kir_type_leaf_count(types: TypeStore, syms: []Symbol, sym_fields: []SymField, ty: TypeId) u32 {
+    if ((ty as usize) >= types.items.len()) { return 1; }
+    let t = types.items[ty as usize];
+    if (t.kind == .Distinct) { return kir_type_leaf_count(types, syms, sym_fields, t.b); }
+    if (t.kind == .Tuple) {
+        var total: u32 = 0;
+        for (i in 0..t.list_len) {
+            total += kir_type_leaf_count(types, syms, sym_fields, types.list_pool[(t.list_start + i) as usize]);
+        }
+        return if (total == 0) 1 else total;
+    }
+    if (t.kind == .Struct && (t.a as usize) < syms.len()) {
+        let ssym = syms[t.a as usize];
+        if (ssym.field_len == 0) { return 1; }
+        var total: u32 = 0;
+        for (fi in 0..(ssym.field_len as usize)) {
+            total += kir_type_leaf_count(types, syms, sym_fields, sym_fields[(ssym.field_start as usize) + fi].ty);
+        }
+        return total;
+    }
+    return 1;
+}
+
+fn kir_place_leaf_vreg(
+    kb: KirBody,
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    local_vreg_base: []u32,
+    p: KirPlace
+)(u32, u32) {
+    if (p.base_kind != .Local || (p.base as usize) >= local_vreg_base.len()) {
+        return (0, 1);
+    }
+    var off = local_vreg_base[p.base as usize];
+    var cur_ty = kb.locals[p.base as usize].ty;
+    for (pi in 0..(p.nproj as usize)) {
+        let pr = kb.projs[(p.first_proj as usize) + pi];
+        if (pr.kind == .Tuple) {
+            let tuple = types.items[cur_ty as usize];
+            for (i in 0..pr.a) {
+                off += kir_type_leaf_count(types, syms, sym_fields, types.list_pool[(tuple.list_start + i) as usize]);
+            }
+            cur_ty = types.list_pool[(tuple.list_start + pr.a) as usize];
+            continue;
+        }
+        if (pr.kind == .Field && (cur_ty as usize) < types.items.len() && types.items[cur_ty as usize].kind == .Struct && (types.items[cur_ty as usize].a as usize) < syms.len()) {
+            let ssym = syms[types.items[cur_ty as usize].a as usize];
+            for (fi in 0..(pr.a as usize)) {
+                off += kir_type_leaf_count(types, syms, sym_fields, sym_fields[(ssym.field_start as usize) + fi].ty);
+            }
+            cur_ty = sym_fields[(ssym.field_start as usize) + (pr.a as usize)].ty;
+        }
+    }
+    let cnt = kir_type_leaf_count(types, syms, sym_fields, cur_ty);
+    return (off, cnt);
+}
+
+fn kir_op_to_vreg_typed(
+    kb: KirBody,
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    local_vreg_base: []u32,
+    op: KirOperand,
+    b: mut LirBlock,
+    next_vreg: mut u32
+) u32 {
+    return match (op) {
+        .Copy(c) => kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base, c.place).0,
+        .Move(m) => kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base, m.place).0,
+        .ConstInt(ci) => {
+            let r = next_vreg;
+            next_vreg += 1;
+            b.insts.push(LirInst.make(.ConstI64, r, VREG_NONE, VREG_NONE, ci.val));
+            r
+        },
+        .ConstBool(cb) => {
+            let r = next_vreg;
+            next_vreg += 1;
+            b.insts.push(LirInst.make(.ConstI64, r, VREG_NONE, VREG_NONE, if (cb.val) 1 else 0));
+            r
+        },
+    };
+}
+
+// The scalar ABI records width in bits, bit 8 for unsigned, and bit 9 for Unicode.
+fn integer_cast_type(ty: TypeId) i64 {
+    if (ty == TY_CHAR) { return 32 + 256 + 512; }
+    if (ty == TY_BOOL) { return 1 + 256; }
+    if (!type_is_int(ty) || ty == TY_I128 || ty == TY_U128) { return 0; }
+    let width = int_byte_width(default_concrete_type(ty)) * 8;
+    return (width as i64) + (if (type_is_signed_int(ty)) 0 else 256);
+}
+
+fn native_location(span: Span, kb: KirBody, modules: []LoadedModule, syms: []Symbol) LineCol {
+    if (modules.len() == 0) { return LineCol{ line = 0, col = 0 }; }
+    return modules[kb.mod_id as usize].sources[syms[kb.sym_id as usize].file_idx as usize].line_col(span.start);
+}
+
+fn integer_inst(op: LirOp, dst: u32, a: u32, b: u32, ty: TypeId, span: Span, kb: KirBody,
+modules: []LoadedModule, syms: []Symbol) LirInst {
+    var inst = LirInst.make(op, dst, a, b, integer_cast_type(ty));
+    inst.source_span = span;
+    inst.location = native_location(span, kb, modules, syms);
+    return inst;
+}
+
+fn lower_kprint(span: Span, kb: KirBody, types: TypeStore, syms: []Symbol, sym_fields: []SymField,
+local_vreg_base: []u32, raw: str, args_start: u32, args_len: u32,
+lf: mut LirFunc, lb: mut LirBlock, next_vreg: mut u32) {
+    let bytes = decode_str_lit_bytes(raw);
+    let length = bytes.len() as i64;
+    let literal = lf.literals.len() as i64;
+    lf.literals.push(move bytes);
+    let fmt_ptr = lb.define(.LiteralAddr, literal, mut next_vreg);
+    let fmt_len = lb.define(.ConstI64, length, mut next_vreg);
+    let args_ptr = lb.define(.ScratchAddr, 0, mut next_vreg);
+    let nargs = lb.define(.ConstI64, args_len as i64, mut next_vreg);
+    let size = args_len * 48;
+    if (size > lf.scratch_bytes) { lf.scratch_bytes = size; }
+    for (i in 0..(args_len as usize)) {
+        let op = kb.call_args[(args_start as usize) + i];
+        let vr = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base, op, mut lb, mut next_vreg);
+        let ty = op.value_type();
+        let kind = lb.define(.ConstI64, kir_karg_kind(types.underlying(ty))!, mut next_vreg);
+        // bhop_karg is 48 bytes, with its aligned payload at offset 16.
+        lb.insts.push(LirInst.make(.StoreOff, VREG_NONE, args_ptr, kind, (i * 48) as i64));
+        lb.insts.push(LirInst.make(.StoreOff, VREG_NONE, args_ptr, vr, (i * 48 + 16) as i64));
+    }
+    let args = [_]u32{ fmt_ptr, fmt_len, args_ptr, nargs };
+    lf.runtime_call(span, "bhop_kprint", VREG_NONE, args[..], mut lb);
+}
+
+fn LirFunc.once_guard(mut self, body: KirBody, syms: []Symbol, span: Span, block: mut LirBlock, next: mut u32) u32 {
+    let index = self.extern_names.len();
+    self.extern_names.push(once_label(syms[body.sym_id as usize], "guard"));
+    let reg = next;
+    next += 1;
+    var inst = LirInst.make(.StaticAddr, reg, VREG_NONE, VREG_NONE, index as i64);
+    inst.source_span = span;
+    block.insts.push(inst);
+    return reg;
+}
+
+fn LirFunc.runtime_call(mut self, span: Span, name: str, dst: u32, args: []u32, lb: mut LirBlock) {
+    var symbol = self.extern_names.len();
+    for (i, existing in self.extern_names) { if (existing == name) { symbol = i; break; } }
+    if (symbol == self.extern_names.len()) { self.extern_names.push(name); }
+    var call = LirInst.make(.CallExternal, dst, VREG_NONE, VREG_NONE, symbol as i64);
+    call.runtime_call = true;
+    call.source_span = span;
+    call.extra_a = self.call_args.len() as u32;
+    call.extra_b = args.len() as u32;
+    for (arg in args) { self.call_args.push(arg); }
+    lb.insts.push(call);
+}
+
+fn kir_karg_kind(ty: TypeId) ?i64 {
+    if (ty == TY_I128 || ty == TY_U128) { return null; }
+    if (type_is_signed_int(ty)) { return 0; }
+    if (type_is_int(ty)) { return 1; }
+    if (ty == TY_BOOL) { return 4; }
+    if (ty == TY_CHAR) { return 5; }
+    return null;
+}
+
+fn LirBlock.define(mut self, op: LirOp, imm: i64, next: mut u32) u32 {
+    let dst = next;
+    next += 1;
+    self.insts.push(LirInst.make(op, dst, VREG_NONE, VREG_NONE, imm));
+    return dst;
+}
+
+fn integer_overflow_op(op: LirOp, wraps: bool) LirOp {
+    if (!wraps) { return op; }
+    return match (op) {
+        .AddOvf => .Add, .SubOvf => .Sub, .MulOvf => .Mul, _ => op,
+    };
+}
+
+// Keep the ordinary entry for every body. A wrapping caller of a kernel?
+// function requests one extra entry, shared by every such call and recursion.
+fn arithmetic_callee(target: u32, wraps: bool, kir: KirModule, order: mut List[u32], variants: mut List[u32]) u32 {
+    if (!wraps || !kir.bodies[target as usize].inherits_overflow) { return target; }
+    if (variants[target as usize] == SYM_NONE) {
+        variants[target as usize] = order.len() as u32;
+        order.push(target);
+    }
+    return variants[target as usize];
+}
+
+/// Lower a `KirModule` (with full struct/field metadata for SROA) into a `LirModule`.
+pub fn lower_kir_to_lir_typed(kir: KirModule, types: TypeStore, syms: []Symbol, sym_fields: []SymField) LirModule {
+    let modules = List[LoadedModule].new();
+    return lower_kir_with_sources(kir, types, syms, sym_fields, modules[..]);
+}
+
+pub fn lower_kir_with_sources(kir: KirModule, types: TypeStore, syms: []Symbol, sym_fields: []SymField, modules: []LoadedModule) LirModule {
+    var lm = LirModule.new(0);
+    for (item in kir.statics) { lm.statics.push(item.copy_image()); }
+    var order = List[u32].new();
+    var variants = List[u32].new();
+    for (i in 0..kir.host_count) { order.push(kir.bodies[i].fn_idx); variants.push(SYM_NONE); }
+    while (lm.fns.len() < order.len()) {
+        let index = lm.fns.len();
+        let source = order[index] as usize;
+        lm.fns.push(lower_lir_body(kir.bodies[source], index, index >= kir.host_count, kir, types, syms,
+        sym_fields, modules, mut order, mut variants));
+    }
+    return move lm;
+}
+
+fn lower_lir_body(kb: KirBody, index: usize, variant: bool, kir: KirModule, types: TypeStore,
+syms: []Symbol, sym_fields: []SymField, modules: []LoadedModule, order: mut List[u32], variants: mut List[u32]) LirFunc {
+    let wraps = variant || (kb.is_kernel && !kb.inherits_overflow);
+    var local_vreg_base = List[u32].with_capacity(kb.locals.len());
+    let result_words = kir_type_leaf_count(types, syms, sym_fields, kb.ret_ty);
+    let indirect_result = result_words > 1;
+    // Native entry places arguments at vreg 1. A wide return uses that
+    // first argument as its destination pointer and a separate local result.
+    var next_vreg: u32 = if (indirect_result) 2 else 1;
+    var flat_params: u32 = if (indirect_result) 1 else 0;
+    local_vreg_base.push(0);
+    for (li in (1 as usize)..kb.locals.len()) {
+        local_vreg_base.push(next_vreg);
+        let cnt = kir_type_leaf_count(types, syms, sym_fields, kb.locals[li].ty);
+        next_vreg += cnt;
+        if (kb.locals[li].is_param) { flat_params += cnt; }
+    }
+    if (indirect_result) { local_vreg_base[0] = next_vreg; next_vreg += result_words; }
+    let name = if (variant) fmt.str("{}.wrapping", kb.name) else kb.name;
+    var lf = LirFunc.new(name, index as u32, next_vreg, flat_params, next_vreg);
+    lf.origin = LirOrigin{ kir_index = kb.fn_idx, sym_id = kb.sym_id, wraps = wraps };
+
+    if (!variant && (kb.sym_id as usize) < syms.len()) {
+        lf.export_name = syms[kb.sym_id as usize].export_name;
+        lf.retained = syms[kb.sym_id as usize].retained;
+        lf.internal = syms[kb.sym_id as usize].is_once;
+    }
+    var attachment = VREG_NONE;
+    if (lf.export_name != null && kb.host_hooks) { attachment = next_vreg; next_vreg += 1; }
+    if (modules.len() != 0) {
+        lf.source_path = modules[kb.mod_id as usize].sources[syms[kb.sym_id as usize].file_idx as usize].path;
+    }
+    for (kblk in kb.blocks) {
+        var lb = LirBlock.new(kblk.id);
+        if (lf.export_name != null && kblk.id == 0) {
+            lf.enter_export(kb, attachment, mut lb, mut next_vreg);
+        }
+
+        for (st in kblk.stmts) {
+            match (st.kind) {
+                .Assign(a) => {
+                    let (dst_v, dst_cnt) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], a.dst);
+                    match (a.rvalue) {
+                        .Update(u) => {
+                            let addr = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], u.address, mut lb, mut next_vreg);
+                            let value = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], u.value, mut lb, mut next_vreg);
+                            var inst = LirInst.make(.Exchange, dst_v, addr, value, 0);
+                            inst.width = u.width;
+                            inst.location = native_location(st.span, kb, modules, syms);
+                            match (u.action) {
+                                .Exchange(order) => { inst.update_order = order; },
+                                .FetchAdd(order) => { inst.op = .FetchAdd; inst.update_order = order; },
+                                .CompareExchange(c) => {
+                                    inst.op = .CompareExchange;
+                                    inst.update_order = c.orders.success;
+                                    inst.failure_order = c.orders.failure;
+                                    inst.extra_a = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], c.expected, mut lb, mut next_vreg);
+                                },
+                            }
+                            lb.insts.push(inst);
+                        },
+                        .OnceBegin => {
+                            let guard = lf.once_guard(kb, syms, st.span, mut lb, mut next_vreg);
+                            let path = lb.define(.SourceAddr, 0, mut next_vreg);
+                            let loc = native_location(st.span, kb, modules, syms);
+                            let line = lb.define(.ConstI64, loc.line as i64, mut next_vreg);
+                            let col = lb.define(.ConstI64, loc.col as i64, mut next_vreg);
+                            let raw = next_vreg;
+                            next_vreg += 1;
+                            lf.runtime_call(st.span, "bhop_once_begin", raw, [_]u32{ guard, path, line, col }, mut lb);
+                            let one = lb.define(.ConstI64, 1, mut next_vreg);
+                            lb.insts.push(integer_inst(.BitAnd, dst_v, raw, one, TY_U64, st.span, kb, modules, syms));
+                        },
+                        .StaticAddr(g) => {
+                            let index = lf.extern_names.len();
+                            lf.extern_names.push(aot_symbol_name(kir_mangled_name(syms[g.sym as usize])));
+                            let sym = syms[g.sym as usize];
+                            var image = dst_v;
+                            if (sym.is_task_local) { image = next_vreg; next_vreg += 1; }
+                            var inst = LirInst.make(.StaticAddr, image, VREG_NONE, VREG_NONE, index as i64);
+                            inst.source_span = st.span;
+                            lb.insts.push(inst);
+                            if (sym.is_task_local) {
+                                let width = if (sym.ty == TY_BOOL) 1 else int_byte_width(sym.ty) as i64;
+                                let size = lb.define(.ConstI64, width, mut next_vreg);
+                                lf.runtime_call(st.span, "bhop_native_task_locals", dst_v, [_]u32{ image, size, size }, mut lb);
+                            }
+                        },
+                        .OrderedLoad(l) => {
+                            let addr = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], l.address, mut lb, mut next_vreg);
+                            var inst = LirInst.make(.OrderedLoad, dst_v, addr, VREG_NONE, 0);
+                            inst.load_mode = l.mode;
+                            inst.signed_load = type_is_signed_int(a.dst.ty);
+                            inst.width = l.width;
+                            inst.location = native_location(st.span, kb, modules, syms);
+                            lb.insts.push(inst);
+                        },
+                        .Use(u) => {
+                            match (u.op) {
+                                .Copy(c) => {
+                                    let (src_v, _) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], c.place);
+                                    for (k in 0..dst_cnt) {
+                                        lb.insts.push(LirInst.make(.Copy, dst_v + k, src_v + k, VREG_NONE, 0));
+                                    }
+                                },
+                                .Move(m) => {
+                                    let (src_v, _) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], m.place);
+                                    for (k in 0..dst_cnt) {
+                                        lb.insts.push(LirInst.make(.Copy, dst_v + k, src_v + k, VREG_NONE, 0));
+                                    }
+                                },
+                                .ConstInt(ci) => {
+                                    lb.insts.push(LirInst.make(.ConstI64, dst_v, VREG_NONE, VREG_NONE, ci.val));
+                                },
+                                .ConstBool(cb) => {
+                                    lb.insts.push(LirInst.make(.ConstI64, dst_v, VREG_NONE, VREG_NONE, if (cb.val) 1 else 0));
+                                },
+                            }
+                        },
+                        .Aggregate(ag) => {
+                            var cur_d = dst_v;
+                            for (fi in 0..(ag.fields_len as usize)) {
+                                let fop = kb.call_args[(ag.fields_start as usize) + fi];
+                                match (fop) {
+                                    .Copy(c) => {
+                                        let (sv, sc) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], c.place);
+                                        for (k in 0..sc) {
+                                            lb.insts.push(LirInst.make(.Copy, cur_d + k, sv + k, VREG_NONE, 0));
+                                        }
+                                        cur_d += sc;
+                                    },
+                                    .Move(m) => {
+                                        let (sv, sc) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], m.place);
+                                        for (k in 0..sc) {
+                                            lb.insts.push(LirInst.make(.Copy, cur_d + k, sv + k, VREG_NONE, 0));
+                                        }
+                                        cur_d += sc;
+                                    },
+                                    .ConstInt(ci) => {
+                                        lb.insts.push(LirInst.make(.ConstI64, cur_d, VREG_NONE, VREG_NONE, ci.val));
+                                        cur_d += 1;
+                                    },
+                                    .ConstBool(cb) => {
+                                        lb.insts.push(LirInst.make(.ConstI64, cur_d, VREG_NONE, VREG_NONE, if (cb.val) 1 else 0));
+                                        cur_d += 1;
+                                    },
+                                }
+                            }
+                        },
+                        .Unary(un) => {
+                            let vr = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], un.val, mut lb, mut next_vreg);
+                            if (un.op == .Minus) {
+                                let zero = lb.define(.ConstI64, 0, mut next_vreg);
+                                lb.insts.push(integer_inst(integer_overflow_op(.SubOvf, wraps), dst_v, zero, vr, types.underlying(un.ty), st.span, kb, modules, syms));
+                            } else if (un.op == .Tilde) {
+                                let ones = lb.define(.ConstI64, -1, mut next_vreg);
+                                lb.insts.push(integer_inst(.BitXor, dst_v, vr, ones, types.underlying(un.ty), st.span, kb, modules, syms));
+                            } else if (un.op == .Bang) {
+                                lb.insts.push(LirInst.make(.NotBool, dst_v, vr, VREG_NONE, 0));
+                            } else {
+                                lb.insts.push(LirInst.make(.Copy, dst_v, vr, VREG_NONE, 0));
+                            }
+                        },
+                        .Binary(bin) => {
+                            let lr = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], bin.lhs, mut lb, mut next_vreg);
+                            let rr = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], bin.rhs, mut lb, mut next_vreg);
+                            if let (op = integer_binary_op(bin.op)) {
+                                lb.insts.push(integer_inst(integer_overflow_op(op, wraps), dst_v, lr, rr, types.underlying(bin.ty), st.span, kb, modules, syms));
+                            }
+                            else if (bin.op == .EqEq || bin.op == .BangEq || bin.op == .Lt || bin.op == .LtEq || bin.op == .Gt || bin.op == .GtEq) {
+                                var cmp = LirInst.make(.ICmp, dst_v, lr, rr, 0);
+                                let base = types.underlying(bin.lhs.value_type());
+                                let unsigned = base >= TY_U8 && base <= TY_USIZE;
+                                cmp.cond = match (bin.op) {
+                                    .EqEq => .Eq,
+                                    .BangEq => .Ne,
+                                    .Lt => if (unsigned).Ult else .Slt,
+                                    .LtEq => if (unsigned).Ule else .Sle,
+                                    .Gt => if (unsigned).Ugt else .Sgt,
+                                    _ => if (unsigned).Uge else .Sge,
+                                };
+                                lb.insts.push(cmp);
+                            }
+                        },
+                        .Cast(c) => {
+                            let vr = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], c.val, mut lb, mut next_vreg);
+                            let src = lb.define(.ConstI64, integer_cast_type(c.src), mut next_vreg);
+                            let dst = lb.define(.ConstI64, integer_cast_type(c.dst), mut next_vreg);
+                            let path = lb.define(.SourceAddr, 0, mut next_vreg);
+                            let loc = native_location(st.span, kb, modules, syms);
+                            let line = lb.define(.ConstI64, loc.line as i64, mut next_vreg);
+                            let col = lb.define(.ConstI64, loc.col as i64, mut next_vreg);
+                            let args = [_]u32{ vr, src, dst, path, line, col };
+                            if let (tags = c.tags) {
+                                let converted = next_vreg;
+                                next_vreg += 1;
+                                lf.runtime_call(st.span, "bhop_aot_integer_cast", converted, args[..], mut lb);
+                                var bytes = List[u8].new();
+                                for (i in 0..tags.len) {
+                                    let tag = kb.enum_tags[(tags.start + i) as usize];
+                                    for (j in 0..8) { bytes.push(((tag >> (j * 8)) & 255) as u8); }
+                                }
+                                let ptr = lb.define(.LiteralAddr, lf.literals.len() as i64, mut next_vreg);
+                                lf.literals.push(move bytes);
+                                let count = lb.define(.ConstI64, tags.len as i64, mut next_vreg);
+                                let check = [_]u32{ converted, ptr, count, path, line, col };
+                                lf.runtime_call(st.span, "bhop_aot_enum_cast", dst_v, check[..], mut lb);
+                            } else {
+                                lf.runtime_call(st.span, "bhop_aot_integer_cast", dst_v, args[..], mut lb);
+                            }
+                        },
+                    }
+                },
+                .OnceEnd => {
+                    let guard = lf.once_guard(kb, syms, st.span, mut lb, mut next_vreg);
+                    lf.runtime_call(st.span, "bhop_once_end", VREG_NONE, [_]u32{ guard }, mut lb);
+                },
+                .OrderedStore(s) => {
+                    let addr = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], s.address, mut lb, mut next_vreg);
+                    let value = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], s.value, mut lb, mut next_vreg);
+                    var inst = LirInst.make(.OrderedStore, VREG_NONE, addr, value, 0);
+                    inst.store_mode = s.mode;
+                    inst.width = s.width;
+                    inst.location = native_location(st.span, kb, modules, syms);
+                    lb.insts.push(inst);
+                },
+                .Fence(f) => {
+                    var inst = LirInst.make(if (f.hardware).HardwareFence else .CompilerFence, VREG_NONE, VREG_NONE, VREG_NONE, 0);
+                    inst.fence_order = f.order;
+                    inst.location = native_location(st.span, kb, modules, syms);
+                    lb.insts.push(inst);
+                },
+                .Assembly(site) => {
+                    var inst = lf.lower_assembly(kb, site, local_vreg_base[..]);
+                    inst.location = native_location(st.span, kb, modules, syms);
+                    lb.insts.push(inst);
+                },
+                .Kprint(k) => lower_kprint(st.span, kb, types, syms, sym_fields, local_vreg_base[..], k.literal, k.args_start, k.args_len, mut lf, mut lb, mut next_vreg),
+                .Drop(dr) => {
+                    let (sv, sc) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], dr.place);
+                    let astart = lf.call_args.len() as u32;
+                    for (k in 0..sc) { lf.call_args.push(sv + k); }
+                    let dummy_dst = next_vreg;
+                    next_vreg += 1;
+                    let target = arithmetic_callee(dr.drop_fn, wraps, kir, mut order, mut variants);
+                    var ci = LirInst.make(.CallDirect, dummy_dst, VREG_NONE, VREG_NONE, target as i64);
+                    ci.extra_a = astart;
+                    ci.extra_b = sc;
+                    ci.call_effects = kir.bodies[dr.drop_fn as usize].effects;
+                    lb.insts.push(ci);
+                },
+            }
+        }
+
+        match (kblk.term) {
+            .Unreachable => { lb.term = .Unreachable; },
+            .Goto(g) => { lb.term = .Br{ target = g.target }; },
+            .Branch(br) => {
+                let cr = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], br.cond, mut lb, mut next_vreg);
+                lb.term = .BrZero{ a = cr, zero_bb = br.false_bb, nonzero_bb = br.true_bb };
+            },
+            .Call(cl) => {
+                let astart = lf.call_args.len() as u32;
+                let (dst_v, words) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], cl.dst);
+                var total_flat_args: u32 = 0;
+                var result_ptr = VREG_NONE;
+                if (words > 1) {
+                    let bytes = (words * 8 + 15) & ~(15 as u32);
+                    if (bytes > lf.scratch_bytes) { lf.scratch_bytes = bytes; }
+                    result_ptr = lb.define(.ScratchAddr, 0, mut next_vreg);
+                    lf.call_args.push(result_ptr);
+                    total_flat_args = 1;
+                }
+                for (ai in 0..(cl.args_len as usize)) {
+                    let aop = kb.call_args[(cl.args_start as usize) + ai];
+                    match (aop) {
+                        .Copy(c) => {
+                            let (sv, sc) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], c.place);
+                            for (k in 0..sc) { lf.call_args.push(sv + k); }
+                            total_flat_args += sc;
+                        },
+                        .Move(m) => {
+                            let (sv, sc) = kir_place_leaf_vreg(kb, types, syms, sym_fields, local_vreg_base[..], m.place);
+                            for (k in 0..sc) { lf.call_args.push(sv + k); }
+                            total_flat_args += sc;
+                        },
+                        _ => {
+                            let ar = kir_op_to_vreg_typed(kb, types, syms, sym_fields, local_vreg_base[..], aop, mut lb, mut next_vreg);
+                            lf.call_args.push(ar);
+                            total_flat_args += 1;
+                        },
+                    }
+                }
+                let target = arithmetic_callee(cl.callee_fn, wraps, kir, mut order, mut variants);
+                var ci = LirInst.make(.CallDirect, if (words > 1) VREG_NONE else dst_v, VREG_NONE, VREG_NONE, target as i64);
+                ci.extra_a = astart;
+                ci.extra_b = total_flat_args;
+                ci.call_effects = kir.bodies[cl.callee_fn as usize].effects;
+                if (words > 1) { ci.call_effects |= EFFECT_WRITE; }
+                lb.insts.push(ci);
+                if (words > 1) {
+                    for (i in 0..words) {
+                        lb.insts.push(LirInst.make(.LoadOff, dst_v + i, result_ptr, VREG_NONE, i as i64 * 8));
+                    }
+                }
+                lb.term = .Br{ target = cl.next_bb };
+            },
+            .Return => {
+                if (attachment != VREG_NONE) {
+                    lf.runtime_call(kb.locals[0].span, "bhop_export_leave", VREG_NONE, [_]u32{ attachment } [..], mut lb);
+                }
+                // The runtime uses bhop_main's return register as the process exit status.
+                if (kb.ret_ty == TY_VOID) { lb.insts.push(LirInst.make(.ConstI64, 0, VREG_NONE, VREG_NONE, 0)); }
+                if (indirect_result) {
+                    for (i in 0..result_words) {
+                        lb.insts.push(LirInst.make(.StoreOff, VREG_NONE, 1, local_vreg_base[0] + i, i as i64 * 8));
+                    }
+                }
+                lb.term = .Ret{ val = if (indirect_result) VREG_NONE else 0 };
+            },
+        }
+
+        lf.blocks.push(move lb);
+    }
+
+    lf.num_vregs = next_vreg;
+    lf.frame_regs = next_vreg;
+    return move lf;
+}
+
+/// Convenience wrapper for scalar-only `KirModule`s (preserves existing single-module callers).
+pub fn lower_kir_to_lir(kir: KirModule) LirModule {
+    let empty_types = TypeStore.new();
+    var empty_syms = List[Symbol].new();
+    var empty_fields = List[SymField].new();
+    return lower_kir_to_lir_typed(kir, empty_types, empty_syms[..], empty_fields[..]);
+}
