@@ -1,0 +1,641 @@
+// pkg/compiler: AST -> KIR lowering for structured concurrency:
+// `scope`, `spawn`, `select`, and host `parallel` loops.
+import "std/fmt";
+
+struct KirTaskScope {
+    handle_lid: u32;
+    defer_mark: usize;
+    fail_fast: bool;
+    span: Span;
+}
+
+fn KirLower.emit_scope_end(mut self, types: TypeStore, ts: KirTaskScope, early: bool, is_fail: bool, sp: Span) {
+    let astart = self.body.call_args.len() as u32;
+    self.body.call_args.push(.Copy{ place = KirPlace.local(ts.handle_lid, TY_SCOPE) });
+    self.body.call_args.push(.ConstBool{ val = early });
+    var nargs: u32 = 2;
+    var bname = "scope_end";
+    let rt = types.items[types.underlying(self.body.ret_ty) as usize];
+    if (is_fail && ts.fail_fast && rt.kind == .ErrUnion && types.underlying(rt.b) == TY_ANYERROR) {
+        let ret_ptr = KirPlace.local(self.new_temp(TY_USIZE), TY_USIZE);
+        self.emit_assign(ret_ptr, .Ref{ place = KirPlace.local(0, self.body.ret_ty), is_mut = true }, sp);
+        self.body.call_args.push(.Copy{ place = ret_ptr });
+        nargs = 3;
+        bname = "scope_end_err";
+    }
+    let dst = KirPlace.local(self.new_temp(TY_VOID), TY_VOID);
+    self.emit_assign(dst, .BuiltinCall{ name = bname, ty = self.body.ret_ty, args_start = astart, args_len = nargs }, ts.span);
+}
+
+fn KirLower.leave_task_scopes(mut self, types: TypeStore, target_defer_mark: usize, early: bool, is_fail: bool, sp: Span) {
+    if (self.task_scopes.len() == 0) { return; }
+    var idx = self.task_scopes.len();
+    while (idx > 0) {
+        idx -= 1;
+        let ts = self.task_scopes[idx];
+        if (ts.defer_mark <= target_defer_mark) { break; }
+        self.emit_scope_end(types, ts, early, is_fail, sp);
+    }
+}
+
+fn KirLower.lower_scope_stmt(
+    mut self,
+    ast: AstModule,
+    types: mut TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    expressions: []CheckedExpr,
+    stmt_locals: []u32,
+    insts: mut InstTable,
+    sid: u32
+) void ! KirLowerError {
+    let s = ast.stmts[sid as usize];
+    var handle_lid = if ((sid as usize) < stmt_locals.len()) stmt_locals[sid as usize] else LOCAL_NONE;
+    if (handle_lid == LOCAL_NONE || (handle_lid as usize) >= self.body.locals.len()) {
+        handle_lid = self.new_temp(TY_SCOPE);
+    }
+    let handle_p = KirPlace.local(handle_lid, TY_SCOPE);
+    self.emit_assign(handle_p, .Use{ op = .ConstInt{ val = 0, ty = TY_SCOPE } }, s.span);
+
+    var flags: u64 = 0;
+    var timeout_op = KirOperand.ConstInt{ val = 0, ty = TY_I64 };
+    var deadline_op = KirOperand.ConstInt{ val = 0, ty = TY_I64 };
+    for (i in 0..s.range.len) {
+        let opt = ast.options[(s.range.start + i) as usize];
+        if (opt.name == "fail_fast" && opt.value == AST_NONE) {
+            flags |= 1;
+        } else if (opt.name == "timeout" && opt.value != AST_NONE) {
+            flags |= 2;
+            let op = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, opt.value);
+            let op_ty = op.value_type();
+            let tmp = KirPlace.local(self.new_temp(op_ty), op_ty);
+            self.emit_assign(tmp, .Use{ op = op }, opt.span);
+            timeout_op = .Copy{ place = tmp };
+        } else if (opt.name == "deadline" && opt.value != AST_NONE) {
+            flags |= 4;
+            let op = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, opt.value);
+            let op_ty = op.value_type();
+            let tmp = KirPlace.local(self.new_temp(op_ty), op_ty);
+            self.emit_assign(tmp, .Use{ op = op }, opt.span);
+            deadline_op = .Copy{ place = tmp };
+        }
+    }
+
+    let hptr = KirPlace.local(self.new_temp(TY_USIZE), TY_USIZE);
+    self.emit_assign(hptr, .Ref{ place = handle_p, is_mut = true }, s.span);
+    let astart = self.body.call_args.len() as u32;
+    self.body.call_args.push(.Copy{ place = hptr });
+    self.body.call_args.push(.ConstInt{ val = flags as i64, ty = TY_U32 });
+    self.body.call_args.push(timeout_op);
+    self.body.call_args.push(deadline_op);
+    let bdst = KirPlace.local(self.new_temp(TY_VOID), TY_VOID);
+    self.emit_assign(bdst, .BuiltinCall{ name = "scope_begin", ty = TY_VOID, args_start = astart, args_len = 4 }, s.span);
+
+    let defer_mark = self.defers.len();
+    let ts = KirTaskScope{
+        handle_lid = handle_lid,
+        defer_mark = defer_mark + 1,
+        fail_fast = (flags & 1) != 0,
+        span = s.span,
+    };
+    self.task_scopes.push(ts);
+    let saved_len = self.task_scopes.len();
+    let bstmt = ast.stmts[s.body as usize];
+    if (bstmt.kind == .Block) {
+        for (bi in 0..bstmt.range.len) {
+            try self.lower_stmt(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.id_pool[(bstmt.range.start + bi) as usize]);
+            if (!(self.body.blocks[self.cur_bb as usize].term is .Unreachable)) { break; }
+        }
+    } else {
+        try self.lower_stmt(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, s.body);
+    }
+    if (self.task_scopes.len() == saved_len) {
+        _ = self.task_scopes.pop();
+    }
+    let reachable = self.body.blocks[self.cur_bb as usize].term is .Unreachable;
+    if (reachable) {
+        self.emit_scope_end(types, ts, false, false, s.span);
+        try self.run_defers(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, defer_mark, false);
+    }
+    while (self.defers.len() > defer_mark) { _ = self.defers.pop(); }
+}
+
+fn KirLower.lower_spawn_expr(
+    mut self,
+    ast: AstModule,
+    types: mut TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    expressions: []CheckedExpr,
+    stmt_locals: []u32,
+    insts: mut InstTable,
+    eid: u32,
+    ty: TypeId
+) KirOperand ! KirLowerError {
+    let e = ast.exprs[eid as usize];
+    var pinned = false;
+    var stack_op = KirOperand.ConstInt{ val = 0, ty = TY_USIZE };
+    var scope_name = "";
+    for (i in 0..e.range.len) {
+        let opt = ast.options[(e.range.start + i) as usize];
+        if (opt.name == "pinned" && opt.value == AST_NONE) {
+            pinned = true;
+        } else if (opt.name == "stack" && opt.value != AST_NONE) {
+            let sop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, opt.value);
+            stack_op = self.coerce_value(types, sop, TY_USIZE, opt.span);
+        } else if (i == 0 && opt.value == AST_NONE) {
+            scope_name = opt.name;
+        }
+    }
+    var scope_lid = LOCAL_NONE;
+    if (scope_name.byte_len() > 0) {
+        for (li in (0..self.body.locals.len()).rev()) {
+            if (self.body.locals[li].name == scope_name && self.body.locals[li].ty == TY_SCOPE) {
+                scope_lid = li as u32;
+                break;
+            }
+        }
+    } else if (self.task_scopes.len() > 0) {
+        scope_lid = self.task_scopes[self.task_scopes.len() - 1].handle_lid;
+    }
+    if (scope_lid == LOCAL_NONE) {
+        fail KirLowerError{ span = e.span, message = "spawn missing task scope handle" };
+    }
+    let scope_op = KirOperand.Copy{ place = KirPlace.local(scope_lid, TY_SCOPE) };
+
+    // Resolve the spawned call `e.a`
+    let call_eid = ast.unparenthesized(e.a);
+    let ce = ast.exprs[call_eid as usize];
+    if (ce.kind != .Call) {
+        fail KirLowerError{ span = e.span, message = "spawn requires a direct call" };
+    }
+    let res_ty = self.concrete(mut types, expressions[call_eid as usize].ty);
+    let target = ast.exprs[ce.a as usize];
+    var csym_id = expressions[call_eid as usize].sym;
+    if (csym_id == SYM_NONE && expressions[ce.a as usize].sym != SYM_NONE) {
+        csym_id = expressions[ce.a as usize].sym;
+    }
+    if (csym_id == SYM_NONE) {
+        let raw_t = if (target.kind == .Index) ast.exprs[target.a as usize] else target;
+        if (raw_t.kind == .Field) {
+            let recv_ty = self.concrete(mut types, expressions[raw_t.a as usize].ty);
+            let ru = types.underlying(recv_ty);
+            if ((ru as usize) < types.items.len()) {
+                let rt = types.items[ru as usize];
+                if ((rt.kind == .Struct || rt.kind == .Enum || rt.kind == .Union) && (rt.a as usize) < syms.len()) {
+                    let owner = syms[rt.a as usize];
+                    for (s in syms) {
+                        if (s.kind == .Method && s.mod_id == owner.mod_id && s.owner_name == owner.name && s.name == raw_t.name) {
+                            csym_id = s.id;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (csym_id == SYM_NONE || (csym_id as usize) >= syms.len()) {
+        fail KirLowerError{ span = e.span, message = "spawn target has no lowered body" };
+    }
+    let csym = syms[csym_id as usize];
+    let callee_e = if (target.kind == .Index) ast.exprs[target.a as usize] else target;
+    let is_generic = csym.gen_param_len + csym.method_gen_param_len > 0;
+    var concrete_targs = TY_NONE;
+    if (is_generic) {
+        let raw_app = expressions[call_eid as usize].application;
+        if (raw_app != TY_NONE) {
+            concrete_targs = types.subst(raw_app, self.cur_targs[..]);
+        } else if (callee_e.kind == .Field) {
+            let recv_ty = self.concrete(mut types, expressions[callee_e.a as usize].ty);
+            let rt = types.items[types.underlying(recv_ty) as usize];
+            if (rt.list_len > 0) {
+                var te = List[TypeId].new();
+                for (ti in 0..(rt.list_len as usize)) { te.push(types.list_pool[(rt.list_start as usize) + ti]); }
+                concrete_targs = types.mk_tuple(te[..]);
+            }
+        }
+        if (concrete_targs == TY_NONE) { fail KirLowerError{ span = e.span, message = "missing generic application for spawn" }; }
+    }
+    let fidx = insts.get_or_queue(csym_id, concrete_targs, syms);
+    if (fidx == SYM_NONE) { fail KirLowerError{ span = e.span, message = "spawn target has no lowered body" }; }
+    let callee_targs = types.tuple_elems(concrete_targs);
+
+    var is_method_call = false;
+    if (csym.kind == .Method && csym.has_self && callee_e.kind == .Field) {
+        let r_sym = expressions[callee_e.a as usize].sym;
+        var r_is_type = false;
+        if (r_sym != SYM_NONE) {
+            let rk = syms[r_sym as usize].kind;
+            if (rk == .Struct || rk == .Enum || rk == .Union || rk == .TypeAlias || rk == .Interface) { r_is_type = true; }
+        }
+        is_method_call = !r_is_type;
+    }
+    var arg_ops = List[KirOperand].new();
+    var p_off: usize = 0;
+    if (is_method_call) {
+        let rop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, callee_e.a);
+        arg_ops.push(rop);
+        p_off = 1;
+    }
+    for (i in 0..(ce.range.len as usize)) {
+        let arg = ast.args[(ce.range.start as usize) + i];
+        var aop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, arg.expr);
+        if (i + p_off < csym.param_len as usize) {
+            let pty = default_concrete_type(types.subst(fn_params[(csym.param_start as usize) + i + p_off], callee_targs[..]));
+            aop = self.coerce_dyn(mut types, syms, fn_params, fn_param_modes, sym_fields, mut insts, aop, pty, arg.span);
+        }
+        arg_ops.push(aop);
+    }
+    let astart = self.body.call_args.len() as u32;
+    for (ao in arg_ops) { self.body.call_args.push(ao); }
+    let dst = KirPlace.local(self.new_temp(ty), ty);
+    self.emit_assign(dst, .Spawn{
+        callee_fn = fidx,
+        args_start = astart,
+        args_len = arg_ops.len() as u32,
+        res_ty = res_ty,
+        task_scope = scope_op,
+        stack = stack_op,
+        pinned = pinned,
+        ty = ty,
+    }, e.span);
+    return .Move{ place = dst };
+}
+
+fn KirLower.lower_select_stmt(
+    mut self,
+    ast: AstModule,
+    types: mut TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    expressions: []CheckedExpr,
+    stmt_locals: []u32,
+    insts: mut InstTable,
+    sid: u32
+) void ! KirLowerError {
+    let s = ast.stmts[sid as usize];
+    var op_places = List[KirPlace].new();
+    var op_arm_indices = List[usize].new();
+    var op_res_tys = List[TypeId].new();
+    var default_arm: i64 = -1;
+    var cancel_arm: i64 = -1;
+
+    for (i in 0..(s.range.len as usize)) {
+        let arm = ast.select_arms[(s.range.start as usize) + i];
+        let op_eid = ast.unparenthesized(arm.op);
+        let ope = ast.exprs[op_eid as usize];
+        if (ope.kind == .Ident && ope.name == "_") {
+            default_arm = i as i64;
+            continue;
+        }
+        if (ope.kind == .Ident && ope.name == "cancelled") {
+            cancel_arm = i as i64;
+            continue;
+        }
+        // Check if `t.join()` in select arm head
+        var is_join = false;
+        if (ope.kind == .Call && ope.range.len == 0) {
+            let cal = ast.exprs[ope.a as usize];
+            if (cal.kind == .Field && cal.name == "join") {
+                let rty = self.concrete(mut types, expressions[cal.a as usize].ty);
+                let rt = types.items[types.underlying(rty) as usize];
+                if (rt.kind == .Interface && rt.a == builtin_interface("Task")) {
+                    is_join = true;
+                    let rop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, cal.a);
+                    let r_ty = if (rt.list_len > 0) types.list_pool[rt.list_start as usize] else TY_VOID;
+                    // Build a sync.Op[R] (48 bytes) via task_join_op
+                    var op_ty = TY_NONE;
+                    for (sym in syms) {
+                        if (sym.kind == .Struct && sym.name == "Op") {
+                            let targs = [1]TypeId{ r_ty };
+                            op_ty = types.intern_list(.Struct, 0, sym.id, targs[..]);
+                            break;
+                        }
+                    }
+                    if (op_ty == TY_NONE) { fail KirLowerError{ span = arm.span, message = "missing sync.Op type" }; }
+                    let astart = self.body.call_args.len() as u32;
+                    self.body.call_args.push(rop);
+                    let op_p = KirPlace.local(self.new_temp(op_ty), op_ty);
+                    self.emit_assign(op_p, .BuiltinCall{ name = "task_join_op", ty = op_ty, args_start = astart, args_len = 1 }, arm.span);
+                    op_places.push(op_p);
+                    op_arm_indices.push(i);
+                    op_res_tys.push(r_ty);
+                }
+            }
+        }
+        if (!is_join) {
+            let op_val = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, arm.op);
+            let op_ty = op_val.value_type();
+            let op_p = KirPlace.local(self.new_temp(op_ty), op_ty);
+            self.emit_assign(op_p, .Use{ op = op_val }, arm.span);
+            let ot = types.items[types.underlying(op_ty) as usize];
+            let r_ty = if (ot.list_len > 0) types.list_pool[ot.list_start as usize] else TY_VOID;
+            op_places.push(op_p);
+            op_arm_indices.push(i);
+            op_res_tys.push(r_ty);
+        }
+    }
+
+    let n = op_places.len();
+    var flags: i64 = 0;
+    if (default_arm >= 0) { flags |= 1; }
+    if (cancel_arm >= 0) { flags |= 2; }
+    let idx_p = KirPlace.local(self.new_temp(TY_U32), TY_U32);
+    self.emit_assign(idx_p, .Use{ op = .ConstInt{ val = 0, ty = TY_U32 } }, s.span);
+    let idx_ptr = KirPlace.local(self.new_temp(TY_USIZE), TY_USIZE);
+    self.emit_assign(idx_ptr, .Ref{ place = idx_p, is_mut = true }, s.span);
+
+    let astart = self.body.call_args.len() as u32;
+    for (op_p in op_places) {
+        self.body.call_args.push(.Copy{ place = op_p });
+    }
+    self.body.call_args.push(.ConstInt{ val = flags, ty = TY_U32 });
+    self.body.call_args.push(.Copy{ place = idx_ptr });
+    let sdst = KirPlace.local(self.new_temp(TY_VOID), TY_VOID);
+    self.emit_assign(sdst, .BuiltinCall{ name = "task_select", ty = TY_VOID, args_start = astart, args_len = (n + 2) as u32 }, s.span);
+
+    let join_bb = self.new_block();
+    // Chain checks for idx == 0 .. n-1, default (n), cancelled (n+1)
+    for (oi in 0..n) {
+        let arm_i = op_arm_indices[oi];
+        let arm = ast.select_arms[(s.range.start as usize) + arm_i];
+        let arm_bb = self.new_block();
+        let next_bb = self.new_block();
+        let cmp_p = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+        self.emit_assign(cmp_p, .Binary{ op = .EqEq, lhs = .Copy{ place = idx_p }, rhs = .ConstInt{ val = oi as i64, ty = TY_U32 }, ty = TY_BOOL }, arm.span);
+        self.set_term(.Branch{ cond = .Copy{ place = cmp_p }, true_bb = arm_bb, false_bb = next_bb });
+
+        self.cur_bb = arm_bb;
+        let r_ty = op_res_tys[oi];
+        var bind_lid = LOCAL_NONE;
+        if (arm.bind.byte_len() > 0 && arm.bind != "_") {
+            for (li in 0..self.body.locals.len()) {
+                if (self.body.locals[li].name == arm.bind && self.body.locals[li].span.start == arm.span.start) {
+                    bind_lid = li as u32;
+                    break;
+                }
+            }
+            if (bind_lid == LOCAL_NONE) {
+                for (li in (0..self.body.locals.len()).rev()) {
+                    if (self.body.locals[li].name == arm.bind) { bind_lid = li as u32; break; }
+                }
+            }
+        }
+        let tstart = self.body.call_args.len() as u32;
+        self.body.call_args.push(.Copy{ place = op_places[oi] });
+        if (bind_lid != LOCAL_NONE && types.underlying(r_ty) != TY_VOID) {
+            self.emit_assign(KirPlace.local(bind_lid, r_ty), .BuiltinCall{ name = "op_take", ty = r_ty, args_start = tstart, args_len = 1 }, arm.span);
+        } else {
+            let tdst = KirPlace.local(self.new_temp(TY_VOID), TY_VOID);
+            self.emit_assign(tdst, .BuiltinCall{ name = "op_finish", ty = r_ty, args_start = tstart, args_len = 1 }, arm.span);
+        }
+        try self.lower_select_arm_body(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, arm.body);
+        if (self.body.blocks[self.cur_bb as usize].term is .Unreachable) {
+            self.set_term(.Goto{ target = join_bb });
+        }
+        self.cur_bb = next_bb;
+    }
+
+    if (default_arm >= 0) {
+        let arm = ast.select_arms[(s.range.start as usize) + (default_arm as usize)];
+        let def_bb = self.new_block();
+        let next_bb = self.new_block();
+        let cmp_p = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+        self.emit_assign(cmp_p, .Binary{ op = .EqEq, lhs = .Copy{ place = idx_p }, rhs = .ConstInt{ val = n as i64, ty = TY_U32 }, ty = TY_BOOL }, arm.span);
+        self.set_term(.Branch{ cond = .Copy{ place = cmp_p }, true_bb = def_bb, false_bb = next_bb });
+        self.cur_bb = def_bb;
+        try self.lower_select_arm_body(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, arm.body);
+        if (self.body.blocks[self.cur_bb as usize].term is .Unreachable) {
+            self.set_term(.Goto{ target = join_bb });
+        }
+        self.cur_bb = next_bb;
+    }
+
+    if (cancel_arm >= 0) {
+        let arm = ast.select_arms[(s.range.start as usize) + (cancel_arm as usize)];
+        try self.lower_select_arm_body(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, arm.body);
+        if (self.body.blocks[self.cur_bb as usize].term is .Unreachable) {
+            self.set_term(.Goto{ target = join_bb });
+        }
+    } else {
+        // Cancelled without `cancelled` arm: fail enclosing function with cancellation error
+        let rt = types.items[types.underlying(self.body.ret_ty) as usize];
+        if (rt.kind == .ErrUnion) {
+            let et = types.underlying(rt.b);
+            if (et == TY_ANYERROR) {
+                let err_p = KirPlace.local(self.new_temp(TY_ANYERROR), TY_ANYERROR);
+                let eptr = KirPlace.local(self.new_temp(TY_USIZE), TY_USIZE);
+                self.emit_assign(eptr, .Ref{ place = err_p, is_mut = true }, s.span);
+                let cstart = self.body.call_args.len() as u32;
+                self.body.call_args.push(.Copy{ place = eptr });
+                let cdst = KirPlace.local(self.new_temp(TY_VOID), TY_VOID);
+                self.emit_assign(cdst, .BuiltinCall{ name = "task_cancel_error", ty = TY_VOID, args_start = cstart, args_len = 1 }, s.span);
+                self.emit_assign(KirPlace.local(0, self.body.ret_ty), .ErrFail{ err = .Move{ place = err_p }, ty = self.body.ret_ty }, s.span);
+                self.leave_task_scopes(types, 0, true, true, s.span);
+                try self.run_defers(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, 0, true);
+                self.set_term(.Return);
+            } else {
+                // Call E.cancelled()
+                var c_sym = SYM_NONE;
+                let et_t = types.items[et as usize];
+                if ((et_t.kind == .Struct || et_t.kind == .Enum) && (et_t.a as usize) < syms.len()) {
+                    let owner = syms[et_t.a as usize];
+                    for (sym in syms) {
+                        if (sym.kind == .Method && sym.mod_id == owner.mod_id && sym.owner_name == owner.name && sym.name == "cancelled") {
+                            c_sym = sym.id;
+                            break;
+                        }
+                    }
+                }
+                if (c_sym != SYM_NONE) {
+                    let cfidx = insts.get_or_queue(c_sym, TY_NONE, syms);
+                    let err_p = KirPlace.local(self.new_temp(rt.b), rt.b);
+                    let after_c = self.new_block();
+                    self.set_term(.Call{ callee_fn = cfidx, args_start = 0, args_len = 0, dst = err_p, next_bb = after_c });
+                    self.cur_bb = after_c;
+                    self.emit_assign(KirPlace.local(0, self.body.ret_ty), .ErrFail{ err = .Move{ place = err_p }, ty = self.body.ret_ty }, s.span);
+                    self.leave_task_scopes(types, 0, true, true, s.span);
+                    try self.run_defers(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, 0, true);
+                    self.set_term(.Return);
+                } else {
+                    self.set_term(.Goto{ target = join_bb });
+                }
+            }
+        } else {
+            self.set_term(.Goto{ target = join_bb });
+        }
+    }
+    self.cur_bb = join_bb;
+}
+
+fn KirLower.lower_select_arm_body(
+    mut self,
+    ast: AstModule,
+    types: mut TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    expressions: []CheckedExpr,
+    stmt_locals: []u32,
+    insts: mut InstTable,
+    body_eid: u32
+) void ! KirLowerError {
+    if (body_eid == AST_NONE) { return; }
+    _ = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, body_eid);
+}
+
+fn KirLower.lower_parallel_stmt(
+    mut self,
+    ast: AstModule,
+    types: mut TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    expressions: []CheckedExpr,
+    stmt_locals: []u32,
+    insts: mut InstTable,
+    sid: u32
+) void ! KirLowerError {
+    let s = ast.stmts[sid as usize];
+    if (s.range.len == 0) {
+        try self.lower_stmt(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, s.body);
+        return;
+    }
+    // Lower parallel loop sequentially on host over the first binding (and zip any additional slice bindings).
+    let b0 = ast.parallel_binds[s.range.start as usize];
+    let r0 = ast.exprs[ast.unparenthesized(b0.expr) as usize];
+    let n_binds = s.range.len as usize;
+    var bind_lids = List[u32].new();
+    for (bi in 0..n_binds) {
+        let pb = ast.parallel_binds[(s.range.start as usize) + bi];
+        var lid = LOCAL_NONE;
+        if (pb.name != "_") {
+            for (li in 0..self.body.locals.len()) {
+                if (self.body.locals[li].name == pb.name && self.body.locals[li].span.start == pb.span.start) {
+                    lid = li as u32;
+                    break;
+                }
+            }
+            if (lid == LOCAL_NONE) {
+                for (li in (0..self.body.locals.len()).rev()) {
+                    if (self.body.locals[li].name == pb.name) { lid = li as u32; break; }
+                }
+            }
+        }
+        bind_lids.push(lid);
+    }
+
+    if (r0.kind == .Range && r0.a != AST_NONE && r0.b != AST_NONE) {
+        let lo_op = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, r0.a);
+        let hi_op = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, r0.b);
+        let elem_ty = if (bind_lids[0] != LOCAL_NONE) self.body.locals[bind_lids[0] as usize].ty else TY_I64;
+        let idx_loc = self.new_temp(elem_ty);
+        let idx_p = KirPlace.local(idx_loc, elem_ty);
+        let lo_c = self.coerce_value(types, lo_op, elem_ty, r0.span);
+        let hi_c = self.coerce_value(types, hi_op, elem_ty, r0.span);
+        let hi_p = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+        self.emit_assign(idx_p, .Use{ op = lo_c }, r0.span);
+        self.emit_assign(hi_p, .Use{ op = hi_c }, r0.span);
+
+        let hdr = self.new_block();
+        let body = self.new_block();
+        let advance = self.new_block();
+        let exit = self.new_block();
+        self.set_term(.Goto{ target = hdr });
+
+        self.cur_bb = hdr;
+        let cmp_op: TokKind = if (r0.op == .DotDotEq) .LtEq else .Lt;
+        let cond_p = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+        self.emit_assign(cond_p, .Binary{ op = cmp_op, lhs = .Copy{ place = idx_p }, rhs = .Copy{ place = hi_p }, ty = TY_BOOL }, s.span);
+        self.set_term(.Branch{ cond = .Copy{ place = cond_p }, true_bb = body, false_bb = exit });
+
+        self.cur_bb = body;
+        if (bind_lids[0] != LOCAL_NONE) {
+            self.emit_assign(KirPlace.local(bind_lids[0], elem_ty), .Use{ op = .Copy{ place = idx_p } }, s.span);
+        }
+        self.loops.push(KirLoop{ label = s.label, exit = exit, advance = advance, defer_mark = self.defers.len() });
+        try self.lower_stmt(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, s.body);
+        _ = self.loops.pop();
+        if (self.body.blocks[self.cur_bb as usize].term is .Unreachable) {
+            self.set_term(.Goto{ target = advance });
+        }
+        self.cur_bb = advance;
+        self.emit_assign(idx_p, .Binary{ op = .PlusPct, lhs = .Copy{ place = idx_p }, rhs = .ConstInt{ val = 1, ty = elem_ty }, ty = elem_ty }, s.span);
+        self.set_term(.Goto{ target = hdr });
+        self.cur_bb = exit;
+        return;
+    }
+
+    // Slice/array parallel bindings (possibly zipped)
+    var seq_places = List[KirPlace].new();
+    var seq_elem_tys = List[TypeId].new();
+    for (bi in 0..n_binds) {
+        let pb = ast.parallel_binds[(s.range.start as usize) + bi];
+        let bty = self.concrete(mut types, expressions[pb.expr as usize].ty);
+        let bt = types.items[types.underlying(bty) as usize];
+        var sp: KirPlace;
+        if (bt.kind == .Array) {
+            sp = (try self.lower_lvalue(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, pb.expr))
+                ?? fail KirLowerError{ span = pb.span, message = "parallel array binding requires addressable place" };
+        } else {
+            let sop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, pb.expr);
+            sp = KirPlace.local(self.new_temp(bty), bty);
+            self.emit_assign(sp, .Use{ op = sop }, pb.span);
+        }
+        seq_places.push(sp);
+        seq_elem_tys.push(bt.a);
+    }
+    let len_p = KirPlace.local(self.new_temp(TY_USIZE), TY_USIZE);
+    self.emit_assign(len_p, .Len{ op = .Copy{ place = seq_places[0] } }, s.span);
+    let idx_loc = self.new_temp(TY_USIZE);
+    let idx_p = KirPlace.local(idx_loc, TY_USIZE);
+    self.emit_assign(idx_p, .Use{ op = .ConstInt{ val = 0, ty = TY_USIZE } }, s.span);
+
+    let hdr = self.new_block();
+    let body = self.new_block();
+    let advance = self.new_block();
+    let exit = self.new_block();
+    self.set_term(.Goto{ target = hdr });
+
+    self.cur_bb = hdr;
+    let cond_p = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+    self.emit_assign(cond_p, .Binary{ op = .Lt, lhs = .Copy{ place = idx_p }, rhs = .Copy{ place = len_p }, ty = TY_BOOL }, s.span);
+    self.set_term(.Branch{ cond = .Copy{ place = cond_p }, true_bb = body, false_bb = exit });
+
+    self.cur_bb = body;
+    for (bi in 0..n_binds) {
+        let lid = bind_lids[bi];
+        if (lid != LOCAL_NONE) {
+            let elem_p = self.project(seq_places[bi], KirProj{ kind = .Index, a = idx_loc, b = 0 }, seq_elem_tys[bi]);
+            if (self.body.locals[lid as usize].is_mut) {
+                self.body.locals[lid as usize].by_pointer = true;
+                self.emit_assign(KirPlace.local(lid, TY_USIZE), .Ref{ place = elem_p, is_mut = true }, s.span);
+            } else {
+                self.emit_assign(KirPlace.local(lid, self.body.locals[lid as usize].ty), .Use{ op = .Copy{ place = elem_p } }, s.span);
+            }
+        }
+    }
+    self.loops.push(KirLoop{ label = s.label, exit = exit, advance = advance, defer_mark = self.defers.len() });
+    try self.lower_stmt(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, s.body);
+    _ = self.loops.pop();
+    if (self.body.blocks[self.cur_bb as usize].term is .Unreachable) {
+        self.set_term(.Goto{ target = advance });
+    }
+    self.cur_bb = advance;
+    self.emit_assign(idx_p, .Binary{ op = .PlusPct, lhs = .Copy{ place = idx_p }, rhs = .ConstInt{ val = 1, ty = TY_USIZE }, ty = TY_USIZE }, s.span);
+    self.set_term(.Goto{ target = hdr });
+    self.cur_bb = exit;
+}
