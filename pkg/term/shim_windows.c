@@ -56,7 +56,7 @@ void bhop_term_set_paste_flag(int32_t active) { paste = active; }
 int32_t bhop_term_suspend(void) { return -ENOTSUP; }
 
 /* Unconsumed UTF-8 bytes and key repeats can span caller buffers. */
-static char pending[4];
+static char pending[8]; /* One UTF-8 scalar or CSI-u Shift+Enter. */
 static int pending_len, pending_off, repeats;
 static WCHAR high_surrogate;
 
@@ -159,6 +159,13 @@ int32_t bhop_term_read_input(int32_t fd, uint8_t *buf, int32_t cap, int32_t time
         KEY_EVENT_RECORD key = rec.Event.KeyEvent;
         WCHAR ch = key.uChar.UnicodeChar;
         if (!key.bKeyDown && !(key.wVirtualKeyCode == VK_MENU && ch)) continue;
+        if (key.wVirtualKeyCode == VK_RETURN && (key.dwControlKeyState & SHIFT_PRESSED)) {
+            static const char shifted[] = "\033[13;2u";
+            memcpy(pending, shifted, sizeof shifted - 1);
+            pending_len = sizeof shifted - 1;
+            repeats = key.wRepeatCount;
+            continue;
+        }
         if (!ch && !(key.wVirtualKeyCode == VK_SPACE &&
                      (key.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)))) continue;
         if (ch >= 0xd800 && ch <= 0xdbff) { high_surrogate = ch; continue; }

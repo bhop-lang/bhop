@@ -27,6 +27,16 @@ preview first. This workflow is guidance, not enforcement. The scanner is not
 a sandbox or a full shell parser: it may flag examples, miss expansions or
 symlinks, and cannot see what external scripts or build targets do.
 
+### Multiline input
+
+Press **Enter** to send. **Shift+Enter** inserts a line break when the terminal
+reports Shift separately. If your terminal sends the same key for both, use
+**Ctrl+J** instead. This depends on the terminal, not just the operating system.
+
+Use your terminal’s normal paste shortcut for text. In a terminal with bracketed
+paste, the entire paste stays editable, including blank lines and a final line
+break. Press **Enter** separately when ready to send.
+
 ### Images in the prompt
 
 Copy a screenshot, focus Railgun’s prompt, and press **Ctrl+V**. Railgun reads the
