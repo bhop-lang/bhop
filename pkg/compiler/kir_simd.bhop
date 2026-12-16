@@ -1,0 +1,1002 @@
+// pkg/compiler: SIMD vector (`vec[T, N]`), matrix (`mat[T, R, C]`), and complex (`c32`/`c64`)
+// KIR lowering. Every vector/matrix/complex is lowered into standard KIR aggregates, projections,
+// and scalar/builtin operations so it works identically across ARM64, x86-64, and opt=3.
+import "std/fmt";
+
+fn swizzle_lane_index(b: u8) i32 {
+    if (b == b'x' || b == b'r') { return 0; }
+    if (b == b'y' || b == b'g') { return 1; }
+    if (b == b'z' || b == b'b') { return 2; }
+    if (b == b'w' || b == b'a') { return 3; }
+    return -1;
+}
+
+fn KirLower.materialize_place(mut self, op: KirOperand, span: Span) KirPlace {
+    match (op) {
+        .Copy(c) => { return c.place; },
+        .Move(m) => { return m.place; },
+        _ => {
+            let ty = op.value_type();
+            let p = KirPlace.local(self.new_temp(ty), ty);
+            self.emit_assign(p, .Use{ op = op }, span);
+            return p;
+        },
+    }
+}
+
+fn KirLower.vec_lane_place(mut self, vplace: KirPlace, lane: u64, elem_ty: TypeId, span: Span) KirPlace {
+    let idx = KirPlace.local(self.new_temp(TY_USIZE), TY_USIZE);
+    self.emit_assign(idx, .Use{ op = .ConstInt{ val = lane as i64, ty = TY_USIZE } }, span);
+    return self.project(vplace, KirProj{ kind = .Index, a = idx.base, b = 0 }, elem_ty);
+}
+
+fn KirLower.mat_col_place(mut self, mplace: KirPlace, col: u64, col_ty: TypeId, span: Span) KirPlace {
+    let idx = KirPlace.local(self.new_temp(TY_USIZE), TY_USIZE);
+    self.emit_assign(idx, .Use{ op = .ConstInt{ val = col as i64, ty = TY_USIZE } }, span);
+    return self.project(mplace, KirProj{ kind = .Index, a = idx.base, b = col_ty }, col_ty);
+}
+
+fn KirLower.complex_part_place(mut self, cplace: KirPlace, idx: u32, elem_ty: TypeId) KirPlace {
+    return self.project(cplace, KirProj{ kind = .Field, a = idx, b = 0 }, elem_ty);
+}
+
+fn KirLower.scalar_zero(mut self, ty: TypeId) KirOperand {
+    if (ty == TY_BOOL) { return .ConstBool{ val = false }; }
+    return .ConstInt{ val = 0, ty = ty };
+}
+
+fn KirLower.scalar_one(mut self, ty: TypeId) KirOperand {
+    if (ty == TY_F32) { return .ConstInt{ val = 0x3F800000, ty = TY_F32 }; }
+    if (ty == TY_F64) { return .ConstInt{ val = 0x3FF0000000000000, ty = TY_F64 }; }
+    if (ty == TY_F16) { return .ConstInt{ val = 0x3C00, ty = TY_F16 }; }
+    if (ty == TY_BF16) { return .ConstInt{ val = 0x3F80, ty = TY_BF16 }; }
+    return .ConstInt{ val = 1, ty = ty };
+}
+
+// Lower composite literals for Vector, Matrix, Complex.
+fn KirLower.lower_simd_composite(
+    mut self,
+    ast: AstModule,
+    types: mut TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    expressions: []CheckedExpr,
+    stmt_locals: []u32,
+    insts: mut InstTable,
+    e: AstExpr,
+    ty: TypeId
+) KirOperand ! KirLowerError {
+    let ut = types.items[types.underlying(ty) as usize];
+    let dst = KirPlace.local(self.new_temp(ty), ty);
+    if (e.range.len == 0) {
+        self.emit_assign(dst, .ZeroValue, e.span);
+        return .Copy{ place = dst };
+    }
+    if (ut.kind == .Vector) {
+        var elems = List[KirOperand].with_capacity(e.range.len as usize);
+        for (i in 0..(e.range.len as usize)) {
+            let init = ast.inits[(e.range.start as usize) + i];
+            let raw = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, init.expr);
+            elems.push(self.coerce_value(types, raw, ut.a, e.span));
+        }
+        let fstart = self.body.call_args.len() as u32;
+        for (op in elems) { self.body.call_args.push(op); }
+        self.emit_assign(dst, .Aggregate{ ty = ty, fields_start = fstart, fields_len = elems.len() as u32 }, e.span);
+        return .Copy{ place = dst };
+    }
+    if (ut.kind == .Complex) {
+        var re_op = self.scalar_zero(ut.a);
+        var im_op = self.scalar_zero(ut.a);
+        for (i in 0..(e.range.len as usize)) {
+            let init = ast.inits[(e.range.start as usize) + i];
+            let raw = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, init.expr);
+            let v = self.coerce_value(types, raw, ut.a, e.span);
+            if (init.name == "re" || (init.name == "" && i == 0)) { re_op = v; }
+            else if (init.name == "im" || (init.name == "" && i == 1)) { im_op = v; }
+        }
+        let fstart = self.body.call_args.len() as u32;
+        self.body.call_args.push(re_op);
+        self.body.call_args.push(im_op);
+        self.emit_assign(dst, .Aggregate{ ty = ty, fields_start = fstart, fields_len = 2 }, e.span);
+        return .Copy{ place = dst };
+    }
+    if (ut.kind == .Matrix) {
+        let rows = ut.n & 255;
+        let col_ty = types.mk_vector(ut.a, rows);
+        var cols_ops = List[KirOperand].with_capacity(e.range.len as usize);
+        for (i in 0..(e.range.len as usize)) {
+            let init = ast.inits[(e.range.start as usize) + i];
+            let raw = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, init.expr);
+            cols_ops.push(self.coerce_value(types, raw, col_ty, e.span));
+        }
+        let fstart = self.body.call_args.len() as u32;
+        for (op in cols_ops) { self.body.call_args.push(op); }
+        self.emit_assign(dst, .Aggregate{ ty = ty, fields_start = fstart, fields_len = cols_ops.len() as u32 }, e.span);
+        return .Copy{ place = dst };
+    }
+    fail KirLowerError{ span = e.span, message = "unsupported SIMD composite" };
+}
+
+// Lower unary operations on Vector, Matrix, Complex.
+fn KirLower.lower_simd_unary(
+    mut self,
+    types: mut TypeStore,
+    op: TokKind,
+    val: KirOperand,
+    ty: TypeId,
+    span: Span
+) KirOperand ! KirLowerError {
+    let ut = types.items[types.underlying(ty) as usize];
+    let vp = self.materialize_place(val, span);
+    let dst = KirPlace.local(self.new_temp(ty), ty);
+    if (ut.kind == .Vector) {
+        self.emit_assign(dst, .ZeroValue, span);
+        for (k in 0..ut.n) {
+            let src_lane = self.vec_lane_place(vp, k, ut.a, span);
+            let dst_lane = self.vec_lane_place(dst, k, ut.a, span);
+            self.emit_assign(dst_lane, .Unary{ op = op, val = .Copy{ place = src_lane }, ty = ut.a }, span);
+        }
+        return .Copy{ place = dst };
+    }
+    if (ut.kind == .Complex) {
+        let re_s = self.complex_part_place(vp, 0, ut.a);
+        let im_s = self.complex_part_place(vp, 1, ut.a);
+        let re_d = self.complex_part_place(dst, 0, ut.a);
+        let im_d = self.complex_part_place(dst, 1, ut.a);
+        self.emit_assign(re_d, .Unary{ op = op, val = .Copy{ place = re_s }, ty = ut.a }, span);
+        self.emit_assign(im_d, .Unary{ op = op, val = .Copy{ place = im_s }, ty = ut.a }, span);
+        return .Copy{ place = dst };
+    }
+    if (ut.kind == .Matrix) {
+        let rows = ut.n & 255;
+        let cols = (ut.n >> 8) & 255;
+        let col_ty = types.mk_vector(ut.a, rows);
+        self.emit_assign(dst, .ZeroValue, span);
+        for (c in 0..cols) {
+            let sc = self.mat_col_place(vp, c, col_ty, span);
+            let dc = self.mat_col_place(dst, c, col_ty, span);
+            for (r in 0..rows) {
+                let sl = self.vec_lane_place(sc, r, ut.a, span);
+                let dl = self.vec_lane_place(dc, r, ut.a, span);
+                self.emit_assign(dl, .Unary{ op = op, val = .Copy{ place = sl }, ty = ut.a }, span);
+            }
+        }
+        return .Copy{ place = dst };
+    }
+    fail KirLowerError{ span = span, message = "unsupported SIMD unary op" };
+}
+
+fn simd_scalar_op(op: TokKind) TokKind {
+    return match (op) {
+        .DotEqEq => .EqEq,
+        .DotBangEq => .BangEq,
+        .DotLt => .Lt,
+        .DotLtEq => .LtEq,
+        .DotGt => .Gt,
+        .DotGtEq => .GtEq,
+        .AmpAmp => .Amp,
+        .PipePipe => .Pipe,
+        _ => op,
+    };
+}
+
+// Lower binary operations on Vector, Matrix, Complex (including scalar broadcasts,
+// elementwise comparisons, whole-value ==/!=, complex mul/div, matrix products).
+fn KirLower.lower_simd_binary(
+    mut self,
+    types: mut TypeStore,
+    op: TokKind,
+    lhs: KirOperand,
+    rhs: KirOperand,
+    ty: TypeId,
+    span: Span
+) KirOperand ! KirLowerError {
+    let lu = types.underlying(lhs.value_type());
+    let ru = types.underlying(rhs.value_type());
+    let lt = types.items[lu as usize];
+    let rt = types.items[ru as usize];
+    let du = types.underlying(ty);
+    let dt = types.items[du as usize];
+
+    // ---- Complex binary ops ----
+    if (lt.kind == .Complex || rt.kind == .Complex) {
+        let elem_ty = if (lt.kind == .Complex) lt.a else rt.a;
+        let lp = self.materialize_place(lhs, span);
+        let rp = self.materialize_place(rhs, span);
+        let a_re: KirOperand = if (lt.kind == .Complex) .Copy{ place = self.complex_part_place(lp, 0, elem_ty) } else self.coerce_value(types, lhs, elem_ty, span);
+        let a_im: KirOperand = if (lt.kind == .Complex) .Copy{ place = self.complex_part_place(lp, 1, elem_ty) } else self.scalar_zero(elem_ty);
+        let b_re: KirOperand = if (rt.kind == .Complex) .Copy{ place = self.complex_part_place(rp, 0, elem_ty) } else self.coerce_value(types, rhs, elem_ty, span);
+        let b_im: KirOperand = if (rt.kind == .Complex) .Copy{ place = self.complex_part_place(rp, 1, elem_ty) } else self.scalar_zero(elem_ty);
+
+        if (op == .EqEq || op == .BangEq) {
+            let eq_re = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+            let eq_im = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+            self.emit_assign(eq_re, .Binary{ op = .EqEq, lhs = a_re, rhs = b_re, ty = TY_BOOL }, span);
+            self.emit_assign(eq_im, .Binary{ op = .EqEq, lhs = a_im, rhs = b_im, ty = TY_BOOL }, span);
+            let both = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+            self.emit_assign(both, .Binary{ op = .Amp, lhs = .Copy{ place = eq_re }, rhs = .Copy{ place = eq_im }, ty = TY_BOOL }, span);
+            if (op == .BangEq) {
+                let ne = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+                self.emit_assign(ne, .Unary{ op = .Bang, val = .Copy{ place = both }, ty = TY_BOOL }, span);
+                return .Copy{ place = ne };
+            }
+            return .Copy{ place = both };
+        }
+        let dst = KirPlace.local(self.new_temp(ty), ty);
+        let d_re = self.complex_part_place(dst, 0, elem_ty);
+        let d_im = self.complex_part_place(dst, 1, elem_ty);
+        if (op == .Plus || op == .Minus) {
+            self.emit_assign(d_re, .Binary{ op = op, lhs = a_re, rhs = b_re, ty = elem_ty }, span);
+            self.emit_assign(d_im, .Binary{ op = op, lhs = a_im, rhs = b_im, ty = elem_ty }, span);
+            return .Copy{ place = dst };
+        }
+        if (op == .Star) {
+            let ac = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            let bd = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            let ad = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            let bc = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            self.emit_assign(ac, .Binary{ op = .Star, lhs = a_re, rhs = b_re, ty = elem_ty }, span);
+            self.emit_assign(bd, .Binary{ op = .Star, lhs = a_im, rhs = b_im, ty = elem_ty }, span);
+            self.emit_assign(ad, .Binary{ op = .Star, lhs = a_re, rhs = b_im, ty = elem_ty }, span);
+            self.emit_assign(bc, .Binary{ op = .Star, lhs = a_im, rhs = b_re, ty = elem_ty }, span);
+            self.emit_assign(d_re, .Binary{ op = .Minus, lhs = .Copy{ place = ac }, rhs = .Copy{ place = bd }, ty = elem_ty }, span);
+            self.emit_assign(d_im, .Binary{ op = .Plus, lhs = .Copy{ place = ad }, rhs = .Copy{ place = bc }, ty = elem_ty }, span);
+            return .Copy{ place = dst };
+        }
+        if (op == .Slash) {
+            let cc = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            let dd = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            let denom = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            self.emit_assign(cc, .Binary{ op = .Star, lhs = b_re, rhs = b_re, ty = elem_ty }, span);
+            self.emit_assign(dd, .Binary{ op = .Star, lhs = b_im, rhs = b_im, ty = elem_ty }, span);
+            self.emit_assign(denom, .Binary{ op = .Plus, lhs = .Copy{ place = cc }, rhs = .Copy{ place = dd }, ty = elem_ty }, span);
+            let ac = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            let bd = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            let num_re = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            self.emit_assign(ac, .Binary{ op = .Star, lhs = a_re, rhs = b_re, ty = elem_ty }, span);
+            self.emit_assign(bd, .Binary{ op = .Star, lhs = a_im, rhs = b_im, ty = elem_ty }, span);
+            self.emit_assign(num_re, .Binary{ op = .Plus, lhs = .Copy{ place = ac }, rhs = .Copy{ place = bd }, ty = elem_ty }, span);
+            let bc = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            let ad = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            let num_im = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            self.emit_assign(bc, .Binary{ op = .Star, lhs = a_im, rhs = b_re, ty = elem_ty }, span);
+            self.emit_assign(ad, .Binary{ op = .Star, lhs = a_re, rhs = b_im, ty = elem_ty }, span);
+            self.emit_assign(num_im, .Binary{ op = .Minus, lhs = .Copy{ place = bc }, rhs = .Copy{ place = ad }, ty = elem_ty }, span);
+            self.emit_assign(d_re, .Binary{ op = .Slash, lhs = .Copy{ place = num_re }, rhs = .Copy{ place = denom }, ty = elem_ty }, span);
+            self.emit_assign(d_im, .Binary{ op = .Slash, lhs = .Copy{ place = num_im }, rhs = .Copy{ place = denom }, ty = elem_ty }, span);
+            return .Copy{ place = dst };
+        }
+        fail KirLowerError{ span = span, message = "unsupported complex binary op" };
+    }
+
+    // ---- Matrix binary ops ----
+    if (lt.kind == .Matrix || rt.kind == .Matrix) {
+        if (op == .Star && lt.kind == .Matrix && rt.kind == .Vector) {
+            // (R x C) * vec[T, C] -> vec[T, R]
+            let rows = lt.n & 255;
+            let cols = (lt.n >> 8) & 255;
+            let elem_ty = lt.a;
+            let col_ty = types.mk_vector(elem_ty, rows);
+            let mp = self.materialize_place(lhs, span);
+            let vp = self.materialize_place(rhs, span);
+            let dst = KirPlace.local(self.new_temp(ty), ty);
+            self.emit_assign(dst, .ZeroValue, span);
+            for (r in 0..rows) {
+                let acc = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+                let z0 = self.scalar_zero(elem_ty);
+                self.emit_assign(acc, .Use{ op = z0 }, span);
+                for (c in 0..cols) {
+                    let mc = self.mat_col_place(mp, c, col_ty, span);
+                    let mel = self.vec_lane_place(mc, r, elem_ty, span);
+                    let vel = self.vec_lane_place(vp, c, elem_ty, span);
+                    let prod = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+                    self.emit_assign(prod, .Binary{ op = .Star, lhs = .Copy{ place = mel }, rhs = .Copy{ place = vel }, ty = elem_ty }, span);
+                    self.emit_assign(acc, .Binary{ op = .Plus, lhs = .Copy{ place = acc }, rhs = .Copy{ place = prod }, ty = elem_ty }, span);
+                }
+                let dl = self.vec_lane_place(dst, r, elem_ty, span);
+                self.emit_assign(dl, .Use{ op = .Copy{ place = acc } }, span);
+            }
+            return .Copy{ place = dst };
+        }
+        if (op == .Star && lt.kind == .Vector && rt.kind == .Matrix) {
+            // vec[T, R] * (R x C) -> vec[T, C]
+            let rows = rt.n & 255;
+            let cols = (rt.n >> 8) & 255;
+            let elem_ty = rt.a;
+            let col_ty = types.mk_vector(elem_ty, rows);
+            let vp = self.materialize_place(lhs, span);
+            let mp = self.materialize_place(rhs, span);
+            let dst = KirPlace.local(self.new_temp(ty), ty);
+            self.emit_assign(dst, .ZeroValue, span);
+            for (c in 0..cols) {
+                let mc = self.mat_col_place(mp, c, col_ty, span);
+                let acc = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+                let z0 = self.scalar_zero(elem_ty);
+                self.emit_assign(acc, .Use{ op = z0 }, span);
+                for (r in 0..rows) {
+                    let vel = self.vec_lane_place(vp, r, elem_ty, span);
+                    let mel = self.vec_lane_place(mc, r, elem_ty, span);
+                    let prod = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+                    self.emit_assign(prod, .Binary{ op = .Star, lhs = .Copy{ place = vel }, rhs = .Copy{ place = mel }, ty = elem_ty }, span);
+                    self.emit_assign(acc, .Binary{ op = .Plus, lhs = .Copy{ place = acc }, rhs = .Copy{ place = prod }, ty = elem_ty }, span);
+                }
+                let dl = self.vec_lane_place(dst, c, elem_ty, span);
+                self.emit_assign(dl, .Use{ op = .Copy{ place = acc } }, span);
+            }
+            return .Copy{ place = dst };
+        }
+        if (op == .Star && lt.kind == .Matrix && rt.kind == .Matrix) {
+            // (R x K) * (K x C) -> (R x C)
+            let rows = lt.n & 255;
+            let kdim = (lt.n >> 8) & 255;
+            let cols = (rt.n >> 8) & 255;
+            let elem_ty = lt.a;
+            let lcol_ty = types.mk_vector(elem_ty, rows);
+            let rcol_ty = types.mk_vector(elem_ty, kdim);
+            let ap = self.materialize_place(lhs, span);
+            let bp = self.materialize_place(rhs, span);
+            let dst = KirPlace.local(self.new_temp(ty), ty);
+            self.emit_assign(dst, .ZeroValue, span);
+            for (c in 0..cols) {
+                let dc = self.mat_col_place(dst, c, lcol_ty, span);
+                let bc = self.mat_col_place(bp, c, rcol_ty, span);
+                for (r in 0..rows) {
+                    let acc = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+                    let z0 = self.scalar_zero(elem_ty);
+                self.emit_assign(acc, .Use{ op = z0 }, span);
+                    for (k in 0..kdim) {
+                        let ac = self.mat_col_place(ap, k, lcol_ty, span);
+                        let ael = self.vec_lane_place(ac, r, elem_ty, span);
+                        let bel = self.vec_lane_place(bc, k, elem_ty, span);
+                        let prod = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+                        self.emit_assign(prod, .Binary{ op = .Star, lhs = .Copy{ place = ael }, rhs = .Copy{ place = bel }, ty = elem_ty }, span);
+                        self.emit_assign(acc, .Binary{ op = .Plus, lhs = .Copy{ place = acc }, rhs = .Copy{ place = prod }, ty = elem_ty }, span);
+                    }
+                    let dl = self.vec_lane_place(dc, r, elem_ty, span);
+                    self.emit_assign(dl, .Use{ op = .Copy{ place = acc } }, span);
+                }
+            }
+            return .Copy{ place = dst };
+        }
+        if (op == .EqEq || op == .BangEq) {
+            let rows = lt.n & 255;
+            let cols = (lt.n >> 8) & 255;
+            let elem_ty = lt.a;
+            let col_ty = types.mk_vector(elem_ty, rows);
+            let ap = self.materialize_place(lhs, span);
+            let bp = self.materialize_place(rhs, span);
+            let acc = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+            self.emit_assign(acc, .Use{ op = .ConstBool{ val = true } }, span);
+            for (c in 0..cols) {
+                let ac = self.mat_col_place(ap, c, col_ty, span);
+                let bc = self.mat_col_place(bp, c, col_ty, span);
+                for (r in 0..rows) {
+                    let al = self.vec_lane_place(ac, r, elem_ty, span);
+                    let bl = self.vec_lane_place(bc, r, elem_ty, span);
+                    let eq = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+                    self.emit_assign(eq, .Binary{ op = .EqEq, lhs = .Copy{ place = al }, rhs = .Copy{ place = bl }, ty = TY_BOOL }, span);
+                    self.emit_assign(acc, .Binary{ op = .Amp, lhs = .Copy{ place = acc }, rhs = .Copy{ place = eq }, ty = TY_BOOL }, span);
+                }
+            }
+            if (op == .BangEq) {
+                let ne = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+                self.emit_assign(ne, .Unary{ op = .Bang, val = .Copy{ place = acc }, ty = TY_BOOL }, span);
+                return .Copy{ place = ne };
+            }
+            return .Copy{ place = acc };
+        }
+        // Elementwise matrix +, -, scalar *, /
+        let mty = if (lt.kind == .Matrix) lt else rt;
+        let rows = mty.n & 255;
+        let cols = (mty.n >> 8) & 255;
+        let elem_ty = mty.a;
+        let col_ty = types.mk_vector(elem_ty, rows);
+        let lp = if (lt.kind == .Matrix) self.materialize_place(lhs, span) else KirPlace.local(0, TY_NONE);
+        let rp = if (rt.kind == .Matrix) self.materialize_place(rhs, span) else KirPlace.local(0, TY_NONE);
+        let ls = if (lt.kind != .Matrix) self.coerce_value(types, lhs, elem_ty, span) else lhs;
+        let rs = if (rt.kind != .Matrix) self.coerce_value(types, rhs, elem_ty, span) else rhs;
+        let dst = KirPlace.local(self.new_temp(ty), ty);
+        self.emit_assign(dst, .ZeroValue, span);
+        for (c in 0..cols) {
+            let dc = self.mat_col_place(dst, c, col_ty, span);
+            let mc_l = if (lt.kind == .Matrix) self.mat_col_place(lp, c, col_ty, span) else lp;
+            let mc_r = if (rt.kind == .Matrix) self.mat_col_place(rp, c, col_ty, span) else rp;
+            for (r in 0..rows) {
+                let lv: KirOperand = if (lt.kind == .Matrix) .Copy{ place = self.vec_lane_place(mc_l, r, elem_ty, span) } else ls;
+                let rv: KirOperand = if (rt.kind == .Matrix) .Copy{ place = self.vec_lane_place(mc_r, r, elem_ty, span) } else rs;
+                let dl = self.vec_lane_place(dc, r, elem_ty, span);
+                self.emit_assign(dl, .Binary{ op = op, lhs = lv, rhs = rv, ty = elem_ty }, span);
+            }
+        }
+        return .Copy{ place = dst };
+    }
+
+    // ---- Vector binary ops ----
+    let vty = if (lt.kind == .Vector) lt else rt;
+    let lanes = vty.n;
+    let elem_ty = vty.a;
+    let lp = if (lt.kind == .Vector) self.materialize_place(lhs, span) else KirPlace.local(0, TY_NONE);
+    let rp = if (rt.kind == .Vector) self.materialize_place(rhs, span) else KirPlace.local(0, TY_NONE);
+    let ls = if (lt.kind != .Vector) self.coerce_value(types, lhs, elem_ty, span) else lhs;
+    let rs = if (rt.kind != .Vector) self.coerce_value(types, rhs, elem_ty, span) else rhs;
+
+    if ((op == .EqEq || op == .BangEq) && du == TY_BOOL) {
+        let acc = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+        self.emit_assign(acc, .Use{ op = .ConstBool{ val = true } }, span);
+        for (k in 0..lanes) {
+            let lv: KirOperand = if (lt.kind == .Vector) .Copy{ place = self.vec_lane_place(lp, k, elem_ty, span) } else ls;
+            let rv: KirOperand = if (rt.kind == .Vector) .Copy{ place = self.vec_lane_place(rp, k, elem_ty, span) } else rs;
+            let eq = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+            self.emit_assign(eq, .Binary{ op = .EqEq, lhs = lv, rhs = rv, ty = TY_BOOL }, span);
+            self.emit_assign(acc, .Binary{ op = .Amp, lhs = .Copy{ place = acc }, rhs = .Copy{ place = eq }, ty = TY_BOOL }, span);
+        }
+        if (op == .BangEq) {
+            let ne = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+            self.emit_assign(ne, .Unary{ op = .Bang, val = .Copy{ place = acc }, ty = TY_BOOL }, span);
+            return .Copy{ place = ne };
+        }
+        return .Copy{ place = acc };
+    }
+
+    let sop = simd_scalar_op(op);
+    let dst_elem = if (dt.kind == .Vector) dt.a else elem_ty;
+    let dst = KirPlace.local(self.new_temp(ty), ty);
+    self.emit_assign(dst, .ZeroValue, span);
+    for (k in 0..lanes) {
+        let lv: KirOperand = if (lt.kind == .Vector) .Copy{ place = self.vec_lane_place(lp, k, elem_ty, span) } else ls;
+        let rv: KirOperand = if (rt.kind == .Vector) .Copy{ place = self.vec_lane_place(rp, k, elem_ty, span) } else rs;
+        let dl = self.vec_lane_place(dst, k, dst_elem, span);
+        self.emit_assign(dl, .Binary{ op = sop, lhs = lv, rhs = rv, ty = dst_elem }, span);
+    }
+    return .Copy{ place = dst };
+}
+
+// Lower vector-to-vector casts (`v as f32x4`).
+fn KirLower.lower_simd_cast(
+    mut self,
+    types: TypeStore,
+    val: KirOperand,
+    src_ty: TypeId,
+    dst_ty: TypeId,
+    span: Span
+) KirOperand {
+    let st = types.items[types.underlying(src_ty) as usize];
+    let dt = types.items[types.underlying(dst_ty) as usize];
+    let vp = self.materialize_place(val, span);
+    let dst = KirPlace.local(self.new_temp(dst_ty), dst_ty);
+    self.emit_assign(dst, .ZeroValue, span);
+    for (k in 0..st.n) {
+        let sl = self.vec_lane_place(vp, k, st.a, span);
+        let dl = self.vec_lane_place(dst, k, dt.a, span);
+        self.emit_assign(dl, .Cast{ val = .Copy{ place = sl }, src = st.a, dst = dt.a, tags = null }, span);
+    }
+    return .Copy{ place = dst };
+}
+
+// Lower vector swizzle read (`v.xy`, `v.zyx`).
+fn KirLower.lower_swizzle_read(
+    mut self,
+    types: TypeStore,
+    base_op: KirOperand,
+    swizzle: str,
+    ty: TypeId,
+    span: Span
+) KirOperand ! KirLowerError {
+    let bt = types.items[types.underlying(base_op.value_type()) as usize];
+    let vp = self.materialize_place(base_op, span);
+    let n = swizzle.byte_len();
+    if (n == 1) {
+        let idx = swizzle_lane_index(swizzle.bytes()[0]);
+        if (idx < 0) { fail KirLowerError{ span = span, message = "invalid vector swizzle" }; }
+        return .Copy{ place = self.vec_lane_place(vp, idx as u64, bt.a, span) };
+    }
+    let dst = KirPlace.local(self.new_temp(ty), ty);
+    self.emit_assign(dst, .ZeroValue, span);
+    for (k in 0..n) {
+        let idx = swizzle_lane_index(swizzle.bytes()[k]);
+        if (idx < 0) { fail KirLowerError{ span = span, message = "invalid vector swizzle" }; }
+        let sl = self.vec_lane_place(vp, idx as u64, bt.a, span);
+        let dl = self.vec_lane_place(dst, k as u64, bt.a, span);
+        self.emit_assign(dl, .Use{ op = .Copy{ place = sl } }, span);
+    }
+    return .Copy{ place = dst };
+}
+
+// Lower vector swizzle write (`v.xy = rhs` or `v.xy += rhs`).
+fn KirLower.lower_swizzle_assign(
+    mut self,
+    types: mut TypeStore,
+    base_place: KirPlace,
+    swizzle: str,
+    assign_op: TokKind,
+    rhs: KirOperand,
+    span: Span
+) void ! KirLowerError {
+    let bt = types.items[types.underlying(base_place.ty) as usize];
+    let n = swizzle.byte_len();
+    let rp = self.materialize_place(rhs, span);
+    let rt = types.items[types.underlying(rhs.value_type()) as usize];
+    // Evaluate all new lane values into temporaries first (handles `v.xy = v.yx` aliasing!).
+    var vals = List[KirPlace].with_capacity(n);
+    for (k in 0..n) {
+        let idx = swizzle_lane_index(swizzle.bytes()[k]);
+        if (idx < 0) { fail KirLowerError{ span = span, message = "invalid vector swizzle" }; }
+        let rv: KirOperand = if (rt.kind == .Vector) .Copy{ place = self.vec_lane_place(rp, k as u64, bt.a, span) } else self.coerce_value(types, rhs, bt.a, span);
+        let tmp = KirPlace.local(self.new_temp(bt.a), bt.a);
+        if (assign_op == .Eq) {
+            self.emit_assign(tmp, .Use{ op = rv }, span);
+        } else {
+            let bop: TokKind = match (assign_op) {
+                .PlusEq => .Plus, .MinusEq => .Minus, .StarEq => .Star, .SlashEq => .Slash, .PercentEq => .Percent,
+                .AmpEq => .Amp, .PipeEq => .Pipe, .CaretEq => .Caret, .ShlEq => .Shl, .ShrEq => .Shr,
+                _ => fail KirLowerError{ span = span, message = "unsupported swizzle compound assign" },
+            };
+            let cur = self.vec_lane_place(base_place, idx as u64, bt.a, span);
+            self.emit_assign(tmp, .Binary{ op = bop, lhs = .Copy{ place = cur }, rhs = rv, ty = bt.a }, span);
+        }
+        vals.push(tmp);
+    }
+    for (k in 0..n) {
+        let idx = swizzle_lane_index(swizzle.bytes()[k]);
+        let dl = self.vec_lane_place(base_place, idx as u64, bt.a, span);
+        self.emit_assign(dl, .Use{ op = .Copy{ place = vals[k] } }, span);
+    }
+}
+
+// Lower SIMD free functions (`all`, `any`, `bitmask`, `blend`) and Vector/Matrix/Complex methods.
+fn KirLower.try_lower_simd_call(
+    mut self,
+    ast: AstModule,
+    types: mut TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    expressions: []CheckedExpr,
+    stmt_locals: []u32,
+    insts: mut InstTable,
+    e: AstExpr,
+    ty: TypeId
+) ?KirOperand ! KirLowerError {
+    let target = ast.exprs[e.a as usize];
+
+    // ---- Broadcast constructor: `u8x4(200)`, `f32x4(-2.0)`, `mat[f64, 2, 3](2.5)` ----
+    let ut_res = types.items[types.underlying(ty) as usize];
+    if (e.range.len == 1 && (ut_res.kind == .Vector || ut_res.kind == .Matrix) &&
+        expressions[e.a as usize].sym == SYM_NONE && target.kind != .Field) {
+        let raw = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[e.range.start as usize].expr);
+        let sv = self.coerce_value(types, raw, ut_res.a, e.span);
+        let sp = self.materialize_place(sv, e.span);
+        let dst = KirPlace.local(self.new_temp(ty), ty);
+        self.emit_assign(dst, .ZeroValue, e.span);
+        if (ut_res.kind == .Vector) {
+            for (k in 0..ut_res.n) {
+                let dl = self.vec_lane_place(dst, k, ut_res.a, e.span);
+                self.emit_assign(dl, .Use{ op = .Copy{ place = sp } }, e.span);
+            }
+        } else {
+            let rows = ut_res.n & 255;
+            let cols = (ut_res.n >> 8) & 255;
+            let col_ty = types.mk_vector(ut_res.a, rows);
+            for (c in 0..cols) {
+                let dc = self.mat_col_place(dst, c, col_ty, e.span);
+                for (r in 0..rows) {
+                    let dl = self.vec_lane_place(dc, r, ut_res.a, e.span);
+                    self.emit_assign(dl, .Use{ op = .Copy{ place = sp } }, e.span);
+                }
+            }
+        }
+        return .Copy{ place = dst };
+    }
+
+    // ---- Free functions: all(m), any(m), bitmask(m), blend(m, a, b) ----
+    if (target.kind == .Ident && (target.name == "all" || target.name == "any" || target.name == "bitmask") && e.range.len == 1) {
+        let mop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[e.range.start as usize].expr);
+        let mt = types.items[types.underlying(mop.value_type()) as usize];
+        if (mt.kind != .Vector) { return null; }
+        let mp = self.materialize_place(mop, e.span);
+        if (target.name == "all" || target.name == "any") {
+            let is_all = target.name == "all";
+            let acc = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+            self.emit_assign(acc, .Use{ op = .ConstBool{ val = is_all } }, e.span);
+            let comb: TokKind = if (is_all) .Amp else .Pipe;
+            for (k in 0..mt.n) {
+                let lane = self.vec_lane_place(mp, k, TY_BOOL, e.span);
+                self.emit_assign(acc, .Binary{ op = comb, lhs = .Copy{ place = acc }, rhs = .Copy{ place = lane }, ty = TY_BOOL }, e.span);
+            }
+            return .Copy{ place = acc };
+        }
+        // bitmask(m) -> integer mask where bit k = m[k]
+        let dst = KirPlace.local(self.new_temp(ty), ty);
+        self.emit_assign(dst, .Use{ op = .ConstInt{ val = 0, ty = ty } }, e.span);
+        for (k in 0..mt.n) {
+            let lane = self.vec_lane_place(mp, k, TY_BOOL, e.span);
+            let bit = KirPlace.local(self.new_temp(ty), ty);
+            self.emit_assign(bit, .Cast{ val = .Copy{ place = lane }, src = TY_BOOL, dst = ty, tags = null }, e.span);
+            if (k > 0) {
+                self.emit_assign(bit, .Binary{ op = .Shl, lhs = .Copy{ place = bit }, rhs = .ConstInt{ val = k as i64, ty = ty }, ty = ty }, e.span);
+            }
+            self.emit_assign(dst, .Binary{ op = .Pipe, lhs = .Copy{ place = dst }, rhs = .Copy{ place = bit }, ty = ty }, e.span);
+        }
+        return .Copy{ place = dst };
+    }
+    if (target.kind == .Ident && target.name == "blend" && e.range.len == 3) {
+        let mop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[e.range.start as usize].expr);
+        let aop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[(e.range.start + 1) as usize].expr);
+        let bop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[(e.range.start + 2) as usize].expr);
+        let dt = types.items[types.underlying(ty) as usize];
+        let mp = self.materialize_place(mop, e.span);
+        let ap = self.materialize_place(aop, e.span);
+        let bp = self.materialize_place(bop, e.span);
+        let dst = KirPlace.local(self.new_temp(ty), ty);
+        self.emit_assign(dst, .ZeroValue, e.span);
+        for (k in 0..dt.n) {
+            let ml = self.vec_lane_place(mp, k, TY_BOOL, e.span);
+            let al = self.vec_lane_place(ap, k, dt.a, e.span);
+            let bl = self.vec_lane_place(bp, k, dt.a, e.span);
+            let dl = self.vec_lane_place(dst, k, dt.a, e.span);
+            let t_bb = self.new_block();
+            let f_bb = self.new_block();
+            let j_bb = self.new_block();
+            self.set_term(.Branch{ cond = .Copy{ place = ml }, true_bb = t_bb, false_bb = f_bb });
+            self.cur_bb = t_bb;
+            self.emit_assign(dl, .Use{ op = .Copy{ place = al } }, e.span);
+            self.set_term(.Goto{ target = j_bb });
+            self.cur_bb = f_bb;
+            self.emit_assign(dl, .Use{ op = .Copy{ place = bl } }, e.span);
+            self.set_term(.Goto{ target = j_bb });
+            self.cur_bb = j_bb;
+        }
+        return .Copy{ place = dst };
+    }
+
+    if (target.kind != .Field) { return null; }
+    let mname = target.name;
+    let recv_ty = self.concrete(mut types, expressions[target.a as usize].ty);
+    let rt = types.items[types.underlying(recv_ty) as usize];
+
+    // ---- Vector static & instance methods ----
+    if (rt.kind == .Vector) {
+        let elem_ty = rt.a;
+        let lanes = rt.n;
+        if (mname == "splat" && e.range.len == 1) {
+            let raw = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[e.range.start as usize].expr);
+            let sv = self.coerce_value(types, raw, elem_ty, e.span);
+            let sp = self.materialize_place(sv, e.span);
+            let dst = KirPlace.local(self.new_temp(ty), ty);
+            self.emit_assign(dst, .ZeroValue, e.span);
+            for (k in 0..lanes) {
+                let dl = self.vec_lane_place(dst, k, elem_ty, e.span);
+                self.emit_assign(dl, .Use{ op = .Copy{ place = sp } }, e.span);
+            }
+            return .Copy{ place = dst };
+        }
+        if (mname == "zero" && e.range.len == 0) {
+            let dst = KirPlace.local(self.new_temp(ty), ty);
+            self.emit_assign(dst, .ZeroValue, e.span);
+            return .Copy{ place = dst };
+        }
+        if (mname == "load" && e.range.len == 2) {
+            let sop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[e.range.start as usize].expr);
+            let iop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[(e.range.start + 1) as usize].expr);
+            let sp = self.materialize_place(sop, e.span);
+            let ico = self.coerce_value(types, iop, TY_USIZE, e.span);
+            let ip = self.materialize_place(ico, e.span);
+            let astart = self.body.call_args.len() as u32;
+            self.body.call_args.push(.Copy{ place = sp });
+            self.body.call_args.push(.Copy{ place = ip });
+            let dst = KirPlace.local(self.new_temp(ty), ty);
+            self.emit_assign(dst, .BuiltinCall{ name = "vec_load", ty = ty, args_start = astart, args_len = 2 }, e.span);
+            return .Copy{ place = dst };
+        }
+        if (mname == "store" && (e.range.len == 2 || e.range.len == 3)) {
+            let is_static = e.range.len == 3;
+            let vop = if (is_static)
+                try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[(e.range.start + 2) as usize].expr)
+            else
+                try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, target.a);
+            let sop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[e.range.start as usize].expr);
+            let iop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[(e.range.start + 1) as usize].expr);
+            let vp = self.materialize_place(vop, e.span);
+            let sp = self.materialize_place(sop, e.span);
+            let ico = self.coerce_value(types, iop, TY_USIZE, e.span);
+            let ip = self.materialize_place(ico, e.span);
+            let astart = self.body.call_args.len() as u32;
+            self.body.call_args.push(.Copy{ place = vp });
+            self.body.call_args.push(.Copy{ place = sp });
+            self.body.call_args.push(.Copy{ place = ip });
+            let dst = KirPlace.local(self.new_temp(TY_VOID), TY_VOID);
+            self.emit_assign(dst, .BuiltinCall{ name = "vec_store", ty = recv_ty, args_start = astart, args_len = 3 }, e.span);
+            return .ConstInt{ val = 0, ty = TY_VOID };
+        }
+        if (mname == "from_array" && e.range.len == 1) {
+            let aop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[e.range.start as usize].expr);
+            let ap = self.materialize_place(aop, e.span);
+            let dst = KirPlace.local(self.new_temp(ty), ty);
+            self.emit_assign(dst, .ZeroValue, e.span);
+            for (k in 0..lanes) {
+                let al = self.vec_lane_place(ap, k, elem_ty, e.span);
+                let dl = self.vec_lane_place(dst, k, elem_ty, e.span);
+                self.emit_assign(dl, .Use{ op = .Copy{ place = al } }, e.span);
+            }
+            return .Copy{ place = dst };
+        }
+        if ((mname == "any" || mname == "all") && e.range.len == 0) {
+            let vop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, target.a);
+            let vp = self.materialize_place(vop, e.span);
+            let is_all = mname == "all";
+            let acc = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+            self.emit_assign(acc, .Use{ op = .ConstBool{ val = is_all } }, e.span);
+            let comb: TokKind = if (is_all) .Amp else .Pipe;
+            for (k in 0..lanes) {
+                let lane = self.vec_lane_place(vp, k, TY_BOOL, e.span);
+                self.emit_assign(acc, .Binary{ op = comb, lhs = .Copy{ place = acc }, rhs = .Copy{ place = lane }, ty = TY_BOOL }, e.span);
+            }
+            return .Copy{ place = acc };
+        }
+        if (mname == "dot" && e.range.len == 1) {
+            let vop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, target.a);
+            let wop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[e.range.start as usize].expr);
+            let vp = self.materialize_place(vop, e.span);
+            let wp = self.materialize_place(wop, e.span);
+            let acc = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            let z0 = self.scalar_zero(elem_ty);
+            self.emit_assign(acc, .Use{ op = z0 }, e.span);
+            for (k in 0..lanes) {
+                let vl = self.vec_lane_place(vp, k, elem_ty, e.span);
+                let wl = self.vec_lane_place(wp, k, elem_ty, e.span);
+                let prod = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+                self.emit_assign(prod, .Binary{ op = .Star, lhs = .Copy{ place = vl }, rhs = .Copy{ place = wl }, ty = elem_ty }, e.span);
+                self.emit_assign(acc, .Binary{ op = .Plus, lhs = .Copy{ place = acc }, rhs = .Copy{ place = prod }, ty = elem_ty }, e.span);
+            }
+            return .Copy{ place = acc };
+        }
+        if (mname == "cross" && e.range.len == 1 && lanes == 3) {
+            let vop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, target.a);
+            let wop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[e.range.start as usize].expr);
+            let a = self.materialize_place(vop, e.span);
+            let b = self.materialize_place(wop, e.span);
+            let ax = self.vec_lane_place(a, 0, elem_ty, e.span);
+            let ay = self.vec_lane_place(a, 1, elem_ty, e.span);
+            let az = self.vec_lane_place(a, 2, elem_ty, e.span);
+            let bx = self.vec_lane_place(b, 0, elem_ty, e.span);
+            let by = self.vec_lane_place(b, 1, elem_ty, e.span);
+            let bz = self.vec_lane_place(b, 2, elem_ty, e.span);
+            let dst = KirPlace.local(self.new_temp(ty), ty);
+            self.emit_assign(dst, .ZeroValue, e.span);
+            let pairs = [3]((KirPlace, KirPlace), (KirPlace, KirPlace)){
+                ((ay, bz), (az, by)),
+                ((az, bx), (ax, bz)),
+                ((ax, by), (ay, bx)),
+            };
+            for (k in (0 as usize)..3) {
+                let p1 = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+                let p2 = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+                self.emit_assign(p1, .Binary{ op = .Star, lhs = .Copy{ place = pairs[k].0.0 }, rhs = .Copy{ place = pairs[k].0.1 }, ty = elem_ty }, e.span);
+                self.emit_assign(p2, .Binary{ op = .Star, lhs = .Copy{ place = pairs[k].1.0 }, rhs = .Copy{ place = pairs[k].1.1 }, ty = elem_ty }, e.span);
+                let dl = self.vec_lane_place(dst, k as u64, elem_ty, e.span);
+                self.emit_assign(dl, .Binary{ op = .Minus, lhs = .Copy{ place = p1 }, rhs = .Copy{ place = p2 }, ty = elem_ty }, e.span);
+            }
+            return .Copy{ place = dst };
+        }
+        if (mname == "sum" && e.range.len == 0) {
+            let vop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, target.a);
+            let vp = self.materialize_place(vop, e.span);
+            let acc = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            let l0 = self.vec_lane_place(vp, 0, elem_ty, e.span);
+            self.emit_assign(acc, .Use{ op = .Copy{ place = l0 } }, e.span);
+            for (k in (1 as u64)..lanes) {
+                let vl = self.vec_lane_place(vp, k, elem_ty, e.span);
+                self.emit_assign(acc, .Binary{ op = .Plus, lhs = .Copy{ place = acc }, rhs = .Copy{ place = vl }, ty = elem_ty }, e.span);
+            }
+            return .Copy{ place = acc };
+        }
+        if ((mname == "min_lane" || mname == "max_lane") && e.range.len == 0) {
+            let vop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, target.a);
+            let vp = self.materialize_place(vop, e.span);
+            let acc = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            let l0 = self.vec_lane_place(vp, 0, elem_ty, e.span);
+            self.emit_assign(acc, .Use{ op = .Copy{ place = l0 } }, e.span);
+            let cmp_op: TokKind = if (mname == "min_lane") .Lt else .Gt;
+            for (k in (1 as u64)..lanes) {
+                let vl = self.vec_lane_place(vp, k, elem_ty, e.span);
+                let c = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+                self.emit_assign(c, .Binary{ op = cmp_op, lhs = .Copy{ place = vl }, rhs = .Copy{ place = acc }, ty = TY_BOOL }, e.span);
+                let t_bb = self.new_block();
+                let j_bb = self.new_block();
+                self.set_term(.Branch{ cond = .Copy{ place = c }, true_bb = t_bb, false_bb = j_bb });
+                self.cur_bb = t_bb;
+                self.emit_assign(acc, .Use{ op = .Copy{ place = vl } }, e.span);
+                self.set_term(.Goto{ target = j_bb });
+                self.cur_bb = j_bb;
+            }
+            return .Copy{ place = acc };
+        }
+        if ((mname == "min" || mname == "max") && (e.range.len == 1 || e.range.len == 2)) {
+            let vop = if (e.range.len == 2)
+                try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[e.range.start as usize].expr)
+            else
+                try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, target.a);
+            let wop = if (e.range.len == 2)
+                try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[(e.range.start + 1) as usize].expr)
+            else
+                try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[e.range.start as usize].expr);
+            let vp = self.materialize_place(vop, e.span);
+            let wp = self.materialize_place(wop, e.span);
+            let dst = KirPlace.local(self.new_temp(ty), ty);
+            self.emit_assign(dst, .ZeroValue, e.span);
+            let cmp_op: TokKind = if (mname == "min") .Lt else .Gt;
+            for (k in 0..lanes) {
+                let vl = self.vec_lane_place(vp, k, elem_ty, e.span);
+                let wl = self.vec_lane_place(wp, k, elem_ty, e.span);
+                let dl = self.vec_lane_place(dst, k, elem_ty, e.span);
+                let c = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+                self.emit_assign(c, .Binary{ op = cmp_op, lhs = .Copy{ place = vl }, rhs = .Copy{ place = wl }, ty = TY_BOOL }, e.span);
+                let t_bb = self.new_block();
+                let f_bb = self.new_block();
+                let j_bb = self.new_block();
+                self.set_term(.Branch{ cond = .Copy{ place = c }, true_bb = t_bb, false_bb = f_bb });
+                self.cur_bb = t_bb;
+                self.emit_assign(dl, .Use{ op = .Copy{ place = vl } }, e.span);
+                self.set_term(.Goto{ target = j_bb });
+                self.cur_bb = f_bb;
+                self.emit_assign(dl, .Use{ op = .Copy{ place = wl } }, e.span);
+                self.set_term(.Goto{ target = j_bb });
+                self.cur_bb = j_bb;
+            }
+            return .Copy{ place = dst };
+        }
+        if (mname == "abs" && (e.range.len == 0 || e.range.len == 1)) {
+            let vop = if (e.range.len == 1)
+                try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[e.range.start as usize].expr)
+            else
+                try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, target.a);
+            let vp = self.materialize_place(vop, e.span);
+            let dst = KirPlace.local(self.new_temp(ty), ty);
+            self.emit_assign(dst, .ZeroValue, e.span);
+            let z = self.scalar_zero(elem_ty);
+            for (k in 0..lanes) {
+                let vl = self.vec_lane_place(vp, k, elem_ty, e.span);
+                let dl = self.vec_lane_place(dst, k, elem_ty, e.span);
+                let c = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+                self.emit_assign(c, .Binary{ op = .Lt, lhs = .Copy{ place = vl }, rhs = z, ty = TY_BOOL }, e.span);
+                let t_bb = self.new_block();
+                let f_bb = self.new_block();
+                let j_bb = self.new_block();
+                self.set_term(.Branch{ cond = .Copy{ place = c }, true_bb = t_bb, false_bb = f_bb });
+                self.cur_bb = t_bb;
+                self.emit_assign(dl, .Unary{ op = .Minus, val = .Copy{ place = vl }, ty = elem_ty }, e.span);
+                self.set_term(.Goto{ target = j_bb });
+                self.cur_bb = f_bb;
+                self.emit_assign(dl, .Use{ op = .Copy{ place = vl } }, e.span);
+                self.set_term(.Goto{ target = j_bb });
+                self.cur_bb = j_bb;
+            }
+            return .Copy{ place = dst };
+        }
+        if ((mname == "sqrt" || mname == "floor" || mname == "ceil") && (e.range.len == 0 || e.range.len == 1)) {
+            let vop = if (e.range.len == 1)
+                try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[e.range.start as usize].expr)
+            else
+                try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, target.a);
+            let vp = self.materialize_place(vop, e.span);
+            let dst = KirPlace.local(self.new_temp(ty), ty);
+            self.emit_assign(dst, .ZeroValue, e.span);
+            let bname = if (elem_ty == TY_F32) fmt.str("f32_{}", mname) else fmt.str("f64_{}", mname);
+            for (k in 0..lanes) {
+                let vl = self.vec_lane_place(vp, k, elem_ty, e.span);
+                let dl = self.vec_lane_place(dst, k, elem_ty, e.span);
+                let astart = self.body.call_args.len() as u32;
+                self.body.call_args.push(.Copy{ place = vl });
+                self.emit_assign(dl, .BuiltinCall{ name = bname, ty = elem_ty, args_start = astart, args_len = 1 }, e.span);
+            }
+            return .Copy{ place = dst };
+        }
+        if (mname == "fma" && (e.range.len == 2 || e.range.len == 3)) {
+            let aop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, target.a);
+            let bop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[e.range.start as usize].expr);
+            let cop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[(e.range.start + 1) as usize].expr);
+            let prod = try self.lower_simd_binary(mut types, .Star, aop, bop, ty, e.span);
+            return try self.lower_simd_binary(mut types, .Plus, prod, cop, ty, e.span);
+        }
+        if (mname == "length_sq" && e.range.len == 0) {
+            let vop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, target.a);
+            let vp = self.materialize_place(vop, e.span);
+            let acc = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            let z0 = self.scalar_zero(elem_ty);
+            self.emit_assign(acc, .Use{ op = z0 }, e.span);
+            for (k in 0..lanes) {
+                let vl = self.vec_lane_place(vp, k, elem_ty, e.span);
+                let prod = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+                self.emit_assign(prod, .Binary{ op = .Star, lhs = .Copy{ place = vl }, rhs = .Copy{ place = vl }, ty = elem_ty }, e.span);
+                self.emit_assign(acc, .Binary{ op = .Plus, lhs = .Copy{ place = acc }, rhs = .Copy{ place = prod }, ty = elem_ty }, e.span);
+            }
+            return .Copy{ place = acc };
+        }
+    }
+
+    // ---- Matrix static & instance methods ----
+    if (rt.kind == .Matrix) {
+        let elem_ty = rt.a;
+        let rows = rt.n & 255;
+        let cols = (rt.n >> 8) & 255;
+        let col_ty = types.mk_vector(elem_ty, rows);
+        if (mname == "rows" && e.range.len == 0) { return .ConstInt{ val = rows as i64, ty = TY_USIZE }; }
+        if (mname == "cols" && e.range.len == 0) { return .ConstInt{ val = cols as i64, ty = TY_USIZE }; }
+        if (mname == "identity" && e.range.len == 0) {
+            let dst = KirPlace.local(self.new_temp(ty), ty);
+            self.emit_assign(dst, .ZeroValue, e.span);
+            let one = self.scalar_one(elem_ty);
+            let d = if (rows < cols) rows else cols;
+            for (i in 0..d) {
+                let dc = self.mat_col_place(dst, i, col_ty, e.span);
+                let dl = self.vec_lane_place(dc, i, elem_ty, e.span);
+                self.emit_assign(dl, .Use{ op = one }, e.span);
+            }
+            return .Copy{ place = dst };
+        }
+        if (mname == "transpose" && e.range.len == 0) {
+            let mop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, target.a);
+            let mp = self.materialize_place(mop, e.span);
+            let tr_col_ty = types.mk_vector(elem_ty, cols);
+            let dst = KirPlace.local(self.new_temp(ty), ty);
+            self.emit_assign(dst, .ZeroValue, e.span);
+            for (c in 0..cols) {
+                let sc = self.mat_col_place(mp, c, col_ty, e.span);
+                for (r in 0..rows) {
+                    let sl = self.vec_lane_place(sc, r, elem_ty, e.span);
+                    let dc = self.mat_col_place(dst, r, tr_col_ty, e.span);
+                    let dl = self.vec_lane_place(dc, c, elem_ty, e.span);
+                    self.emit_assign(dl, .Use{ op = .Copy{ place = sl } }, e.span);
+                }
+            }
+            return .Copy{ place = dst };
+        }
+        if (mname == "trace" && e.range.len == 0) {
+            let mop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, target.a);
+            let mp = self.materialize_place(mop, e.span);
+            let acc = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            let z0 = self.scalar_zero(elem_ty);
+            self.emit_assign(acc, .Use{ op = z0 }, e.span);
+            let d = if (rows < cols) rows else cols;
+            for (i in 0..d) {
+                let sc = self.mat_col_place(mp, i, col_ty, e.span);
+                let sl = self.vec_lane_place(sc, i, elem_ty, e.span);
+                self.emit_assign(acc, .Binary{ op = .Plus, lhs = .Copy{ place = acc }, rhs = .Copy{ place = sl }, ty = elem_ty }, e.span);
+            }
+            return .Copy{ place = acc };
+        }
+    }
+
+    // ---- Complex instance methods ----
+    if (rt.kind == .Complex) {
+        let elem_ty = rt.a;
+        let cop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, target.a);
+        let cp = self.materialize_place(cop, e.span);
+        let re_p = self.complex_part_place(cp, 0, elem_ty);
+        let im_p = self.complex_part_place(cp, 1, elem_ty);
+        if (mname == "conj" && e.range.len == 0) {
+            let dst = KirPlace.local(self.new_temp(ty), ty);
+            let dre = self.complex_part_place(dst, 0, elem_ty);
+            let dim = self.complex_part_place(dst, 1, elem_ty);
+            self.emit_assign(dre, .Use{ op = .Copy{ place = re_p } }, e.span);
+            self.emit_assign(dim, .Unary{ op = .Minus, val = .Copy{ place = im_p }, ty = elem_ty }, e.span);
+            return .Copy{ place = dst };
+        }
+        if (mname == "norm_sq" && e.range.len == 0) {
+            let r2 = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            let i2 = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            let dst = KirPlace.local(self.new_temp(elem_ty), elem_ty);
+            self.emit_assign(r2, .Binary{ op = .Star, lhs = .Copy{ place = re_p }, rhs = .Copy{ place = re_p }, ty = elem_ty }, e.span);
+            self.emit_assign(i2, .Binary{ op = .Star, lhs = .Copy{ place = im_p }, rhs = .Copy{ place = im_p }, ty = elem_ty }, e.span);
+            self.emit_assign(dst, .Binary{ op = .Plus, lhs = .Copy{ place = r2 }, rhs = .Copy{ place = i2 }, ty = elem_ty }, e.span);
+            return .Copy{ place = dst };
+        }
+    }
+
+    return null;
+}
