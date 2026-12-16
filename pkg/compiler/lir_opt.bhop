@@ -250,10 +250,12 @@ fn opt_local_const_and_copy(f: mut LirFunc) {
             }
         }
     }
-    // After ICmp + BrZero -> BrCond fusion, run tight-loop unrolling & SIMD vectorization.
+    // After ICmp + BrZero -> BrCond fusion, run tight-loop unrolling, SIMD vectorization & DP forwarding.
     opt_unroll_strided_store(mut f);
     opt_vec_i32_minmax(mut f);
     opt_vec_i32_minmax_down(mut f);
+    opt_forward_loop_adj_store(mut f);
+    opt_shorten_extrema_feedback(mut f);
 }
 
 // Pass 4 & 4b: SimplifyCFG — empty-block jump threading, single-predecessor
@@ -1988,6 +1990,343 @@ fn opt_vec_i32_minmax_down(f: mut LirFunc) {
         f.blocks.push(move pre2);
         f.blocks.push(move vec);
         f.blocks.push(move tail_chk);
+    }
+}
+
+// Loop-carried adjacent-index store-to-load forwarding (mirrors `bootstrap/src/lir_opt_mem.c:2232`):
+// In a `for (j in 0..N)` loop with unique preheader initializing `j = 0`, if the loop's ONLY store
+// writes `S[j + 1] = v_new` to a local stack array `S` and an earlier load reads `S[j]`, carry
+// `S[j]` across iterations in a scalar vreg initialized to `S[0]` in the preheader and updated
+// to `v_new` after the store. Eliminates the 5-cycle store-to-load forwarding stall in 1D-row DP
+// loops (`levenshtein`, `lcs`, `smith-waterman`).
+fn opt_forward_loop_adj_store(f: mut LirFunc) {
+    let nb = f.blocks.len();
+    if (nb < 3 || f.asm_sites.len() != 0) { return; }
+    for (bi in (1 as usize)..nb) {
+        // Match either:
+        //  (A) `hdr -> body -> hdr` slice-for loop where `hdr` computes `j1 = j + 1` and guards
+        //      bounds into `body`, and `body` stores `S[j1]` and loops back to `hdr` via `BrCond(Ult, j1, len, hdr, exit)`.
+        //  (B) `body -> inc_bb -> body` range-for loop where `inc_bb` increments `j += 1`.
+        var hdr_bi: usize = bi;
+        var body_bi: usize = bi;
+        var latch_bi: usize = nb;
+        var j_v: u32 = VREG_NONE;
+        var j1_v: u32 = VREG_NONE;
+        var hdr_inc_pos: usize = 0;
+        var matched_shape = false;
+
+        // Try shape (A): `bi` is `body`, ending in `BrCond(Ult/Ne, j1_v, lim, hdr_bi, exit)` where `hdr_bi -> bi` (and optional trap).
+        match (f.blocks[bi].term) {
+            .BrCond(bc) => {
+                var cand_hdr: usize = nb;
+                if ((bc.cond == .Ult || bc.cond == .Ne) && (bc.true_bb as usize) < nb && (bc.true_bb as usize) != bi) {
+                    cand_hdr = bc.true_bb as usize;
+                    j1_v = bc.a;
+                } else if ((bc.cond == .Uge || bc.cond == .Eq) && (bc.false_bb as usize) < nb && (bc.false_bb as usize) != bi) {
+                    cand_hdr = bc.false_bb as usize;
+                    j1_v = bc.a;
+                }
+                if (cand_hdr < nb) {
+                    var hdr_reaches_body = false;
+                    match (f.blocks[cand_hdr].term) {
+                        .Br(br) => { if ((br.target as usize) == bi) { hdr_reaches_body = true; } },
+                        .BrCond(hbc) => {
+                            if ((hbc.true_bb as usize) == bi && (f.blocks[hbc.false_bb as usize].term is .Unreachable)) { hdr_reaches_body = true; }
+                            else if ((hbc.false_bb as usize) == bi && (f.blocks[hbc.true_bb as usize].term is .Unreachable)) { hdr_reaches_body = true; }
+                        },
+                        _ => {},
+                    }
+                    if (hdr_reaches_body) {
+                        // Look for `j1_v = Add(j_v, 1)` in `cand_hdr` (with `j_v = Copy(j1_v)` or `j_v == j1_v`).
+                        var found_j: u32 = VREG_NONE;
+                        var hdr_inc_ii: usize = 0;
+                        for (hi, ci in f.blocks[cand_hdr].insts) {
+                            if (ci.op == .Add && ci.dst == j1_v) {
+                                // Check if either operand is ConstI64(1).
+                                var a1 = false; var b1 = false;
+                                for (bk in f.blocks) {
+                                    for (ki in bk.insts) {
+                                        if (ki.op == .ConstI64 && ki.imm == 1) {
+                                            if (ki.dst == ci.a) { a1 = true; }
+                                            if (ki.dst == ci.b) { b1 = true; }
+                                        }
+                                    }
+                                }
+                                if (b1) { found_j = ci.a; hdr_inc_ii = hi; break; }
+                                else if (a1) { found_j = ci.b; hdr_inc_ii = hi; break; }
+                            }
+                        }
+                        if (found_j != VREG_NONE) {
+                            // Verify `found_j` is updated from `j1_v` (either `found_j == j1_v` or `found_j = Copy(j1_v)` in `bi` or `cand_hdr`).
+                            var upd_ok = found_j == j1_v;
+                            if (!upd_ok) {
+                                for (ci in f.blocks[bi].insts) {
+                                    if (ci.op == .Copy && ci.dst == found_j && ci.a == j1_v) { upd_ok = true; break; }
+                                }
+                            }
+                            if (upd_ok) {
+                                hdr_bi = cand_hdr;
+                                body_bi = bi;
+                                latch_bi = bi;
+                                j_v = found_j;
+                                matched_shape = true;
+                                hdr_inc_pos = hdr_inc_ii;
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+        if (!matched_shape) { continue; }
+
+        // Require a unique non-latch predecessor `pre_bi` of `hdr_bi` that initializes `j_v = 0`.
+        var pre_cnt: usize = 0;
+        var pre_bi: usize = nb;
+        for (pi in 0..nb) {
+            if (pi == hdr_bi || pi == latch_bi) { continue; }
+            let e = successors(f.blocks[pi].term);
+            for (k in 0..e.count) {
+                if (e.targets[k] == hdr_bi) { pre_cnt += 1; pre_bi = pi; break; }
+            }
+        }
+        if (pre_cnt != 1 || pre_bi >= nb) { continue; }
+        var j_init_zero = false;
+        for (ci in f.blocks[pre_bi].insts) {
+            if (ci.dst == j_v) {
+                if (ci.op == .ConstI64 && ci.imm == 0) { j_init_zero = true; }
+                else if (ci.op == .Copy) {
+                    var c0 = false;
+                    for (bk in f.blocks) {
+                        for (ki in bk.insts) {
+                            if (ki.op == .ConstI64 && ki.dst == ci.a && ki.imm == 0) { c0 = true; }
+                        }
+                    }
+                    j_init_zero = c0;
+                } else { j_init_zero = false; }
+            }
+        }
+        if (!j_init_zero) { continue; }
+
+        // Require no calls/Memcpy/Memzero/Assembly in `hdr_bi` or `body_bi`, no stores in `hdr_bi`, and a SINGLE Store in `body_bi`.
+        var ok = true;
+        for (ci in f.blocks[hdr_bi].insts) {
+            if (ci.op == .Store || lir_op_is_call(ci.op) || ci.op == .Memcpy || ci.op == .Memzero || ci.op == .Assembly) {
+                ok = false; break;
+            }
+        }
+        if (!ok) { continue; }
+        let n = f.blocks[body_bi].insts.len();
+        var st_i: i64 = -1;
+        for (ii in 0..n) {
+            let ci = f.blocks[body_bi].insts[ii];
+            if (ci.op == .Store) {
+                if (st_i >= 0 || ci.imm != 0) { ok = false; break; }
+                st_i = ii as i64;
+            } else if (lir_op_is_call(ci.op) || ci.op == .Memcpy || ci.op == .Memzero || ci.op == .Assembly) {
+                ok = false; break;
+            }
+        }
+        if (!ok || st_i < 0) { continue; }
+        let st = f.blocks[body_bi].insts[st_i as usize];
+        let elem_shift = st.width as i64;
+        let elem_scale: i64 = (1 as i64) << elem_shift;
+
+        // Collect all ConstI64(elem_scale), ConstI64(elem_shift), and SlotAddr(slot, 0) across f.
+        let nv = f.num_vregs as usize;
+        var is_cscale = List[bool].with_capacity(nv);
+        var is_cshift = List[bool].with_capacity(nv);
+        var v_slot = List[i64].with_capacity(nv);
+        for (_ in 0..nv) { is_cscale.push(false); is_cshift.push(false); v_slot.push(-1); }
+        for (bk in f.blocks) {
+            for (ci in bk.insts) {
+                if (ci.dst != VREG_NONE && (ci.dst as usize) < nv) {
+                    if (ci.op == .ConstI64) {
+                        if (ci.imm == elem_scale) { is_cscale[ci.dst as usize] = true; }
+                        if (ci.imm == elem_shift) { is_cshift[ci.dst as usize] = true; }
+                    } else if (ci.op == .SlotAddr && ci.imm == 0) {
+                        v_slot[ci.dst as usize] = ci.extra_a as i64;
+                    }
+                }
+            }
+        }
+        // Identify `off_j = j_v * scale` (strictly BEFORE `j1 = j + 1` if `j_v == j1_v`)
+        // and `off_j1 = j1_v * scale` (strictly AFTER `j1 = j + 1`).
+        var is_off_j = List[bool].with_capacity(nv);
+        var is_off_j1 = List[bool].with_capacity(nv);
+        for (_ in 0..nv) { is_off_j.push(false); is_off_j1.push(false); }
+        for (scan_bi in [_]usize{ hdr_bi, body_bi }) {
+            for (si_i, ci in f.blocks[scan_bi].insts) {
+                if (ci.dst == VREG_NONE || (ci.dst as usize) >= nv) { continue; }
+                let before_inc = scan_bi == hdr_bi && si_i < hdr_inc_pos;
+                let after_inc = scan_bi == body_bi || si_i > hdr_inc_pos;
+                if (ci.op == .ShiftLeft && elem_shift > 0 && (ci.a as usize) < nv && (ci.b as usize) < nv && is_cshift[ci.b as usize]) {
+                    if (ci.a == j_v && (j_v != j1_v || before_inc)) { is_off_j[ci.dst as usize] = true; }
+                    if (ci.a == j1_v && after_inc) { is_off_j1[ci.dst as usize] = true; }
+                } else if (ci.op == .Mul && (ci.a as usize) < nv && (ci.b as usize) < nv) {
+                    if (((ci.a == j_v && is_cscale[ci.b as usize]) || (ci.b == j_v && is_cscale[ci.a as usize])) && (j_v != j1_v || before_inc)) {
+                        is_off_j[ci.dst as usize] = true;
+                    }
+                    if (((ci.a == j1_v && is_cscale[ci.b as usize]) || (ci.b == j1_v && is_cscale[ci.a as usize])) && after_inc) {
+                        is_off_j1[ci.dst as usize] = true;
+                    }
+                }
+            }
+        }
+        // Match `st.a = Add(SlotAddr(S, 0), off_j1)` (or `j1_v` if byte-width).
+        var target_slot: i64 = -1;
+        for (ii in 0..(st_i as usize)) {
+            let ci = f.blocks[body_bi].insts[ii];
+            if (ci.op == .Add && ci.dst == st.a && (ci.a as usize) < nv && (ci.b as usize) < nv) {
+                let a_off1 = if (elem_shift == 0) (ci.a == j1_v) else is_off_j1[ci.a as usize];
+                let b_off1 = if (elem_shift == 0) (ci.b == j1_v) else is_off_j1[ci.b as usize];
+                if (v_slot[ci.a as usize] >= 0 && b_off1) { target_slot = v_slot[ci.a as usize]; }
+                else if (v_slot[ci.b as usize] >= 0 && a_off1) { target_slot = v_slot[ci.b as usize]; }
+            }
+        }
+        if (target_slot < 0) { continue; }
+        // Find matching Load(st.width) from `Add(SlotAddr(target_slot, 0), off_j)` before `st_i` in `body_bi`.
+        var ld_i: i64 = -1;
+        for (ii in 0..(st_i as usize)) {
+            let li = f.blocks[body_bi].insts[ii];
+            if (li.op == .Load && li.width == st.width && li.imm == 0 && (li.a as usize) < nv) {
+                for (kk in 0..ii) {
+                    let ci = f.blocks[body_bi].insts[kk];
+                    if (ci.op == .Add && ci.dst == li.a && (ci.a as usize) < nv && (ci.b as usize) < nv) {
+                        let a_off0 = if (elem_shift == 0) (ci.a == j_v) else is_off_j[ci.a as usize];
+                        let b_off0 = if (elem_shift == 0) (ci.b == j_v) else is_off_j[ci.b as usize];
+                        if ((v_slot[ci.a as usize] == target_slot && b_off0) ||
+                            (v_slot[ci.b as usize] == target_slot && a_off0)) {
+                            ld_i = ii as i64;
+                            break;
+                        }
+                    }
+                }
+                if (ld_i >= 0) { break; }
+            }
+        }
+        if (ld_i < 0) { continue; }
+        let ld = f.blocks[body_bi].insts[ld_i as usize];
+
+        // Emit `carry_v = S[0]` at the end of `pre_bi`, replace `ld` with `Copy(carry_v)`,
+        // and update `carry_v = Copy(st.b)` right after `st`!
+        let p0 = f.num_vregs; f.num_vregs += 1;
+        let carry_v = f.num_vregs; f.num_vregs += 1;
+        var sa0 = LirInst.make(.SlotAddr, p0, VREG_NONE, VREG_NONE, 0);
+        sa0.extra_a = target_slot as u32;
+        var ld0 = LirInst.make(.Load, carry_v, p0, VREG_NONE, 0);
+        ld0.width = ld.width;
+        ld0.signed_load = ld.signed_load;
+        f.blocks[pre_bi].insts.push(sa0);
+        f.blocks[pre_bi].insts.push(ld0);
+
+        var out = List[LirInst].with_capacity(n + 1);
+        for (ii in 0..n) {
+            if ((ii as i64) == ld_i) {
+                out.push(LirInst.make(.Copy, ld.dst, carry_v, VREG_NONE, 0));
+            } else {
+                out.push(f.blocks[body_bi].insts[ii]);
+                if ((ii as i64) == st_i) {
+                    out.push(LirInst.make(.Copy, carry_v, st.b, VREG_NONE, 0));
+                }
+            }
+        }
+        f.blocks[body_bi].insts = move out;
+    }
+}
+
+// Extrema feedback-chain shortening (mirrors `bootstrap/src/lir_opt.c:501`):
+// Reassociate `min(other, min(carried, indep))` -> `min(carried, min(other, indep))` (and `max`)
+// when `carried` depends on a loop-carried value updated by the outer extremum, halving
+// the critical-path recurrence latency across iterations (`smith-waterman`, `levenshtein`).
+fn lir_sel_extremum_kind(sel: LirInst) i8 {
+    // Returns 1 for signed min(a, b), 2 for signed max(a, b), 0 otherwise.
+    if (sel.op != .Select) { return 0; }
+    if (sel.a == sel.extra_a && sel.b == sel.extra_b) {
+        if (sel.cond == .Slt || sel.cond == .Sle) { return 1; }
+        if (sel.cond == .Sgt || sel.cond == .Sge) { return 2; }
+    } else if (sel.a == sel.extra_b && sel.b == sel.extra_a) {
+        if (sel.cond == .Sgt || sel.cond == .Sge) { return 1; }
+        if (sel.cond == .Slt || sel.cond == .Sle) { return 2; }
+    }
+    return 0;
+}
+
+fn opt_shorten_extrema_feedback(f: mut LirFunc) {
+    let nb = f.blocks.len();
+    for (bi in 0..nb) {
+        let n = f.blocks[bi].insts.len();
+        if (n < 4) { continue; }
+        // Find any loop-carried `carry_v = Copy(v_new)` in `bi` where `v_new` is a min/max Select.
+        let nv = f.num_vregs as usize;
+        var def_i = List[i64].with_capacity(nv);
+        var uses = List[u32].with_capacity(nv);
+        for (_ in 0..nv) { def_i.push(-1); uses.push(0); }
+        for (ii in 0..n) {
+            let ci = f.blocks[bi].insts[ii];
+            if (lir_op_has_dst(ci.op) && (ci.dst as usize) < nv) { def_i[ci.dst as usize] = ii as i64; }
+            if ((ci.a as usize) < nv) { uses[ci.a as usize] += 1; }
+            if ((ci.b as usize) < nv) { uses[ci.b as usize] += 1; }
+            if (ci.op.uses_extra_a() && (ci.extra_a as usize) < nv) { uses[ci.extra_a as usize] += 1; }
+            if (ci.op == .Select && (ci.extra_b as usize) < nv) { uses[ci.extra_b as usize] += 1; }
+        }
+        // Mark vregs in `bi` that transitively depend on a `carry_v` written by `carry_v = Copy(outer_sel.dst)`.
+        for (ci_i in 0..n) {
+            let cpy = f.blocks[bi].insts[ci_i];
+            if (cpy.op != .Copy || (cpy.a as usize) >= nv) { continue; }
+            let oi = def_i[cpy.a as usize];
+            if (oi < 0 || oi >= (ci_i as i64)) { continue; }
+            let outer = f.blocks[bi].insts[oi as usize];
+            let kind = lir_sel_extremum_kind(outer);
+            if (kind == 0) { continue; }
+            let carry_v = cpy.dst;
+            var deps = List[bool].with_capacity(nv);
+            for (_ in 0..nv) { deps.push(false); }
+            if ((carry_v as usize) < nv) { deps[carry_v as usize] = true; }
+            for (ii in 0..(oi as usize)) {
+                let ins = f.blocks[bi].insts[ii];
+                if (!lir_op_has_dst(ins.op) || (ins.dst as usize) >= nv) { continue; }
+                var d = false;
+                if ((ins.a as usize) < nv && deps[ins.a as usize]) { d = true; }
+                if ((ins.b as usize) < nv && deps[ins.b as usize]) { d = true; }
+                if (ins.op.uses_extra_a() && (ins.extra_a as usize) < nv && deps[ins.extra_a as usize]) { d = true; }
+                if (ins.op == .Select && (ins.extra_b as usize) < nv && deps[ins.extra_b as usize]) { d = true; }
+                if (d) { deps[ins.dst as usize] = true; }
+            }
+            // Check if one arm of `outer` is a same-kind Select `inner(carried, indep)` and the other arm `other` is independent.
+            for (side in 0..(2 as usize)) {
+                let nested = if (side == 0) outer.b else outer.a;
+                let other = if (side == 0) outer.a else outer.b;
+                if ((nested as usize) >= nv || (other as usize) >= nv || deps[other as usize]) { continue; }
+                let ini = def_i[nested as usize];
+                if (ini < 0 || uses[nested as usize] != 2) { continue; }
+                let inner = f.blocks[bi].insts[ini as usize];
+                if (lir_sel_extremum_kind(inner) != kind) { continue; }
+                let ca = (inner.a as usize) < nv && deps[inner.a as usize];
+                let cb = (inner.b as usize) < nv && deps[inner.b as usize];
+                if (ca == cb) { continue; }
+                let carried = if (ca) inner.a else inner.b;
+                let indep = if (ca) inner.b else inner.a;
+                let cond: LirCond = if (kind == 1) .Slt else .Sgt;
+                let pair_v = f.num_vregs; f.num_vregs += 1;
+                var s_pair = LirInst.make(.Select, pair_v, other, indep, 0);
+                s_pair.cond = cond; s_pair.extra_a = other; s_pair.extra_b = indep;
+                var s_out = LirInst.make(.Select, outer.dst, carried, pair_v, 0);
+                s_out.cond = cond; s_out.extra_a = carried; s_out.extra_b = pair_v;
+                var out_list = List[LirInst].with_capacity(n + 1);
+                for (k in 0..n) {
+                    if ((k as i64) == oi) {
+                        out_list.push(s_pair);
+                        out_list.push(s_out);
+                    } else {
+                        out_list.push(f.blocks[bi].insts[k]);
+                    }
+                }
+                f.blocks[bi].insts = move out_list;
+                break;
+            }
+            break;
+        }
     }
 }
 
