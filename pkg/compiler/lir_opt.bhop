@@ -275,6 +275,7 @@ fn opt_local_const_and_copy(f: mut LirFunc) {
     opt_vec_i32_minmax(mut f);
     opt_vec_i32_minmax_down(mut f);
     opt_vec_byte_count(mut f);
+    opt_fold_guard_chains(mut f);
     opt_forward_loop_adj_store(mut f);
     opt_shorten_extrema_feedback(mut f);
 }
@@ -2258,6 +2259,138 @@ fn opt_vec_byte_count(f: mut LirFunc) {
     }
 }
 
+// Guard-chain folding (mirrors `bootstrap/src/lir_opt.c:841`):
+// 1. Range-guard bias: `x >= lo && x <= hi` (2 consecutive BrConds on `x` with empty 2nd block)
+//    -> `Sub(x, lo) <=u (hi - lo)` (1 branch instead of 2; halves digit/letter checks in `json` & `regex`).
+// 2. Small-bitset byte membership: 3+ consecutive `x == c0 || x == c1 || ...` (all `0 <= ci < 64`,
+//    e.g. JSON whitespace `9, 10, 13, 32`) -> `x <u 64 && ((1 << x) & mask64) != 0`.
+fn opt_fold_guard_chains(f: mut LirFunc) {
+    let nb = f.blocks.len();
+    if (nb < 3 || f.asm_sites.len() != 0) { return; }
+    let nv = f.num_vregs as usize;
+    var def_cnt = List[u8].with_capacity(nv);
+    var c_val = List[?i64].with_capacity(nv);
+    for (_ in 0..nv) { def_cnt.push(0); c_val.push(null); }
+    for (p in 0..((f.num_params as usize) + 2)) { if (p < nv) { def_cnt[p] = 2; } }
+    for (blk in f.blocks) {
+        for (inst in blk.insts) {
+            if (lir_op_has_dst(inst.op) && vreg_defined(inst.dst, nv)) {
+                let d = inst.dst as usize;
+                if (def_cnt[d] < 2) { def_cnt[d] += 1; }
+                if (inst.op == .ConstI64 && def_cnt[d] == 1) { c_val[d] = inst.imm; }
+                else { c_val[d] = null; }
+            }
+        }
+    }
+
+    // Helper: extract `(x, cond, c)` from a BrCond where one operand is a constant.
+    for (bi in 0..nb) {
+        // --- 1. Range-guard bias: `x >= lo && x <= hi` ---
+        if let (.BrCond(bc1) = f.blocks[bi].term) {
+            var x_v: u32 = VREG_NONE;
+            var lo_val: i64 = 0;
+            var mid_bb: usize = nb;
+            var fail_bb: u32 = 0;
+            if ((bc1.b as usize) < nv && c_val[bc1.b as usize] != null) {
+                let c = c_val[bc1.b as usize]!;
+                if (bc1.cond == .Uge) { x_v = bc1.a; lo_val = c; mid_bb = bc1.true_bb as usize; fail_bb = bc1.false_bb; }
+                else if (bc1.cond == .Ult) { x_v = bc1.a; lo_val = c; mid_bb = bc1.false_bb as usize; fail_bb = bc1.true_bb; }
+                else if (bc1.cond == .Ugt && c < i64.MAX) { x_v = bc1.a; lo_val = c + 1; mid_bb = bc1.true_bb as usize; fail_bb = bc1.false_bb; }
+                else if (bc1.cond == .Ule && c < i64.MAX) { x_v = bc1.a; lo_val = c + 1; mid_bb = bc1.false_bb as usize; fail_bb = bc1.true_bb; }
+            }
+            if (x_v != VREG_NONE && lo_val > 0 && mid_bb < nb && mid_bb != bi && f.blocks[mid_bb].insts.len() == 0) {
+                if let (.BrCond(bc2) = f.blocks[mid_bb].term) {
+                    if (bc2.a == x_v && (bc2.b as usize) < nv && c_val[bc2.b as usize] != null) {
+                        let c2 = c_val[bc2.b as usize]!;
+                        var hi_val: i64 = -1;
+                        var ok_bb: u32 = 0;
+                        var f2_bb: u32 = 0;
+                        if (bc2.cond == .Ule) { hi_val = c2; ok_bb = bc2.true_bb; f2_bb = bc2.false_bb; }
+                        else if (bc2.cond == .Ugt) { hi_val = c2; ok_bb = bc2.false_bb; f2_bb = bc2.true_bb; }
+                        else if (bc2.cond == .Ult && c2 > 0) { hi_val = c2 - 1; ok_bb = bc2.true_bb; f2_bb = bc2.false_bb; }
+                        else if (bc2.cond == .Uge && c2 > 0) { hi_val = c2 - 1; ok_bb = bc2.false_bb; f2_bb = bc2.true_bb; }
+                        if (hi_val >= lo_val && f2_bb == fail_bb) {
+                            let c_lo = f.num_vregs; f.num_vregs += 1;
+                            let c_span = f.num_vregs; f.num_vregs += 1;
+                            let diff = f.num_vregs; f.num_vregs += 1;
+                            f.blocks[bi].insts.push(LirInst.make(.ConstI64, c_lo, VREG_NONE, VREG_NONE, lo_val));
+                            f.blocks[bi].insts.push(LirInst.make(.ConstI64, c_span, VREG_NONE, VREG_NONE, hi_val - lo_val));
+                            f.blocks[bi].insts.push(LirInst.make(.Sub, diff, x_v, c_lo, 0));
+                            f.blocks[bi].term = .BrCond{ cond = .Ule, a = diff, b = c_span, true_bb = ok_bb, false_bb = fail_bb };
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- 2. Small-bitset byte-membership fold: `x == c0 || x == c1 || ...` (3+ constants in [0, 63]) ---
+        if let (.BrCond(bc0) = f.blocks[bi].term) {
+            var x_v: u32 = VREG_NONE;
+            var c0: i64 = -1;
+            var hit_bb: u32 = 0;
+            var next_bb: usize = nb;
+            if ((bc0.b as usize) < nv && c_val[bc0.b as usize] != null) {
+                let cv = c_val[bc0.b as usize]!;
+                if (cv >= 0 && cv < 64) {
+                    if (bc0.cond == .Eq) { x_v = bc0.a; c0 = cv; hit_bb = bc0.true_bb; next_bb = bc0.false_bb as usize; }
+                    else if (bc0.cond == .Ne) { x_v = bc0.a; c0 = cv; hit_bb = bc0.false_bb; next_bb = bc0.true_bb as usize; }
+                }
+            }
+            if (x_v != VREG_NONE && next_bb < nb && next_bb != bi) {
+                var mask: u64 = (1 as u64) << (c0 as u64);
+                var count: usize = 1;
+                var cur = next_bb;
+                var miss_bb: u32 = next_bb as u32;
+                while (cur < nb && cur != bi && f.blocks[cur].insts.len() == 0 && count < 16) {
+                    var step_ok = false;
+                    if let (.BrCond(bck) = f.blocks[cur].term) {
+                        if (bck.a == x_v && (bck.b as usize) < nv && c_val[bck.b as usize] != null) {
+                            let ck = c_val[bck.b as usize]!;
+                            if (ck >= 0 && ck < 64) {
+                                if (bck.cond == .Eq && bck.true_bb == hit_bb) {
+                                    mask |= (1 as u64) << (ck as u64);
+                                    count += 1;
+                                    miss_bb = bck.false_bb;
+                                    cur = bck.false_bb as usize;
+                                    step_ok = true;
+                                } else if (bck.cond == .Ne && bck.false_bb == hit_bb) {
+                                    mask |= (1 as u64) << (ck as u64);
+                                    count += 1;
+                                    miss_bb = bck.true_bb;
+                                    cur = bck.true_bb as usize;
+                                    step_ok = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!step_ok) { break; }
+                }
+                if (count >= 3) {
+                    let mask_bi = f.blocks.len() as u32;
+                    let c64 = f.num_vregs; f.num_vregs += 1;
+                    f.blocks[bi].insts.push(LirInst.make(.ConstI64, c64, VREG_NONE, VREG_NONE, 64));
+                    f.blocks[bi].term = .BrCond{ cond = .Ult, a = x_v, b = c64, true_bb = mask_bi, false_bb = miss_bb };
+
+                    var mb = LirBlock.new(mask_bi);
+                    let c1 = f.num_vregs; f.num_vregs += 1;
+                    let cm = f.num_vregs; f.num_vregs += 1;
+                    let c0v = f.num_vregs; f.num_vregs += 1;
+                    let sh = f.num_vregs; f.num_vregs += 1;
+                    let an = f.num_vregs; f.num_vregs += 1;
+                    mb.insts.push(LirInst.make(.ConstI64, c1, VREG_NONE, VREG_NONE, 1));
+                    mb.insts.push(LirInst.make(.ConstI64, cm, VREG_NONE, VREG_NONE, mask as i64));
+                    mb.insts.push(LirInst.make(.ConstI64, c0v, VREG_NONE, VREG_NONE, 0));
+                    mb.insts.push(LirInst.make(.ShiftLeft, sh, c1, x_v, 0));
+                    mb.insts.push(LirInst.make(.BitAnd, an, sh, cm, 0));
+                    mb.term = .BrCond{ cond = .Ne, a = an, b = c0v, true_bb = hit_bb, false_bb = miss_bb };
+                    f.blocks.push(move mb);
+                }
+            }
+        }
+    }
+}
+
 // Loop-carried adjacent-index store-to-load forwarding (mirrors `bootstrap/src/lir_opt_mem.c:2232`):
 // In a `for (j in 0..N)` loop with unique preheader initializing `j = 0`, if the loop's ONLY store
 // writes `S[j + 1] = v_new` to a local stack array `S` and an earlier load reads `S[j]`, carry
@@ -3320,7 +3453,7 @@ fn opt_sroa_promote(f: mut LirFunc) {
                         let ar = f.call_args[astart + ai];
                         if (vreg_defined(ar, nv) && v_slot[ar as usize] != VREG_NONE) {
                             let s = v_slot[ar as usize] as usize;
-                            if (f.slots[s].size == 16) { vec_slot[s] = true; sroa_ok[s] = false; }
+                            if (f.slots[s].size == 16 || f.slots[s].size == 32) { vec_slot[s] = true; sroa_ok[s] = false; }
                         }
                     }
                 }
