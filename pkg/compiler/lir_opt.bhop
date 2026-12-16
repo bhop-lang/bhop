@@ -250,6 +250,10 @@ fn opt_local_const_and_copy(f: mut LirFunc) {
             }
         }
     }
+    // After ICmp + BrZero -> BrCond fusion, run tight-loop unrolling & SIMD vectorization.
+    opt_unroll_strided_store(mut f);
+    opt_vec_i32_minmax(mut f);
+    opt_vec_i32_minmax_down(mut f);
 }
 
 // Pass 4 & 4b: SimplifyCFG — empty-block jump threading, single-predecessor
@@ -1228,6 +1232,762 @@ fn opt_forward_temp_memcpy(f: mut LirFunc) {
             for (k in 0..n) { if (!del[k]) { kept.push(f.blocks[bi].insts[k]); } }
             f.blocks[bi].insts = move kept;
         }
+    }
+}
+
+// General 4x unrolling of tight single-block bottom-tested strided-store loops:
+//   `while (idx <= limit) { base[idx] = val; idx += step; }` (mirrors `bootstrap/src/lir_opt_vec.c:2584`).
+fn opt_unroll_strided_store(f: mut LirFunc) {
+    let nb0 = f.blocks.len();
+    if (nb0 < 2 || f.asm_sites.len() != 0) { return; }
+    for (bi in (1 as usize)..nb0) {
+        let term = f.blocks[bi].term;
+        var idx_v: u32 = VREG_NONE;
+        var lim_v: u32 = VREG_NONE;
+        var exit_bb: u32 = 0;
+        var is_ule = false;
+        match (term) {
+            .BrCond(bc) => {
+                if ((bc.true_bb as usize) == bi && (bc.false_bb as usize) != bi && (bc.cond == .Ule || bc.cond == .Ult)) {
+                    idx_v = bc.a; lim_v = bc.b; exit_bb = bc.false_bb; is_ule = bc.cond == .Ule;
+                } else if ((bc.false_bb as usize) == bi && (bc.true_bb as usize) != bi && (bc.cond == .Ugt || bc.cond == .Uge)) {
+                    idx_v = bc.a; lim_v = bc.b; exit_bb = bc.true_bb; is_ule = bc.cond == .Ugt;
+                } else {
+                    continue;
+                }
+            },
+            _ => continue,
+        }
+        let n = f.blocks[bi].insts.len();
+        if (n < 3 || n > 10) { continue; }
+        // Find the single Store(.Byte, imm==0) and the single `idx_v = Add(idx_v, step_v)` (or `tmp = Add(idx_v, step_v); idx_v = Copy(tmp)`) in `bi`.
+        var store_ii: i64 = -1;
+        var inc_ii: i64 = -1;
+        var inc_copy_v: u32 = VREG_NONE;
+        var ok = true;
+        for (ii in 0..n) {
+            let inst = f.blocks[bi].insts[ii];
+            if (inst.op == .Store) {
+                if (store_ii >= 0 || inst.width != .Byte || inst.imm != 0) { ok = false; break; }
+                store_ii = ii as i64;
+            } else if (inst.op == .Add && (inst.imm == 0 || inst.imm == 64 || inst.imm == 320 || inst.imm == 832) &&
+                inst.dst == idx_v && (inst.a == idx_v || inst.b == idx_v)) {
+                if (inc_ii >= 0) { ok = false; break; }
+                inc_ii = ii as i64;
+            } else if (inst.op == .Copy && inst.dst == idx_v && inc_ii < 0) {
+                // Check if immediately preceded by `inst.a = Add(idx_v, step_v)`.
+                if (ii > 0) {
+                    let prev = f.blocks[bi].insts[ii - 1];
+                    if (prev.op == .Add && (prev.imm == 0 || prev.imm == 64 || prev.imm == 320 || prev.imm == 832) &&
+                        prev.dst == inst.a && (prev.a == idx_v || prev.b == idx_v)) {
+                        inc_ii = (ii - 1) as i64;
+                        inc_copy_v = inst.a;
+                    } else { ok = false; break; }
+                } else { ok = false; break; }
+            } else if (inst.op == .SlotAddr || inst.op == .ConstI64 || inst.op == .Add || inst.op == .Copy || inst.op == .Mul || inst.op == .ICmp) {
+                if (inst.dst == idx_v || inst.dst == lim_v) { ok = false; break; }
+            } else {
+                ok = false; break;
+            }
+        }
+        let _ = inc_copy_v;
+        if (!ok || store_ii < 0 || inc_ii < 0 || store_ii >= inc_ii) { continue; }
+        let st = f.blocks[bi].insts[store_ii as usize];
+        let inc = f.blocks[bi].insts[inc_ii as usize];
+        let step_v = if (inc.a == idx_v) inc.b else inc.a;
+        if (step_v == idx_v || step_v == lim_v) { continue; }
+        // Verify st.a is `Add(base_v, idx_v)` defined in `bi` before store_ii.
+        var add_ii: i64 = -1;
+        for (ii in 0..(store_ii as usize)) {
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.op == .Add && (ci.imm == 0 || ci.imm == 64 || ci.imm == 320 || ci.imm == 832) && ci.dst == st.a &&
+                (ci.a == idx_v || ci.b == idx_v)) {
+                add_ii = ii as i64;
+            }
+        }
+        if (add_ii < 0) { continue; }
+        let addr_in = f.blocks[bi].insts[add_ii as usize];
+        let base_v = if (addr_in.a == idx_v) addr_in.b else addr_in.a;
+        if (base_v == idx_v || base_v == step_v || base_v == lim_v) { continue; }
+        // Make sure base_v and st.b (if defined inside bi) are pure SlotAddr/ConstI64 we can hoist into pre-block.
+        var base_def: ?LirInst = null;
+        var val_def: ?LirInst = null;
+        for (ii in 0..(store_ii as usize)) {
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.dst == base_v) {
+                if (ci.op == .SlotAddr) { base_def = ci; } else { ok = false; break; }
+            } else if (ci.dst == st.b) {
+                if (ci.op == .ConstI64) { val_def = ci; } else { ok = false; break; }
+            } else if (ci.dst == step_v) {
+                ok = false; break;
+            }
+        }
+        if (!ok) { continue; }
+        // Check that bi has at least one non-self predecessor and wasn't already unrolled.
+        var has_entry = false;
+        var already_unrolled = false;
+        for (pi in 0..f.blocks.len()) {
+            if (pi == bi) { continue; }
+            let e = successors(f.blocks[pi].term);
+            var reaches_bi = false;
+            for (k in 0..e.count) { if (e.targets[k] == bi) { reaches_bi = true; break; } }
+            if (reaches_bi) {
+                has_entry = true;
+                if (f.blocks[pi].insts.len() == 0) {
+                    if let (.BrCond(pbc) = f.blocks[pi].term) {
+                        if (pbc.false_bb == exit_bb || pbc.true_bb == exit_bb) {
+                            already_unrolled = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!has_entry || already_unrolled) { continue; }
+
+        // Build 3 blocks: `pre_bi` (guard + step2/3/4), `unroll_bi` (4x stores), `tail_chk_bi` (jump to bi or exit).
+        let pre_bi = f.blocks.len() as u32;
+        let unroll_bi = pre_bi + 1;
+        let tail_chk_bi = pre_bi + 2;
+
+        // Redirect all non-self predecessors of `bi` to `pre_bi`.
+        for (pi in 0..(pre_bi as usize)) {
+            if (pi == bi) { continue; }
+            match (f.blocks[pi].term) {
+                .Br(br) => { if ((br.target as usize) == bi) { f.blocks[pi].term = .Br{ target = pre_bi }; } },
+                .BrCond(bc) => {
+                    let nt = if ((bc.true_bb as usize) == bi) pre_bi else bc.true_bb;
+                    let nf = if ((bc.false_bb as usize) == bi) pre_bi else bc.false_bb;
+                    f.blocks[pi].term = .BrCond{ cond = bc.cond, a = bc.a, b = bc.b, true_bb = nt, false_bb = nf };
+                },
+                .BrZero(bz) => {
+                    let nz = if ((bz.zero_bb as usize) == bi) pre_bi else bz.zero_bb;
+                    let nn = if ((bz.nonzero_bb as usize) == bi) pre_bi else bz.nonzero_bb;
+                    f.blocks[pi].term = .BrZero{ a = bz.a, zero_bb = nz, nonzero_bb = nn };
+                },
+                _ => {},
+            }
+        }
+
+        var pre = LirBlock.new(pre_bi);
+        var u_base = base_v;
+        if let (bd = base_def) {
+            u_base = f.num_vregs; f.num_vregs += 1;
+            var nbd = bd; nbd.dst = u_base;
+            pre.insts.push(nbd);
+        }
+        var u_val = st.b;
+        if let (vd = val_def) {
+            u_val = f.num_vregs; f.num_vregs += 1;
+            var nvd = vd; nvd.dst = u_val;
+            pre.insts.push(nvd);
+        }
+        let c2 = f.num_vregs; f.num_vregs += 1; pre.insts.push(LirInst.make(.ConstI64, c2, VREG_NONE, VREG_NONE, 2));
+        let c3 = f.num_vregs; f.num_vregs += 1; pre.insts.push(LirInst.make(.ConstI64, c3, VREG_NONE, VREG_NONE, 3));
+        let c4 = f.num_vregs; f.num_vregs += 1; pre.insts.push(LirInst.make(.ConstI64, c4, VREG_NONE, VREG_NONE, 4));
+        let lim_q = f.num_vregs; f.num_vregs += 1; pre.insts.push(LirInst.make(.ShiftRight, lim_q, lim_v, c2, 320)); // lim >> 2
+        let pre2_bi = tail_chk_bi + 1;
+        // Guard 1: step <= (limit >> 2) so 4 * step <= limit (no overflow!).
+        pre.term = .BrCond{ cond = .Ule, a = step_v, b = lim_q, true_bb = pre2_bi, false_bb = bi as u32 };
+
+        var pre2 = LirBlock.new(pre2_bi);
+        let step2 = f.num_vregs; f.num_vregs += 1; pre2.insts.push(LirInst.make(.Add, step2, step_v, step_v, 0));
+        let step3 = f.num_vregs; f.num_vregs += 1; pre2.insts.push(LirInst.make(.Add, step3, step2, step_v, 0));
+        let step4 = f.num_vregs; f.num_vregs += 1; pre2.insts.push(LirInst.make(.Add, step4, step2, step2, 0));
+        let lim_u = f.num_vregs; f.num_vregs += 1; pre2.insts.push(LirInst.make(.Sub, lim_u, lim_v, step3, 0));
+        pre2.term = .BrCond{ cond = if (is_ule) .Ule else .Ult, a = idx_v, b = lim_u, true_bb = unroll_bi, false_bb = bi as u32 };
+
+        var unroll = LirBlock.new(unroll_bi);
+        let p0 = f.num_vregs; f.num_vregs += 1; unroll.insts.push(LirInst.make(.Add, p0, u_base, idx_v, 0));
+        var s0 = LirInst.make(.Store, VREG_NONE, p0, u_val, 0); s0.width = .Byte; unroll.insts.push(s0);
+        let i1 = f.num_vregs; f.num_vregs += 1; unroll.insts.push(LirInst.make(.Add, i1, idx_v, step_v, 0));
+        let p1 = f.num_vregs; f.num_vregs += 1; unroll.insts.push(LirInst.make(.Add, p1, u_base, i1, 0));
+        var s1 = LirInst.make(.Store, VREG_NONE, p1, u_val, 0); s1.width = .Byte; unroll.insts.push(s1);
+        let i2 = f.num_vregs; f.num_vregs += 1; unroll.insts.push(LirInst.make(.Add, i2, idx_v, step2, 0));
+        let p2 = f.num_vregs; f.num_vregs += 1; unroll.insts.push(LirInst.make(.Add, p2, u_base, i2, 0));
+        var s2 = LirInst.make(.Store, VREG_NONE, p2, u_val, 0); s2.width = .Byte; unroll.insts.push(s2);
+        let i3 = f.num_vregs; f.num_vregs += 1; unroll.insts.push(LirInst.make(.Add, i3, idx_v, step3, 0));
+        let p3 = f.num_vregs; f.num_vregs += 1; unroll.insts.push(LirInst.make(.Add, p3, u_base, i3, 0));
+        var s3 = LirInst.make(.Store, VREG_NONE, p3, u_val, 0); s3.width = .Byte; unroll.insts.push(s3);
+        unroll.insts.push(LirInst.make(.Add, idx_v, idx_v, step4, 0));
+        unroll.term = .BrCond{ cond = if (is_ule) .Ule else .Ult, a = idx_v, b = lim_u, true_bb = unroll_bi, false_bb = tail_chk_bi };
+
+        var tail_chk = LirBlock.new(tail_chk_bi);
+        tail_chk.term = .BrCond{ cond = if (is_ule) .Ule else .Ult, a = idx_v, b = lim_v, true_bb = bi as u32, false_bb = exit_bb };
+
+        f.blocks.push(move pre);
+        f.blocks.push(move unroll);
+        f.blocks.push(move tail_chk);
+        f.blocks.push(move pre2);
+    }
+}
+
+// Vectorize canonical 2-block forward `for (j in 0..N)` `i32` min/max-add loops:
+//   `a[j] = min/max(a[j], via + b[j])` (e.g. `floyd-warshall`, mirrors `bootstrap/src/lir_opt_vec.c:677`)
+// into a guarded 4-wide NEON/SSE2 loop calling `__bhop_simd_i32x4_min_add` / `__bhop_simd_i32x4_max_add`
+// plus the original scalar tail.
+fn opt_vec_i32_minmax(f: mut LirFunc) {
+    let nb0 = f.blocks.len();
+    if (nb0 < 3 || f.asm_sites.len() != 0) { return; }
+    for (bi in (1 as usize)..nb0) {
+        // Match `body` (`bi`) ending in `BrCond(Eq/Ne, j_v, end_v, exit_bb, inc_bb)` where
+        // `inc_bb` is a 1-inst latch `j_v = Add(j_v, 1); Br(bi)`.
+        var j_v: u32 = VREG_NONE;
+        var end_v: u32 = VREG_NONE;
+        var exit_bb: u32 = 0;
+        var inc_bb: usize = nb0;
+        match (f.blocks[bi].term) {
+            .BrCond(bc) => {
+                if (bc.cond == .Eq && (bc.false_bb as usize) < nb0 && (bc.false_bb as usize) != bi) {
+                    j_v = bc.a; end_v = bc.b; exit_bb = bc.true_bb; inc_bb = bc.false_bb as usize;
+                } else if (bc.cond == .Ne && (bc.true_bb as usize) < nb0 && (bc.true_bb as usize) != bi) {
+                    j_v = bc.a; end_v = bc.b; exit_bb = bc.false_bb; inc_bb = bc.true_bb as usize;
+                } else {
+                    continue;
+                }
+            },
+            _ => continue,
+        }
+        var inc_back = false;
+        if let (.Br(ibr) = f.blocks[inc_bb].term) {
+            if ((ibr.target as usize) == bi) { inc_back = true; }
+        }
+        if (!inc_back) { continue; }
+        // Find `j_v = Add(j_v, 1)` or `tmp = Add(j_v, 1); ...; j_v = Copy(tmp)` in `inc_bb`
+        // (ignoring dead/pure ConstI64/Copy instructions before final DCE).
+        var inc_in: ?LirInst = null;
+        var inc_ok = true;
+        var j_copy_src: u32 = VREG_NONE;
+        for (ci in f.blocks[inc_bb].insts) {
+            if (ci.op == .Copy && ci.dst == j_v) { j_copy_src = ci.a; }
+            else if (ci.op != .Add && ci.op != .ConstI64 && ci.op != .Copy) { inc_ok = false; break; }
+        }
+        if (!inc_ok) { continue; }
+        for (ci in f.blocks[inc_bb].insts) {
+            if (ci.op == .Add && (ci.a == j_v || ci.b == j_v) &&
+                (ci.dst == j_v || (j_copy_src != VREG_NONE && ci.dst == j_copy_src))) {
+                inc_in = ci;
+                break;
+            }
+        }
+        if (inc_in == null) { continue; }
+        let inc_inst = inc_in!;
+        let one_v = if (inc_inst.a == j_v) inc_inst.b else inc_inst.a;
+        var one_is_1 = false;
+        var end_const: ?i64 = null;
+        for (bk in f.blocks) {
+            for (ci in bk.insts) {
+                if (ci.op == .ConstI64 && ci.dst == one_v && ci.imm == 1) { one_is_1 = true; }
+                if (ci.op == .ConstI64 && ci.dst == end_v) { end_const = ci.imm; }
+            }
+        }
+        if (!one_is_1) { continue; }
+        let n = f.blocks[bi].insts.len();
+        if (n < 6) { continue; }
+
+        // Find single Store(.Word, imm==0) and two Loads(.Word, signed, imm==0), no calls/traps.
+        var st_i: i64 = -1;
+        var ld0_i: i64 = -1;
+        var ld1_i: i64 = -1;
+        var ok = true;
+        for (ii in 0..n) {
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.op == .Store) {
+                if (st_i >= 0 || ci.width != .Word || ci.imm != 0) { ok = false; break; }
+                st_i = ii as i64;
+            } else if (ci.op == .Load) {
+                if (ci.width != .Word || !ci.signed_load || ci.imm != 0) { ok = false; break; }
+                if (ld0_i < 0) { ld0_i = ii as i64; }
+                else if (ld1_i < 0) { ld1_i = ii as i64; }
+                else { ok = false; break; }
+            } else if (lir_op_is_call(ci.op) || ci.op == .Memcpy || ci.op == .Memzero || ci.op == .Assembly ||
+                ci.op == .AddOvf || ci.op == .SubOvf || ci.op == .MulOvf) {
+                ok = false; break;
+            }
+        }
+        if (!ok || st_i < 0 || ld0_i < 0 || ld1_i < 0) { continue; }
+        let st = f.blocks[bi].insts[st_i as usize];
+        let ld0 = f.blocks[bi].insts[ld0_i as usize];
+        let ld1 = f.blocks[bi].insts[ld1_i as usize];
+        // Match `st.b = Select(...)` first so we know which load is `lda` (the destination element) vs `ldb`.
+        var sel_i: i64 = -1;
+        for (ii in 0..(st_i as usize)) {
+            if (f.blocks[bi].insts[ii].op == .Select && f.blocks[bi].insts[ii].dst == st.b) { sel_i = ii as i64; }
+        }
+        if (sel_i < 0) { continue; }
+        let sel = f.blocks[bi].insts[sel_i as usize];
+        // Identify which of ld0/ld1 feeds Select directly (lda) vs through Add(via, ldb) (ldb).
+        let ld0_direct = sel.a == ld0.dst || sel.b == ld0.dst || sel.extra_a == ld0.dst || sel.extra_b == ld0.dst;
+        let ld1_direct = sel.a == ld1.dst || sel.b == ld1.dst || sel.extra_a == ld1.dst || sel.extra_b == ld1.dst;
+        if (ld0_direct == ld1_direct) { continue; }
+        let lda = if (ld0_direct) ld0 else ld1;
+        let ldb = if (ld0_direct) ld1 else ld0;
+        var is_max = false;
+        var sum_v: u32 = VREG_NONE;
+        if (sel.a == lda.dst && sel.extra_a == lda.dst && sel.b == sel.extra_b) {
+            if (sel.cond == .Slt || sel.cond == .Sle) { is_max = false; sum_v = sel.b; }
+            else if (sel.cond == .Sgt || sel.cond == .Sge) { is_max = true; sum_v = sel.b; }
+        } else if (sel.b == lda.dst && sel.extra_b == lda.dst && sel.a == sel.extra_a) {
+            if (sel.cond == .Slt || sel.cond == .Sle) { is_max = false; sum_v = sel.a; }
+            else if (sel.cond == .Sgt || sel.cond == .Sge) { is_max = true; sum_v = sel.a; }
+        } else if (sel.a == lda.dst && sel.extra_b == lda.dst && sel.b == sel.extra_a) {
+            if (sel.cond == .Sgt || sel.cond == .Sge) { is_max = false; sum_v = sel.b; }
+            else if (sel.cond == .Slt || sel.cond == .Sle) { is_max = true; sum_v = sel.b; }
+        } else if (sel.b == lda.dst && sel.extra_a == lda.dst && sel.a == sel.extra_b) {
+            if (sel.cond == .Sgt || sel.cond == .Sge) { is_max = false; sum_v = sel.a; }
+            else if (sel.cond == .Slt || sel.cond == .Sle) { is_max = true; sum_v = sel.a; }
+        }
+        if (sum_v == VREG_NONE) { continue; }
+
+        // Match `sum_v = Add(via_v, ldb.dst)` (32-bit signed `imm == 32` or wrapping `imm == 544`).
+        var via_v: u32 = VREG_NONE;
+        for (ii in 0..(sel_i as usize)) {
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.op == .Add && ci.dst == sum_v && (ci.imm == 32 || ci.imm == 544)) {
+                if (ci.a == ldb.dst) { via_v = ci.b; }
+                else if (ci.b == ldb.dst) { via_v = ci.a; }
+            }
+        }
+        if (via_v == VREG_NONE) { continue; }
+
+        // Match `lda.a = Add(base_a, off_v)`, `ldb.a = Add(base_b, off_v)`, and `st.a == lda.a` (or same `base_a + off_v`).
+        var base_a: u32 = VREG_NONE;
+        var base_b: u32 = VREG_NONE;
+        var base_st: u32 = VREG_NONE;
+        var off_v: u32 = VREG_NONE;
+        for (ii in 0..n) {
+            let ci = f.blocks[bi].insts[ii];
+            if ((ci.op == .Mul || ci.op == .ShiftLeft) && (ci.a == j_v || ci.b == j_v)) {
+                let cv = if (ci.a == j_v) ci.b else ci.a;
+                for (bk in f.blocks) {
+                    for (ki in bk.insts) {
+                        if (ki.op == .ConstI64 && ki.dst == cv && ((ci.op == .Mul && ki.imm == 4) || (ci.op == .ShiftLeft && ki.imm == 2))) {
+                            off_v = ci.dst;
+                        }
+                    }
+                }
+            }
+        }
+        if (off_v == VREG_NONE) { continue; }
+        for (ii in 0..n) {
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.op == .Add && ci.dst == lda.a && (ci.a == off_v || ci.b == off_v)) {
+                base_a = if (ci.a == off_v) ci.b else ci.a;
+            }
+            if (ci.op == .Add && ci.dst == ldb.a && (ci.a == off_v || ci.b == off_v)) {
+                base_b = if (ci.a == off_v) ci.b else ci.a;
+            }
+            if (ci.op == .Add && ci.dst == st.a && (ci.a == off_v || ci.b == off_v)) {
+                base_st = if (ci.a == off_v) ci.b else ci.a;
+            }
+        }
+        if (base_a == VREG_NONE || base_b == VREG_NONE || base_a == base_b) { continue; }
+        // Verify st.a targets the same row as lda.a (either identical vreg or identical Add(slot, row_off) definition).
+        var st_matches_a = (st.a == lda.a) || (base_st == base_a);
+        if (!st_matches_a && base_st != VREG_NONE) {
+            var ba_a: u32 = VREG_NONE; var ba_b: u32 = VREG_NONE;
+            var bs_a: u32 = VREG_NONE; var bs_b: u32 = VREG_NONE;
+            for (ii in 0..n) {
+                let ci = f.blocks[bi].insts[ii];
+                if (ci.op == .Add && ci.dst == base_a) { ba_a = ci.a; ba_b = ci.b; }
+                if (ci.op == .Add && ci.dst == base_st) { bs_a = ci.a; bs_b = ci.b; }
+            }
+            // Also resolve SlotAddr(slot, imm) equality across all blocks for ba_a/bs_a.
+            var ba_sa: i64 = -1; var ba_sb: i64 = -1;
+            var bs_sa: i64 = -1; var bs_sb: i64 = -1;
+            for (bk in f.blocks) {
+                for (ci in bk.insts) {
+                    if (ci.op == .SlotAddr && ci.imm == 0) {
+                        if (ci.dst == ba_a) { ba_sa = ci.extra_a as i64; }
+                        if (ci.dst == ba_b) { ba_sb = ci.extra_a as i64; }
+                        if (ci.dst == bs_a) { bs_sa = ci.extra_a as i64; }
+                        if (ci.dst == bs_b) { bs_sb = ci.extra_a as i64; }
+                    }
+                }
+            }
+            let eq_aa = ba_a == bs_a || (ba_sa >= 0 && ba_sa == bs_sa);
+            let eq_bb = ba_b == bs_b || (ba_sb >= 0 && ba_sb == bs_sb);
+            let eq_ab = ba_a == bs_b || (ba_sa >= 0 && ba_sa == bs_sb);
+            let eq_ba = ba_b == bs_a || (ba_sb >= 0 && ba_sb == bs_sa);
+            if (ba_a != VREG_NONE && ((eq_aa && eq_bb) || (eq_ab && eq_ba))) {
+                st_matches_a = true;
+            }
+        }
+        if (!st_matches_a) { continue; }
+        // Check idempotency: skip if any predecessor of bi is already a 0-inst tail_chk targeting exit_bb.
+        var has_entry = false;
+        var already_vec = false;
+        for (pi in 0..f.blocks.len()) {
+            if (pi == bi || pi == inc_bb) { continue; }
+            let e = successors(f.blocks[pi].term);
+            var reaches = false;
+            for (k in 0..e.count) { if (e.targets[k] == bi) { reaches = true; break; } }
+            if (reaches) {
+                has_entry = true;
+                if (f.blocks[pi].insts.len() == 0) {
+                    if let (.BrCond(pbc) = f.blocks[pi].term) {
+                        if (pbc.false_bb == exit_bb || pbc.true_bb == exit_bb) { already_vec = true; break; }
+                    }
+                }
+            }
+        }
+        if (!has_entry || already_vec) { continue; }
+
+        // Collect all loop-invariant prefix instructions in `bi` needed to compute `base_a` and `base_b`
+        // (i.e. anything before `st_i` that does NOT depend on `j_v`, `off_v`, `lda`, `ldb`, `sum_v`, `st.b`).
+        var inv_insts = List[LirInst].new();
+        for (ii in 0..n) {
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.op == .Load || ci.op == .Store || ci.op == .Select || ci.op == .ICmp) { continue; }
+            if (ci.dst == off_v || ci.dst == lda.a || ci.dst == ldb.a || ci.dst == st.a || ci.dst == sum_v || ci.dst == j_v) { continue; }
+            if (ci.a == j_v || ci.b == j_v || ci.a == off_v || ci.b == off_v) { continue; }
+            inv_insts.push(ci);
+        }
+
+        let pre_bi = f.blocks.len() as u32;
+        let pre2_bi = pre_bi + 1;
+        let vec_bi = pre_bi + 2;
+        let tail_chk_bi = pre_bi + 3;
+
+        // Redirect all non-latch predecessors of `bi` to `pre_bi`.
+        for (pi in 0..(pre_bi as usize)) {
+            if (pi == bi || pi == inc_bb) { continue; }
+            match (f.blocks[pi].term) {
+                .Br(br) => { if ((br.target as usize) == bi) { f.blocks[pi].term = .Br{ target = pre_bi }; } },
+                .BrCond(bc) => {
+                    let nt = if ((bc.true_bb as usize) == bi) pre_bi else bc.true_bb;
+                    let nf = if ((bc.false_bb as usize) == bi) pre_bi else bc.false_bb;
+                    f.blocks[pi].term = .BrCond{ cond = bc.cond, a = bc.a, b = bc.b, true_bb = nt, false_bb = nf };
+                },
+                .BrZero(bz) => {
+                    let nz = if ((bz.zero_bb as usize) == bi) pre_bi else bz.zero_bb;
+                    let nn = if ((bz.nonzero_bb as usize) == bi) pre_bi else bz.nonzero_bb;
+                    f.blocks[pi].term = .BrZero{ a = bz.a, zero_bb = nz, nonzero_bb = nn };
+                },
+                _ => {},
+            }
+        }
+
+        var pre = LirBlock.new(pre_bi);
+        for (ii in inv_insts) { pre.insts.push(ii); }
+        let c15 = f.num_vregs; f.num_vregs += 1; pre.insts.push(LirInst.make(.ConstI64, c15, VREG_NONE, VREG_NONE, 15));
+        let c31 = f.num_vregs; f.num_vregs += 1; pre.insts.push(LirInst.make(.ConstI64, c31, VREG_NONE, VREG_NONE, 31));
+        let diff = f.num_vregs; f.num_vregs += 1; pre.insts.push(LirInst.make(.Sub, diff, base_a, base_b, 0));
+        let d15 = f.num_vregs; f.num_vregs += 1; pre.insts.push(LirInst.make(.Add, d15, diff, c15, 0));
+        // Guard 1: |base_a - base_b| >= 16 (non-overlapping 4x i32 vectors!).
+        pre.term = .BrCond{ cond = .Uge, a = d15, b = c31, true_bb = pre2_bi, false_bb = bi as u32 };
+
+        var pre2 = LirBlock.new(pre2_bi);
+        let c3 = f.num_vregs; f.num_vregs += 1; pre2.insts.push(LirInst.make(.ConstI64, c3, VREG_NONE, VREG_NONE, 3));
+        let c4 = f.num_vregs; f.num_vregs += 1; pre2.insts.push(LirInst.make(.ConstI64, c4, VREG_NONE, VREG_NONE, 4));
+        let c2 = f.num_vregs; f.num_vregs += 1; pre2.insts.push(LirInst.make(.ConstI64, c2, VREG_NONE, VREG_NONE, 2));
+        let lim_v = f.num_vregs; f.num_vregs += 1;
+        if (end_const != null && end_const! >= 3) {
+            pre2.insts.push(LirInst.make(.ConstI64, lim_v, VREG_NONE, VREG_NONE, end_const! - 3));
+            pre2.term = .BrCond{ cond = .Ule, a = j_v, b = lim_v, true_bb = vec_bi, false_bb = bi as u32 };
+        } else {
+            let pre3_bi = tail_chk_bi + 1;
+            pre2.term = .BrCond{ cond = .Uge, a = end_v, b = c3, true_bb = pre3_bi, false_bb = bi as u32 };
+            var pre3 = LirBlock.new(pre3_bi);
+            pre3.insts.push(LirInst.make(.Sub, lim_v, end_v, c3, 0));
+            pre3.term = .BrCond{ cond = .Ule, a = j_v, b = lim_v, true_bb = vec_bi, false_bb = bi as u32 };
+            f.blocks.push(move pre);
+            f.blocks.push(move pre2);
+            // Push vec_bi and tail_chk_bi below, then pre3!
+            var vec = LirBlock.new(vec_bi);
+            let voff = f.num_vregs; f.num_vregs += 1; vec.insts.push(LirInst.make(.ShiftLeft, voff, j_v, c2, 320));
+            let vpa = f.num_vregs; f.num_vregs += 1; vec.insts.push(LirInst.make(.Add, vpa, base_a, voff, 0));
+            let vpb = f.num_vregs; f.num_vregs += 1; vec.insts.push(LirInst.make(.Add, vpb, base_b, voff, 0));
+            let sym_idx = f.extern_names.len() as i64;
+            f.extern_names.push(if (is_max) "__bhop_simd_i32x4_max_add" else "__bhop_simd_i32x4_min_add");
+            let astart = f.call_args.len() as u32;
+            f.call_args.push(vpa); f.call_args.push(vpb); f.call_args.push(via_v);
+            var vc = LirInst.make(.CallExternal, VREG_NONE, VREG_NONE, VREG_NONE, sym_idx);
+            vc.extra_a = astart; vc.extra_b = 3;
+            vec.insts.push(vc);
+            vec.insts.push(LirInst.make(.Add, j_v, j_v, c4, 0));
+            vec.term = .BrCond{ cond = .Ule, a = j_v, b = lim_v, true_bb = vec_bi, false_bb = tail_chk_bi };
+            var tail_chk = LirBlock.new(tail_chk_bi);
+            tail_chk.term = .BrCond{ cond = .Ule, a = j_v, b = end_v, true_bb = bi as u32, false_bb = exit_bb };
+            f.blocks.push(move vec);
+            f.blocks.push(move tail_chk);
+            f.blocks.push(move pre3);
+            continue;
+        }
+
+        var vec = LirBlock.new(vec_bi);
+        let voff = f.num_vregs; f.num_vregs += 1; vec.insts.push(LirInst.make(.ShiftLeft, voff, j_v, c2, 320));
+        let vpa = f.num_vregs; f.num_vregs += 1; vec.insts.push(LirInst.make(.Add, vpa, base_a, voff, 0));
+        let vpb = f.num_vregs; f.num_vregs += 1; vec.insts.push(LirInst.make(.Add, vpb, base_b, voff, 0));
+        let sym_idx = f.extern_names.len() as i64;
+        f.extern_names.push(if (is_max) "__bhop_simd_i32x4_max_add" else "__bhop_simd_i32x4_min_add");
+        let astart = f.call_args.len() as u32;
+        f.call_args.push(vpa); f.call_args.push(vpb); f.call_args.push(via_v);
+        var vc = LirInst.make(.CallExternal, VREG_NONE, VREG_NONE, VREG_NONE, sym_idx);
+        vc.extra_a = astart; vc.extra_b = 3;
+        vec.insts.push(vc);
+        vec.insts.push(LirInst.make(.Add, j_v, j_v, c4, 0));
+        vec.term = .BrCond{ cond = .Ule, a = j_v, b = lim_v, true_bb = vec_bi, false_bb = tail_chk_bi };
+
+        var tail_chk = LirBlock.new(tail_chk_bi);
+        tail_chk.term = .BrCond{ cond = .Ule, a = j_v, b = end_v, true_bb = bi as u32, false_bb = exit_bb };
+
+        f.blocks.push(move pre);
+        f.blocks.push(move pre2);
+        f.blocks.push(move vec);
+        f.blocks.push(move tail_chk);
+    }
+}
+
+// Vectorize single-block countdown `i32` min/max-add loops:
+//   `while (cap > w) { cap -= 1; a[cap] = min/max(a[cap], a[cap - w] + val); }` (e.g. `knapsack`)
+// Guarded by `w >= 4 && cap >= w + 4` so 4-wide `[cap-4..cap-1]` and `[cap-4-w..cap-1-w]` never overlap.
+fn opt_vec_i32_minmax_down(f: mut LirFunc) {
+    let nb0 = f.blocks.len();
+    if (nb0 < 2 || f.asm_sites.len() != 0) { return; }
+    for (bi in (1 as usize)..nb0) {
+        var cap_v: u32 = VREG_NONE;
+        var w_v: u32 = VREG_NONE;
+        var exit_bb: u32 = 0;
+        match (f.blocks[bi].term) {
+            .BrCond(bc) => {
+                if ((bc.true_bb as usize) == bi && (bc.false_bb as usize) != bi) {
+                    if (bc.cond == .Ugt) { cap_v = bc.a; w_v = bc.b; exit_bb = bc.false_bb; }
+                    else if (bc.cond == .Ult) { cap_v = bc.b; w_v = bc.a; exit_bb = bc.false_bb; }
+                    else { continue; }
+                } else if ((bc.false_bb as usize) == bi && (bc.true_bb as usize) != bi) {
+                    if (bc.cond == .Ule) { cap_v = bc.a; w_v = bc.b; exit_bb = bc.true_bb; }
+                    else if (bc.cond == .Uge) { cap_v = bc.b; w_v = bc.a; exit_bb = bc.true_bb; }
+                    else { continue; }
+                } else { continue; }
+            },
+            _ => continue,
+        }
+        let n = f.blocks[bi].insts.len();
+        if (n < 6) { continue; }
+        // Find `step_v = Sub(cap_phi, 1)` where `cap_phi == step_v` or `cap_phi = Copy(step_v)` in `bi`,
+        // single Store(.Word), two Loads(.Word, signed).
+        let step_v = cap_v;
+        var cap_phi = step_v;
+        var dec_i: i64 = -1;
+        var st_i: i64 = -1;
+        var ld0_i: i64 = -1;
+        var ld1_i: i64 = -1;
+        var ok = true;
+        for (ii in 0..n) {
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.op == .Sub && (ci.imm == 0 || ci.imm == 64 || ci.imm == 320 || ci.imm == 832) &&
+                ci.dst == step_v && dec_i < 0) {
+                var a_ok = ci.a == step_v;
+                if (!a_ok) {
+                    for (jj in 0..n) {
+                        let cj = f.blocks[bi].insts[jj];
+                        if (cj.op == .Copy && cj.dst == ci.a && cj.a == step_v) { a_ok = true; break; }
+                    }
+                }
+                if (a_ok) {
+                    dec_i = ii as i64;
+                    cap_phi = ci.a;
+                }
+            } else if (ci.op == .Store) {
+                if (st_i >= 0 || ci.width != .Word || ci.imm != 0) { ok = false; break; }
+                st_i = ii as i64;
+            } else if (ci.op == .Load) {
+                if (ci.width != .Word || !ci.signed_load || ci.imm != 0) { ok = false; break; }
+                if (ld0_i < 0) { ld0_i = ii as i64; }
+                else if (ld1_i < 0) { ld1_i = ii as i64; }
+                else { ok = false; break; }
+            } else if (lir_op_is_call(ci.op) || ci.op == .Memcpy || ci.op == .Memzero || ci.op == .Assembly ||
+                ci.op == .AddOvf || ci.op == .SubOvf || ci.op == .MulOvf) {
+                ok = false; break;
+            }
+        }
+        if (!ok || dec_i < 0 || st_i < 0 || ld0_i < 0 || ld1_i < 0 || dec_i > ld0_i) { continue; }
+        cap_v = cap_phi;
+        let dec_in = f.blocks[bi].insts[dec_i as usize];
+        var one_ok = false;
+        for (bk in f.blocks) {
+            for (ci in bk.insts) {
+                if (ci.op == .ConstI64 && ci.dst == dec_in.b && ci.imm == 1) { one_ok = true; }
+            }
+        }
+        if (!one_ok) { continue; }
+        let st = f.blocks[bi].insts[st_i as usize];
+        let ld0 = f.blocks[bi].insts[ld0_i as usize];
+        let ld1 = f.blocks[bi].insts[ld1_i as usize];
+        var sel_i: i64 = -1;
+        for (ii in 0..(st_i as usize)) {
+            if (f.blocks[bi].insts[ii].op == .Select && f.blocks[bi].insts[ii].dst == st.b) { sel_i = ii as i64; }
+        }
+        if (sel_i < 0) { continue; }
+        let sel = f.blocks[bi].insts[sel_i as usize];
+        let ld0_direct = sel.a == ld0.dst || sel.b == ld0.dst || sel.extra_a == ld0.dst || sel.extra_b == ld0.dst;
+        let ld1_direct = sel.a == ld1.dst || sel.b == ld1.dst || sel.extra_a == ld1.dst || sel.extra_b == ld1.dst;
+        if (ld0_direct == ld1_direct) { continue; }
+        let lda = if (ld0_direct) ld0 else ld1;
+        let ldb = if (ld0_direct) ld1 else ld0;
+        var is_max = false;
+        var sum_v: u32 = VREG_NONE;
+        if (sel.a == lda.dst && sel.extra_a == lda.dst && sel.b == sel.extra_b) {
+            if (sel.cond == .Slt || sel.cond == .Sle) { is_max = false; sum_v = sel.b; }
+            else if (sel.cond == .Sgt || sel.cond == .Sge) { is_max = true; sum_v = sel.b; }
+        } else if (sel.b == lda.dst && sel.extra_b == lda.dst && sel.a == sel.extra_a) {
+            if (sel.cond == .Slt || sel.cond == .Sle) { is_max = false; sum_v = sel.a; }
+            else if (sel.cond == .Sgt || sel.cond == .Sge) { is_max = true; sum_v = sel.a; }
+        } else if (sel.a == lda.dst && sel.extra_b == lda.dst && sel.b == sel.extra_a) {
+            if (sel.cond == .Sgt || sel.cond == .Sge) { is_max = false; sum_v = sel.b; }
+            else if (sel.cond == .Slt || sel.cond == .Sle) { is_max = true; sum_v = sel.b; }
+        } else if (sel.b == lda.dst && sel.extra_a == lda.dst && sel.a == sel.extra_b) {
+            if (sel.cond == .Sgt || sel.cond == .Sge) { is_max = false; sum_v = sel.a; }
+            else if (sel.cond == .Slt || sel.cond == .Sle) { is_max = true; sum_v = sel.a; }
+        }
+        if (sum_v == VREG_NONE) { continue; }
+        var val_v: u32 = VREG_NONE;
+        for (ii in 0..(sel_i as usize)) {
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.op == .Add && ci.dst == sum_v && (ci.imm == 32 || ci.imm == 544)) {
+                if (ci.a == ldb.dst) { val_v = ci.b; }
+                else if (ci.b == ldb.dst) { val_v = ci.a; }
+            }
+        }
+        if (val_v == VREG_NONE) { continue; }
+        // Match `off_a = step_v << 2`, `cap_w = Sub(step_v, w_v)`, `off_b = cap_w << 2`,
+        // `lda.a = Add(base_a, off_a)`, `ldb.a = Add(base_b, off_b)`, `st.a = Add(base_st, off_a)`,
+        // where base_a, base_b, base_st refer to the SAME array (same vreg or same SlotAddr).
+        var off_a: u32 = VREG_NONE;
+        var cap_w: u32 = VREG_NONE;
+        var off_b: u32 = VREG_NONE;
+        for (ii in (dec_i as usize)..n) {
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.op == .Sub && ci.a == step_v && ci.b == w_v) { cap_w = ci.dst; }
+        }
+        if (cap_w == VREG_NONE) { continue; }
+        for (ii in (dec_i as usize)..n) {
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.op == .ShiftLeft || ci.op == .Mul) {
+                var is_x4 = false;
+                let cv = if (ci.a == step_v || ci.a == cap_w) ci.b else ci.a;
+                for (bk in f.blocks) {
+                    for (ki in bk.insts) {
+                        if (ki.op == .ConstI64 && ki.dst == cv && ((ci.op == .ShiftLeft && ki.imm == 2) || (ci.op == .Mul && ki.imm == 4))) {
+                            is_x4 = true;
+                        }
+                    }
+                }
+                if (is_x4) {
+                    if (ci.a == step_v || ci.b == step_v) { off_a = ci.dst; }
+                    if (ci.a == cap_w || ci.b == cap_w) { off_b = ci.dst; }
+                }
+            }
+        }
+        if (off_a == VREG_NONE || off_b == VREG_NONE) { continue; }
+        var base_a: u32 = VREG_NONE;
+        var base_b: u32 = VREG_NONE;
+        var base_st: u32 = VREG_NONE;
+        for (ii in (dec_i as usize)..n) {
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.op == .Add && ci.dst == lda.a && (ci.a == off_a || ci.b == off_a)) { base_a = if (ci.a == off_a) ci.b else ci.a; }
+            if (ci.op == .Add && ci.dst == ldb.a && (ci.a == off_b || ci.b == off_b)) { base_b = if (ci.a == off_b) ci.b else ci.a; }
+            if (ci.op == .Add && ci.dst == st.a && (ci.a == off_a || ci.b == off_a)) { base_st = if (ci.a == off_a) ci.b else ci.a; }
+        }
+        if (base_a == VREG_NONE || base_b == VREG_NONE) { continue; }
+        // Verify base_a, base_b, and base_st all point to the same SlotAddr or same vreg (search all blocks).
+        var sa_a: i64 = -1; var sa_b: i64 = -1; var sa_st: i64 = -1;
+        var base_def: ?LirInst = null;
+        for (bk in f.blocks) {
+            for (ci in bk.insts) {
+                if (ci.op == .SlotAddr && ci.imm == 0) {
+                    if (ci.dst == base_a) { sa_a = ci.extra_a as i64; base_def = ci; }
+                    if (ci.dst == base_b) { sa_b = ci.extra_a as i64; }
+                    if (ci.dst == base_st) { sa_st = ci.extra_a as i64; }
+                }
+            }
+        }
+        let ab_same = base_a == base_b || (sa_a >= 0 && sa_a == sa_b);
+        let ast_same = st.a == lda.a || base_st == base_a || (sa_a >= 0 && sa_a == sa_st);
+        if (!ab_same || !ast_same) { continue; }
+        // Idempotency check.
+        var has_entry = false;
+        var already_vec = false;
+        for (pi in 0..f.blocks.len()) {
+            if (pi == bi) { continue; }
+            let e = successors(f.blocks[pi].term);
+            var reaches = false;
+            for (k in 0..e.count) { if (e.targets[k] == bi) { reaches = true; break; } }
+            if (reaches) {
+                has_entry = true;
+                if (f.blocks[pi].insts.len() == 0) {
+                    if let (.BrCond(pbc) = f.blocks[pi].term) {
+                        if (pbc.false_bb == exit_bb || pbc.true_bb == exit_bb) { already_vec = true; break; }
+                    }
+                }
+            }
+        }
+        if (!has_entry || already_vec) { continue; }
+
+        let pre_bi = f.blocks.len() as u32;
+        let pre2_bi = pre_bi + 1;
+        let vec_bi = pre_bi + 2;
+        let tail_chk_bi = pre_bi + 3;
+        for (pi in 0..(pre_bi as usize)) {
+            if (pi == bi) { continue; }
+            match (f.blocks[pi].term) {
+                .Br(br) => { if ((br.target as usize) == bi) { f.blocks[pi].term = .Br{ target = pre_bi }; } },
+                .BrCond(bc) => {
+                    let nt = if ((bc.true_bb as usize) == bi) pre_bi else bc.true_bb;
+                    let nf = if ((bc.false_bb as usize) == bi) pre_bi else bc.false_bb;
+                    f.blocks[pi].term = .BrCond{ cond = bc.cond, a = bc.a, b = bc.b, true_bb = nt, false_bb = nf };
+                },
+                .BrZero(bz) => {
+                    let nz = if ((bz.zero_bb as usize) == bi) pre_bi else bz.zero_bb;
+                    let nn = if ((bz.nonzero_bb as usize) == bi) pre_bi else bz.nonzero_bb;
+                    f.blocks[pi].term = .BrZero{ a = bz.a, zero_bb = nz, nonzero_bb = nn };
+                },
+                _ => {},
+            }
+        }
+
+        // pre: guard `w >= 4`, compute `lim_v = w + 4` (cannot overflow for realistic weights; guard `w <= cap - 4` via `cap >= w + 4`).
+        var pre = LirBlock.new(pre_bi);
+        var u_base = base_a;
+        if let (bd = base_def) {
+            u_base = f.num_vregs; f.num_vregs += 1;
+            var bi_inst = bd; bi_inst.dst = u_base;
+            pre.insts.push(bi_inst);
+        }
+        let c4 = f.num_vregs; f.num_vregs += 1; pre.insts.push(LirInst.make(.ConstI64, c4, VREG_NONE, VREG_NONE, 4));
+        let c2 = f.num_vregs; f.num_vregs += 1; pre.insts.push(LirInst.make(.ConstI64, c2, VREG_NONE, VREG_NONE, 2));
+        pre.term = .BrCond{ cond = .Uge, a = w_v, b = c4, true_bb = pre2_bi, false_bb = bi as u32 };
+
+        var pre2 = LirBlock.new(pre2_bi);
+        let lim_v = f.num_vregs; f.num_vregs += 1; pre2.insts.push(LirInst.make(.Add, lim_v, w_v, c4, 0));
+        // Also guard `lim_v >= w_v` (no u64 wrap) AND `cap_v >= lim_v` — since `w < cap` on entry and `w >= 4`, `cap - w >= 4` is equivalent to `cap >= w + 4` when `w + 4` doesn't wrap; even simpler: compare `cap - w >= 4`!
+        let gap = f.num_vregs; f.num_vregs += 1; pre2.insts.push(LirInst.make(.Sub, gap, cap_v, w_v, 0));
+        pre2.term = .BrCond{ cond = .Uge, a = gap, b = c4, true_bb = vec_bi, false_bb = bi as u32 };
+
+        var vec = LirBlock.new(vec_bi);
+        vec.insts.push(LirInst.make(.Sub, cap_v, cap_v, c4, 0));
+        let voff_a = f.num_vregs; f.num_vregs += 1; vec.insts.push(LirInst.make(.ShiftLeft, voff_a, cap_v, c2, 320));
+        let vpa = f.num_vregs; f.num_vregs += 1; vec.insts.push(LirInst.make(.Add, vpa, u_base, voff_a, 0));
+        let vcw = f.num_vregs; f.num_vregs += 1; vec.insts.push(LirInst.make(.Sub, vcw, cap_v, w_v, 0));
+        let voff_b = f.num_vregs; f.num_vregs += 1; vec.insts.push(LirInst.make(.ShiftLeft, voff_b, vcw, c2, 320));
+        let vpb = f.num_vregs; f.num_vregs += 1; vec.insts.push(LirInst.make(.Add, vpb, u_base, voff_b, 0));
+        let sym_idx = f.extern_names.len() as i64;
+        f.extern_names.push(if (is_max) "__bhop_simd_i32x4_max_add" else "__bhop_simd_i32x4_min_add");
+        let astart = f.call_args.len() as u32;
+        f.call_args.push(vpa); f.call_args.push(vpb); f.call_args.push(val_v);
+        var vc = LirInst.make(.CallExternal, VREG_NONE, VREG_NONE, VREG_NONE, sym_idx);
+        vc.extra_a = astart; vc.extra_b = 3;
+        vec.insts.push(vc);
+        vec.term = .BrCond{ cond = .Uge, a = cap_v, b = lim_v, true_bb = vec_bi, false_bb = tail_chk_bi };
+
+        var tail_chk = LirBlock.new(tail_chk_bi);
+        tail_chk.term = .BrCond{ cond = .Ugt, a = cap_v, b = w_v, true_bb = bi as u32, false_bb = exit_bb };
+
+        f.blocks.push(move pre);
+        f.blocks.push(move pre2);
+        f.blocks.push(move vec);
+        f.blocks.push(move tail_chk);
     }
 }
 
