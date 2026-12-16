@@ -274,6 +274,7 @@ fn opt_local_const_and_copy(f: mut LirFunc) {
     opt_unroll_strided_store(mut f);
     opt_vec_i32_minmax(mut f);
     opt_vec_i32_minmax_down(mut f);
+    opt_vec_i32_min_3load(mut f);
     opt_vec_byte_count(mut f);
     opt_fold_guard_chains(mut f);
     opt_forward_loop_adj_store(mut f);
@@ -1611,10 +1612,11 @@ fn opt_vec_i32_minmax(f: mut LirFunc) {
         if (!st_matches_a && base_st != VREG_NONE) {
             var ba_a: u32 = VREG_NONE; var ba_b: u32 = VREG_NONE;
             var bs_a: u32 = VREG_NONE; var bs_b: u32 = VREG_NONE;
-            for (ii in 0..n) {
-                let ci = f.blocks[bi].insts[ii];
-                if (ci.op == .Add && ci.dst == base_a) { ba_a = ci.a; ba_b = ci.b; }
-                if (ci.op == .Add && ci.dst == base_st) { bs_a = ci.a; bs_b = ci.b; }
+            for (bk in f.blocks) {
+                for (ci in bk.insts) {
+                    if (ci.op == .Add && ci.dst == base_a) { ba_a = ci.a; ba_b = ci.b; }
+                    if (ci.op == .Add && ci.dst == base_st) { bs_a = ci.a; bs_b = ci.b; }
+                }
             }
             // Also resolve SlotAddr(slot, imm) equality across all blocks for ba_a/bs_a.
             var ba_sa: i64 = -1; var ba_sb: i64 = -1;
@@ -2012,6 +2014,450 @@ fn opt_vec_i32_minmax_down(f: mut LirFunc) {
         f.blocks.push(move pre2);
         f.blocks.push(move vec);
         f.blocks.push(move tail_chk);
+    }
+}
+
+// 4-wide signed i32 min-reduction with 2 contiguous + 1 column-strided load
+// (e.g. `matrix_chain`: `best = min(best, dp[i][k] + dp[k+1][j] + dim[i] * dim[k+1] * dim[j+1])`).
+// Mirrors `bootstrap/src/lir_opt_vec.c` Pass 5f: computes `inv_mul = inv1 * inv2` once in the
+// preheader and runs a 4-wide NEON/SSE2 reduction loop via `__bhop_simd_i32x4_min_3load_loop`,
+// falling back to the original scalar loop for the `0..3` tail elements.
+fn opt_vec_i32_min_3load(f: mut LirFunc) {
+    let orig_nb = f.blocks.len();
+    for (bi in 0..orig_nb) {
+        var k_v: u32 = VREG_NONE;
+        var end_v: u32 = VREG_NONE;
+        var inc_bb: usize = 0;
+        var exit_bb: u32 = 0;
+        var matched_term = false;
+        if let (.BrCond(bc) = f.blocks[bi].term) {
+            if (bc.cond == .Ne || bc.cond == .Eq) {
+                let c_bb = if (bc.cond == .Ne) bc.true_bb as usize else bc.false_bb as usize;
+                let e_bb = if (bc.cond == .Ne) bc.false_bb else bc.true_bb;
+                if (c_bb < orig_nb && c_bb != bi && (e_bb as usize) != bi) {
+                    if let (.Br(ibr) = f.blocks[c_bb].term) {
+                        if ((ibr.target as usize) == bi) {
+                            inc_bb = c_bb;
+                            exit_bb = e_bb;
+                            k_v = bc.a;
+                            end_v = bc.b;
+                            matched_term = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!matched_term) { continue; }
+        let inc_n = f.blocks[inc_bb].insts.len();
+        if (inc_n == 0 || inc_n > 3) { continue; }
+        var k1_v: u32 = VREG_NONE;
+        var has_k_copy = false;
+        for (ii in 0..inc_n) {
+            let ci = f.blocks[inc_bb].insts[ii];
+            if (ci.op == .Copy) {
+                if (ci.dst == k_v) { k1_v = ci.a; has_k_copy = true; }
+                else if (ci.dst == end_v) { let tmp = k_v; k_v = end_v; end_v = tmp; k1_v = ci.a; has_k_copy = true; }
+            }
+        }
+        if (!has_k_copy || k1_v == VREG_NONE) { continue; }
+        var k1_is_add1 = false;
+        for (ci in f.blocks[bi].insts) {
+            if (ci.op == .Add && ci.dst == k1_v && (ci.a == k_v || ci.b == k_v)) {
+                let cv = if (ci.a == k_v) ci.b else ci.a;
+                for (bk in f.blocks) {
+                    for (ki in bk.insts) {
+                        if (ki.op == .ConstI64 && ki.dst == cv && ki.imm == 1) { k1_is_add1 = true; }
+                    }
+                }
+            }
+        }
+        if (!k1_is_add1) {
+            for (ci in f.blocks[inc_bb].insts) {
+                if (ci.op == .Add && ci.dst == k1_v && (ci.a == k_v || ci.b == k_v)) {
+                    let cv = if (ci.a == k_v) ci.b else ci.a;
+                    for (bk in f.blocks) {
+                        for (ki in bk.insts) {
+                            if (ki.op == .ConstI64 && ki.dst == cv && ki.imm == 1) { k1_is_add1 = true; }
+                        }
+                    }
+                }
+            }
+        }
+        if (!k1_is_add1) { continue; }
+
+        let n = f.blocks[bi].insts.len();
+        if (n < 10) { continue; }
+        var lds = [_]usize{ 0, 0, 0 };
+        var n_lds: usize = 0;
+        var sel_i: i64 = -1;
+        var ok = true;
+        for (ii in 0..n) {
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.op == .Store || lir_op_is_call(ci.op) || ci.op == .Memcpy || ci.op == .Memzero ||
+                ci.op == .Assembly || ci.op == .AddOvf || ci.op == .SubOvf || ci.op == .MulOvf) {
+                ok = false; break;
+            }
+            if (ci.op == .Load) {
+                if (ci.width != .Word || !ci.signed_load || ci.imm != 0 || n_lds >= 3) { ok = false; break; }
+                lds[n_lds] = ii;
+                n_lds += 1;
+            } else if (ci.op == .Select) {
+                if (sel_i >= 0) { ok = false; break; }
+                sel_i = ii as i64;
+            }
+        }
+        if (!ok || n_lds != 3 || sel_i < 0) { continue; }
+
+        let sel = f.blocks[bi].insts[sel_i as usize];
+        let best_v = sel.dst;
+        var cand_v: u32 = VREG_NONE;
+        if (sel.a == best_v && sel.extra_a == best_v && sel.b == sel.extra_b && (sel.cond == .Slt || sel.cond == .Sle)) {
+            cand_v = sel.b;
+        } else if (sel.b == best_v && sel.extra_b == best_v && sel.a == sel.extra_a && (sel.cond == .Slt || sel.cond == .Sle)) {
+            cand_v = sel.a;
+        } else if (sel.a == best_v && sel.extra_b == best_v && sel.b == sel.extra_a && (sel.cond == .Sgt || sel.cond == .Sge)) {
+            cand_v = sel.b;
+        } else if (sel.b == best_v && sel.extra_a == best_v && sel.a == sel.extra_b && (sel.cond == .Sgt || sel.cond == .Sge)) {
+            cand_v = sel.a;
+        }
+        if (cand_v == VREG_NONE) { continue; }
+
+        var add_outer_a: u32 = VREG_NONE;
+        var add_outer_b: u32 = VREG_NONE;
+        for (ii in 0..(sel_i as usize)) {
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.op == .Add && ci.dst == cand_v && (ci.imm == 32 || ci.imm == 544)) {
+                add_outer_a = ci.a; add_outer_b = ci.b;
+            }
+        }
+        if (add_outer_a == VREG_NONE) { continue; }
+        var terms = [_]u32{ VREG_NONE, VREG_NONE, VREG_NONE };
+        var found_inner_add = false;
+        for (ii in 0..(sel_i as usize)) {
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.op == .Add && (ci.imm == 32 || ci.imm == 544)) {
+                if (ci.dst == add_outer_a) {
+                    terms[0] = ci.a; terms[1] = ci.b; terms[2] = add_outer_b; found_inner_add = true;
+                } else if (ci.dst == add_outer_b) {
+                    terms[0] = add_outer_a; terms[1] = ci.a; terms[2] = ci.b; found_inner_add = true;
+                }
+            }
+        }
+        if (!found_inner_add) { continue; }
+
+        let ld_dsts = [_]u32{ f.blocks[bi].insts[lds[0]].dst, f.blocks[bi].insts[lds[1]].dst, f.blocks[bi].insts[lds[2]].dst };
+        var ld_is_direct = [_]bool{ false, false, false };
+        var mul_term: u32 = VREG_NONE;
+        for (ti in 0..(3 as usize)) {
+            var hit = false;
+            for (li in 0..(3 as usize)) {
+                if (terms[ti] == ld_dsts[li]) { ld_is_direct[li] = true; hit = true; }
+            }
+            if (!hit) { mul_term = terms[ti]; }
+        }
+        var mul_ld_idx: i64 = -1;
+        var direct_cnt: usize = 0;
+        for (li in 0..(3 as usize)) {
+            if (ld_is_direct[li]) { direct_cnt += 1; }
+            else { mul_ld_idx = li as i64; }
+        }
+        if (direct_cnt != 2 || mul_ld_idx < 0 || mul_term == VREG_NONE) { continue; }
+        let ld_mul_dst = ld_dsts[mul_ld_idx as usize];
+
+        var inv1: u32 = VREG_NONE;
+        var inv2: u32 = VREG_NONE;
+        for (ii in 0..(sel_i as usize)) {
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.op == .Mul && ci.dst == mul_term && (ci.imm == 32 || ci.imm == 544)) {
+                if (ci.a == ld_mul_dst) { inv1 = ci.b; }
+                else if (ci.b == ld_mul_dst) { inv1 = ci.a; }
+                else {
+                    for (jj in 0..ii) {
+                        let cj = f.blocks[bi].insts[jj];
+                        if (cj.op == .Mul && (cj.imm == 32 || cj.imm == 544)) {
+                            if (cj.dst == ci.a && (cj.a == ld_mul_dst || cj.b == ld_mul_dst)) {
+                                inv1 = if (cj.a == ld_mul_dst) cj.b else cj.a;
+                                inv2 = ci.b;
+                            } else if (cj.dst == ci.b && (cj.a == ld_mul_dst || cj.b == ld_mul_dst)) {
+                                inv1 = if (cj.a == ld_mul_dst) cj.b else cj.a;
+                                inv2 = ci.a;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (inv1 == VREG_NONE) { continue; }
+        var inv_ok = true;
+        for (ci in f.blocks[bi].insts) {
+            if (ci.dst == inv1 || (inv2 != VREG_NONE && ci.dst == inv2)) { inv_ok = false; break; }
+        }
+        if (!inv_ok) { continue; }
+
+        var is_contig = [_]bool{ false, false, false };
+        var is_strided = [_]bool{ false, false, false };
+        var ld_base = [_]u32{ VREG_NONE, VREG_NONE, VREG_NONE };
+        var ld_base_slot = [_]i64{ -1, -1, -1 };
+        var ld_off = [_]i64{ 0, 0, 0 };
+        var ld_stride = [_]i64{ 0, 0, 0 };
+        var ld_col_off = [_]u32{ VREG_NONE, VREG_NONE, VREG_NONE };
+
+        for (li in 0..(3 as usize)) {
+            let addr_v = f.blocks[bi].insts[lds[li]].a;
+            var p1: u32 = VREG_NONE; var p2: u32 = VREG_NONE;
+            for (ci in f.blocks[bi].insts) {
+                if (ci.op == .Add && ci.dst == addr_v) { p1 = ci.a; p2 = ci.b; }
+            }
+            if (p1 == VREG_NONE) { continue; }
+            var matched_c = false;
+            for (side in 0..(2 as usize)) {
+                let off_cand = if (side == 0) p2 else p1;
+                let base_cand = if (side == 0) p1 else p2;
+                for (ci in f.blocks[bi].insts) {
+                    if (ci.dst == off_cand && (ci.op == .Mul || ci.op == .ShiftLeft || ci.op == .ShlImm)) {
+                        var idx_v: u32 = VREG_NONE;
+                        var is_x4 = false;
+                        if (ci.op == .ShlImm && ci.imm == 2) { idx_v = ci.a; is_x4 = true; }
+                        else if (ci.a == k_v || ci.a == k1_v || ci.b == k_v || ci.b == k1_v) {
+                            let iv = if (ci.a == k_v || ci.a == k1_v) ci.a else ci.b;
+                            let cv = if (ci.a == iv) ci.b else ci.a;
+                            for (bk in f.blocks) {
+                                for (ki in bk.insts) {
+                                    if (ki.op == .ConstI64 && ki.dst == cv && ((ci.op == .Mul && ki.imm == 4) || (ci.op == .ShiftLeft && ki.imm == 2))) {
+                                        idx_v = iv; is_x4 = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (is_x4 && (idx_v == k_v || idx_v == k1_v)) {
+                            is_contig[li] = true;
+                            ld_base[li] = base_cand;
+                            ld_off[li] = if (idx_v == k_v) 0 else 1;
+                            matched_c = true;
+                        }
+                    }
+                }
+            }
+            if (matched_c) {
+                for (ci in f.blocks[bi].insts) {
+                    if (ci.dst == ld_base[li]) {
+                        if (ci.op == .SlotAddr && ci.imm == 0) { ld_base_slot[li] = ci.extra_a as i64; }
+                        else { is_contig[li] = false; }
+                    }
+                }
+                continue;
+            }
+            for (side in 0..(2 as usize)) {
+                let rp_cand = if (side == 0) p1 else p2;
+                let co_cand = if (side == 0) p2 else p1;
+                var co_inv = true;
+                for (ci in f.blocks[bi].insts) { if (ci.dst == co_cand) { co_inv = false; break; } }
+                if (!co_inv) { continue; }
+                for (ci in f.blocks[bi].insts) {
+                    if (ci.op == .Add && ci.dst == rp_cand) {
+                        for (rside in 0..(2 as usize)) {
+                            let rm_cand = if (rside == 0) ci.b else ci.a;
+                            let rb_cand = if (rside == 0) ci.a else ci.b;
+                            for (cm in f.blocks[bi].insts) {
+                                if (cm.op == .Mul && cm.dst == rm_cand && (cm.a == k_v || cm.a == k1_v || cm.b == k_v || cm.b == k1_v)) {
+                                    let iv = if (cm.a == k_v || cm.a == k1_v) cm.a else cm.b;
+                                    let cv = if (cm.a == iv) cm.b else cm.a;
+                                    var st_val: i64 = 0;
+                                    for (bk in f.blocks) {
+                                        for (ki in bk.insts) {
+                                            if (ki.op == .ConstI64 && ki.dst == cv && ki.imm >= 16 && ki.imm <= 65536) {
+                                                st_val = ki.imm;
+                                            }
+                                        }
+                                    }
+                                    if (st_val >= 16) {
+                                        var rb_ok = true;
+                                        var rb_slot: i64 = -1;
+                                        for (cb in f.blocks[bi].insts) {
+                                            if (cb.dst == rb_cand) {
+                                                if (cb.op == .SlotAddr && cb.imm == 0) { rb_slot = cb.extra_a as i64; }
+                                                else { rb_ok = false; }
+                                            }
+                                        }
+                                        if (rb_ok) {
+                                            is_strided[li] = true;
+                                            ld_base[li] = rb_cand;
+                                            ld_base_slot[li] = rb_slot;
+                                            ld_off[li] = if (iv == k_v) 0 else 1;
+                                            ld_stride[li] = st_val;
+                                            ld_col_off[li] = co_cand;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let lb = mul_ld_idx as usize;
+        if (!is_contig[lb]) { continue; }
+        var la: i64 = -1;
+        var lc: i64 = -1;
+        for (li in 0..(3 as usize)) {
+            if (li == lb) { continue; }
+            if (is_contig[li] && la < 0) { la = li as i64; }
+            else if (is_strided[li] && lc < 0) { lc = li as i64; }
+        }
+        if (la < 0 || lc < 0) { continue; }
+        let la_u = la as usize;
+        let lc_u = lc as usize;
+
+        var has_entry = false;
+        var already_vec = false;
+        for (pi in 0..f.blocks.len()) {
+            if (pi == bi || pi == inc_bb) { continue; }
+            let e = successors(f.blocks[pi].term);
+            var reaches = false;
+            for (k in 0..e.count) { if (e.targets[k] == bi) { reaches = true; break; } }
+            if (reaches) {
+                has_entry = true;
+                for (ci in f.blocks[pi].insts) {
+                    if (ci.op == .CallExternal && (ci.imm as usize) < f.extern_names.len() &&
+                        f.extern_names[ci.imm as usize] == "__bhop_simd_i32x4_min_3load_loop") {
+                        already_vec = true; break;
+                    }
+                }
+            }
+        }
+        if (!has_entry || already_vec) { continue; }
+
+        let pre_bi = f.blocks.len() as u32;
+        let vec_bi = pre_bi + 1;
+        for (pi in 0..(pre_bi as usize)) {
+            if (pi == bi || pi == inc_bb) { continue; }
+            match (f.blocks[pi].term) {
+                .Br(br) => { if ((br.target as usize) == bi) { f.blocks[pi].term = .Br{ target = pre_bi }; } },
+                .BrCond(pbc) => {
+                    var t = pbc.true_bb;
+                    var fl = pbc.false_bb;
+                    if ((t as usize) == bi) { t = pre_bi; }
+                    if ((fl as usize) == bi) { fl = pre_bi; }
+                    f.blocks[pi].term = .BrCond{ cond = pbc.cond, a = pbc.a, b = pbc.b, true_bb = t, false_bb = fl };
+                },
+                .BrZero(bz) => {
+                    var z = bz.zero_bb;
+                    var nz = bz.nonzero_bb;
+                    if ((z as usize) == bi) { z = pre_bi; }
+                    if ((nz as usize) == bi) { nz = pre_bi; }
+                    f.blocks[pi].term = .BrZero{ a = bz.a, zero_bb = z, nonzero_bb = nz };
+                },
+                _ => {},
+            }
+        }
+
+        var pre_insts = List[LirInst].new();
+        let diff_v = f.num_vregs; f.num_vregs += 1;
+        let c1_v = f.num_vregs; f.num_vregs += 1;
+        let rem_v = f.num_vregs; f.num_vregs += 1;
+        let c2_v = f.num_vregs; f.num_vregs += 1;
+        let n4_v = f.num_vregs; f.num_vregs += 1;
+        let c0_v = f.num_vregs; f.num_vregs += 1;
+        pre_insts.push(LirInst.make(.Sub, diff_v, end_v, k_v, 0));
+        pre_insts.push(LirInst.make(.ConstI64, c1_v, VREG_NONE, VREG_NONE, 1));
+        pre_insts.push(LirInst.make(.Add, rem_v, diff_v, c1_v, 0));
+        pre_insts.push(LirInst.make(.ConstI64, c2_v, VREG_NONE, VREG_NONE, 2));
+        pre_insts.push(LirInst.make(.ShiftRight, n4_v, rem_v, c2_v, 320));
+        pre_insts.push(LirInst.make(.ConstI64, c0_v, VREG_NONE, VREG_NONE, 0));
+        f.blocks.push(LirBlock{
+            id = pre_bi,
+            insts = move pre_insts,
+            term = .BrCond{ cond = .Ugt, a = n4_v, b = c0_v, true_bb = vec_bi, false_bb = bi as u32 },
+        });
+
+        var vi = List[LirInst].new();
+        var ba_v = ld_base[la_u];
+        if (ld_base_slot[la_u] >= 0) {
+            ba_v = f.num_vregs; f.num_vregs += 1;
+            var sa = LirInst.make(.SlotAddr, ba_v, VREG_NONE, VREG_NONE, 0);
+            sa.extra_a = ld_base_slot[la_u] as u32;
+            vi.push(sa);
+        }
+        var bb_v = ld_base[lb];
+        if (ld_base_slot[lb] >= 0) {
+            bb_v = f.num_vregs; f.num_vregs += 1;
+            var sa = LirInst.make(.SlotAddr, bb_v, VREG_NONE, VREG_NONE, 0);
+            sa.extra_a = ld_base_slot[lb] as u32;
+            vi.push(sa);
+        }
+        var bc_v = ld_base[lc_u];
+        if (ld_base_slot[lc_u] >= 0) {
+            bc_v = f.num_vregs; f.num_vregs += 1;
+            var sa = LirInst.make(.SlotAddr, bc_v, VREG_NONE, VREG_NONE, 0);
+            sa.extra_a = ld_base_slot[lc_u] as u32;
+            vi.push(sa);
+        }
+        let k_plus1 = f.num_vregs; f.num_vregs += 1;
+        let vc1 = f.num_vregs; f.num_vregs += 1;
+        let vc2 = f.num_vregs; f.num_vregs += 1;
+        vi.push(LirInst.make(.ConstI64, vc1, VREG_NONE, VREG_NONE, 1));
+        vi.push(LirInst.make(.Add, k_plus1, k_v, vc1, 0));
+        vi.push(LirInst.make(.ConstI64, vc2, VREG_NONE, VREG_NONE, 2));
+
+        let ia_v = if (ld_off[la_u] == 0) k_v else k_plus1;
+        let off_a_v = f.num_vregs; f.num_vregs += 1;
+        let pa_v = f.num_vregs; f.num_vregs += 1;
+        vi.push(LirInst.make(.ShiftLeft, off_a_v, ia_v, vc2, 320));
+        vi.push(LirInst.make(.Add, pa_v, ba_v, off_a_v, 0));
+
+        let ib_v = if (ld_off[lb] == 0) k_v else k_plus1;
+        let off_b_v = f.num_vregs; f.num_vregs += 1;
+        let pb_v = f.num_vregs; f.num_vregs += 1;
+        vi.push(LirInst.make(.ShiftLeft, off_b_v, ib_v, vc2, 320));
+        vi.push(LirInst.make(.Add, pb_v, bb_v, off_b_v, 0));
+
+        let ic_v = if (ld_off[lc_u] == 0) k_v else k_plus1;
+        let stride_v = f.num_vregs; f.num_vregs += 1;
+        let off_c_v = f.num_vregs; f.num_vregs += 1;
+        let pc0_v = f.num_vregs; f.num_vregs += 1;
+        let pc_v = f.num_vregs; f.num_vregs += 1;
+        vi.push(LirInst.make(.ConstI64, stride_v, VREG_NONE, VREG_NONE, ld_stride[lc_u]));
+        vi.push(LirInst.make(.Mul, off_c_v, ic_v, stride_v, 0));
+        vi.push(LirInst.make(.Add, pc0_v, bc_v, off_c_v, 0));
+        vi.push(LirInst.make(.Add, pc_v, pc0_v, ld_col_off[lc_u], 0));
+
+        var inv_mul_v = inv1;
+        if (inv2 != VREG_NONE) {
+            inv_mul_v = f.num_vregs; f.num_vregs += 1;
+            vi.push(LirInst.make(.Mul, inv_mul_v, inv1, inv2, 544));
+        }
+
+        let ext_idx = f.extern_names.len() as i64;
+        f.extern_names.push("__bhop_simd_i32x4_min_3load_loop");
+        let astart = f.call_args.len() as u32;
+        f.call_args.push(pa_v);
+        f.call_args.push(pb_v);
+        f.call_args.push(pc_v);
+        f.call_args.push(stride_v);
+        f.call_args.push(inv_mul_v);
+        f.call_args.push(n4_v);
+        f.call_args.push(best_v);
+        var vcall = LirInst.make(.CallExternal, best_v, VREG_NONE, VREG_NONE, ext_idx);
+        vcall.extra_a = astart;
+        vcall.extra_b = 7;
+        vi.push(vcall);
+
+        let adv_v = f.num_vregs; f.num_vregs += 1;
+        let k_new = f.num_vregs; f.num_vregs += 1;
+        let c3_v = f.num_vregs; f.num_vregs += 1;
+        let tail_v = f.num_vregs; f.num_vregs += 1;
+        vi.push(LirInst.make(.ShiftLeft, adv_v, n4_v, vc2, 320));
+        vi.push(LirInst.make(.Add, k_new, k_v, adv_v, 0));
+        vi.push(LirInst.make(.Copy, k_v, k_new, VREG_NONE, 0));
+        vi.push(LirInst.make(.ConstI64, c3_v, VREG_NONE, VREG_NONE, 3));
+        vi.push(LirInst.make(.BitAnd, tail_v, rem_v, c3_v, 0));
+        f.blocks.push(LirBlock{
+            id = vec_bi,
+            insts = move vi,
+            term = .BrCond{ cond = .Ne, a = tail_v, b = c0_v, true_bb = bi as u32, false_bb = exit_bb },
+        });
+        return;
     }
 }
 
