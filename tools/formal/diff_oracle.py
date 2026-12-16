@@ -76,7 +76,7 @@ class OTy:
             return f"(ref {m} {self.inner.sexpr()})"
         raise ValueError(self.kind)
 
-    def kee(self) -> str:
+    def bhop(self) -> str:
         if self.kind == "int":
             return "i64"
         if self.kind == "bool":
@@ -364,7 +364,7 @@ class TTy:
             return f"(pair {self.a.sexpr()} {self.b.sexpr()})"
         return self.kind
 
-    def kee(self) -> str:
+    def bhop(self) -> str:
         if self.kind == "opt":
             assert self.a is not None
             return f"?{self.a.bhop()}"
@@ -888,13 +888,16 @@ def run_bhopc_check(bhopc: Path, src: str, tmpdir: Path, name: str) -> Tuple[boo
 
 
 def run_bhopc_sanitize(
-    bhopc: Path, src: str, tmpdir: Path, name: str
+    bhopc: Path, src: str, tmpdir: Path, name: str, use_sanitize: bool = True
 ) -> Tuple[bool, str, str]:
     path = tmpdir / f"{name}_run.bhop"
     exe = tmpdir / f"{name}_run"
     path.write_text(src, encoding="utf-8")
+    cmd = [str(bhopc), "build", str(path), "-o", str(exe)]
+    if use_sanitize:
+        cmd.append("--sanitize")
     bproc = subprocess.run(
-        [str(bhopc), "build", str(path), "-o", str(exe), "--sanitize"],
+        cmd,
         capture_output=True,
         text=True,
     )
@@ -946,6 +949,7 @@ def main() -> int:
     ap.add_argument("--fuzz", type=int, default=100, help="Random cases per calculus")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--sanitize-limit", type=int, default=15, help="Max accepted Core-O cases to run under ASan/UBSan")
+    ap.add_argument("--no-sanitize", action="store_true", help="Build without --sanitize (for native compilers without ASan/UBSan)")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
 
@@ -1004,7 +1008,7 @@ def main() -> int:
                         stats["core_o_agree_accept"] += 1
                         if sanitized_run < args.sanitize_limit:
                             run_src = render_coreo_kee(stmts, emit_prints=True)
-                            ok_build, stdout, err = run_bhopc_sanitize(args.bhopc, run_src, tmpdir, name)
+                            ok_build, stdout, err = run_bhopc_sanitize(args.bhopc, run_src, tmpdir, name, use_sanitize=not args.no_sanitize)
                             if not ok_build and "unused-binding" in err:
                                 pass
                             elif not ok_build:

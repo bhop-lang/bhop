@@ -394,7 +394,7 @@ class KExpr:
             return f"({self.kind} {self.a.sexpr()} {self.b.sexpr()})"
         raise ValueError(self.kind)
 
-    def kee(self) -> str:
+    def bhop(self) -> str:
         if self.kind == "const":
             return f"({self.n} as u32)"
         if self.kind == "wg-id":
@@ -462,7 +462,7 @@ class KStmt:
             return f"(if {self.e1.sexpr()} ({t_s}) ({e_s}))"
         raise ValueError(self.kind)
 
-    def kee(self, indent: str = "    ") -> str:
+    def bhop(self, indent: str = "    ") -> str:
         if self.kind == "wg-barrier":
             return f"{indent}workgroup.barrier();"
         if self.kind == "assign":
@@ -510,7 +510,7 @@ class UniformCase:
         body = " ".join(s.sexpr() for s in self.stmts)
         return f"(kernel-uniform {body})" if body else "(kernel-uniform)"
 
-    def kee(self) -> str:
+    def bhop(self) -> str:
         body = "\n".join(s.bhop("    ") for s in self.stmts)
         return (
             "kernel fn eq_u32(a: u32, b: u32) u32 {\n"
