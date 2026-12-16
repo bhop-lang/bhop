@@ -271,6 +271,8 @@ fn opt_local_const_and_copy(f: mut LirFunc) {
         }
     }
     // After ICmp + BrZero -> BrCond fusion, run tight-loop unrolling, SIMD vectorization & DP forwarding.
+    opt_fold_const_slots(mut f);
+    opt_reassoc_and_strength_reduce(mut f);
     opt_unroll_strided_store(mut f);
     opt_vec_i32_minmax(mut f);
     opt_vec_i32_minmax_down(mut f);
@@ -280,6 +282,7 @@ fn opt_local_const_and_copy(f: mut LirFunc) {
     opt_forward_loop_adj_store(mut f);
     opt_shorten_extrema_feedback(mut f);
     opt_coalesce_dead_inplace(mut f);
+    opt_layout_blocks(mut f);
 }
 
 // Pass 4 & 4b: SimplifyCFG — empty-block jump threading, single-predecessor
@@ -455,11 +458,18 @@ fn opt_if_convert(f: mut LirFunc) {
     }
 }
 
+fn is_rotatable_hdr_op(op: LirOp) bool {
+    return op == .ConstI64 || op == .Copy || op == .Add || op == .Sub || op == .Mul ||
+        op == .BitAnd || op == .BitOr || op == .BitXor || op == .ShiftLeft || op == .ShiftRight ||
+        op == .ShlImm || op == .ICmp || op == .NotBool || op == .SlotAddr;
+}
+
+// Rotate empty OR pure-header `while` loops into bottom-tested loops (`latch` evaluates the
+// loop condition directly instead of jumping back to `h` every iteration).
 fn opt_rotate_loops(f: mut LirFunc) {
     let nb = f.blocks.len();
     if (nb < 2) { return; }
     for (h in (1 as usize)..nb) {
-        if (f.blocks[h].insts.len() != 0) { continue; }
         let term = f.blocks[h].term;
         let is_cond = match (term) {
             .BrCond(bc) => (bc.true_bb as usize) != h && (bc.false_bb as usize) != h,
@@ -467,10 +477,78 @@ fn opt_rotate_loops(f: mut LirFunc) {
             _ => false,
         };
         if (!is_cond) { continue; }
+        let hn = f.blocks[h].insts.len();
+        if (hn == 0) {
+            for (l in (h + 1)..nb) {
+                if let (.Br(g) = f.blocks[l].term) {
+                    if ((g.target as usize) == h) {
+                        f.blocks[l].term = term;
+                    }
+                }
+            }
+            continue;
+        }
+        // Non-empty pure-header rotation: verify all instructions in `h` are pure and their
+        // dsts are NEVER used outside `h` (so cloning `h.insts` into latch `l` with fresh vregs is exact).
+        if (hn > 6) { continue; }
+        var pure_ok = true;
+        for (inst in f.blocks[h].insts) {
+            if (!is_rotatable_hdr_op(inst.op) || inst.dst == VREG_NONE) { pure_ok = false; break; }
+            let d = inst.dst;
+            for (bi in 0..nb) {
+                if (bi == h) { continue; }
+                for (oi in f.blocks[bi].insts) {
+                    if (inst_reads_vreg(f, oi, d)) { pure_ok = false; break; }
+                }
+                if (!pure_ok) { break; }
+                match (f.blocks[bi].term) {
+                    .BrCond(bc) => { if (bc.a == d || bc.b == d) { pure_ok = false; } },
+                    .BrZero(bz) => { if (bz.a == d) { pure_ok = false; } },
+                    .Ret(rt) => { if (rt.val == d) { pure_ok = false; } },
+                    _ => {},
+                }
+                if (!pure_ok) { break; }
+            }
+            if (!pure_ok) { break; }
+        }
+        if (!pure_ok) { continue; }
         for (l in (h + 1)..nb) {
             if let (.Br(g) = f.blocks[l].term) {
                 if ((g.target as usize) == h) {
-                    f.blocks[l].term = term;
+                    // Clone `h.insts` into `l` with fresh vregs for `h`-defined dsts.
+                    var old_ds = List[u32].with_capacity(hn);
+                    var new_ds = List[u32].with_capacity(hn);
+                    for (inst in f.blocks[h].insts) {
+                        old_ds.push(inst.dst);
+                        let nv_id = f.num_vregs;
+                        f.num_vregs += 1;
+                        new_ds.push(nv_id);
+                    }
+                    for (hi in 0..hn) {
+                        var ci = f.blocks[h].insts[hi];
+                        ci.dst = new_ds[hi];
+                        for (k in 0..hi) {
+                            if (ci.a == old_ds[k]) { ci.a = new_ds[k]; }
+                            if (ci.b == old_ds[k]) { ci.b = new_ds[k]; }
+                        }
+                        f.blocks[l].insts.push(ci);
+                    }
+                    match (term) {
+                        .BrCond(bc) => {
+                            var na = bc.a; var nb_v = bc.b;
+                            for (k in 0..hn) {
+                                if (na == old_ds[k]) { na = new_ds[k]; }
+                                if (nb_v == old_ds[k]) { nb_v = new_ds[k]; }
+                            }
+                            f.blocks[l].term = .BrCond{ cond = bc.cond, a = na, b = nb_v, true_bb = bc.true_bb, false_bb = bc.false_bb };
+                        },
+                        .BrZero(bz) => {
+                            var na = bz.a;
+                            for (k in 0..hn) { if (na == old_ds[k]) { na = new_ds[k]; } }
+                            f.blocks[l].term = .BrZero{ a = na, zero_bb = bz.zero_bb, nonzero_bb = bz.nonzero_bb };
+                        },
+                        _ => {},
+                    }
                 }
             }
         }
@@ -4221,6 +4299,299 @@ fn opt_coalesce_dead_inplace(f: mut LirFunc) {
             f.blocks[bi].insts = move kept;
         }
     }
+}
+
+// Whole-function constant slot folding (mirrors `bootstrap/src/lir_opt.c:1806,2719`):
+// If a non-escaping scalar slot is written exactly once (by a dominating `Store` of a
+// `ConstI64` in block 0) with no other stores/memcpy/memzero/address-escapes, fold all
+// matching-width `Load`s from that slot to `ConstI64`.
+fn opt_fold_const_slots(f: mut LirFunc) {
+    let ns = f.slots.len();
+    let nv = f.num_vregs as usize;
+    if (ns == 0 || nv == 0 || f.blocks.len() == 0 || f.asm_sites.len() != 0) { return; }
+    var v_slot = List[i64].with_capacity(nv);
+    var v_const = List[?i64].with_capacity(nv);
+    for (_ in 0..nv) { v_slot.push(-1); v_const.push(null); }
+    for (blk in f.blocks) {
+        for (inst in blk.insts) {
+            if (inst.op == .SlotAddr && inst.imm == 0 && (inst.dst as usize) < nv && (inst.extra_a as usize) < ns) {
+                v_slot[inst.dst as usize] = inst.extra_a as i64;
+            } else if (inst.op == .ConstI64 && (inst.dst as usize) < nv) {
+                v_const[inst.dst as usize] = inst.imm;
+            }
+        }
+    }
+    var bad = List[bool].with_capacity(ns);
+    var st_cnt = List[u32].with_capacity(ns);
+    var st_val = List[i64].with_capacity(ns);
+    var st_w = List[AccessWidth].with_capacity(ns);
+    var st_in_bb0 = List[bool].with_capacity(ns);
+    for (_ in 0..ns) { bad.push(false); st_cnt.push(0); st_val.push(0); st_w.push(.Double); st_in_bb0.push(false); }
+    for (bi, blk in f.blocks) {
+        for (inst in blk.insts) {
+            if (inst.op == .Store && (inst.a as usize) < nv && v_slot[inst.a as usize] >= 0) {
+                let s = v_slot[inst.a as usize] as usize;
+                if (inst.imm != 0 || (inst.b as usize) >= nv || v_const[inst.b as usize] == null) {
+                    bad[s] = true;
+                } else {
+                    st_cnt[s] += 1;
+                    st_val[s] = v_const[inst.b as usize]!;
+                    st_w[s] = inst.width;
+                    st_in_bb0[s] = bi == 0;
+                }
+                if ((inst.b as usize) < nv && v_slot[inst.b as usize] >= 0) { bad[v_slot[inst.b as usize] as usize] = true; }
+                continue;
+            }
+            if (inst.op == .Load && (inst.a as usize) < nv && v_slot[inst.a as usize] >= 0) {
+                let s = v_slot[inst.a as usize] as usize;
+                if (inst.imm != 0) { bad[s] = true; }
+                continue;
+            }
+            // Any other use of a slot address escapes or mutates it.
+            if (inst.a != VREG_NONE && (inst.a as usize) < nv && v_slot[inst.a as usize] >= 0) { bad[v_slot[inst.a as usize] as usize] = true; }
+            if (inst.b != VREG_NONE && (inst.b as usize) < nv && v_slot[inst.b as usize] >= 0) { bad[v_slot[inst.b as usize] as usize] = true; }
+            if (lir_op_is_call(inst.op)) {
+                let astart = inst.extra_a as usize;
+                for (ai in 0..(inst.extra_b as usize)) {
+                    let ar = f.call_args[astart + ai];
+                    if (ar != VREG_NONE && (ar as usize) < nv && v_slot[ar as usize] >= 0) { bad[v_slot[ar as usize] as usize] = true; }
+                }
+            }
+        }
+    }
+    // Fold Load from single-write bb0 constant slots (after bb0's store).
+    for (bi in (1 as usize)..f.blocks.len()) {
+        for (ii in 0..f.blocks[bi].insts.len()) {
+            let inst = f.blocks[bi].insts[ii];
+            if (inst.op == .Load && inst.imm == 0 && (inst.a as usize) < nv && v_slot[inst.a as usize] >= 0) {
+                let s = v_slot[inst.a as usize] as usize;
+                if (!bad[s] && st_cnt[s] == 1 && st_in_bb0[s] && (inst.width as u8) == (st_w[s] as u8) && !inst.signed_load) {
+                    f.blocks[bi].insts[ii] = LirInst.make(.ConstI64, inst.dst, VREG_NONE, VREG_NONE, st_val[s]);
+                }
+            }
+        }
+    }
+}
+
+// Constant pointer-offset reassociation `(base + c1) + c2 -> base + (c1 + c2)`,
+// manual rotate fusion `(x >>u r) | (x << (W - r)) -> __bhop_ror32/64`, and
+// unsigned constant-div zero-comparison strength reduction `(x /u C) == 0 -> x <u C`.
+fn opt_reassoc_and_strength_reduce(f: mut LirFunc) {
+    let nv = f.num_vregs as usize;
+    if (nv == 0 || f.asm_sites.len() != 0) { return; }
+    var cval = List[?i64].with_capacity(nv);
+    var def_cnt = List[u32].with_capacity(nv);
+    for (_ in 0..nv) { cval.push(null); def_cnt.push(0); }
+    for (blk in f.blocks) {
+        for (inst in blk.insts) {
+            if (lir_op_has_dst(inst.op) && (inst.dst as usize) < nv) {
+                def_cnt[inst.dst as usize] += 1;
+                if (inst.op == .ConstI64) { cval[inst.dst as usize] = inst.imm; }
+            }
+        }
+    }
+    for (v in 0..nv) {
+        if (def_cnt[v] != 1) { cval[v] = null; }
+    }
+
+    for (bi in 0..f.blocks.len()) {
+        let n = f.blocks[bi].insts.len();
+        for (ii in 0..n) {
+            let inst = f.blocks[bi].insts[ii];
+            // 1. Constant pointer-offset reassociation: `t = Add(base, c1); d = Add(t, c2)` -> `d = Add(base, c1+c2)`
+            if (inst.op == .Add && inst.imm == 0 && (inst.a as usize) < nv && (inst.b as usize) < nv) {
+                var inner_v = VREG_NONE;
+                var c2: ?i64 = null;
+                if (cval[inst.b as usize] != null) { inner_v = inst.a; c2 = cval[inst.b as usize]; }
+                else if (cval[inst.a as usize] != null) { inner_v = inst.b; c2 = cval[inst.a as usize]; }
+                if (c2 != null && inner_v != VREG_NONE) {
+                    var k = ii;
+                    while (k > 0) {
+                        k -= 1;
+                        let prev = f.blocks[bi].insts[k];
+                        if (prev.dst == inner_v) {
+                            if (prev.op == .Add && prev.imm == 0 && (prev.a as usize) < nv && (prev.b as usize) < nv) {
+                                var base_v = VREG_NONE;
+                                var c1: ?i64 = null;
+                                if (cval[prev.b as usize] != null) { base_v = prev.a; c1 = cval[prev.b as usize]; }
+                                else if (cval[prev.a as usize] != null) { base_v = prev.b; c1 = cval[prev.a as usize]; }
+                                if (c1 != null && base_v != VREG_NONE) {
+                                    let sum = c1! +% c2!;
+                                    let nc = f.num_vregs;
+                                    f.num_vregs += 1;
+                                    // Emit ConstI64(nc, sum) right before rewriting inst; safe to insert via swap-push?
+                                    // Even simpler: if sum == 0, `Copy(base_v)`!
+                                    if (sum == 0) {
+                                        f.blocks[bi].insts[ii] = LirInst.make(.Copy, inst.dst, base_v, VREG_NONE, 0);
+                                        f.num_vregs -= 1;
+                                    } else {
+                                        // Find if `sum` already exists as a ConstI64 in `bi` before `ii`.
+                                        var existing_c = VREG_NONE;
+                                        for (j in 0..ii) {
+                                            if (f.blocks[bi].insts[j].op == .ConstI64 && f.blocks[bi].insts[j].imm == sum) {
+                                                existing_c = f.blocks[bi].insts[j].dst; break;
+                                            }
+                                        }
+                                        if (existing_c != VREG_NONE) {
+                                            f.blocks[bi].insts[ii] = LirInst.make(.Add, inst.dst, base_v, existing_c, 0);
+                                            f.num_vregs -= 1;
+                                        } else {
+                                            f.num_vregs -= 1;
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            // 2. Manual rotate fusion: `BitOr(ShiftRight_u(x, r), ShiftLeft(x, W - r))` -> `__bhop_ror32` / `__bhop_ror64`
+            if (inst.op == .BitOr && (inst.imm == 288 || inst.imm == 320 || inst.imm == 800 || inst.imm == 832)) {
+                let w: i64 = if (inst.imm == 288 || inst.imm == 800) 32 else 64;
+                var sh_r_x = VREG_NONE; var sh_r_k: i64 = -1;
+                var sh_l_x = VREG_NONE; var sh_l_k: i64 = -1;
+                var r_amt_v = VREG_NONE;
+                for (side in 0..(2 as usize)) {
+                    let op_v = if (side == 0) inst.a else inst.b;
+                    var k = ii;
+                    while (k > 0) {
+                        k -= 1;
+                        let pi = f.blocks[bi].insts[k];
+                        if (pi.dst == op_v) {
+                            if (pi.op == .ShiftRight && (pi.imm & 256) != 0 && (pi.b as usize) < nv && cval[pi.b as usize] != null) {
+                                sh_r_x = pi.a; sh_r_k = cval[pi.b as usize]!; r_amt_v = pi.b;
+                            } else if (pi.op == .ShiftLeft && (pi.b as usize) < nv && cval[pi.b as usize] != null) {
+                                sh_l_x = pi.a; sh_l_k = cval[pi.b as usize]!;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (sh_r_x != VREG_NONE && sh_r_x == sh_l_x && sh_r_k > 0 && sh_l_k > 0 && sh_r_k + sh_l_k == w) {
+                    let ext_idx = f.extern_names.len() as i64;
+                    f.extern_names.push(if (w == 32) "__bhop_ror32" else "__bhop_ror64");
+                    let astart = f.call_args.len() as u32;
+                    f.call_args.push(sh_r_x);
+                    f.call_args.push(r_amt_v);
+                    var rc = LirInst.make(.CallExternal, inst.dst, VREG_NONE, VREG_NONE, ext_idx);
+                    rc.extra_a = astart;
+                    rc.extra_b = 2;
+                    f.blocks[bi].insts[ii] = rc;
+                }
+            }
+            // 3. Unsigned constant-div zero-comparison SR: `ICmp(Eq/Ne, SDiv_u(x, C), 0)` -> `ICmp(Ult/Uge, x, C)`
+            if (inst.op == .ICmp && (inst.cond == .Eq || inst.cond == .Ne) && (inst.a as usize) < nv && (inst.b as usize) < nv) {
+                var div_v = VREG_NONE;
+                if (cval[inst.b as usize] != null && cval[inst.b as usize]! == 0) { div_v = inst.a; }
+                else if (cval[inst.a as usize] != null && cval[inst.a as usize]! == 0) { div_v = inst.b; }
+                if (div_v != VREG_NONE) {
+                    var k = ii;
+                    while (k > 0) {
+                        k -= 1;
+                        let pi = f.blocks[bi].insts[k];
+                        if (pi.dst == div_v) {
+                            if (pi.op == .SDiv && (pi.imm & 256) != 0 && (pi.b as usize) < nv && cval[pi.b as usize] != null && cval[pi.b as usize]! > 0) {
+                                var nc = inst;
+                                nc.cond = if (inst.cond == .Eq) .Ult else .Uge;
+                                nc.a = pi.a;
+                                nc.b = pi.b;
+                                f.blocks[bi].insts[ii] = nc;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Hot-trace greedy basic-block layout (mirrors `bootstrap/src/lir_opt.c:4239`):
+// Places loop bodies contiguously with their headers and sinks cold `.Unreachable` / panic
+// blocks to the end of the function so hot fallthrough paths need zero unconditional branches.
+fn opt_layout_blocks(f: mut LirFunc) {
+    let nb = f.blocks.len();
+    if (nb <= 2) { return; }
+
+    // Identify cold blocks (ending in `.Unreachable`, e.g. panic/trap stubs).
+    var is_cold = List[bool].with_capacity(nb);
+    var depth = List[u32].with_capacity(nb);
+    for (bi in 0..nb) {
+        is_cold.push(f.blocks[bi].term is .Unreachable);
+        depth.push(0);
+    }
+    for (bi in 0..nb) {
+        let e = successors(f.blocks[bi].term);
+        for (k in 0..e.count) {
+            let t = e.targets[k];
+            if (t <= bi) {
+                var j = t;
+                while (j <= bi) { depth[j] += 1; j += 1; }
+            }
+        }
+    }
+
+    var placed = List[bool].with_capacity(nb);
+    for (_ in 0..nb) { placed.push(false); }
+    var order = List[usize].with_capacity(nb);
+
+    // Greedy trace builder starting from block 0, then remaining hot blocks, then cold blocks.
+    for (pass in 0..(2 as usize)) {
+        for (seed in 0..nb) {
+            if (placed[seed]) { continue; }
+            if (pass == 0 && is_cold[seed]) { continue; }
+            var cur = seed;
+            while (true) {
+                placed[cur] = true;
+                order.push(cur);
+                let e = successors(f.blocks[cur].term);
+                if (e.count == 0) { break; }
+                var next_b: usize = nb;
+                if (e.count == 1) {
+                    let t = e.targets[0];
+                    if (t < nb && !placed[t] && (pass == 1 || !is_cold[t])) { next_b = t; }
+                } else {
+                    let t0 = e.targets[0];
+                    let t1 = e.targets[1];
+                    let ok0 = t0 < nb && !placed[t0] && (pass == 1 || !is_cold[t0]);
+                    let ok1 = t1 < nb && !placed[t1] && (pass == 1 || !is_cold[t1]);
+                    if (ok0 && ok1) {
+                        // Prefer staying inside the same or deeper loop!
+                        next_b = if (depth[t1] > depth[t0]) t1 else t0;
+                    } else if (ok0) {
+                        next_b = t0;
+                    } else if (ok1) {
+                        next_b = t1;
+                    }
+                }
+                if (next_b >= nb) { break; }
+                cur = next_b;
+            }
+        }
+    }
+    if (order.len() != nb) { return; }
+    var changed = false;
+    for (i in 0..nb) { if (order[i] != i) { changed = true; break; } }
+    if (!changed) { return; }
+
+    var remap = List[u32].with_capacity(nb);
+    for (_ in 0..nb) { remap.push(0); }
+    for (ni, old_bi in order) { remap[old_bi] = ni as u32; }
+
+    var new_blocks = List[LirBlock].with_capacity(nb);
+    for (ni, old_bi in order) {
+        var blk = replace(mut f.blocks[old_bi], LirBlock{ id = 0, insts = List[LirInst].new(), term = .Unreachable });
+        blk.id = ni as u32;
+        match (blk.term) {
+            .Br(br) => { blk.term = .Br{ target = remap[br.target as usize] }; },
+            .BrCond(bc) => { blk.term = .BrCond{ cond = bc.cond, a = bc.a, b = bc.b, true_bb = remap[bc.true_bb as usize], false_bb = remap[bc.false_bb as usize] }; },
+            .BrZero(bz) => { blk.term = .BrZero{ a = bz.a, zero_bb = remap[bz.zero_bb as usize], nonzero_bb = remap[bz.nonzero_bb as usize] }; },
+            _ => {},
+        }
+        new_blocks.push(move blk);
+    }
+    f.blocks = move new_blocks;
 }
 
 // Dead code elimination for pure instructions with zero uses.
