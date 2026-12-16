@@ -3090,6 +3090,376 @@ fn opt_local_cse(f: mut LirFunc) {
     }
 }
 
+struct SroaField {
+    off: i64;
+    width: u8; // LirWidth as u8 (0=Byte, 1=Half, 2=Word, 3=Double)
+    vreg: u32;
+}
+
+// Scalar Replacement of Aggregates & Slot-to-Vreg Promotion (mirrors `bootstrap/src/lir_opt_ssa.c:57` + `mem2reg`).
+// Splits non-escaping local slots (`size <= 64`) into disjoint scalar field vregs so SSA passes
+// (SCCP, GVN, Ranges, SimplifyCFG) fold drop flags, slice/str temporaries, Option/Result tags,
+// and scalar locals directly in registers without stack traffic or Memcpy chains.
+fn opt_sroa_promote(f: mut LirFunc) {
+    let ns = f.slots.len();
+    if (ns == 0 || f.blocks.len() == 0 || f.asm_sites.len() != 0) { return; }
+    let nv = f.num_vregs as usize;
+
+    var sroa_ok = List[bool].with_capacity(ns);
+    var s_needs_words = List[bool].with_capacity(ns);
+    for (s in 0..ns) {
+        let sz = f.slots[s].size;
+        sroa_ok.push(sz > 0 && sz <= 64);
+        s_needs_words.push(false);
+    }
+    for (hs in f.param_hfa_slots) {
+        if ((hs as usize) < ns) { sroa_ok[hs as usize] = false; }
+    }
+
+    // 1. Identify single-def ConstI64 values and single-def vreg definitions.
+    var def_cnt = List[u8].with_capacity(nv);
+    var c_val = List[?i64].with_capacity(nv);
+    for (_ in 0..nv) { def_cnt.push(0); c_val.push(null); }
+    for (p in 0..((f.num_params as usize) + 2)) { if (p < nv) { def_cnt[p] = 2; } }
+    for (blk in f.blocks) {
+        for (inst in blk.insts) {
+            if (lir_op_has_dst(inst.op) && vreg_defined(inst.dst, nv)) {
+                let d = inst.dst as usize;
+                if (def_cnt[d] < 2) { def_cnt[d] += 1; }
+                if (inst.op == .ConstI64 && def_cnt[d] == 1) { c_val[d] = inst.imm; }
+                else { c_val[d] = null; }
+            }
+        }
+    }
+
+    // 2. Track exact `(slot, off)` for single-def SlotAddr / Copy / Add(slot, const) vregs.
+    var v_slot = List[u32].with_capacity(nv);
+    var v_off = List[i64].with_capacity(nv);
+    for (_ in 0..nv) { v_slot.push(VREG_NONE); v_off.push(0); }
+    for (blk in f.blocks) {
+        for (inst in blk.insts) {
+            if (inst.op == .SlotAddr && vreg_defined(inst.dst, nv) && (inst.extra_a as usize) < ns) {
+                let s = inst.extra_a as usize;
+                if (def_cnt[inst.dst as usize] == 1 && inst.imm >= 0 && inst.imm <= (f.slots[s].size as i64)) {
+                    v_slot[inst.dst as usize] = inst.extra_a;
+                    v_off[inst.dst as usize] = inst.imm;
+                } else {
+                    sroa_ok[s] = false;
+                }
+            }
+        }
+    }
+    // Propagate through single-def Copy and Add(slot_v, const).
+    var prop_changed = true;
+    while (prop_changed) {
+        prop_changed = false;
+        for (blk in f.blocks) {
+            for (inst in blk.insts) {
+                if (!lir_op_has_dst(inst.op) || !vreg_defined(inst.dst, nv)) { continue; }
+                let d = inst.dst as usize;
+                if (v_slot[d] != VREG_NONE) { continue; }
+                if (inst.op == .Copy && vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) {
+                    let s = v_slot[inst.a as usize];
+                    if (def_cnt[d] == 1) {
+                        v_slot[d] = s;
+                        v_off[d] = v_off[inst.a as usize];
+                        prop_changed = true;
+                    } else {
+                        sroa_ok[s as usize] = false;
+                    }
+                } else if (inst.op == .Add && (inst.imm == 0 || inst.imm == 64 || inst.imm == 320 || inst.imm == 832) &&
+                    vreg_defined(inst.a, nv) && vreg_defined(inst.b, nv)) {
+                    var sv: u32 = VREG_NONE;
+                    var cv: ?i64 = null;
+                    if (v_slot[inst.a as usize] != VREG_NONE && v_slot[inst.b as usize] == VREG_NONE) {
+                        sv = inst.a; cv = c_val[inst.b as usize];
+                    } else if (v_slot[inst.b as usize] != VREG_NONE && v_slot[inst.a as usize] == VREG_NONE) {
+                        sv = inst.b; cv = c_val[inst.a as usize];
+                    }
+                    if (sv != VREG_NONE) {
+                        let s = v_slot[sv as usize];
+                        if (def_cnt[d] == 1 && cv != null && cv! >= 0 && v_off[sv as usize] + cv! <= (f.slots[s as usize].size as i64)) {
+                            v_slot[d] = s;
+                            v_off[d] = v_off[sv as usize] + cv!;
+                            prop_changed = true;
+                        } else {
+                            sroa_ok[s as usize] = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Collect disjoint scalar fields per slot and disqualify escaping / incompatible slots.
+    var s_fields = List[List[SroaField]].with_capacity(ns);
+    for (_ in 0..ns) { s_fields.push(List[SroaField].new()); }
+
+    for (blk in f.blocks) {
+        for (inst in blk.insts) {
+            if (inst.op == .SlotAddr) { continue; }
+            if (inst.op == .Copy && vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE &&
+                vreg_defined(inst.dst, nv) && v_slot[inst.dst as usize] == v_slot[inst.a as usize]) {
+                continue;
+            }
+            if (inst.op == .Add && vreg_defined(inst.dst, nv) && v_slot[inst.dst as usize] != VREG_NONE) {
+                continue;
+            }
+            if ((inst.op == .Load || inst.op == .Store) && vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) {
+                let s = v_slot[inst.a as usize] as usize;
+                let off = v_off[inst.a as usize] + inst.imm;
+                let w = inst.width as u8;
+                let sz: i64 = (1 as i64) << (w as i64);
+                if (inst.op == .Store && vreg_defined(inst.b, nv) && v_slot[inst.b as usize] != VREG_NONE) {
+                    sroa_ok[v_slot[inst.b as usize] as usize] = false;
+                }
+                if (off < 0 || off + sz > (f.slots[s].size as i64) || (inst.op == .Load && inst.signed_load && w != 3)) {
+                    sroa_ok[s] = false;
+                    continue;
+                }
+                if (sroa_ok[s]) {
+                    var found = false;
+                    for (fld in s_fields[s]) {
+                        let fsz: i64 = (1 as i64) << (fld.width as i64);
+                        if (fld.off == off) {
+                            if (fld.width != w) { sroa_ok[s] = false; }
+                            found = true;
+                            break;
+                        }
+                        if (off < fld.off + fsz && fld.off < off + sz) {
+                            sroa_ok[s] = false;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found && sroa_ok[s]) {
+                        s_fields[s].push(SroaField{ off = off, width = w, vreg = VREG_NONE });
+                    }
+                }
+                continue;
+            }
+            if (inst.op == .Memzero && vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) {
+                let s = v_slot[inst.a as usize] as usize;
+                if (v_off[inst.a as usize] != 0 || inst.imm != (f.slots[s].size as i64)) {
+                    sroa_ok[s] = false;
+                }
+                continue;
+            }
+            if (inst.op == .Memcpy) {
+                let sa = if (vreg_defined(inst.a, nv)) v_slot[inst.a as usize] else VREG_NONE;
+                let sb = if (vreg_defined(inst.b, nv)) v_slot[inst.b as usize] else VREG_NONE;
+                if (sa != VREG_NONE || sb != VREG_NONE) {
+                    let ok_len = inst.imm == 8 || inst.imm == 16 || inst.imm == 24 || inst.imm == 32;
+                    if (sa != VREG_NONE && sa == sb) {
+                        sroa_ok[sa as usize] = false;
+                    } else {
+                        if (sa != VREG_NONE) {
+                            if (!ok_len || v_off[inst.a as usize] != 0 || inst.imm != (f.slots[sa as usize].size as i64)) {
+                                sroa_ok[sa as usize] = false;
+                            } else {
+                                s_needs_words[sa as usize] = true;
+                            }
+                        }
+                        if (sb != VREG_NONE) {
+                            if (!ok_len || v_off[inst.b as usize] != 0 || inst.imm != (f.slots[sb as usize].size as i64)) {
+                                sroa_ok[sb as usize] = false;
+                            } else {
+                                s_needs_words[sb as usize] = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            // Any other use of a tracked slot address disqualifies that slot.
+            if (lir_op_is_call(inst.op)) {
+                if (vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) { sroa_ok[v_slot[inst.a as usize] as usize] = false; }
+                if (vreg_defined(inst.b, nv) && v_slot[inst.b as usize] != VREG_NONE) { sroa_ok[v_slot[inst.b as usize] as usize] = false; }
+                let astart = inst.extra_a as usize;
+                for (ai in 0..(inst.extra_b as usize)) {
+                    let ar = f.call_args[astart + ai];
+                    if (vreg_defined(ar, nv) && v_slot[ar as usize] != VREG_NONE) { sroa_ok[v_slot[ar as usize] as usize] = false; }
+                }
+            } else {
+                if (vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) { sroa_ok[v_slot[inst.a as usize] as usize] = false; }
+                if (vreg_defined(inst.b, nv) && v_slot[inst.b as usize] != VREG_NONE) { sroa_ok[v_slot[inst.b as usize] as usize] = false; }
+                if (inst.op.uses_extra_a() && vreg_defined(inst.extra_a, nv) && v_slot[inst.extra_a as usize] != VREG_NONE) {
+                    sroa_ok[v_slot[inst.extra_a as usize] as usize] = false;
+                }
+                if (inst.op == .Select && vreg_defined(inst.extra_b, nv) && v_slot[inst.extra_b as usize] != VREG_NONE) {
+                    sroa_ok[v_slot[inst.extra_b as usize] as usize] = false;
+                }
+            }
+        }
+        match (blk.term) {
+            .BrCond(bc) => {
+                if (vreg_defined(bc.a, nv) && v_slot[bc.a as usize] != VREG_NONE) { sroa_ok[v_slot[bc.a as usize] as usize] = false; }
+                if (vreg_defined(bc.b, nv) && v_slot[bc.b as usize] != VREG_NONE) { sroa_ok[v_slot[bc.b as usize] as usize] = false; }
+            },
+            .BrZero(bz) => {
+                if (vreg_defined(bz.a, nv) && v_slot[bz.a as usize] != VREG_NONE) { sroa_ok[v_slot[bz.a as usize] as usize] = false; }
+            },
+            .Ret(rt) => {
+                if (vreg_defined(rt.val, nv) && v_slot[rt.val as usize] != VREG_NONE) { sroa_ok[v_slot[rt.val as usize] as usize] = false; }
+            },
+            _ => {},
+        }
+    }
+
+    // 3b. Propagate vector-slot disqualification across 16-byte Memcpy chains so 16B SIMD/crypto
+    //     slots (blake3, sha256, sha512, regex) stay intact for ARM64 Q-register promotion.
+    var vec_slot = List[bool].with_capacity(ns);
+    for (s in 0..ns) { vec_slot.push(false); }
+    for (blk in f.blocks) {
+        for (inst in blk.insts) {
+            if (inst.op == .CallExternal && (inst.imm as usize) < f.extern_names.len()) {
+                let cn = f.extern_names[inst.imm as usize];
+                if (cn.starts_with("__bhop_a64_") || cn.starts_with("__bhop_simd_")) {
+                    let astart = inst.extra_a as usize;
+                    for (ai in 0..(inst.extra_b as usize)) {
+                        let ar = f.call_args[astart + ai];
+                        if (vreg_defined(ar, nv) && v_slot[ar as usize] != VREG_NONE) {
+                            let s = v_slot[ar as usize] as usize;
+                            if (f.slots[s].size == 16) { vec_slot[s] = true; sroa_ok[s] = false; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var vp_changed = true;
+    while (vp_changed) {
+        vp_changed = false;
+        for (blk in f.blocks) {
+            for (inst in blk.insts) {
+                if (inst.op == .Memcpy && inst.imm == 16) {
+                    let sa = if (vreg_defined(inst.a, nv)) v_slot[inst.a as usize] else VREG_NONE;
+                    let sb = if (vreg_defined(inst.b, nv)) v_slot[inst.b as usize] else VREG_NONE;
+                    if (sa != VREG_NONE && sb != VREG_NONE) {
+                        if (vec_slot[sa as usize] && !vec_slot[sb as usize]) {
+                            vec_slot[sb as usize] = true; sroa_ok[sb as usize] = false; vp_changed = true;
+                        }
+                        if (vec_slot[sb as usize] && !vec_slot[sa as usize]) {
+                            vec_slot[sa as usize] = true; sroa_ok[sa as usize] = false; vp_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Finalize field lists for Memcpy-touched slots (must be pure 8-byte .Double words).
+    var any_promoted = false;
+    for (s in 0..ns) {
+        if (!sroa_ok[s]) { continue; }
+        if (s_needs_words[s]) {
+            let sz = f.slots[s].size as i64;
+            if (sz != 8 && sz != 16 && sz != 24 && sz != 32) { sroa_ok[s] = false; continue; }
+            for (fld in s_fields[s]) {
+                if (fld.width != 3 || (fld.off & 7) != 0) { sroa_ok[s] = false; break; }
+            }
+            if (!sroa_ok[s]) { continue; }
+            let nwords = (sz / 8) as usize;
+            var wf = List[SroaField].with_capacity(nwords);
+            for (wi in 0..nwords) {
+                let fv = f.num_vregs; f.num_vregs += 1;
+                wf.push(SroaField{ off = (wi as i64) * 8, width = 3, vreg = fv });
+            }
+            s_fields[s] = move wf;
+            any_promoted = true;
+        } else if (s_fields[s].len() > 0) {
+            for (fi in 0..s_fields[s].len()) {
+                let fv = f.num_vregs; f.num_vregs += 1;
+                s_fields[s][fi].vreg = fv;
+            }
+            any_promoted = true;
+        } else {
+            sroa_ok[s] = false;
+        }
+    }
+    if (!any_promoted) { return; }
+
+    // 5. Initialize all promoted field vregs to 0 at the start of bb0 so SSA is always well-defined.
+    var init_insts = List[LirInst].new();
+    for (s in 0..ns) {
+        if (!sroa_ok[s]) { continue; }
+        for (fld in s_fields[s]) {
+            init_insts.push(LirInst.make(.ConstI64, fld.vreg, VREG_NONE, VREG_NONE, 0));
+        }
+    }
+
+    // 6. Rewrite Load / Store / Memzero / Memcpy on promoted slots into vreg ops.
+    for (bi in 0..f.blocks.len()) {
+        var out = List[LirInst].with_capacity(f.blocks[bi].insts.len() + (if (bi == 0) init_insts.len() else 0));
+        if (bi == 0) {
+            for (ii in init_insts) { out.push(ii); }
+        }
+        for (inst in f.blocks[bi].insts) {
+            if (inst.op == .Load && vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE && sroa_ok[v_slot[inst.a as usize] as usize]) {
+                let s = v_slot[inst.a as usize] as usize;
+                let off = v_off[inst.a as usize] + inst.imm;
+                var fv: u32 = VREG_NONE;
+                for (fld in s_fields[s]) { if (fld.off == off) { fv = fld.vreg; break; } }
+                if (fv != VREG_NONE) {
+                    out.push(LirInst.make(.Copy, inst.dst, fv, VREG_NONE, 0));
+                    continue;
+                }
+            } else if (inst.op == .Store && vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE && sroa_ok[v_slot[inst.a as usize] as usize]) {
+                let s = v_slot[inst.a as usize] as usize;
+                let off = v_off[inst.a as usize] + inst.imm;
+                var fv: u32 = VREG_NONE;
+                var fw: u8 = 3;
+                for (fld in s_fields[s]) { if (fld.off == off) { fv = fld.vreg; fw = fld.width; break; } }
+                if (fv != VREG_NONE) {
+                    if (fw == 3) {
+                        out.push(LirInst.make(.Copy, fv, inst.b, VREG_NONE, 0));
+                    } else {
+                        let mask: i64 = if (fw == 0) 0xFF else if (fw == 1) 0xFFFF else 0xFFFFFFFF;
+                        let mc = f.num_vregs; f.num_vregs += 1;
+                        out.push(LirInst.make(.ConstI64, mc, VREG_NONE, VREG_NONE, mask));
+                        out.push(LirInst.make(.BitAnd, fv, inst.b, mc, 0));
+                    }
+                    continue;
+                }
+            } else if (inst.op == .Memzero && vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE && sroa_ok[v_slot[inst.a as usize] as usize]) {
+                let s = v_slot[inst.a as usize] as usize;
+                for (fld in s_fields[s]) {
+                    out.push(LirInst.make(.ConstI64, fld.vreg, VREG_NONE, VREG_NONE, 0));
+                }
+                continue;
+            } else if (inst.op == .Memcpy) {
+                let sa = if (vreg_defined(inst.a, nv)) v_slot[inst.a as usize] else VREG_NONE;
+                let sb = if (vreg_defined(inst.b, nv)) v_slot[inst.b as usize] else VREG_NONE;
+                let a_ok = sa != VREG_NONE && sroa_ok[sa as usize];
+                let b_ok = sb != VREG_NONE && sroa_ok[sb as usize];
+                if (a_ok && b_ok) {
+                    let nwords = s_fields[sa as usize].len();
+                    for (wi in 0..nwords) {
+                        out.push(LirInst.make(.Copy, s_fields[sa as usize][wi].vreg, s_fields[sb as usize][wi].vreg, VREG_NONE, 0));
+                    }
+                    continue;
+                } else if (b_ok) {
+                    for (fld in s_fields[sb as usize]) {
+                        var st = LirInst.make(.Store, VREG_NONE, inst.a, fld.vreg, fld.off);
+                        st.width = .Double;
+                        out.push(st);
+                    }
+                    continue;
+                } else if (a_ok) {
+                    for (fld in s_fields[sa as usize]) {
+                        var ld = LirInst.make(.Load, fld.vreg, inst.b, VREG_NONE, fld.off);
+                        ld.width = .Double;
+                        out.push(ld);
+                    }
+                    continue;
+                }
+            }
+            out.push(inst);
+        }
+        f.blocks[bi].insts = move out;
+    }
+}
+
 // Dead code elimination for pure instructions with zero uses.
 fn dce_round(f: mut LirFunc, uses: []u32) bool {
     let nv = f.num_vregs as usize;
