@@ -110,6 +110,16 @@ fn Arm64Asm.normalize_int(mut self, r: u32, width: u32, is_signed: bool) {
     }
 }
 
+fn a64_bitmask_ones(v: i64) u32 {
+    if (v <= 0) { return 0; }
+    let u = v as u64;
+    if ((u & (u + 1)) != 0) { return 0; }
+    var k: u32 = 0;
+    var t = u;
+    while (t != 0) { k += 1; t >>= 1; }
+    return if (k >= 1 && k <= 63) k else 0;
+}
+
 fn Arm64Asm.emit_scalar_arith(mut self, inst: LirInst, mode: u64, rd: u32, rn: u32, rm: u32, const_b: ?i64, traps: mut List[Arm64TrapStub]) {
     let width = (mode & 255) as u32;
     let op = (mode >> 16) as u8;
@@ -117,6 +127,28 @@ fn Arm64Asm.emit_scalar_arith(mut self, inst: LirInst, mode: u64, rd: u32, rn: u
     let wrapping = (mode & 512) != 0;
 
     if (op == b'&' || op == b'|' || op == b'^') {
+        if (op == b'&' && const_b != null) {
+            let k = a64_bitmask_ones(const_b!);
+            if (k != 0) {
+                self.emit(0x92400000 | ((k - 1) << 10) | ((rn & 31) << 5) | (rd & 31)); // AND Xd, Xn, #((1<<k)-1)
+                if (width < 64 && (is_signed || k > width)) { self.normalize_int(rd, width, is_signed); }
+                return;
+            }
+        }
+        if (op == b'^' && const_b != null && (const_b! == -1 || (width == 32 && !is_signed && const_b! == 0xFFFFFFFF))) {
+            if (width == 32 && !is_signed) {
+                self.emit(0x2A2003E0 | ((rn & 31) << 16) | (rd & 31)); // MVN Wd, Wn
+                return;
+            }
+            self.emit(0xAA2003E0 | ((rn & 31) << 16) | (rd & 31)); // MVN Xd, Xn
+            self.normalize_int(rd, width, is_signed);
+            return;
+        }
+        if (width == 32 && !is_signed) {
+            let base: u32 = if (op == b'&') 0x0A000000 else if (op == b'|') 0x2A000000 else 0x4A000000;
+            self.emit(base | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+            return;
+        }
         let base: u32 = if (op == b'&') 0x8A000000 else if (op == b'|') 0xAA000000 else 0xCA000000;
         self.emit(base | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
         self.normalize_int(rd, width, is_signed);
@@ -1024,6 +1056,10 @@ pub fn emit_arm64_aot(m: LirModule, target: TargetSpec) AOTObject {
         var uses_overflow = false;
         var overflow_span: ?Span = null;
         var traps = List[Arm64TrapStub].new();
+        // Compute per-vreg use counts for ARM64 shifted-register Load/Store fusion.
+        var a64_vuses = List[u32].new();
+        lir_use_counts(f, mut a64_vuses);
+
         // Emit hot blocks first, sinking cold `.Unreachable` (panic/trap) blocks to the end
         // so hot loops stay contiguous in I-cache and bounds checks fall through without taken jumps.
         var emit_order = List[usize].with_capacity(f.blocks.len());
@@ -1042,7 +1078,116 @@ pub fn emit_arm64_aot(m: LirModule, target: TargetSpec) AOTObject {
             let sched_l0 = asm.label_pos.len();
             let sched_f0 = asm.fixups.len();
 
-            for (inst in f.blocks[bi].insts) {
+            // Per-block ARM64 shifted-register Load/Store fusion:
+            //   [scaled = Mul(idx, 1<<shift) | ShiftLeft(idx, shift)] -> addr = Add(base, scaled) -> Load/Store(addr, imm=0)
+            let nbi = f.blocks[bi].insts.len();
+            var skip_inst = List[bool].with_capacity(nbi);
+            var fused_base = List[u32].with_capacity(nbi);
+            var fused_idx = List[u32].with_capacity(nbi);
+            var fused_scaled = List[bool].with_capacity(nbi);
+            for (_ in 0..nbi) {
+                skip_inst.push(false);
+                fused_base.push(VREG_NONE);
+                fused_idx.push(VREG_NONE);
+                fused_scaled.push(false);
+            }
+            if (f.asm_sites.len() == 0 && nbi >= 2) {
+                for (ii in 1..nbi) {
+                    let li = f.blocks[bi].insts[ii];
+                    if ((li.op != .Load && li.op != .Store) || li.imm != 0 || (li.a as usize) >= nv) { continue; }
+                    if (li.op == .Store && li.a == li.b) { continue; }
+                    if (a64_vuses[li.a as usize] != 1) { continue; }
+                    let shift = li.width as u32;
+                    let scale: i64 = (1 as i64) << (shift as i64);
+                    // Find defining Add for li.a in this block before ii.
+                    var add_ii: i64 = -1;
+                    var j = ii;
+                    while (j > 0) {
+                        j -= 1;
+                        if (lir_op_has_dst(f.blocks[bi].insts[j].op) && f.blocks[bi].insts[j].dst == li.a) {
+                            add_ii = j as i64;
+                            break;
+                        }
+                    }
+                    if (add_ii < 0) { continue; }
+                    let ai = f.blocks[bi].insts[add_ii as usize];
+                    if (ai.op != .Add || (ai.imm != 0 && ai.imm != 64 && ai.imm != 320)) { continue; }
+                    if ((ai.a as usize) >= nv || (ai.b as usize) >= nv) { continue; }
+                    // Check for scaled index on either operand of Add.
+                    var ok_base: u32 = VREG_NONE;
+                    var ok_idx: u32 = VREG_NONE;
+                    var ok_scaled = false;
+                    var sc_ii: i64 = -1;
+                    if (shift > 0) {
+                        for (side in 0..(2 as usize)) {
+                            let cand_sc = if (side == 0) ai.b else ai.a;
+                            let cand_base = if (side == 0) ai.a else ai.b;
+                            if (a64_vuses[cand_sc as usize] != 1) { continue; }
+                            var k = add_ii as usize;
+                            var found_sc: i64 = -1;
+                            while (k > 0) {
+                                k -= 1;
+                                if (lir_op_has_dst(f.blocks[bi].insts[k].op) && f.blocks[bi].insts[k].dst == cand_sc) {
+                                    found_sc = k as i64;
+                                    break;
+                                }
+                            }
+                            if (found_sc < 0) { continue; }
+                            let si = f.blocks[bi].insts[found_sc as usize];
+                            var c_idx: u32 = VREG_NONE;
+                            if (si.op == .Mul && (si.imm == 0 || si.imm == 64 || si.imm == 320) && (si.a as usize) < nv && (si.b as usize) < nv) {
+                                if (const_val[si.b as usize] != null && const_val[si.b as usize]! == scale) { c_idx = si.a; }
+                                else if (const_val[si.a as usize] != null && const_val[si.a as usize]! == scale) { c_idx = si.b; }
+                            } else if (si.op == .ShiftLeft && (si.imm == 0 || si.imm == 64 || si.imm == 320) && (si.a as usize) < nv && (si.b as usize) < nv) {
+                                if (const_val[si.b as usize] != null && const_val[si.b as usize]! == (shift as i64)) { c_idx = si.a; }
+                            }
+                            if (c_idx != VREG_NONE) {
+                                ok_base = cand_base;
+                                ok_idx = c_idx;
+                                ok_scaled = true;
+                                sc_ii = found_sc;
+                                break;
+                            }
+                        }
+                    } else {
+                        ok_base = ai.a;
+                        ok_idx = ai.b;
+                        ok_scaled = false;
+                    }
+                    if (ok_base == VREG_NONE || ok_idx == VREG_NONE) { continue; }
+                    // Verify neither ok_base nor ok_idx (nor their physical reg / spill slot) is clobbered
+                    // between their definition and the Load/Store at ii.
+                    let start_chk: usize = if (sc_ii >= 0) (sc_ii as usize) + 1 else (add_ii as usize) + 1;
+                    let pb = if ((ok_base as usize) < ra.preg.len()) ra.preg[ok_base as usize] else REG_SPILLED;
+                    let pi_r = if ((ok_idx as usize) < ra.preg.len()) ra.preg[ok_idx as usize] else REG_SPILLED;
+                    let sb = if ((ok_base as usize) < ra.spill_slot.len()) ra.spill_slot[ok_base as usize] else VREG_NONE;
+                    let si_s = if ((ok_idx as usize) < ra.spill_slot.len()) ra.spill_slot[ok_idx as usize] else VREG_NONE;
+                    var clobbered = false;
+                    for (m in start_chk..ii) {
+                        let mi = f.blocks[bi].insts[m];
+                        if (lir_op_is_call(mi.op) || mi.op == .Assembly) { clobbered = true; break; }
+                        if (lir_op_has_dst(mi.op) && (mi.dst as usize) < nv) {
+                            let md = mi.dst;
+                            if (md == ok_base || md == ok_idx) { clobbered = true; break; }
+                            let mp = if ((md as usize) < ra.preg.len()) ra.preg[md as usize] else REG_SPILLED;
+                            let ms = if ((md as usize) < ra.spill_slot.len()) ra.spill_slot[md as usize] else VREG_NONE;
+                            if (pb != REG_SPILLED && mp == pb) { clobbered = true; break; }
+                            if (pi_r != REG_SPILLED && mp == pi_r) { clobbered = true; break; }
+                            if (pb == REG_SPILLED && sb != VREG_NONE && ms == sb) { clobbered = true; break; }
+                            if (pi_r == REG_SPILLED && si_s != VREG_NONE && ms == si_s) { clobbered = true; break; }
+                        }
+                    }
+                    if (clobbered) { continue; }
+                    skip_inst[add_ii as usize] = true;
+                    if (sc_ii >= 0) { skip_inst[sc_ii as usize] = true; }
+                    fused_base[ii] = ok_base;
+                    fused_idx[ii] = ok_idx;
+                    fused_scaled[ii] = ok_scaled;
+                }
+            }
+
+            for (ii, inst in f.blocks[bi].insts) {
+                if (skip_inst[ii]) { continue; }
                 let op = inst.op;
                 let arithmetic = scalar_arithmetic_mode(inst);
                 if (op == .ConstI64) {
@@ -1069,14 +1214,17 @@ pub fn emit_arm64_aot(m: LirModule, target: TargetSpec) AOTObject {
                     var ca: ?i64 = if ((inst.a as usize) < nv) const_val[inst.a as usize] else null;
                     var va = inst.a;
                     var vb = inst.b;
-                    if (a_op == b'+' && !(cb != null && cb! >= 0 && cb! < 4096) && (ca != null && ca! >= 0 && ca! < 4096)) {
+                    if ((a_op == b'+' && !(cb != null && cb! >= 0 && cb! < 4096) && (ca != null && ca! >= 0 && ca! < 4096)) ||
+                        ((a_op == b'&' || a_op == b'^') && cb == null && ca != null)) {
                         va = inst.b;
                         vb = inst.a;
                         cb = ca;
                     }
                     let rn = asm.vreg_in(9, va, ra);
                     let skip_rm = ((a_op == b'+' || a_op == b'-') && (a_w == 32 || a_w == 64) && cb != null && cb! >= 0 && cb! < 4096) ||
-                        ((a_op == b'<' || a_op == b'>') && cb != null && cb! >= 0 && cb! < (a_w as i64));
+                        ((a_op == b'<' || a_op == b'>') && cb != null && cb! >= 0 && cb! < (a_w as i64)) ||
+                        (a_op == b'&' && cb != null && a64_bitmask_ones(cb!) != 0) ||
+                        (a_op == b'^' && cb != null && (cb! == -1 || (a_w == 32 && (arithmetic & 256) != 0 && cb! == 0xFFFFFFFF)));
                     let rm: u32 = if (skip_rm) 10 else asm.vreg_in(10, vb, ra);
                     let rd = asm.vreg_dst(inst.dst, 9, ra);
                     asm.emit_scalar_arith(inst, arithmetic, rd, rn, rm, cb, mut traps);
@@ -1185,12 +1333,24 @@ pub fn emit_arm64_aot(m: LirModule, target: TargetSpec) AOTObject {
                     uses_overflow = true;
                     asm.finish_dst(rd, inst.dst, ra);
                 } else if (op == .BitAnd || op == .BitOr || op == .BitXor) {
-                    let rn = asm.vreg_in(9, inst.a, ra);
-                    let rm = asm.vreg_in(10, inst.b, ra);
+                    var va = inst.a;
+                    var vb = inst.b;
+                    var cb: ?i64 = if ((vb as usize) < nv) const_val[vb as usize] else null;
+                    let ca: ?i64 = if ((va as usize) < nv) const_val[va as usize] else null;
+                    if (cb == null && ca != null) { va = inst.b; vb = inst.a; cb = ca; }
+                    let rn = asm.vreg_in(9, va, ra);
                     let rd = asm.vreg_dst(inst.dst, 9, ra);
-                    if (op == .BitAnd) { asm.and_reg(rd, rn, rm); }
-                    else if (op == .BitOr) { asm.orr_reg(rd, rn, rm); }
-                    else { asm.eor_reg(rd, rn, rm); }
+                    if (op == .BitAnd && cb != null && a64_bitmask_ones(cb!) != 0) {
+                        let k = a64_bitmask_ones(cb!);
+                        asm.emit(0x92400000 | ((k - 1) << 10) | ((rn & 31) << 5) | (rd & 31));
+                    } else if (op == .BitXor && cb != null && cb! == -1) {
+                        asm.emit(0xAA2003E0 | ((rn & 31) << 16) | (rd & 31));
+                    } else {
+                        let rm = asm.vreg_in(10, vb, ra);
+                        if (op == .BitAnd) { asm.and_reg(rd, rn, rm); }
+                        else if (op == .BitOr) { asm.orr_reg(rd, rn, rm); }
+                        else { asm.eor_reg(rd, rn, rm); }
+                    }
                     asm.finish_dst(rd, inst.dst, ra);
                 } else if (op == .NotBool) {
                     let rn = asm.vreg_in(9, inst.a, ra);
@@ -1338,21 +1498,28 @@ pub fn emit_arm64_aot(m: LirModule, target: TargetSpec) AOTObject {
                     }
                     asm.finish_dst(rd, inst.dst, ra);
                 } else if (op == .Load) {
-                    let base = asm.vreg_in(9, inst.a, ra);
-                    let rd = asm.vreg_dst(inst.dst, 10, ra);
                     let shift = inst.width as u32;
-                    let scale: i64 = (1 as i64) << (shift as i64);
                     let size = shift << 30;
-                    if (inst.imm >= 0 && (inst.imm & (scale - 1)) == 0 && (inst.imm >> (shift as i64)) < 4096) {
-                        let imm12 = (inst.imm >> (shift as i64)) as u32;
-                        asm.emit(size | 0x39400000 | (imm12 << 10) | ((base & 31) << 5) | (rd & 31));
-                    } else if (inst.imm >= -256 && inst.imm <= 255) {
-                        let imm9 = (i64_bits(inst.imm) as u32) & 0x1FF;
-                        asm.emit(size | 0x38400000 | (imm9 << 12) | ((base & 31) << 5) | (rd & 31));
+                    let rd = asm.vreg_dst(inst.dst, 10, ra);
+                    if (fused_base[ii] != VREG_NONE) {
+                        let base = asm.vreg_in(9, fused_base[ii], ra);
+                        let idx = asm.vreg_in(11, fused_idx[ii], ra);
+                        let s_bit: u32 = if (fused_scaled[ii]) 0x1000 else 0;
+                        asm.emit(size | 0x38606800 | s_bit | ((idx & 31) << 16) | ((base & 31) << 5) | (rd & 31));
                     } else {
-                        asm.mov_imm64(11, i64_bits(inst.imm));
-                        asm.add_reg(9, base, 11);
-                        asm.emit(size | 0x39400120 | (rd & 31)); // LDR[B/H/W/X] Rd, [X9]
+                        let base = asm.vreg_in(9, inst.a, ra);
+                        let scale: i64 = (1 as i64) << (shift as i64);
+                        if (inst.imm >= 0 && (inst.imm & (scale - 1)) == 0 && (inst.imm >> (shift as i64)) < 4096) {
+                            let imm12 = (inst.imm >> (shift as i64)) as u32;
+                            asm.emit(size | 0x39400000 | (imm12 << 10) | ((base & 31) << 5) | (rd & 31));
+                        } else if (inst.imm >= -256 && inst.imm <= 255) {
+                            let imm9 = (i64_bits(inst.imm) as u32) & 0x1FF;
+                            asm.emit(size | 0x38400000 | (imm9 << 12) | ((base & 31) << 5) | (rd & 31));
+                        } else {
+                            asm.mov_imm64(11, i64_bits(inst.imm));
+                            asm.add_reg(9, base, 11);
+                            asm.emit(size | 0x39400120 | (rd & 31)); // LDR[B/H/W/X] Rd, [X9]
+                        }
                     }
                     if (inst.signed_load && !(inst.width is .Double)) {
                         let bits: u32 = (8 as u32) << shift;
@@ -1360,21 +1527,28 @@ pub fn emit_arm64_aot(m: LirModule, target: TargetSpec) AOTObject {
                     }
                     asm.finish_dst(rd, inst.dst, ra);
                 } else if (op == .Store) {
-                    let base = asm.vreg_in(9, inst.a, ra);
-                    let val = asm.vreg_in(10, inst.b, ra);
                     let shift = inst.width as u32;
-                    let scale: i64 = (1 as i64) << (shift as i64);
                     let size = shift << 30;
-                    if (inst.imm >= 0 && (inst.imm & (scale - 1)) == 0 && (inst.imm >> (shift as i64)) < 4096) {
-                        let imm12 = (inst.imm >> (shift as i64)) as u32;
-                        asm.emit(size | 0x39000000 | (imm12 << 10) | ((base & 31) << 5) | (val & 31));
-                    } else if (inst.imm >= -256 && inst.imm <= 255) {
-                        let imm9 = (i64_bits(inst.imm) as u32) & 0x1FF;
-                        asm.emit(size | 0x38000000 | (imm9 << 12) | ((base & 31) << 5) | (val & 31));
+                    let val = asm.vreg_in(10, inst.b, ra);
+                    if (fused_base[ii] != VREG_NONE) {
+                        let base = asm.vreg_in(9, fused_base[ii], ra);
+                        let idx = asm.vreg_in(11, fused_idx[ii], ra);
+                        let s_bit: u32 = if (fused_scaled[ii]) 0x1000 else 0;
+                        asm.emit(size | 0x38206800 | s_bit | ((idx & 31) << 16) | ((base & 31) << 5) | (val & 31));
                     } else {
-                        asm.mov_imm64(11, i64_bits(inst.imm));
-                        asm.add_reg(9, base, 11);
-                        asm.emit(size | 0x39000120 | (val & 31)); // STR[B/H/W/X] Rval, [X9]
+                        let base = asm.vreg_in(9, inst.a, ra);
+                        let scale: i64 = (1 as i64) << (shift as i64);
+                        if (inst.imm >= 0 && (inst.imm & (scale - 1)) == 0 && (inst.imm >> (shift as i64)) < 4096) {
+                            let imm12 = (inst.imm >> (shift as i64)) as u32;
+                            asm.emit(size | 0x39000000 | (imm12 << 10) | ((base & 31) << 5) | (val & 31));
+                        } else if (inst.imm >= -256 && inst.imm <= 255) {
+                            let imm9 = (i64_bits(inst.imm) as u32) & 0x1FF;
+                            asm.emit(size | 0x38000000 | (imm9 << 12) | ((base & 31) << 5) | (val & 31));
+                        } else {
+                            asm.mov_imm64(11, i64_bits(inst.imm));
+                            asm.add_reg(9, base, 11);
+                            asm.emit(size | 0x39000120 | (val & 31)); // STR[B/H/W/X] Rval, [X9]
+                        }
                     }
                 } else if (op == .Memcpy) {
                     if (inst.imm == 16 && (a64_q_slot(inst.a, ra, slot_qreg[..]) != 0 || a64_q_slot(inst.b, ra, slot_qreg[..]) != 0)) {
