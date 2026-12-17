@@ -527,33 +527,31 @@ fn kir_summarize_callee(callee: KirBody, syms: []Symbol, sym_fields: []SymField,
     };
 }
 
-// Register-pressure & call-graph-driven eligibility (mirrors `bootstrap/src/kir_opt.c:callee_inline_eligible`).
-fn callee_inline_eligible(sum: InlineSummary, caller_xblk: u32, call_cnt: u32, in_loop: bool, gpr_budget: u32, over_budget: bool) bool {
+// Unified structural cost-benefit inlining decision derived from target GPR budget,
+// CFG/call structure, loop nesting, single-call-site zero-duplication, and sret overhead.
+fn callee_inline_eligible(sum: InlineSummary, caller_xblk: u32, call_cnt: u32, in_loop: bool, gpr_budget: u32) bool {
     if (!sum.eligible || sum.is_noinline) { return false; }
-    // Do not inline large-stack-frame helpers (> 2 KiB of local arrays/structs) unless `@inline`.
+    // Keep caller stack frames within single-instruction immediate addressing (half of a 4 KiB page)
+    // unless explicitly marked `@inline`.
     if (!sum.is_inline && sum.stack_bytes > 2048) { return false; }
-    // Zero-pressure tiny wrappers add no cross-block scalar pressure regardless of caller size.
-    if (sum.net_xblk == 0 && sum.ncalls == 0 && !sum.has_loop) { return true; }
-    // Honor explicit `@inline` hints within target GPR budget (and always for tiny `@inline` helpers).
-    if (sum.is_inline && sum.nblks <= 16 && sum.nstmts <= 60 && sum.ncalls <= 2 && sum.net_xblk <= 4) { return true; }
-    if (sum.is_inline && sum.nblks <= 24 && sum.nstmts <= 80 && sum.ncalls <= 4 && caller_xblk + sum.net_xblk <= gpr_budget + 2) { return true; }
-    if (over_budget) { return false; }
-    // Small helpers (e.g. `DerivedRecordWriter.field_*`, `List.push`, `skip_space`, `le32`/`be32`)
-    // that fit in target GPR budget without blowing up caller register pressure.
-    if (sum.nblks <= 12 && sum.nstmts <= 45 && sum.ncalls <= 2 && caller_xblk + sum.net_xblk <= gpr_budget) { return true; }
-    if (!sum.has_loop && sum.ncalls == 0 && sum.nblks <= 20 && sum.nstmts <= 70 && caller_xblk + sum.net_xblk <= gpr_budget) { return true; }
-    // Loop-nested sret helpers (returning > 16 bytes) only when they fit comfortably in GPR budget.
-    if (in_loop && sum.ncalls <= 1 && sum.ret_sz > 16 && sum.net_xblk <= 10 && sum.nblks <= 44 && sum.nstmts <= 110 && caller_xblk + sum.net_xblk <= gpr_budget + 2) {
-        return true;
-    }
-    // Loop-nested leaf helpers that fit in target GPR budget.
-    if (in_loop && sum.ncalls == 0 && caller_xblk + sum.net_xblk <= gpr_budget) { return true; }
-    // Single-call-site helpers have zero code-size penalty when they fit in target GPR budget.
-    if (call_cnt == 1 && !sum.has_loop && sum.ncalls <= 4 && caller_xblk + sum.xblk <= gpr_budget) { return true; }
-    // General leaf / single-call helpers that fit in target GPR budget without loops.
-    if (!sum.has_loop && sum.ncalls == 0 && caller_xblk + sum.net_xblk <= gpr_budget) { return true; }
-    if (!sum.has_loop && sum.ncalls <= 1 && sum.xblk <= (gpr_budget / 2) && caller_xblk + sum.xblk <= gpr_budget) { return true; }
-    return false;
+    // Single-block leaf helpers add zero CFG blocks and zero cross-block live variables,
+    // so they never increase caller register pressure across blocks.
+    let zero_xblk_leaf = sum.nblks == 1 && sum.ncalls == 0 && !sum.has_loop;
+    // All other callees must fit within the target's physical GPR budget.
+    if (!zero_xblk_leaf && caller_xblk + sum.net_xblk > gpr_budget) { return false; }
+
+    var body_cost: u32 = sum.nstmts + sum.nblks * 2 + sum.ncalls * 8;
+    if (sum.has_loop && !sum.is_inline) { body_cost *= 2; }
+
+    var call_benefit: u32 = 24;
+    if (sum.ncalls == 0) { call_benefit += 24; }
+    if (sum.ret_sz > 16) { call_benefit += 48; }
+    if (sum.net_xblk == 0 && sum.ncalls == 0 && !sum.has_loop) { call_benefit += 24; }
+    if (sum.is_inline) { call_benefit *= 3; }
+    if (call_cnt == 1) { call_benefit *= 3; }
+    if (in_loop) { call_benefit *= 2; }
+
+    return body_cost <= call_benefit;
 }
 
 // Bottom-up (post-order) call-graph traversal so callees inline their own leaf helpers before callers inspect them.
@@ -596,6 +594,118 @@ fn kir_postorder_bodies(kir: KirModule) List[usize] {
         }
     }
     return move order;
+}
+
+// Compute which functions participate in any direct or mutual recursion cycle in the
+// call graph (including FnValue references that may be devirtualized). Uses Kosaraju's
+// SCC algorithm so inlining is guaranteed to operate on a finite DAG without arbitrary caps.
+fn kir_call_graph_cyclic(kir: KirModule, fn_name_to_idx: Map[str, u32]) List[bool] {
+    let nb = kir.bodies.len();
+    var in_cycle = List[bool].with_capacity(nb);
+    var adj = List[List[usize]].with_capacity(nb);
+    var rev = List[List[usize]].with_capacity(nb);
+    for (_ in 0..nb) {
+        in_cycle.push(false);
+        adj.push(List[usize].new());
+        rev.push(List[usize].new());
+    }
+    for (fi in 0..nb) {
+        for (blk in kir.bodies[fi].blocks) {
+            if let (.Call(cl) = blk.term) {
+                if (cl.callee_extern == null && (cl.callee_fn as usize) < nb) {
+                    let ci = cl.callee_fn as usize;
+                    if (ci == fi) {
+                        in_cycle[fi] = true;
+                    } else {
+                        adj[fi].push(ci);
+                        rev[ci].push(fi);
+                    }
+                }
+            }
+            for (st in blk.stmts) {
+                if let (.Assign(a) = st.kind) {
+                    if let (.FnValue(fv) = a.rvalue) {
+                        fn_name_to_idx.with(fv.fn_name) do (c_idx) {
+                            let ci = c_idx as usize;
+                            if (ci < nb) {
+                                if (ci == fi) {
+                                    in_cycle[fi] = true;
+                                } else {
+                                    adj[fi].push(ci);
+                                    rev[ci].push(fi);
+                                }
+                            }
+                        };
+                    }
+                }
+            }
+        }
+    }
+    // Pass 1: iterative DFS post-order on forward graph.
+    var vis = List[bool].with_capacity(nb);
+    var finish = List[usize].with_capacity(nb);
+    for (_ in 0..nb) { vis.push(false); }
+    var stk_n = List[usize].new();
+    var stk_i = List[usize].new();
+    for (root in 0..nb) {
+        if (vis[root]) { continue; }
+        vis[root] = true;
+        stk_n.push(root);
+        stk_i.push(0);
+        while (stk_n.len() > 0) {
+            let top = stk_n.len() - 1;
+            let u = stk_n[top];
+            var ei = stk_i[top];
+            var pushed = false;
+            while (ei < adj[u].len()) {
+                let v = adj[u][ei];
+                ei += 1;
+                if (!vis[v]) {
+                    stk_i[top] = ei;
+                    vis[v] = true;
+                    stk_n.push(v);
+                    stk_i.push(0);
+                    pushed = true;
+                    break;
+                }
+            }
+            if (!pushed) {
+                _ = stk_n.pop();
+                _ = stk_i.pop();
+                finish.push(u);
+            }
+        }
+    }
+    // Pass 2: DFS on reverse graph in reverse finish order to identify SCCs.
+    for (i in 0..nb) { vis[i] = false; }
+    var comp = List[usize].new();
+    var q = List[usize].new();
+    var fi_idx = finish.len();
+    while (fi_idx > 0) {
+        fi_idx -= 1;
+        let root = finish[fi_idx];
+        if (vis[root]) { continue; }
+        vis[root] = true;
+        comp.clear();
+        q.clear();
+        q.push(root);
+        var qi: usize = 0;
+        while (qi < q.len()) {
+            let u = q[qi];
+            qi += 1;
+            comp.push(u);
+            for (v in rev[u]) {
+                if (!vis[v]) {
+                    vis[v] = true;
+                    q.push(v);
+                }
+            }
+        }
+        if (comp.len() > 1) {
+            for (u in comp) { in_cycle[u] = true; }
+        }
+    }
+    return move in_cycle;
 }
 
 fn clone_kir_place(dst: mut KirBody, src: KirBody, p: KirPlace, lmap: []u32, strip_deref: []i8) KirPlace {
@@ -1947,6 +2057,7 @@ pub fn optimize_kir(kir: mut KirModule, types: TypeStore, syms: []Symbol, sym_fi
         }
     }
 
+    let in_cycle = kir_call_graph_cyclic(kir, fn_name_to_idx);
     let order = kir_postorder_bodies(kir);
     for (fi in order) {
         var caller = replace(mut kir.bodies[fi], empty_kir_body());
@@ -1954,10 +2065,8 @@ pub fn optimize_kir(kir: mut KirModule, types: TypeStore, syms: []Symbol, sym_fi
         var caller_xblk = kir_xblk_scalars(caller, types, syms, sym_fields, sym_variants);
         var in_loop = kir_find_loop_blocks(caller);
         var any_inlined = false;
-        var inlines_done: u32 = 0;
         var bi: usize = 0;
-        while (bi < caller.blocks.len() && inlines_done < 96 && caller.blocks.len() < 600) {
-            let over_budget = caller.blocks.len() >= 220 || inlines_done >= 24;
+        while (bi < caller.blocks.len()) {
             let blk_in_loop = bi < in_loop.len() && in_loop[bi];
             var do_inline = false;
             var c_fn: u32 = 0;
@@ -1967,7 +2076,8 @@ pub fn optimize_kir(kir: mut KirModule, types: TypeStore, syms: []Symbol, sym_fi
             var c_next: u32 = 0;
             var c_span = Span{ file = 0, start = 0, len = 0 };
             if let (.Call(cl) = caller.blocks[bi].term) {
-                if (cl.callee_extern == null && (cl.callee_fn as usize) < nbodies && (cl.callee_fn as usize) != fi) {
+                if (cl.callee_extern == null && (cl.callee_fn as usize) < nbodies &&
+                    (cl.callee_fn as usize) != fi && !in_cycle[cl.callee_fn as usize]) {
                     let ci = cl.callee_fn as usize;
                     let sum = summaries[ci];
                     let policy_ok = !sum.has_arith ||
@@ -2024,7 +2134,7 @@ pub fn optimize_kir(kir: mut KirModule, types: TypeStore, syms: []Symbol, sym_fi
                         sum.stack_bytes <= 2048 && sum.nblks <= 32 && caller_xblk + sum.net_xblk <= gpr_budget + 4;
                     if (cl.args_len == kir.bodies[ci].num_params &&
                         policy_ok &&
-                        (callee_inline_eligible(sum, caller_xblk, call_counts[ci], blk_in_loop, gpr_budget, over_budget) || (!over_budget && const_spec_ok) || fn_spec_ok || do_blk_ok)) {
+                        (callee_inline_eligible(sum, caller_xblk, call_counts[ci], blk_in_loop, gpr_budget) || const_spec_ok || fn_spec_ok || do_blk_ok)) {
                         do_inline = true;
                         c_fn = cl.callee_fn;
                         c_astart = cl.args_start;
@@ -2041,7 +2151,6 @@ pub fn optimize_kir(kir: mut KirModule, types: TypeStore, syms: []Symbol, sym_fi
                 let c_fidx: u32 = if ((c_sym as usize) < syms.len()) syms[c_sym as usize].file_idx as u32 else 0;
                 kir_inline_one_call(mut caller, bi, kir.bodies[c_fn as usize], c_fidx, c_astart, c_alen, c_dst, c_next, c_span);
                 any_inlined = true;
-                inlines_done += 1;
                 // Propagate loop membership to newly appended blocks if the call site was in a loop.
                 while (in_loop.len() < caller.blocks.len()) { in_loop.push(blk_in_loop); }
                 let _ = old_nb;
