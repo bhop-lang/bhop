@@ -3129,6 +3129,17 @@ static bool try_inline_leaf_call(LowerCx *cx, const KirStmt *st, InstId callee_i
     return true;
 }
 
+/* builtin.pending() terminates the entry block and starts a dead continuation.
+ * Concurrent programs can retain that block because KIR skips CFG cleanup.
+ * Only the entry is reachable; hardware intrinsics must not depend on cleanup. */
+static bool is_runtime_stub(const KirBody *kb)
+{
+    if (!kb || !kb->blocks.len) return false;
+    const KirBlock *entry = &kb->blocks.items[0];
+    return entry->term.kind == KT_UNREACHABLE && entry->stmts.len == 1 &&
+           entry->stmts.items[0].kind == KS_RUNTIME;
+}
+
 static void lower_assign(LowerCx *cx, const KirStmt *st)
 {
     const KirRvalue *rv = &st->rv;
@@ -3150,8 +3161,7 @@ static void lower_assign(LowerCx *cx, const KirStmt *st)
             (cx->target->arch == TARGET_ARCH_AARCH64 || cx->target->arch == TARGET_ARCH_X86_64) &&
             (rv->nops == 3 || rv->nops == 4)) {
             const KirBody *ckb = find_body(cx->kp, ops[0].inst);
-            if (ckb && ckb->blocks.len == 1 && ckb->blocks.items[0].stmts.len == 1 &&
-                ckb->blocks.items[0].stmts.items[0].kind == KS_RUNTIME) {
+            if (is_runtime_stub(ckb)) {
                 const char *rn = sym_text(&cx->c->names, ckb->blocks.items[0].stmts.items[0].format);
                 if (!strncmp(rn, "bhop_x:", 7)) {
                     const char *xn = rn + 7;
@@ -3207,8 +3217,7 @@ static void lower_assign(LowerCx *cx, const KirStmt *st)
         /* 1-instruction inline for std/math hardware FP intrinsics (sqrt, fma, floor, ceil, trunc, round, abs, min, max). */
         if (rv->kind == KR_CALL && ops[0].kind == KO_FN && (dst_lt == LT_F32 || dst_lt == LT_F64)) {
             const KirBody *mkb = find_body(cx->kp, ops[0].inst);
-            if (mkb && mkb->blocks.len == 1 && mkb->blocks.items[0].stmts.len == 1 &&
-                mkb->blocks.items[0].stmts.items[0].kind == KS_RUNTIME) {
+            if (is_runtime_stub(mkb)) {
                 const char *rn = sym_text(&cx->c->names, mkb->blocks.items[0].stmts.items[0].format);
                 if (!strncmp(rn, "bhop_x:", 7)) {
                     const char *xn = rn + 7;
@@ -3257,8 +3266,7 @@ static void lower_assign(LowerCx *cx, const KirStmt *st)
         if (rv->kind == KR_CALL && ops[0].kind == KO_FN && rv->nops == 3 &&
             (dst_lt == LT_I8 || dst_lt == LT_I16 || dst_lt == LT_I32 || dst_lt == LT_I64)) {
             const KirBody *mkb = find_body(cx->kp, ops[0].inst);
-            if (mkb && mkb->blocks.len == 1 && mkb->blocks.items[0].stmts.len == 1 &&
-                mkb->blocks.items[0].stmts.items[0].kind == KS_RUNTIME) {
+            if (is_runtime_stub(mkb)) {
                 const char *rn = sym_text(&cx->c->names, mkb->blocks.items[0].stmts.items[0].format);
                 if (!strncmp(rn, "bhop_x:", 7) && (!strcmp(rn + 7, "min") || !strcmp(rn + 7, "max"))) {
                     bool is_min = (rn[8] == 'i');
