@@ -433,11 +433,17 @@ fn kir_summarize_callee(callee: KirBody, syms: []Symbol, sym_fields: []SymField,
         is_inline = s.is_inline;
         is_noinline = s.is_noinline;
     }
-    // Skip callees with move params (preserve exact retain/drop semantics).
+    // Skip callees with move params that actually need retain/drop (trivial/POD move params
+    // like `List[u8].push(mut self, v: move u8)` or `List[NodeId].push` have no retain/drop).
     for (pi in 0..(callee.num_params as usize)) {
         let lid = pi + 1;
         if (lid >= callee.locals.len()) { return bad; }
-        if (callee.locals[lid].is_move_param) { return bad; }
+        let loc = callee.locals[lid];
+        if (loc.is_move_param &&
+            (kir_type_needs_drop(types, syms, sym_fields, sym_variants, loc.ty, 0) ||
+             kir_type_needs_retain(types, syms, sym_fields, sym_variants, loc.ty, 0))) {
+            return bad;
+        }
     }
     // Skip callees with workgroup locals.
     for (loc in callee.locals) {
@@ -451,6 +457,8 @@ fn kir_summarize_callee(callee: KirBody, syms: []Symbol, sym_fields: []SymField,
     var has_pb = false;
     var has_arith = false;
     var has_loop = false;
+    let loop_blks = kir_find_loop_blocks(callee);
+    for (lb in loop_blks) { if (lb) { has_loop = true; break; } }
     for (bi, blk in callee.blocks) {
         if (!(blk.term is .Unreachable)) {
             nblks += 1;
@@ -463,6 +471,20 @@ fn kir_summarize_callee(callee: KirBody, syms: []Symbol, sym_fields: []SymField,
                         .OnceBegin => { return bad; },
                         .Spawn(_) => { return bad; },
                         .FormatStr(_) => { return bad; },
+                        .BuiltinCall(bc) => {
+                            if (bc.name == "builtin_buf_realloc" || bc.name == "builtin_buf_resize" || bc.name == "builtin_buf_alloc" ||
+                                bc.name == "buf_realloc" || bc.name == "buf_resize" || bc.name == "buf_alloc") {
+                                // Allocating/resizing cold paths (e.g. `List.grow`) are dominated by
+                                // allocator overhead; inlining them bloats hot wrappers like `List.push`
+                                // and prevents those wrappers from inlining into callers.
+                                return bad;
+                            }
+                            if (bc.name == "builtin_buf_free" || bc.name == "builtin_buf_move" || bc.name == "builtin_buf_copy" ||
+                                bc.name == "buf_free" || bc.name == "buf_move" || bc.name == "buf_copy" ||
+                                bc.name == "str_from_bytes" || bc.name == "str_clone") {
+                                ncalls += 1;
+                            }
+                        },
                         .Binary(bn) => {
                             if (bn.op == .Plus || bn.op == .Minus || bn.op == .Star || bn.op == .Slash || bn.op == .Percent) {
                                 has_arith = true;
@@ -486,15 +508,11 @@ fn kir_summarize_callee(callee: KirBody, syms: []Symbol, sym_fields: []SymField,
         }
         match (blk.term) {
             .Return => { has_return = true; },
-            .Goto(g) => { if ((g.target as usize) <= bi) { has_loop = true; } },
-            .Branch(b) => { if ((b.true_bb as usize) <= bi || (b.false_bb as usize) <= bi) { has_loop = true; } },
             .Call(c) => {
                 if (c.callee_extern == null && c.callee_fn == callee.fn_idx) { return bad; }
-                if ((c.next_bb as usize) <= bi) { has_loop = true; }
                 ncalls += 1;
             },
-            .CallIndirect(ci) => {
-                if ((ci.next_bb as usize) <= bi) { has_loop = true; }
+            .CallIndirect(_) => {
                 ncalls += 1;
                 has_indirect = true;
             },
@@ -546,19 +564,21 @@ fn callee_inline_eligible(sum: InlineSummary, caller_xblk: u32, call_cnt: u32, i
     if (sum.ret_sz > 16) { base_benefit += 48; }
     if (sum.net_xblk == 0 && sum.ncalls == 0) { base_benefit += 24; }
 
-    // Leaf callees with zero net cross-block scalars, or tiny helpers strictly cheaper
-    // than a call boundary whose own live pressure fits easily in half the target GPRs
-    // (e.g. `skip_space`, `bytes_eq`, `Decoder.close`, `List.push`), do not bloat caller
-    // register pressure across disjoint match arms.
-    let small_low_pressure = (sum.ncalls == 0 && (sum.net_xblk == 0 || (sum.nblks == 1 && !sum.has_loop))) ||
-        (body_cost <= base_benefit && sum.net_xblk <= (gpr_budget / 2));
-    // Larger callees must fit within the target's physical GPR budget.
-    if (!small_low_pressure && caller_xblk + sum.net_xblk > gpr_budget) { return false; }
-
     var call_benefit = base_benefit;
     if (sum.is_inline) { call_benefit *= 3; }
     if (call_cnt == 1) { call_benefit *= 3; }
     if (in_loop) { call_benefit *= 2; }
+
+    // Leaf callees with zero net cross-block scalars, or truly tiny helpers strictly cheaper
+    // than a call boundary whose own live pressure fits in half the target GPRs
+    // (e.g. `skip_space`, `bytes_eq`, `List.push`), do not bloat caller register pressure
+    // or L1 I-cache across disjoint match arms.
+    let small_low_pressure = (sum.ncalls == 0 && (sum.net_xblk == 0 || (sum.nblks == 1 && !sum.has_loop))) ||
+        (body_cost <= 48 && sum.net_xblk <= (gpr_budget / 2));
+    // Larger callees (including `@inline`) must fit within the target's physical GPR budget
+    // so they don't blow out large loop dispatchers like `Decoder.read_model` (mirrors bootstrap/src/kir_opt.c:1779).
+    if (!small_low_pressure && caller_xblk + sum.net_xblk > gpr_budget) { return false; }
+    if (sum.is_inline) { return true; }
 
     return body_cost <= call_benefit;
 }
@@ -2094,11 +2114,13 @@ pub fn optimize_kir(kir: mut KirModule, types: TypeStore, syms: []Symbol, sym_fi
                         (!kir.bodies[ci].inherits_overflow && kir.bodies[ci].is_kernel == caller.is_kernel);
                     var const_spec_ok = false;
                     if (sum.eligible && !sum.is_noinline && sum.stack_bytes <= 2048 && !sum.has_loop &&
-                        sum.ncalls == 0 && sum.nblks <= 16 && caller_xblk + sum.net_xblk <= gpr_budget) {
+                        sum.ncalls <= 1 && sum.nblks <= 20 &&
+                        (sum.net_xblk <= (gpr_budget / 2) || caller_xblk + sum.net_xblk <= gpr_budget)) {
                         for (ai in 0..(cl.args_len as usize)) {
                             let aop = caller.call_args[(cl.args_start as usize) + ai];
-                            if (aop is .ConstBool) {
-                                // Only specialize if the callee actually branches on this parameter.
+                            if (aop is .ConstBool || aop is .ConstInt) {
+                                // Only specialize if the callee actually branches or compares on this parameter
+                                // (e.g. `StringBuilder.push_char(',')`, `Decoder.open(b'[')`).
                                 let plid = (ai as u32) + 1;
                                 for (cblk in kir.bodies[ci].blocks) {
                                     if let (.Branch(cbr) = cblk.term) {
@@ -2107,6 +2129,18 @@ pub fn optimize_kir(kir: mut KirModule, types: TypeStore, syms: []Symbol, sym_fi
                                             break;
                                         }
                                     }
+                                    for (cst in cblk.stmts) {
+                                        if let (.Assign(ca) = cst.kind) {
+                                            if let (.Binary(cbn) = ca.rvalue) {
+                                                if (kir_op_mentions_local(kir.bodies[ci], cbn.lhs, plid) ||
+                                                    kir_op_mentions_local(kir.bodies[ci], cbn.rhs, plid)) {
+                                                    const_spec_ok = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (const_spec_ok) { break; }
                                 }
                                 if (const_spec_ok) { break; }
                             }
