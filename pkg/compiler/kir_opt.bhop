@@ -1693,4 +1693,346 @@ pub fn optimize_kir(kir: mut KirModule, types: TypeStore, syms: []Symbol, sym_fi
         }
         kir.bodies[fi] = move caller;
     }
+
+    kir_ipcp_module(mut kir, types, syms);
+}
+
+const IPCP_UNSEEN: u8 = 0;
+const IPCP_INT: u8 = 1;
+const IPCP_BOOL: u8 = 2;
+const IPCP_SLICE_LEN: u8 = 3;
+const IPCP_VARYING: u8 = 4;
+
+fn kir_op_is_plain_local(op: KirOperand, lid: u32) bool {
+    return match (op) {
+        .Copy(c) => c.place.base_kind == .Local && c.place.base == lid && c.place.nproj == 0,
+        .Move(m) => m.place.base_kind == .Local && m.place.base == lid && m.place.nproj == 0,
+        _ => false,
+    };
+}
+
+fn kir_known_slice_len(blk: KirBlock, types: TypeStore, op: KirOperand) ?i64 {
+    let lid: u32 = match (op) {
+        .Copy(c) => if (c.place.base_kind == .Local && c.place.nproj == 0) c.place.base else return null,
+        .Move(m) => if (m.place.base_kind == .Local && m.place.nproj == 0) m.place.base else return null,
+        _ => return null,
+    };
+    let ty = op.value_type();
+    let u = types.underlying(ty);
+    if ((u as usize) >= types.items.len() || types.items[u as usize].kind != .Slice) { return null; }
+    var si = blk.stmts.len();
+    while (si > 0) {
+        si -= 1;
+        if let (.Assign(a) = blk.stmts[si].kind) {
+            if (a.dst.base_kind == .Local && a.dst.base == lid && a.dst.nproj == 0) {
+                if let (.Slice(sl) = a.rvalue) {
+                    if (sl.lo == null && sl.hi == null) {
+                        let su = types.underlying(sl.place.ty);
+                        if ((su as usize) < types.items.len() && types.items[su as usize].kind == .Array) {
+                            return types.items[su as usize].n as i64;
+                        }
+                    } else if let (hi_op = sl.hi) {
+                        if let (.ConstInt(hc) = hi_op) {
+                            var lo_v: i64 = 0;
+                            var lo_ok = true;
+                            if let (lo_op = sl.lo) {
+                                if let (.ConstInt(lc) = lo_op) { lo_v = lc.val; }
+                                else { lo_ok = false; }
+                            }
+                            if (lo_ok) {
+                                let len = hc.val - lo_v + (if (sl.inclusive) 1 else 0);
+                                if (len >= 0) { return len; }
+                            }
+                        }
+                    }
+                }
+                return null;
+            }
+        }
+    }
+    return null;
+}
+
+fn kir_ipcp_subst_op(op: mut KirOperand, plid: u32, st: u8, val: i64, pty: TypeId) {
+    if (!kir_op_is_plain_local(op, plid)) { return; }
+    if (st == IPCP_INT) { op = .ConstInt{ val = val, ty = pty }; }
+    else if (st == IPCP_BOOL) { op = .ConstBool{ val = val != 0 }; }
+}
+
+// Whole-program Interprocedural Constant & Slice-Length Propagation (modeled on `bootstrap/src/lir_lower.c:7617`).
+fn kir_ipcp_module(kir: mut KirModule, types: TypeStore, syms: []Symbol) {
+    let nb = kir.bodies.len();
+    if (nb == 0) { return; }
+    var blocked = List[bool].with_capacity(nb);
+    var direct_calls = List[u32].with_capacity(nb);
+    var has_dyn = false;
+    for (i in 0..nb) {
+        blocked.push(false);
+        direct_calls.push(0);
+    }
+    for (i in 0..nb) {
+        if (kir.bodies[i].name == "main" || kir.bodies[i].param_locals.len() != 0 || kir.bodies[i].fn_idx >= (kir.host_count as u32)) {
+            blocked[i] = true;
+        }
+        if ((kir.bodies[i].sym_id as usize) < syms.len()) {
+            let sym = syms[kir.bodies[i].sym_id as usize];
+            if (sym.export_name != null || sym.retained) { blocked[i] = true; }
+        }
+        for (blk in kir.bodies[i].blocks) {
+            for (st in blk.stmts) {
+                match (st.kind) {
+                    .Assign(a) => {
+                        match (a.rvalue) {
+                            .FnValue(fv) => {
+                                for (j in 0..nb) {
+                                    if (kir.bodies[j].name == fv.fn_name) { blocked[j] = true; }
+                                }
+                            },
+                            .Spawn(sp) => {
+                                if ((sp.callee_fn as usize) < nb) { blocked[sp.callee_fn as usize] = true; }
+                            },
+                            .MakeDyn(_) => { has_dyn = true; },
+                            _ => {},
+                        }
+                    },
+                    .Drop(d) => {
+                        if ((d.drop_fn as usize) < nb) { blocked[d.drop_fn as usize] = true; }
+                    },
+                    _ => {},
+                }
+            }
+            if (blk.term is .CallDyn) { has_dyn = true; }
+        }
+    }
+    if (has_dyn) {
+        for (i in 0..nb) {
+            let sid = kir.bodies[i].sym_id as usize;
+            if (sid < syms.len() && syms[sid].owner_name.byte_len() != 0) { blocked[i] = true; }
+        }
+    }
+
+    var ipcp_st = List[u8].with_capacity(nb * 8);
+    var ipcp_val = List[i64].with_capacity(nb * 8);
+    for (_ in 0..(nb * 8)) { ipcp_st.push(IPCP_UNSEEN); ipcp_val.push(0); }
+
+    for (i in 0..nb) {
+        for (blk in kir.bodies[i].blocks) {
+            if let (.Call(cl) = blk.term) {
+                if (cl.callee_extern == null && (cl.callee_fn as usize) < nb) {
+                    let ci = cl.callee_fn as usize;
+                    direct_calls[ci] += 1;
+                    if (blocked[ci]) { continue; }
+                    if (cl.args_len != kir.bodies[ci].num_params) { blocked[ci] = true; continue; }
+                    let lim: usize = if ((cl.args_len as usize) < 8) (cl.args_len as usize) else 8;
+                    for (p in 0..lim) {
+                        let slot = ci * 8 + p;
+                        if (ipcp_st[slot] == IPCP_VARYING) { continue; }
+                        let aop = kir.bodies[i].call_args[(cl.args_start as usize) + p];
+                        var fact: u8 = IPCP_VARYING;
+                        var val: i64 = 0;
+                        match (aop) {
+                            .ConstInt(c) => { fact = IPCP_INT; val = c.val; },
+                            .ConstBool(b) => { fact = IPCP_BOOL; val = if (b.val) 1 else 0; },
+                            _ => {
+                                if let (slen = kir_known_slice_len(blk, types, aop)) {
+                                    fact = IPCP_SLICE_LEN;
+                                    val = slen;
+                                }
+                            },
+                        }
+                        if (ipcp_st[slot] == IPCP_UNSEEN) {
+                            ipcp_st[slot] = fact;
+                            ipcp_val[slot] = val;
+                        } else if (ipcp_st[slot] != fact || ipcp_val[slot] != val) {
+                            ipcp_st[slot] = IPCP_VARYING;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (ci in 0..nb) {
+        if (blocked[ci] || direct_calls[ci] == 0) { continue; }
+        let np: usize = if ((kir.bodies[ci].num_params as usize) < 8) (kir.bodies[ci].num_params as usize) else 8;
+        var any_fact = false;
+        for (p in 0..np) {
+            let st = ipcp_st[ci * 8 + p];
+            if (st == IPCP_INT || st == IPCP_BOOL || st == IPCP_SLICE_LEN) { any_fact = true; break; }
+        }
+        if (!any_fact) { continue; }
+        var kb = replace(mut kir.bodies[ci], empty_kir_body());
+        var p_ok = List[bool].with_capacity(np);
+        for (p in 0..np) {
+            let plid = (p as u32) + 1;
+            let st = ipcp_st[ci * 8 + p];
+            let ok = (st == IPCP_INT || st == IPCP_BOOL || st == IPCP_SLICE_LEN) &&
+                (plid as usize) < kb.locals.len() && !kb.locals[plid as usize].by_pointer;
+            p_ok.push(ok);
+        }
+        for (blk in kb.blocks) {
+            for (st in blk.stmts) {
+                match (st.kind) {
+                    .Assign(a) => {
+                        if (a.dst.base_kind == .Local && a.dst.base >= 1 && (a.dst.base as usize) <= np) {
+                            p_ok[(a.dst.base as usize) - 1] = false;
+                        }
+                        if let (.Ref(r) = a.rvalue) {
+                            if (r.place.base_kind == .Local && r.place.base >= 1 && (r.place.base as usize) <= np) {
+                                p_ok[(r.place.base as usize) - 1] = false;
+                            }
+                        }
+                    },
+                    .InitPtr(ip) => {
+                        if (ip.local_id >= 1 && (ip.local_id as usize) <= np) {
+                            p_ok[(ip.local_id as usize) - 1] = false;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            match (blk.term) {
+                .Call(c) => {
+                    if (c.dst.base_kind == .Local && c.dst.base >= 1 && (c.dst.base as usize) <= np) {
+                        p_ok[(c.dst.base as usize) - 1] = false;
+                    }
+                },
+                .CallIndirect(c) => {
+                    if (c.dst.base_kind == .Local && c.dst.base >= 1 && (c.dst.base as usize) <= np) {
+                        p_ok[(c.dst.base as usize) - 1] = false;
+                    }
+                },
+                .CallDyn(c) => {
+                    if (c.dst.base_kind == .Local && c.dst.base >= 1 && (c.dst.base as usize) <= np) {
+                        p_ok[(c.dst.base as usize) - 1] = false;
+                    }
+                },
+                _ => {},
+            }
+        }
+        var any_rw = false;
+        for (p in 0..np) {
+            if (!p_ok[p]) { continue; }
+            let plid = (p as u32) + 1;
+            let st = ipcp_st[ci * 8 + p];
+            let val = ipcp_val[ci * 8 + p];
+            let pty = kb.locals[plid as usize].ty;
+            if (st == IPCP_SLICE_LEN) {
+                // Also track simple local copies (`_tmp = Use(Copy/Move(plid))`) emitted by `for (x in slice)`.
+                var alias_ok = List[bool].with_capacity(kb.locals.len());
+                var alias_cnt = List[u32].with_capacity(kb.locals.len());
+                for (_ in 0..kb.locals.len()) { alias_ok.push(false); alias_cnt.push(0); }
+                alias_ok[plid as usize] = true;
+                for (blk in kb.blocks) {
+                    for (stmt in blk.stmts) {
+                        if let (.Assign(a) = stmt.kind) {
+                            if (a.dst.base_kind == .Local && a.dst.nproj == 0 && (a.dst.base as usize) < kb.locals.len()) {
+                                let dl = a.dst.base as usize;
+                                alias_cnt[dl] += 1;
+                                if let (.Use(u) = a.rvalue) {
+                                    if (kir_op_is_plain_local(u.op, plid)) { alias_ok[dl] = true; }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (li in 0..kb.locals.len()) {
+                    if (li != (plid as usize) && alias_cnt[li] != 1) { alias_ok[li] = false; }
+                }
+                for (bi in 0..kb.blocks.len()) {
+                    for (si in 0..kb.blocks[bi].stmts.len()) {
+                        if let (.Assign(a) = kb.blocks[bi].stmts[si].kind) {
+                            if let (.Len(lv) = a.rvalue) {
+                                let matched_lid: u32 = match (lv.op) {
+                                    .Copy(c) => if (c.place.base_kind == .Local && c.place.nproj == 0) c.place.base else KIR_LOCAL_NONE,
+                                    .Move(m) => if (m.place.base_kind == .Local && m.place.nproj == 0) m.place.base else KIR_LOCAL_NONE,
+                                    _ => KIR_LOCAL_NONE,
+                                };
+                                if (matched_lid != KIR_LOCAL_NONE && (matched_lid as usize) < alias_ok.len() && alias_ok[matched_lid as usize]) {
+                                    kb.blocks[bi].stmts[si].kind = .Assign{
+                                        dst = a.dst,
+                                        rvalue = .Use{ op = .ConstInt{ val = val, ty = TY_USIZE } },
+                                    };
+                                    any_rw = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (st == IPCP_INT || st == IPCP_BOOL) {
+                for (bi in 0..kb.blocks.len()) {
+                    for (si in 0..kb.blocks[bi].stmts.len()) {
+                        match (kb.blocks[bi].stmts[si].kind) {
+                            .Assign(a) => {
+                                match (a.rvalue) {
+                                    .Use(u) => {
+                                        if (kir_op_is_plain_local(u.op, plid)) {
+                                            var nop = u.op;
+                                            kir_ipcp_subst_op(mut nop, plid, st, val, pty);
+                                            kb.blocks[bi].stmts[si].kind = .Assign{ dst = a.dst, rvalue = .Use{ op = nop } };
+                                            any_rw = true;
+                                        }
+                                    },
+                                    .Binary(b) => {
+                                        if (kir_op_is_plain_local(b.lhs, plid) || kir_op_is_plain_local(b.rhs, plid)) {
+                                            var nl = b.lhs; var nr = b.rhs;
+                                            kir_ipcp_subst_op(mut nl, plid, st, val, pty);
+                                            kir_ipcp_subst_op(mut nr, plid, st, val, pty);
+                                            kb.blocks[bi].stmts[si].kind = .Assign{ dst = a.dst, rvalue = .Binary{ op = b.op, lhs = nl, rhs = nr, ty = b.ty } };
+                                            any_rw = true;
+                                        }
+                                    },
+                                    .Unary(u) => {
+                                        if (kir_op_is_plain_local(u.val, plid)) {
+                                            var nv = u.val;
+                                            kir_ipcp_subst_op(mut nv, plid, st, val, pty);
+                                            kb.blocks[bi].stmts[si].kind = .Assign{ dst = a.dst, rvalue = .Unary{ op = u.op, val = nv, ty = u.ty } };
+                                            any_rw = true;
+                                        }
+                                    },
+                                    .Cast(c) => {
+                                        if (kir_op_is_plain_local(c.val, plid)) {
+                                            var nv = c.val;
+                                            kir_ipcp_subst_op(mut nv, plid, st, val, pty);
+                                            kb.blocks[bi].stmts[si].kind = .Assign{ dst = a.dst, rvalue = .Cast{ val = nv, src = c.src, dst = c.dst, tags = c.tags } };
+                                            any_rw = true;
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            },
+                            .CheckBounds(cb) => {
+                                if (kir_op_is_plain_local(cb.index, plid) || kir_op_is_plain_local(cb.len, plid)) {
+                                    var ni = cb.index; var nl = cb.len;
+                                    kir_ipcp_subst_op(mut ni, plid, st, val, pty);
+                                    kir_ipcp_subst_op(mut nl, plid, st, val, pty);
+                                    kb.blocks[bi].stmts[si].kind = .CheckBounds{ index = ni, len = nl, mod_id = cb.mod_id, file_idx = cb.file_idx };
+                                    any_rw = true;
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    if let (.Branch(br) = kb.blocks[bi].term) {
+                        if (kir_op_is_plain_local(br.cond, plid)) {
+                            var nc = br.cond;
+                            kir_ipcp_subst_op(mut nc, plid, st, val, pty);
+                            kb.blocks[bi].term = .Branch{ cond = nc, true_bb = br.true_bb, false_bb = br.false_bb };
+                            any_rw = true;
+                        }
+                    }
+                }
+                for (ai in 0..kb.call_args.len()) {
+                    if (kir_op_is_plain_local(kb.call_args[ai], plid)) {
+                        var na = kb.call_args[ai];
+                        kir_ipcp_subst_op(mut na, plid, st, val, pty);
+                        kb.call_args[ai] = na;
+                        any_rw = true;
+                    }
+                }
+            }
+        }
+        if (any_rw) { kir_simplify_cfg_body(mut kb); }
+        kir.bodies[ci] = move kb;
+    }
 }
