@@ -1,13 +1,16 @@
-## Handover format
+## Handover
 
-Write a concise Markdown summary with these sections:
+Aim for 150–250 words, fewer for simple work. Lead with the overall goal,
+current scope, and how far the work has progressed. Keep only details
+whose loss could change a decision or cause significant rework:
 
-1. **Goal and constraints:** State the latest user request, requirements,
-   and any changes in scope.
-2. **Work and decisions:** Identify relevant files, important symbols,
-   changes made, and reasons for key decisions.
-3. **Current state:** Report checks run, results, errors resolved, and
-   remaining problems. Note anything not verified.
-4. **Next steps:** List unfinished tasks, blockers, and the next action.
+- User constraints or corrections that shape the solution.
+- Key decisions and why they were made, decisive evidence, and unresolved
+  risks or uncertainties.
+- Exact references that would be hard to rediscover, including paths to
+  the plan and work journal when available.
+
+Synthesize earlier handovers rather than stacking them. Skip the activity
+log, routine checks, superseded details, and todo recap.
 
 ## Transcript

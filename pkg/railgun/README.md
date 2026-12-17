@@ -1,3 +1,114 @@
+### Inference protocols
+
+Responses remains the default. ChatGPT login always uses Responses. Select another
+protocol for one session with an explicit URL and model (or `RAILGUN_URL` and
+`RAILGUN_MODEL`). Use `RAILGUN_API_KEY` for authenticated HTTPS endpoints.
+
+```sh
+railgun --protocol chat --url http://localhost:8080/v1 --model local
+railgun --protocol chat --chat-profile openrouter --url https://openrouter.ai/api/v1 --model "$MODEL" --reasoning high
+railgun --protocol chat --chat-profile deepseek --url https://api.deepseek.com --model "$MODEL" --reasoning high
+railgun --protocol messages --url https://api.anthropic.com --model "$MODEL"
+```
+
+Chat profiles are opt-in. Standard Chat sends neither provider's reasoning
+extensions. The same client handles the agent and compaction. Ad hoc Chat and
+Messages sessions do not replace the saved Responses settings.
+
+### Named providers
+
+Open `/provider` and select a **+ Add** row. Enter a name, base URL and API
+key (blank for no auth). Railgun uses those settings to load the same searchable
+picker as `/model`. Select a model and press Enter to save and switch, or press
+Tab to enter an unlisted ID. If no catalog is available, Railgun asks for the
+ID directly. Esc cancels without saving. Each named provider remembers its own
+model, reasoning effort and context window across switches and restarts.
+
+For a saved provider or Custom Responses, highlight the row and press **e**
+to edit the key without switching
+providers. Check the endpoint, then paste the new key and press Enter. Saving
+an empty field removes authentication. Esc cancels without changing the key.
+
+The input is masked and never prefilled. Keys are saved **in plaintext** in
+`$RAILGUN_HOME/config.json` (default `~/.railgun/config.json`), written with
+owner-only permissions (`0600`). Keep this file out of source control and
+shared backups. Editing the active provider takes effect on the next request.
+
+Alternatively, add `providers` to `$RAILGUN_HOME/config.json` (default `~/.railgun/config.json`).
+Keep existing `chatgpt` and `custom` settings. For example:
+
+```json
+{
+  "provider": "local",
+  "providers": [
+    {"name": "local", "protocol": "chat", "base_url": "http://localhost:8080/v1", "model": "local", "context_window": 32000},
+    {"name": "router", "protocol": "chat", "chat_profile": "openrouter", "base_url": "https://openrouter.ai/api/v1", "api_key": "your-api-key", "model": "your-model", "reasoning_effort": "high"},
+    {"name": "claude", "protocol": "messages", "base_url": "https://api.anthropic.com", "api_key_env": "ANTHROPIC_API_KEY", "model": "your-model"}
+  ]
+}
+```
+
+Use unique lowercase names other than `custom` and `chatgpt`. Protocols are
+`responses`, `chat` and `messages`; Chat profiles are `standard` (default),
+`deepseek` and `openrouter`. `context_window` sets the compaction threshold
+(minimum 32000, default 160000), not the maximum generated output length.
+Authenticated named endpoints require HTTPS. Set `api_key` directly or use
+`api_key_env` for an environment variable reference. A nonempty `api_key`
+takes precedence. Saving a key in the picker replaces the reference.
+
+Start with `railgun --provider router` or pick an entry with `/provider`.
+Named profiles ignore `RAILGUN_API_KEY`. Do not combine `--provider` with
+`RAILGUN_URL`, endpoint, protocol, ChatGPT or `--api-key` overrides. The picker saves the
+active provider; `/model` and `/context` update its settings independently.
+
+`/model` lists models alphabetically by ID. Type or paste any part of an ID
+or display name to filter the list, ignoring case. Backspace edits the search
+and Ctrl+U clears it. Use ↑/↓ to select a model, ←/→ to adjust reasoning,
+Enter to save, or Esc to cancel.
+Switching preserves the conversation: **the next prompt sends the active
+history, including tool outputs and images, to the selected endpoint**. Use
+`/clear` before switching if that history should not be shared. Provider-specific
+reasoning stays with the original protocol, endpoint, profile, model and
+provider. Changing an API key also disables replay of earlier private data;
+Railgun stores a fingerprint, not the key. ChatGPT uses the account ID so a
+token refresh does not break continuity. Old archives without a matching
+identity still supply visible messages and tool results.
+
+### Reasoning across tool calls and restarts
+
+- Responses requests encrypted reasoning and replays returned items in output
+  order, including assistant phases. Official stateless requests do not rely on
+  server storage. Compatible servers can also return IDs for stored items.
+- Messages echoes signed and redacted thinking only if the preceding history,
+  system prompt and tools still match. Compaction can invalidate signatures.
+- Chat echoes returned plaintext in its original field. DeepSeek uses
+  `reasoning_content`; OpenRouter prefers ordered `reasoning_details`.
+
+The conversation archive can contain **plaintext reasoning**. Railgun omits
+reasoning from compaction prompts and transcript recovery. If a provider
+rejects a signature or expired item before streaming begins, Railgun first
+tries the structured conversation without prior replay. It does not rerun
+completed tools or erase replay data from the saved history.
+
+### Resuming a conversation
+
+By default a restart loads settings, not conversation history. To fork a saved
+conversation, use the filename without `.jsonl` from this working directory's
+workspace `conversations/` directory:
+
+```sh
+railgun --resume "$ID"
+railgun --resume "$ID" --provider claude --prompt 'What remains to be done?'
+```
+
+This restores active context and todos into a new session, leaving the source
+untouched. The next prompt sends that context to the selected provider. Old
+tool calls are not executed. Missing results are marked **execution status
+unknown**: check for side effects before asking to retry. An unterminated
+final record is ignored; corrupt complete records and unknown versions are
+rejected. Restore reads at most 256 MiB. For older text-only sessions use
+`/continue`, which still works from readable transcripts and logs.
+
 ### Editing prompts
 
 Edit the Markdown files in `prompts/` and rebuild Railgun. `@embed_str` includes
@@ -65,10 +176,17 @@ own submissions. Recall does not populate the model's conversation context.
   A fresh run or `/clear` starts a new ID. Concurrent runs never append to
   each other's files. A killed run can leave a partial transcript or log.
 
+- `conversations/<id>.jsonl` stores version 1 structured checkpoints. Each
+  completed assistant turn and tool result is saved separately. Compaction
+  replaces the active context with a handover and retained tail, but earlier
+  records remain on disk. Unlike transcripts, archives can include expanded
+  skills, images, tool outputs and private reasoning replay data. The directory
+  is mode `0700` and files are `0600`; only resume trusted local archives.
+
 Files are local plaintext and may contain sensitive text. The recall limit
 bounds startup loading, not disk retention. `/clear` does not delete files.
 To forget saved recall, remove that workspace's `prompts/` directory with
-Railgun stopped; transcripts and logs are separate.
+Railgun stopped; transcripts, logs and conversation archives are separate.
 
 ### Images in the prompt
 
