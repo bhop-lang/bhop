@@ -27,10 +27,11 @@ BENCH_BACKEND ?= auto
 
 export PATTERN BENCH BENCH_DIR
 
-.PHONY: help compiler test test-host-bundle test-host-cache test-host-path test-host-process test-host-target test-driver test-build conformance lean bench-build bench
+.PHONY: help compiler bhopc-ng test test-host-bundle test-host-cache test-host-path test-host-process test-host-target test-driver test-build conformance lean bench-build bench
 
 define HELP
 make compiler                Build bhopc and the runtime archive (default)
+make bhopc-ng                Build standalone self-hosted bhopc-ng with embedded bundle
 make test                    Run driver and incremental-build tests
 make test-driver PATTERN=... Run matching driver cases
 make test-build PATTERN=...  Run matching incremental-build scenarios
@@ -49,6 +50,15 @@ help:
 
 compiler:
 	+$(MAKE) -C bootstrap
+
+DARWIN_STACK_FLAGS := -Wl,-stack_size,0x08000000
+BHOPC_NG_LINK_FLAGS := $(if $(filter Darwin,$(shell uname -s)),$(DARWIN_STACK_FLAGS),)
+
+bhopc-ng: compiler
+	mkdir -p build
+	$(HOST_BUILD)/bhopc$(EXE) build --backend=c --opt=2 -o build/bhopc-ng-s1$(EXE) pkg/compiler/cmd/bhopc-ng
+	./build/bhopc-ng-s1$(EXE) build --opt=3 --emit-obj build/bhopc-ng.o pkg/compiler/cmd/bhopc-ng
+	$(CC) -o build/bhopc-ng$(EXE) build/bhopc-ng.o $(HOST_BUILD)/obj/embedded_bundle.o $(HOST_BUILD)/obj/version.o $(HOST_BUILD)/runtime/libbhop_rt.a -lm -pthread $(BHOPC_NG_LINK_FLAGS)
 
 test: test-host-bundle test-host-cache test-host-path test-host-process test-host-target test-driver test-build
 

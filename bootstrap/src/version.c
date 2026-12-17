@@ -7,3 +7,5 @@
 #endif
 
 const char bhopc_version[] = BHOPC_VERSION;
+
+const char *bhop_compiler_get_version(void) { return bhopc_version; }

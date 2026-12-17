@@ -57,6 +57,8 @@ SRCS := $(wildcard src/*.c)
 OBJS := $(SRCS:src/%.c=$(OUT)/obj/%.o)
 ASAN_OBJS := $(SRCS:src/%.c=$(OUT)/asan/obj/%.o)
 RT_OBJ := $(OUT)/runtime/runtime.o
+RT_BUNDLE_STUB_OBJ := $(OUT)/runtime/bundle_stub.o $(OUT)/runtime/version_stub.o
+ASAN_RT_BUNDLE_STUB_OBJ := $(OUT)/asan/runtime/bundle_stub.o $(OUT)/asan/runtime/version_stub.o
 RT_STD_SRCS := $(sort $(wildcard ../lib/std/*/*.c))
 RT_STD_NAMES := $(foreach s,$(RT_STD_SRCS),$(subst /,_,$(patsubst ../lib/std/%.c,std_%,$(s))))
 RT_STD_OBJS := $(RT_STD_NAMES:%=$(OUT)/runtime/%.o)
@@ -135,6 +137,18 @@ $(OUT)/asan/obj/%.o: src/%.c Makefile | $(OUT)/asan/obj
 $(RT_OBJ): $(RT_SRC) Makefile | $(OUT)/runtime
 	$(CC) $(WARN) $(CFLAGS) $(RTFLAGS) $(RT_OBJ_NAME) -MMD -MP -c -o $@ $<
 
+$(OUT)/runtime/bundle_stub.o: ../runtime/bundle_stub.c Makefile | $(OUT)/runtime
+	$(CC) $(WARN) $(CFLAGS) $(RTFLAGS) $(RT_OBJ_NAME) -MMD -MP -c -o $@ $<
+
+$(OUT)/asan/runtime/bundle_stub.o: ../runtime/bundle_stub.c Makefile | $(OUT)/asan/runtime
+	$(CC) $(WARN) $(CFLAGS) $(SAN) $(RTFLAGS) $(RT_OBJ_NAME) -MMD -MP -c -o $@ $<
+
+$(OUT)/runtime/version_stub.o: ../runtime/version_stub.c Makefile | $(OUT)/runtime
+	$(CC) $(WARN) $(CFLAGS) $(RTFLAGS) $(RT_OBJ_NAME) -MMD -MP -c -o $@ $<
+
+$(OUT)/asan/runtime/version_stub.o: ../runtime/version_stub.c Makefile | $(OUT)/asan/runtime
+	$(CC) $(WARN) $(CFLAGS) $(SAN) $(RTFLAGS) $(RT_OBJ_NAME) -MMD -MP -c -o $@ $<
+
 $(OUT)/asan/runtime/runtime.o: $(RT_SRC) Makefile | $(OUT)/asan/runtime
 	$(CC) $(WARN) $(CFLAGS) $(SAN) $(RTFLAGS) $(RT_OBJ_NAME) -MMD -MP -c -o $@ $<
 
@@ -147,11 +161,11 @@ $(OUT)/asan/runtime/$(2).o: $(1) Makefile | $(OUT)/asan/runtime
 endef
 $(foreach s,$(RT_STD_SRCS),$(eval $(call STD_SHIM_RULE,$(s),$(subst /,_,$(patsubst ../lib/std/%.c,std_%,$(s))))))
 
-$(ARCHIVE): $(RT_OBJ) $(RT_STD_OBJS)
+$(ARCHIVE): $(RT_OBJ) $(RT_STD_OBJS) $(RT_BUNDLE_STUB_OBJ)
 	$(call remove,$@)
 	$(AR) rcs $@ $^
 
-$(OUT)/asan/runtime/libbhop_rt.a: $(OUT)/asan/runtime/runtime.o $(ASAN_RT_STD_OBJS)
+$(OUT)/asan/runtime/libbhop_rt.a: $(OUT)/asan/runtime/runtime.o $(ASAN_RT_STD_OBJS) $(ASAN_RT_BUNDLE_STUB_OBJ)
 	$(call remove,$@)
 	$(AR) rcs $@ $^
 
