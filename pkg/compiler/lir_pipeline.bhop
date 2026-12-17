@@ -1,0 +1,174 @@
+// Function-local, target-independent pipeline shared by AOT and the VM.
+// A pass cannot change the module's function set or its calling conventions.
+
+pub enum LirPass { Propagate; SimplifyCfg; Licm; LocalCse; Sroa; Dce; SsaRoundTrip; Sccp; Ranges; Gvn; EarlyMem; LateOpt; Layout; }
+
+pub struct LirPipelineOptions {
+    pub verify_each: bool = false;
+    pub dce_rounds: usize = 16;
+    // Dense SSA analysis storage is proportional to blocks × original vregs.
+    pub max_ssa_cells: usize = 16777216;
+    pub max_sccp_work: usize = 4194304;
+    pub max_gvn_work: usize = 1048576;
+    // Avoid unbounded dominator/loop searches on very large generated CFGs.
+    pub max_loop_blocks: usize = 4096;
+}
+
+pub struct LirPipelineStats {
+    pub passes: usize = 0;
+    pub dominance_builds: usize = 0;
+    pub use_builds: usize = 0;
+    // Count conversion regions, not individual transforms inside them.
+    pub ssa_converted: usize = 0;
+    pub range_checks_removed: usize = 0;
+    pub range_comparisons_folded: usize = 0;
+    pub gvn_reused: usize = 0;
+    pub ssa_skipped: usize = 0;
+    pub loop_budget_skips: usize = 0;
+}
+
+// Requirements describe the input snapshot. Changes describe the maximum
+// write set, not a claim that a particular invocation found a rewrite.
+enum LirChange { Motion; Operands; Graph; }
+struct LirContract {
+    name: str;
+    changes: LirChange;
+    dominance: bool = false;
+    uses: bool = false;
+}
+
+fn LirPass.contract(self) LirContract {
+    return match (self) {
+        .Propagate => LirContract{ name = "propagate", changes = .Graph }, // folds branches
+        .SimplifyCfg => LirContract{ name = "simplify-cfg", changes = .Graph },
+        .Licm => LirContract{ name = "licm", changes = .Motion, dominance = true },
+        .LocalCse => LirContract{ name = "local-cse", changes = .Operands },
+        .Sroa => LirContract{ name = "sroa", changes = .Operands },
+        .SsaRoundTrip => LirContract{ name = "ssa-round-trip", changes = .Graph, dominance = true },
+        .Sccp => LirContract{ name = "sccp", changes = .Graph, dominance = true },
+        // Even a graph-preserving SSA transform can split edges on exit.
+        .Ranges => LirContract{ name = "ranges", changes = .Graph, dominance = true },
+        .Gvn => LirContract{ name = "gvn", changes = .Graph, dominance = true },
+        .Dce => LirContract{ name = "dce", changes = .Operands, uses = true },
+        .EarlyMem => LirContract{ name = "early-mem", changes = .Operands },
+        .LateOpt => LirContract{ name = "late-opt", changes = .Graph },
+        .Layout => LirContract{ name = "layout", changes = .Graph },
+    };
+}
+
+// Owned by one function invocation. No function IDs, global state, or
+// references into the mutable block list survive a rewrite.
+struct LirFacts {
+    preds: List[List[usize]];
+    idom: List[i32];
+    uses: List[u32];
+    graph_valid: bool = false;
+    uses_valid: bool = false;
+}
+
+fn LirFacts.new() LirFacts {
+    return LirFacts{ preds = List[List[usize]].new(), idom = List[i32].new(), uses = List[u32].new() };
+}
+
+fn LirFacts.prepare(mut self, f: LirFunc, contract: LirContract, stats: mut LirPipelineStats) {
+    if (contract.dominance && !self.graph_valid) {
+        self.preds = lir_predecessors(f);
+        self.idom = compute_idoms(self.preds[..]);
+        self.graph_valid = true;
+        stats.dominance_builds += 1;
+    }
+    if (contract.uses && !self.uses_valid) {
+        lir_use_counts(f, mut self.uses);
+        self.uses_valid = true;
+        stats.use_builds += 1;
+    }
+}
+
+fn LirFacts.invalidate(mut self, changes: LirChange) {
+    if (changes is .Graph) { self.graph_valid = false; }
+    if (!(changes is .Motion)) { self.uses_valid = false; }
+}
+
+fn run_lir_function(f: mut LirFunc, function_count: usize, passes: []LirPass, options: LirPipelineOptions, stats: mut LirPipelineStats) void ! str {
+    var facts = LirFacts.new();
+    if (options.verify_each) { try verify_lir_function(f, function_count, "input"); }
+    var end: usize = 0;
+    while (end < passes.len()) {
+        let start = end;
+        let pass = passes[start];
+        end += 1;
+        if (pass.ssa_transform()) {
+            while (end < passes.len() && passes[end].ssa_transform()) { end += 1; }
+        }
+        let contract = pass.contract();
+        let region = pass is .SsaRoundTrip || pass.ssa_transform();
+        if (region) {
+            if (!ssa_candidate(f, options.max_ssa_cells)) { stats.ssa_skipped += 1; continue; }
+            if (!options.verify_each) { try verify_lir_function(f, function_count, "ssa-input"); }
+        }
+        if (pass is .Licm) {
+            if (f.blocks.len() < 2 || f.num_vregs == 0 || f.asm_sites.len() != 0) { continue; }
+            if (f.blocks.len() > options.max_loop_blocks) { stats.loop_budget_skips += 1; continue; }
+        }
+        let rounds = if (pass is .Dce) options.dce_rounds else 1;
+        for (_ in 0..rounds) {
+            facts.prepare(f, contract, mut stats);
+            var changed = true;
+            match (pass) {
+                .Propagate => opt_local_const_and_copy(mut f),
+                .SimplifyCfg => opt_simplify_cfg(mut f),
+                .Licm => {
+                    let prev_nv = f.num_vregs;
+                    licm_with_dominance(mut f, facts.preds[..], facts.idom[..]);
+                    if (f.num_vregs != prev_nv) { facts.uses_valid = false; }
+                },
+                .LocalCse => opt_local_cse(mut f),
+                .Sroa => opt_sroa_promote(mut f),
+                .SsaRoundTrip, .Sccp, .Ranges, .Gvn => {
+                    changed = try run_ssa_region(mut f, mut facts, passes[start..end], options, mut stats);
+                    if (changed) { stats.ssa_converted += 1; } else { stats.ssa_skipped += 1; }
+                },
+                .Dce => { changed = dce_round(mut f, facts.uses[..]); },
+                .EarlyMem => opt_early_mem(mut f),
+                .LateOpt => opt_late_passes(mut f),
+                .Layout => opt_layout_blocks(mut f),
+            }
+            if (!region) { stats.passes += 1; }
+            if (changed) { facts.invalidate(contract.changes); }
+            if (options.verify_each || region) {
+                let stage = if (end - start > 1) "ssa-region" else contract.name;
+                try verify_lir_function(f, function_count, stage);
+                try facts.verify_preserved(f, stage);
+            }
+            if (!changed) { break; }
+        }
+    }
+}
+
+/// Explicit schedules are useful for isolating a rewrite or testing a pass
+/// in a different context. A verification failure leaves the module unusable.
+pub fn run_lir_pipeline(m: mut LirModule, passes: []LirPass, options: LirPipelineOptions) LirPipelineStats ! str {
+    var stats = LirPipelineStats{};
+    let function_count = m.fns.len();
+    for (mut f in m.fns) { try run_lir_function(mut f, function_count, passes, options, mut stats); }
+    return stats;
+}
+
+pub fn optimize_lir_with(m: mut LirModule, options: LirPipelineOptions) LirPipelineStats ! str {
+    let passes = [_]LirPass{ .Propagate, .SimplifyCfg, .Licm, .LocalCse, .Propagate, .LateOpt, .Dce, .Layout };
+    return try run_lir_pipeline(mut m, passes[..], options);
+}
+
+// Opt-in native schedule. Run SCCP again after range comparisons become
+// constants. Keep the existing default and VM schedules independent.
+pub fn optimize_lir_advanced(m: mut LirModule, options: LirPipelineOptions) LirPipelineStats ! str {
+    let passes = [_]LirPass{ .Propagate, .SimplifyCfg, .EarlyMem, .Sroa,
+    .Sccp, .Gvn, .Ranges, .Sccp, .Gvn,
+    .SimplifyCfg, .Licm, .LocalCse, .Propagate, .LateOpt, .Dce, .Layout };
+    return try run_lir_pipeline(mut m, passes[..], options);
+}
+
+/// Compatibility entry point for the native backend and both JIT emitters.
+pub fn optimize_lir(m: mut LirModule) {
+    _ = optimize_lir_with(mut m, LirPipelineOptions{}) catch (reason) panic(reason);
+}

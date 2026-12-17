@@ -1,0 +1,359 @@
+// pkg/compiler: General `dyn I` interface vtable/thunk generation and dispatch.
+import "std/fmt";
+
+// Flattened vtable slot layout for interface `iface_sym_id`:
+// own methods first, followed by each transitively included super-interface's methods
+// contiguously so upcasting `dyn Sub -> dyn Super` is a constant pointer offset.
+fn dyn_collect_iface_methods(
+    types: TypeStore,
+    syms: []Symbol,
+    sym_conforms: []TypeId,
+    iface_sym_id: u32,
+    out: mut List[(u32, u32)]
+) {
+    if ((iface_sym_id as usize) >= syms.len()) { return; }
+    let isym = syms[iface_sym_id as usize];
+    for (mi in 0..(isym.field_len as usize)) {
+        out.push((iface_sym_id, mi as u32));
+    }
+    for (ci in 0..(isym.conf_len as usize)) {
+        if ((isym.conf_start as usize) + ci >= sym_conforms.len()) { break; }
+        let cty = sym_conforms[(isym.conf_start as usize) + ci];
+        if ((cty as usize) < types.items.len() && types.items[cty as usize].kind == .Interface && types.items[cty as usize].a < PRED_BASE) {
+            dyn_collect_iface_methods(types, syms, sym_conforms, types.items[cty as usize].a, mut out);
+        }
+    }
+}
+
+fn dyn_super_slot_offset(
+    types: TypeStore,
+    syms: []Symbol,
+    sym_conforms: []TypeId,
+    sub_id: u32,
+    super_id: u32
+) ?u32 {
+    if (sub_id == super_id) { return 0; }
+    var slots = List[(u32, u32)].new();
+    dyn_collect_iface_methods(types, syms, sym_conforms, sub_id, mut slots);
+    for (si in 0..slots.len()) {
+        let (owner_id, mi) = slots[si];
+        if (owner_id == super_id && mi == 0) { return si as u32; }
+    }
+    return null;
+}
+
+fn dyn_find_method_slot(
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    sym_conforms: []TypeId,
+    iface_sym_id: u32,
+    mname: str
+) i64 {
+    var slots = List[(u32, u32)].new();
+    dyn_collect_iface_methods(types, syms, sym_conforms, iface_sym_id, mut slots);
+    for (si in 0..slots.len()) {
+        let (owner_id, mi) = slots[si];
+        let osym = syms[owner_id as usize];
+        if (sym_fields[(osym.field_start + mi) as usize].name == mname) { return si as i64; }
+    }
+    return -1;
+}
+
+fn dyn_find_method_type(
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    sym_conforms: []TypeId,
+    iface_sym_id: u32,
+    mname: str
+) TypeId {
+    var slots = List[(u32, u32)].new();
+    dyn_collect_iface_methods(types, syms, sym_conforms, iface_sym_id, mut slots);
+    for (si in 0..slots.len()) {
+        let (owner_id, mi) = slots[si];
+        let osym = syms[owner_id as usize];
+        let sf = sym_fields[(osym.field_start + mi) as usize];
+        if (sf.name == mname) { return sf.ty; }
+    }
+    return TY_NONE;
+}
+
+fn ensure_dyn_vtable(
+    types: mut TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    insts: mut InstTable,
+    concrete_ty: TypeId,
+    iface_ty: TypeId,
+    span: Span
+) ?str {
+    let key = ((concrete_ty as u64) << 32) | (iface_ty as u64);
+    if let (cached = insts.dyn_vtables.get_ref(key)) { return *cached; }
+    let iu = types.underlying(iface_ty);
+    if ((iu as usize) >= types.items.len()) { return null; }
+    let it = types.items[iu as usize];
+    if (it.kind != .Dyn || (it.a as usize) >= types.items.len()) { return null; }
+    let iface_t = types.items[it.a as usize];
+    if (iface_t.kind == .Interface && iface_t.a == builtin_interface("Format")) {
+        if let (tag = lir_fmt_builtin_tag(types, syms, concrete_ty)) {
+            let vname = fmt.str("__bhop_vt_fmt_{}", tag);
+            _ = insts.dyn_vtables.insert(key, vname);
+            return vname;
+        }
+        return ensure_user_fmt_vtable(mut types, syms, mut insts, concrete_ty, span);
+    }
+
+    let is_builtin_len = iface_t.kind == .Interface && iface_t.a == builtin_interface("Len");
+    if (!is_builtin_len && (iface_t.kind != .Interface || (iface_t.a as usize) >= syms.len())) { return null; }
+
+    let is_distinct = (concrete_ty as usize) < types.items.len() && types.items[concrete_ty as usize].kind == .Distinct;
+    let cu = if (is_distinct) concrete_ty else types.underlying(concrete_ty);
+    if ((cu as usize) >= types.items.len()) { return null; }
+    let ct = types.items[cu as usize];
+    let has_owner = (ct.kind == .Struct || ct.kind == .Enum || ct.kind == .Distinct) && (ct.a as usize) < syms.len();
+
+    var targs = TY_NONE;
+    if (has_owner && ct.list_len > 0) {
+        var elems = List[TypeId].new();
+        for (i in 0..(ct.list_len as usize)) { elems.push(types.list_pool[(ct.list_start as usize) + i]); }
+        targs = types.mk_tuple(elems[..]);
+    }
+    let concrete_targs = types.tuple_elems(targs);
+
+    let vt_name = fmt.str("__bhop_vt_dyn_{}_{}", concrete_ty, iface_ty);
+
+    var parts = List[StaticPart].new();
+    let is_scalar = kir_type_is_scalar_reg(types, syms, concrete_ty);
+
+    var slot_names = List[str].new();
+    var slot_ret_tys = List[TypeId].new();
+    if (is_builtin_len) {
+        slot_names.push("len");
+        slot_ret_tys.push(TY_USIZE);
+    } else {
+        var slots = List[(u32, u32)].new();
+        dyn_collect_iface_methods(types, syms, insts.sym_conforms[..], iface_t.a, mut slots);
+        for (si in 0..slots.len()) {
+            let (slot_iface_id, slot_mi) = slots[si];
+            let slot_isym = syms[slot_iface_id as usize];
+            let mf = sym_fields[(slot_isym.field_start + slot_mi) as usize];
+            slot_names.push(mf.name);
+            var rty = TY_VOID;
+            if ((mf.ty as usize) < types.items.len() && types.items[mf.ty as usize].kind == .Fn) {
+                rty = types.items[mf.ty as usize].a;
+            }
+            slot_ret_tys.push(rty);
+        }
+    }
+
+    for (si in 0..slot_names.len()) {
+        let mname = slot_names[si];
+        var m_sym_id = SYM_NONE;
+        var m_mod_id: u32 = 0;
+        var m_targs = targs;
+        var m_concrete_targs = types.tuple_elems(targs);
+        if (has_owner) {
+            let owner = syms[ct.a as usize];
+            m_mod_id = owner.mod_id;
+            for (s in syms) {
+                if (s.kind == .Method && s.mod_id == owner.mod_id && s.owner_name == owner.name && s.name == mname && s.has_self) {
+                    m_sym_id = s.id;
+                    break;
+                }
+            }
+        }
+        if (m_sym_id == SYM_NONE && mname == "find") {
+            let bowner = if (cu == TY_STR) "Str" else if (ct.kind == .Slice && types.underlying(ct.a) == TY_U8) "Bytes" else "";
+            if (bowner.byte_len() > 0) {
+                for (s in syms) {
+                    if (s.kind == .Method && s.owner_name == bowner && s.name == "find" && s.has_self) {
+                        m_sym_id = s.id;
+                        m_mod_id = s.mod_id;
+                        m_targs = TY_NONE;
+                        m_concrete_targs = List[TypeId].new();
+                        break;
+                    }
+                }
+            }
+        }
+        let thunk_name = fmt.str("__bhop_dyn_thunk_{}_{}_{}", concrete_ty, iface_ty, si);
+        if (m_sym_id != SYM_NONE) {
+            let msym = syms[m_sym_id as usize];
+            let fidx = insts.get_or_queue(m_sym_id, m_targs, syms);
+            if (fidx == SYM_NONE) { return null; }
+
+            parts.push(StaticPart{ offset = si * 8, width = 8, bits = 0, symbol = thunk_name, span = span });
+
+            let ret_ty = default_concrete_type(types.subst(msym.ret_ty, m_concrete_targs[..]));
+            var locals = List[KirLocal].new();
+            locals.push(KirLocal{ id = 0, name = "", ty = ret_ty, is_param = false, is_mut = true, is_move_param = false, is_user = false, is_workgroup = false, is_flag = false, span = span });
+            let self_deref = is_scalar || ct.kind == .Slice;
+            locals.push(KirLocal{ id = 1, name = "self", ty = concrete_ty, is_param = true, is_mut = msym.self_mode == .Mut, by_pointer = self_deref || msym.self_mode == .Mut, is_move_param = false, is_user = false, is_workgroup = false, is_flag = false, span = span });
+
+            var projs = List[KirProj].new();
+            var cargs = List[KirOperand].new();
+            if (msym.self_mode == .Mut) {
+                cargs.push(.Copy{ place = KirPlace.local(1, TY_USIZE) });
+            } else if (self_deref) {
+                projs.push(KirProj{ kind = .Deref, a = 0, b = 0 });
+                cargs.push(.Copy{ place = KirPlace{ base_kind = .Local, base = 1, first_proj = 0, nproj = 1, ty = concrete_ty } });
+            } else {
+                cargs.push(.Copy{ place = KirPlace.local(1, concrete_ty) });
+            }
+
+            for (pi in (1 as usize)..(msym.param_len as usize)) {
+                let pty = default_concrete_type(types.subst(fn_params[(msym.param_start as usize) + pi], m_concrete_targs[..]));
+                let pmode = fn_param_modes[(msym.param_start as usize) + pi];
+                let pid = locals.len() as u32;
+                locals.push(KirLocal{
+                    id = pid, name = "", ty = pty,
+                    is_param = true, is_mut = pmode == .Mut || pmode == .Move,
+                    by_pointer = pmode == .Mut, is_move_param = pmode == .Move,
+                    is_user = false, is_workgroup = false, is_flag = false, span = span,
+                });
+                cargs.push(.Copy{ place = KirPlace.local(pid, if (pmode == .Mut) TY_USIZE else pty) });
+            }
+
+            var b0 = KirBlock.new(0);
+            b0.term = .Call{ callee_fn = fidx, args_start = 0, args_len = cargs.len() as u32, dst = KirPlace.local(0, ret_ty), next_bb = 1 };
+            var b1 = KirBlock.new(1);
+            b1.term = .Return;
+            var blocks = List[KirBlock].new();
+            blocks.push(move b0);
+            blocks.push(move b1);
+            insts.extra_bodies.push(KirBody{
+                fn_idx = 0, sym_id = m_sym_id, mod_id = m_mod_id, targs = m_targs,
+                name = thunk_name, ret_ty = ret_ty, num_params = msym.param_len,
+                is_kernel = false, inherits_overflow = true, is_pure = false, is_unsafe = false, is_hermetic = false,
+                locals = move locals, projs = move projs, asm_operands = List[AsmOperand].new(),
+                blocks = move blocks, call_args = move cargs, enum_tags = List[u64].new(),
+            });
+        } else if (mname == "len" && (ct.kind == .Array || ct.kind == .Slice || ct.kind == .List || cu == TY_STR)) {
+            parts.push(StaticPart{ offset = si * 8, width = 8, bits = 0, symbol = thunk_name, span = span });
+            var locals = List[KirLocal].new();
+            locals.push(KirLocal{ id = 0, name = "", ty = TY_USIZE, is_param = false, is_mut = true, is_move_param = false, is_user = false, is_workgroup = false, is_flag = false, span = span });
+            let self_by_ptr = ct.kind == .Slice;
+            locals.push(KirLocal{ id = 1, name = "self", ty = concrete_ty, is_param = true, is_mut = false, by_pointer = self_by_ptr, is_move_param = false, is_user = false, is_workgroup = false, is_flag = false, span = span });
+            var projs = List[KirProj].new();
+            var cargs = List[KirOperand].new();
+            var b0 = KirBlock.new(0);
+            if (ct.kind == .Array) {
+                b0.stmts.push(KirStmt{ span = span, kind = .Assign{ dst = KirPlace.local(0, TY_USIZE), rvalue = .Use{ op = .ConstInt{ val = ct.n as i64, ty = TY_USIZE } } } });
+            } else if (cu == TY_STR) {
+                cargs.push(.Copy{ place = KirPlace.local(1, TY_STR) });
+                b0.stmts.push(KirStmt{ span = span, kind = .Assign{ dst = KirPlace.local(0, TY_USIZE), rvalue = .BuiltinCall{ name = "str_len", ty = TY_USIZE, args_start = 0, args_len = 1 } } });
+            } else if (self_by_ptr) {
+                projs.push(KirProj{ kind = .Deref, a = 0, b = 0 });
+                let self_p = KirPlace{ base_kind = .Local, base = 1, first_proj = 0, nproj = 1, ty = concrete_ty };
+                b0.stmts.push(KirStmt{ span = span, kind = .Assign{ dst = KirPlace.local(0, TY_USIZE), rvalue = .Len{ op = .Copy{ place = self_p } } } });
+            } else {
+                b0.stmts.push(KirStmt{ span = span, kind = .Assign{ dst = KirPlace.local(0, TY_USIZE), rvalue = .Len{ op = .Copy{ place = KirPlace.local(1, concrete_ty) } } } });
+            }
+            b0.term = .Return;
+            var blocks = List[KirBlock].new();
+            blocks.push(move b0);
+            insts.extra_bodies.push(KirBody{
+                fn_idx = 0, sym_id = SYM_NONE, mod_id = 0, targs = TY_NONE,
+                name = thunk_name, ret_ty = TY_USIZE, num_params = 1,
+                is_kernel = false, inherits_overflow = true, is_pure = false, is_unsafe = false, is_hermetic = false,
+                locals = move locals, projs = move projs, asm_operands = List[AsmOperand].new(),
+                blocks = move blocks, call_args = move cargs, enum_tags = List[u64].new(),
+            });
+        } else if (mname == "cmp" && (type_is_int(cu) || is_native_float(cu) || cu == TY_BOOL || cu == TY_CHAR || cu == TY_STR)) {
+            parts.push(StaticPart{ offset = si * 8, width = 8, bits = 0, symbol = thunk_name, span = span });
+            let ord_ty = if (slot_ret_tys[si] != TY_VOID && slot_ret_tys[si] != TY_NONE) slot_ret_tys[si] else TY_U8;
+            var locals = List[KirLocal].new();
+            locals.push(KirLocal{ id = 0, name = "", ty = ord_ty, is_param = false, is_mut = true, is_move_param = false, is_user = false, is_workgroup = false, is_flag = false, span = span });
+            locals.push(KirLocal{ id = 1, name = "self", ty = concrete_ty, is_param = true, is_mut = false, by_pointer = is_scalar, is_move_param = false, is_user = false, is_workgroup = false, is_flag = false, span = span });
+            locals.push(KirLocal{ id = 2, name = "other", ty = concrete_ty, is_param = true, is_mut = false, by_pointer = false, is_move_param = false, is_user = false, is_workgroup = false, is_flag = false, span = span });
+            var projs = List[KirProj].new();
+            var cargs = List[KirOperand].new();
+            var blocks = List[KirBlock].new();
+            if (cu == TY_STR) {
+                cargs.push(.Copy{ place = KirPlace.local(1, TY_STR) });
+                cargs.push(.Copy{ place = KirPlace.local(2, TY_STR) });
+                var b0 = KirBlock.new(0);
+                b0.stmts.push(KirStmt{ span = span, kind = .Assign{ dst = KirPlace.local(0, ord_ty), rvalue = .BuiltinCall{ name = "str_cmp", ty = ord_ty, args_start = 0, args_len = 2 } } });
+                b0.term = .Return;
+                blocks.push(move b0);
+            } else {
+                projs.push(KirProj{ kind = .Deref, a = 0, b = 0 });
+                let self_p = KirPlace{ base_kind = .Local, base = 1, first_proj = 0, nproj = 1, ty = concrete_ty };
+                locals.push(KirLocal{ id = 3, name = "", ty = concrete_ty, is_param = false, is_mut = true, is_move_param = false, is_user = false, is_workgroup = false, is_flag = false, span = span });
+                locals.push(KirLocal{ id = 4, name = "", ty = TY_BOOL, is_param = false, is_mut = true, is_move_param = false, is_user = false, is_workgroup = false, is_flag = false, span = span });
+                locals.push(KirLocal{ id = 5, name = "", ty = TY_BOOL, is_param = false, is_mut = true, is_move_param = false, is_user = false, is_workgroup = false, is_flag = false, span = span });
+                var b0 = KirBlock.new(0);
+                b0.stmts.push(KirStmt{ span = span, kind = .Assign{ dst = KirPlace.local(3, concrete_ty), rvalue = .Use{ op = .Copy{ place = self_p } } } });
+                b0.stmts.push(KirStmt{ span = span, kind = .Assign{ dst = KirPlace.local(4, TY_BOOL), rvalue = .Binary{ op = .Lt, lhs = .Copy{ place = KirPlace.local(3, concrete_ty) }, rhs = .Copy{ place = KirPlace.local(2, concrete_ty) }, ty = TY_BOOL } } });
+                b0.term = .Branch{ cond = .Copy{ place = KirPlace.local(4, TY_BOOL) }, true_bb = 1, false_bb = 2 };
+                var b1 = KirBlock.new(1);
+                b1.stmts.push(KirStmt{ span = span, kind = .Assign{ dst = KirPlace.local(0, ord_ty), rvalue = .Use{ op = .ConstInt{ val = 0, ty = ord_ty } } } });
+                b1.term = .Return;
+                var b2 = KirBlock.new(2);
+                b2.stmts.push(KirStmt{ span = span, kind = .Assign{ dst = KirPlace.local(5, TY_BOOL), rvalue = .Binary{ op = .Gt, lhs = .Copy{ place = KirPlace.local(3, concrete_ty) }, rhs = .Copy{ place = KirPlace.local(2, concrete_ty) }, ty = TY_BOOL } } });
+                b2.term = .Branch{ cond = .Copy{ place = KirPlace.local(5, TY_BOOL) }, true_bb = 3, false_bb = 4 };
+                var b3 = KirBlock.new(3);
+                b3.stmts.push(KirStmt{ span = span, kind = .Assign{ dst = KirPlace.local(0, ord_ty), rvalue = .Use{ op = .ConstInt{ val = 2, ty = ord_ty } } } });
+                b3.term = .Return;
+                var b4 = KirBlock.new(4);
+                b4.stmts.push(KirStmt{ span = span, kind = .Assign{ dst = KirPlace.local(0, ord_ty), rvalue = .Use{ op = .ConstInt{ val = 1, ty = ord_ty } } } });
+                b4.term = .Return;
+                blocks.push(move b0);
+                blocks.push(move b1);
+                blocks.push(move b2);
+                blocks.push(move b3);
+                blocks.push(move b4);
+            }
+            insts.extra_bodies.push(KirBody{
+                fn_idx = 0, sym_id = SYM_NONE, mod_id = 0, targs = TY_NONE,
+                name = thunk_name, ret_ty = ord_ty, num_params = 2,
+                is_kernel = false, inherits_overflow = true, is_pure = false, is_unsafe = false, is_hermetic = false,
+                locals = move locals, projs = move projs, asm_operands = List[AsmOperand].new(),
+                blocks = move blocks, call_args = move cargs, enum_tags = List[u64].new(),
+            });
+        } else if (mname == "eq" && (type_is_int(cu) || is_native_float(cu) || cu == TY_BOOL || cu == TY_CHAR || cu == TY_STR)) {
+            parts.push(StaticPart{ offset = si * 8, width = 8, bits = 0, symbol = thunk_name, span = span });
+            var locals = List[KirLocal].new();
+            locals.push(KirLocal{ id = 0, name = "", ty = TY_BOOL, is_param = false, is_mut = true, is_move_param = false, is_user = false, is_workgroup = false, is_flag = false, span = span });
+            locals.push(KirLocal{ id = 1, name = "self", ty = concrete_ty, is_param = true, is_mut = false, by_pointer = is_scalar, is_move_param = false, is_user = false, is_workgroup = false, is_flag = false, span = span });
+            locals.push(KirLocal{ id = 2, name = "other", ty = concrete_ty, is_param = true, is_mut = false, by_pointer = false, is_move_param = false, is_user = false, is_workgroup = false, is_flag = false, span = span });
+            var projs = List[KirProj].new();
+            var cargs = List[KirOperand].new();
+            var b0 = KirBlock.new(0);
+            if (cu == TY_STR) {
+                cargs.push(.Copy{ place = KirPlace.local(1, TY_STR) });
+                cargs.push(.Copy{ place = KirPlace.local(2, TY_STR) });
+                b0.stmts.push(KirStmt{ span = span, kind = .Assign{ dst = KirPlace.local(0, TY_BOOL), rvalue = .BuiltinCall{ name = "str_eq", ty = TY_BOOL, args_start = 0, args_len = 2 } } });
+            } else {
+                projs.push(KirProj{ kind = .Deref, a = 0, b = 0 });
+                let self_p = KirPlace{ base_kind = .Local, base = 1, first_proj = 0, nproj = 1, ty = concrete_ty };
+                locals.push(KirLocal{ id = 3, name = "", ty = concrete_ty, is_param = false, is_mut = true, is_move_param = false, is_user = false, is_workgroup = false, is_flag = false, span = span });
+                b0.stmts.push(KirStmt{ span = span, kind = .Assign{ dst = KirPlace.local(3, concrete_ty), rvalue = .Use{ op = .Copy{ place = self_p } } } });
+                b0.stmts.push(KirStmt{ span = span, kind = .Assign{ dst = KirPlace.local(0, TY_BOOL), rvalue = .Binary{ op = .EqEq, lhs = .Copy{ place = KirPlace.local(3, concrete_ty) }, rhs = .Copy{ place = KirPlace.local(2, concrete_ty) }, ty = TY_BOOL } } });
+            }
+            b0.term = .Return;
+            var blocks = List[KirBlock].new();
+            blocks.push(move b0);
+            insts.extra_bodies.push(KirBody{
+                fn_idx = 0, sym_id = SYM_NONE, mod_id = 0, targs = TY_NONE,
+                name = thunk_name, ret_ty = TY_BOOL, num_params = 2,
+                is_kernel = false, inherits_overflow = true, is_pure = false, is_unsafe = false, is_hermetic = false,
+                locals = move locals, projs = move projs, asm_operands = List[AsmOperand].new(),
+                blocks = move blocks, call_args = move cargs, enum_tags = List[u64].new(),
+            });
+        } else {
+            return null;
+        }
+    }
+
+    let vlen = if (slot_names.len() == 0) 8 else slot_names.len() * 8;
+    insts.extra_statics.push(StaticData{
+        sym_id = SYM_NONE, name = vt_name, ty = TY_NONE, mutable = false,
+        retained = false, relocated = true, width = vlen, alignment = 8, parts = move parts,
+    });
+    _ = insts.dyn_vtables.insert(key, vt_name);
+    return vt_name;
+}

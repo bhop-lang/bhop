@@ -1,0 +1,452 @@
+// pkg/compiler: Semantic KIR lowering for `match`, `if let`, and `is` / `is not`.
+
+fn KirLower.find_pat_local(self, name: str, sp: Span) u32 {
+    for (loc in self.body.locals) {
+        if (loc.is_user && !loc.is_param && loc.name == name &&
+            loc.span.file == sp.file && loc.span.start == sp.start && loc.span.len == sp.len) {
+            return loc.id;
+        }
+    }
+    return LOCAL_NONE;
+}
+
+fn kir_enum_variant_index(types: TypeStore, syms: []Symbol, sym_variants: []SymVariant, enum_ty: TypeId, vname: str) ?(u32, u64) {
+    let u = types.underlying(enum_ty);
+    if ((u as usize) >= types.items.len() || types.items[u as usize].kind != .Enum) { return null; }
+    let esym = syms[types.items[u as usize].a as usize];
+    for (vi in 0..(esym.var_len as usize)) {
+        let sv = sym_variants[(esym.var_start as usize) + vi];
+        if (sv.name == vname) {
+            var tag = vi as u64;
+            if (esym.enum_backing != TY_NONE) {
+                let raw = sv.tag ?? (vi as u128);
+                tag = (raw & (u64.MAX as u128)) as u64;
+            }
+            return (vi as u32, tag);
+        }
+    }
+    return null;
+}
+
+fn KirLower.lower_pat_lit_expr(
+    mut self,
+    ast: AstModule,
+    types: mut TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    expressions: []CheckedExpr,
+    stmt_locals: []u32,
+    insts: mut InstTable,
+    eid: u32,
+    target_ty: TypeId,
+    sp: Span
+) KirOperand ! KirLowerError {
+    let pe = ast.exprs[eid as usize];
+    if (pe.kind == .Unary && pe.op == .Minus) {
+        let inner_e = ast.exprs[pe.a as usize];
+        if (inner_e.kind == .IntLit) {
+            if let (v = literal_i64(inner_e.name)) {
+                return .ConstInt{ val = -v, ty = target_ty };
+            }
+        }
+        let inner_raw = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, pe.a);
+        let inner_c = self.coerce_value(types, inner_raw, target_ty, sp);
+        let neg_p = KirPlace.local(self.new_temp(target_ty), target_ty);
+        self.emit_assign(neg_p, .Unary{ op = .Minus, val = inner_c, ty = target_ty }, sp);
+        return .Copy{ place = neg_p };
+    }
+    let raw_lit = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, eid);
+    return self.coerce_value(types, raw_lit, target_ty, sp);
+}
+
+fn KirLower.lower_pat_match(
+    mut self,
+    ast: AstModule,
+    types: mut TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    expressions: []CheckedExpr,
+    stmt_locals: []u32,
+    insts: mut InstTable,
+    pid: u32,
+    scrut: KirPlace,
+    is_mut: bool,
+    by_ref: bool,
+    fail_bb: u32,
+    phase: u8
+) void ! KirLowerError {
+    let p = ast.pats[pid as usize];
+    let sty = scrut.ty;
+    let su = types.underlying(sty);
+    let st = types.items[su as usize];
+
+    if (p.kind == .Null) {
+        if (phase != 1) {
+            let is_some = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+            self.emit_assign(is_some, .OptIsSome{ val = .Copy{ place = scrut } }, p.span);
+            let ok_bb = self.new_block();
+            self.set_term(.Branch{ cond = .Copy{ place = is_some }, true_bb = fail_bb, false_bb = ok_bb });
+            self.cur_bb = ok_bb;
+        }
+        return;
+    }
+
+    // Optional unwrap pattern: `match (opt) { x => ..., 0 => ..., (a, b) => ..., null => ... }` or `if let`.
+    // If a plain identifier pattern binds the optional type itself (e.g., `(k, v)` on `?(K, ?V)`),
+    // do not unwrap it.
+    var is_opt_plain_bind = false;
+    if (st.kind == .Optional && p.kind == .Path && p.inner == AST_NONE && p.name != "_") {
+        let lid = self.find_pat_local(p.name, p.span);
+        if (lid != LOCAL_NONE && types.underlying(self.body.locals[lid as usize].ty) == su) {
+            is_opt_plain_bind = true;
+        }
+    }
+    if (st.kind == .Optional && !is_opt_plain_bind && !(p.kind == .Path && p.name == "_" && p.inner == AST_NONE)) {
+        if (phase != 1) {
+            let is_some = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+            self.emit_assign(is_some, .OptIsSome{ val = .Copy{ place = scrut } }, p.span);
+            let some_bb = self.new_block();
+            self.set_term(.Branch{ cond = .Copy{ place = is_some }, true_bb = some_bb, false_bb = fail_bb });
+            self.cur_bb = some_bb;
+        }
+        let inner_p = self.project(scrut, KirProj{ kind = .OptValue, a = 0, b = 0 }, st.a);
+        if (p.kind == .Path && p.inner == AST_NONE) {
+            if (phase == 0) { return; }
+            let lid = self.find_pat_local(p.name, p.span);
+            if (lid != LOCAL_NONE) {
+                let ldst = KirPlace.local(lid, self.body.locals[lid as usize].ty);
+                if ((is_mut && by_ref) || (by_ref && kir_type_needs_drop(types, syms, sym_fields, sym_variants, ldst.ty, 0))) {
+                    self.body.locals[lid as usize].by_pointer = true;
+                    self.emit_assign(KirPlace.local(lid, TY_USIZE), .Ref{ place = inner_p, is_mut = is_mut }, p.span);
+                } else {
+                    let bind_op: KirOperand = if (!by_ref) .Move{ place = inner_p } else .Copy{ place = inner_p };
+                    self.emit_assign(ldst, .Use{ op = bind_op }, p.span);
+                    if (kir_type_needs_drop(types, syms, sym_fields, sym_variants, ldst.ty, 0)) {
+                        self.defers.push(KirDefer{ stmt = AST_NONE, is_err = false, bind_lid = LOCAL_NONE, drop_local = lid });
+                    }
+                }
+                return;
+            }
+        }
+        try self.lower_pat_match(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, pid, inner_p, is_mut, by_ref, fail_bb, phase);
+        return;
+    }
+
+    if (p.kind == .Literal) {
+        if (phase != 1) {
+            let lit_op = try self.lower_pat_lit_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, p.extra, scrut.ty, p.span);
+            let eq_p = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+            self.emit_assign(eq_p, .Binary{ op = .EqEq, lhs = .Copy{ place = scrut }, rhs = lit_op, ty = TY_BOOL }, p.span);
+            let ok_bb = self.new_block();
+            self.set_term(.Branch{ cond = .Copy{ place = eq_p }, true_bb = ok_bb, false_bb = fail_bb });
+            self.cur_bb = ok_bb;
+        }
+        return;
+    }
+
+    if (p.kind == .Range) {
+        if (phase != 1) {
+            let lo_pat = ast.pats[p.inner as usize];
+            let hi_pat = ast.pats[p.extra as usize];
+            let lo_op = try self.lower_pat_lit_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, lo_pat.extra, scrut.ty, p.span);
+            let hi_op = try self.lower_pat_lit_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, hi_pat.extra, scrut.ty, p.span);
+            let c1 = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+            self.emit_assign(c1, .Binary{ op = .GtEq, lhs = .Copy{ place = scrut }, rhs = lo_op, ty = TY_BOOL }, p.span);
+            let mid_bb = self.new_block();
+            self.set_term(.Branch{ cond = .Copy{ place = c1 }, true_bb = mid_bb, false_bb = fail_bb });
+            self.cur_bb = mid_bb;
+            let c2 = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+            self.emit_assign(c2, .Binary{ op = .LtEq, lhs = .Copy{ place = scrut }, rhs = hi_op, ty = TY_BOOL }, p.span);
+            let ok_bb = self.new_block();
+            self.set_term(.Branch{ cond = .Copy{ place = c2 }, true_bb = ok_bb, false_bb = fail_bb });
+            self.cur_bb = ok_bb;
+        }
+        return;
+    }
+
+    if (p.kind == .Tuple) {
+        if (st.kind != .Tuple || p.range.len != st.list_len) {
+            fail KirLowerError{ span = p.span, message = "tuple pattern mismatch" };
+        }
+        for (i in 0..p.range.len) {
+            let child_pid = ast.id_pool[(p.range.start + i) as usize];
+            let ety = types.list_pool[(st.list_start + i) as usize];
+            let ep = self.project(scrut, KirProj{ kind = .Tuple, a = i, b = 0 }, ety);
+            try self.lower_pat_match(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, child_pid, ep, is_mut, by_ref, fail_bb, phase);
+        }
+        return;
+    }
+
+    // Error union `ok(inner)` / `err(inner)`
+    if (st.kind == .ErrUnion && p.kind == .Path && (p.name == "ok" || p.name == "err") && p.inner != AST_NONE) {
+        if (phase != 1) {
+            let is_err = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+            self.emit_assign(is_err, .ErrIsErr{ val = .Copy{ place = scrut } }, p.span);
+            let ok_bb = self.new_block();
+            if (p.name == "ok") {
+                self.set_term(.Branch{ cond = .Copy{ place = is_err }, true_bb = fail_bb, false_bb = ok_bb });
+            } else {
+                self.set_term(.Branch{ cond = .Copy{ place = is_err }, true_bb = ok_bb, false_bb = fail_bb });
+            }
+            self.cur_bb = ok_bb;
+        }
+        if (p.name == "ok") {
+            let val_p = self.project(scrut, KirProj{ kind = .ErrValue, a = 0, b = 0 }, st.a);
+            try self.lower_pat_match(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, p.inner, val_p, is_mut, by_ref, fail_bb, phase);
+        } else {
+            let err_p = self.project(scrut, KirProj{ kind = .ErrError, a = 0, b = 0 }, st.b);
+            try self.lower_pat_match(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, p.inner, err_p, is_mut, by_ref, fail_bb, phase);
+        }
+        return;
+    }
+
+    // Enum variant pattern: `.Variant` or `Enum.Variant` or bare `Variant`
+    if (st.kind == .Enum && (p.kind == .Variant || p.kind == .Path)) {
+        if (p.kind == .Path && p.name == "_" && p.inner == AST_NONE) { return; }
+        var vname = p.name;
+        if let (dot = vname.rfind(".")) {
+            vname = vname.slice_bytes(dot + 1, vname.byte_len());
+        }
+        if let ((vi, tag) = kir_enum_variant_index(types, syms, sym_variants, sty, vname)) {
+            if (phase != 1) {
+                let disc = KirPlace.local(self.new_temp(TY_U64), TY_U64);
+                self.emit_assign(disc, .Discriminant{ place = scrut }, p.span);
+                let eq_p = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+                self.emit_assign(eq_p, .Binary{ op = .EqEq, lhs = .Copy{ place = disc }, rhs = .ConstInt{ val = unsafe { bitcast[i64](tag) }, ty = TY_U64 }, ty = TY_BOOL }, p.span);
+                let ok_bb = self.new_block();
+                self.set_term(.Branch{ cond = .Copy{ place = eq_p }, true_bb = ok_bb, false_bb = fail_bb });
+                self.cur_bb = ok_bb;
+            }
+            if (p.inner != AST_NONE) {
+                let esym = syms[st.a as usize];
+                let sv = sym_variants[(esym.var_start + vi) as usize];
+                var pay_ty: TypeId = TY_NONE;
+                if (sv.kind == .Struct) {
+                    var targs = List[TypeId].new();
+                    for (i in 0..(st.list_len as usize)) { targs.push(types.list_pool[(st.list_start as usize) + i]); }
+                    pay_ty = types.intern_list_with_modes(.Payload, 0, st.a, targs[..], vi as u64);
+                } else if (sv.kind == .Tuple) {
+                    pay_ty = types.field_type(sty, sv.payload_ty);
+                }
+                if (pay_ty != TY_NONE) {
+                    let pay_p = self.project(scrut, KirProj{ kind = .Payload, a = vi, b = pay_ty }, pay_ty);
+                    try self.lower_pat_match(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, p.inner, pay_p, is_mut, by_ref, fail_bb, phase);
+                }
+            }
+            return;
+        }
+    }
+
+    if (p.kind == .Path && p.inner == AST_NONE) {
+        if (p.name == "_" || phase == 0) { return; }
+        let lid = self.find_pat_local(p.name, p.span);
+        if (lid == LOCAL_NONE) {
+            fail KirLowerError{ span = p.span, message = "unresolved pattern binding" };
+        }
+        var lid_ty = self.body.locals[lid as usize].ty;
+        if ((lid_ty as usize) < types.items.len() && (scrut.ty as usize) < types.items.len()) {
+            let lt = types.items[types.underlying(lid_ty) as usize];
+            let st2 = types.items[types.underlying(scrut.ty) as usize];
+            if (lt.kind == .Payload && st2.kind == .Payload && st2.list_len > 0 && lt.list_len == 0) {
+                self.body.locals[lid as usize].ty = scrut.ty;
+                lid_ty = scrut.ty;
+            }
+        }
+        if ((is_mut && by_ref) || (by_ref && kir_type_needs_drop(types, syms, sym_fields, sym_variants, lid_ty, 0))) {
+            self.body.locals[lid as usize].by_pointer = true;
+            self.emit_assign(KirPlace.local(lid, TY_USIZE), .Ref{ place = scrut, is_mut = is_mut }, p.span);
+        } else {
+            let bind_op: KirOperand = if (!by_ref) .Move{ place = scrut } else .Copy{ place = scrut };
+            self.emit_assign(KirPlace.local(lid, lid_ty), .Use{ op = bind_op }, p.span);
+            if (kir_type_needs_drop(types, syms, sym_fields, sym_variants, lid_ty, 0)) {
+                self.defers.push(KirDefer{ stmt = AST_NONE, is_err = false, drop_local = lid });
+            }
+        }
+        return;
+    }
+
+    fail KirLowerError{ span = p.span, message = "unsupported pattern" };
+}
+
+fn KirLower.lower_if_let(
+    mut self,
+    ast: AstModule,
+    types: mut TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    expressions: []CheckedExpr,
+    stmt_locals: []u32,
+    insts: mut InstTable,
+    s: AstStmt
+) void ! KirLowerError {
+    var scrut_p: KirPlace;
+    let is_move_scrut = ast.exprs[s.expr as usize].kind == .Unary && ast.exprs[s.expr as usize].op == .KwMove;
+    var by_ref = s.flag && !is_move_scrut;
+    if (s.flag && !is_move_scrut) {
+        scrut_p = (try self.lower_lvalue(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, s.expr))
+            ?? fail KirLowerError{ span = s.span, message = "mutable if-let scrutinee requires an addressable place" };
+    } else if (!is_move_scrut) {
+        if let (lv = try self.lower_lvalue(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, s.expr)) {
+            scrut_p = lv;
+            by_ref = true;
+        } else {
+            let scrut_op = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, s.expr);
+            let scrut_ty = scrut_op.value_type();
+            scrut_p = KirPlace.local(self.new_temp(scrut_ty), scrut_ty);
+            self.emit_assign(scrut_p, .Use{ op = scrut_op }, s.span);
+        }
+    } else {
+        let scrut_op = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, s.expr);
+        let scrut_ty = scrut_op.value_type();
+        scrut_p = KirPlace.local(self.new_temp(scrut_ty), scrut_ty);
+        self.emit_assign(scrut_p, .Use{ op = scrut_op }, s.span);
+    }
+
+    let then_bb = self.new_block();
+    let else_bb = self.new_block();
+    let join_bb = self.new_block();
+
+    let iflet_defer_mark = self.defers.len();
+    for (i in 0..(s.range.len as usize)) {
+        let pid = ast.id_pool[(s.range.start as usize) + i];
+        let next_alt = if (i + 1 < s.range.len as usize) self.new_block() else else_bb;
+        if (!by_ref) {
+            try self.lower_pat_match(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, pid, scrut_p, s.flag, by_ref, next_alt, 0);
+            try self.lower_pat_match(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, pid, scrut_p, s.flag, by_ref, next_alt, 1);
+        } else {
+            try self.lower_pat_match(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, pid, scrut_p, s.flag, by_ref, next_alt, 2);
+        }
+        self.set_term(.Goto{ target = then_bb });
+        if (i + 1 < s.range.len as usize) { self.cur_bb = next_alt; }
+    }
+
+    self.cur_bb = then_bb;
+    try self.lower_stmt(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, s.body);
+    try self.run_defers(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, iflet_defer_mark, false);
+    while (self.defers.len() > iflet_defer_mark) { _ = self.defers.pop(); }
+    self.set_term(.Goto{ target = join_bb });
+
+    self.cur_bb = else_bb;
+    if (s.else_stmt != AST_NONE) {
+        try self.lower_stmt(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, s.else_stmt);
+    }
+    self.set_term(.Goto{ target = join_bb });
+
+    self.cur_bb = join_bb;
+}
+
+fn KirLower.lower_match(
+    mut self,
+    ast: AstModule,
+    types: mut TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    expressions: []CheckedExpr,
+    stmt_locals: []u32,
+    insts: mut InstTable,
+    scrut_eid: u32,
+    arms_range: AstRange,
+    is_mut: bool,
+    result_ty: TypeId,
+    sp: Span
+) KirOperand ! KirLowerError {
+    var scrut_p: KirPlace;
+    let is_move_scrut = ast.exprs[scrut_eid as usize].kind == .Unary && ast.exprs[scrut_eid as usize].op == .KwMove;
+    var by_ref = is_mut && !is_move_scrut;
+    if (is_mut && !is_move_scrut) {
+        scrut_p = (try self.lower_lvalue(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, scrut_eid))
+            ?? fail KirLowerError{ span = sp, message = "mutable match scrutinee requires an addressable place" };
+    } else if (!is_move_scrut) {
+        if let (lv = try self.lower_lvalue(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, scrut_eid)) {
+            scrut_p = lv;
+            by_ref = true;
+        } else {
+            let scrut_op = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, scrut_eid);
+            let scrut_ty = scrut_op.value_type();
+            scrut_p = KirPlace.local(self.new_temp(scrut_ty), scrut_ty);
+            self.emit_assign(scrut_p, .Use{ op = scrut_op }, sp);
+        }
+    } else {
+        let scrut_op = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, scrut_eid);
+        let scrut_ty = scrut_op.value_type();
+        scrut_p = KirPlace.local(self.new_temp(scrut_ty), scrut_ty);
+        self.emit_assign(scrut_p, .Use{ op = scrut_op }, sp);
+    }
+
+    let match_defer_mark = self.defers.len();
+    if (!by_ref && scrut_p.base_kind == .Local && kir_type_needs_drop(types, syms, sym_fields, sym_variants, scrut_p.ty, 0)) {
+        self.body.locals[scrut_p.base as usize].is_user = true;
+        self.defers.push(KirDefer{ stmt = AST_NONE, is_err = false, bind_lid = LOCAL_NONE, drop_local = scrut_p.base });
+    }
+
+    let has_result = result_ty != TY_VOID && result_ty != TY_NEVER && result_ty != TY_NONE;
+    let res_needs_drop = has_result && kir_type_needs_drop(types, syms, sym_fields, sym_variants, result_ty, 0);
+    let res_lid = if (has_result) self.new_temp(result_ty) else 0;
+    if (res_needs_drop) {
+        self.track_temp(types, syms, sym_fields, sym_variants, res_lid);
+    }
+    let res_p = if (has_result) KirPlace.local(res_lid, result_ty) else KirPlace.local(0, TY_VOID);
+    let join_bb = self.new_block();
+
+    for (ai in 0..(arms_range.len as usize)) {
+        let arm = ast.match_arms[(arms_range.start as usize) + ai];
+        let body_bb = self.new_block();
+        let next_arm_bb = self.new_block();
+        let arm_defer_mark = self.defers.len();
+
+        for (pi in 0..(arm.pats.len as usize)) {
+            let pid = ast.id_pool[(arm.pats.start as usize) + pi];
+            let next_pat_bb = if (pi + 1 < arm.pats.len as usize) self.new_block() else next_arm_bb;
+            if (arm.guard == AST_NONE && !by_ref) {
+                try self.lower_pat_match(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, pid, scrut_p, is_mut, by_ref, next_pat_bb, 0);
+                try self.lower_pat_match(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, pid, scrut_p, is_mut, by_ref, next_pat_bb, 1);
+            } else {
+                try self.lower_pat_match(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, pid, scrut_p, is_mut, by_ref, next_pat_bb, 2);
+            }
+            if (arm.guard != AST_NONE) {
+                let gcond = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, arm.guard);
+                self.set_term(.Branch{ cond = gcond, true_bb = body_bb, false_bb = next_pat_bb });
+            } else {
+                self.set_term(.Goto{ target = body_bb });
+            }
+            if (pi + 1 < arm.pats.len as usize) { self.cur_bb = next_pat_bb; }
+        }
+
+        self.cur_bb = body_bb;
+        let arm_val = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, arm.body);
+        if (self.term_is_open()) {
+            if (has_result) {
+                let cv = self.coerce_dyn(mut types, syms, fn_params, fn_param_modes, sym_fields, mut insts, arm_val, result_ty, arm.span);
+                self.emit_assign(res_p, .Use{ op = cv }, arm.span);
+            }
+            try self.run_defers(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, arm_defer_mark, false);
+            self.set_term(.Goto{ target = join_bb });
+        }
+        while (self.defers.len() > arm_defer_mark) { _ = self.defers.pop(); }
+
+        self.cur_bb = next_arm_bb;
+    }
+
+    // Exhaustive match fallback
+    self.set_term(.Unreachable);
+    self.cur_bb = join_bb;
+    try self.run_defers(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, match_defer_mark, false);
+    while (self.defers.len() > match_defer_mark) { _ = self.defers.pop(); }
+    if (has_result) {
+        if (res_needs_drop) { return .Move{ place = res_p }; }
+        return .Copy{ place = res_p };
+    }
+    return .ConstInt{ val = 0, ty = TY_VOID };
+}

@@ -1,0 +1,2805 @@
+// pkg/compiler: KIR-level optimization passes (inlining).
+//
+// Runs on `KirModule` before KIR -> LIR lowering when optimization is enabled.
+// Inlines small, non-recursive, side-effect-safe direct callees (including
+// `@inline` helpers, `std/target` crypto wrappers, `le32`/`be32`, `math.min`/
+// `max`, etc.) so LIR SSA/SCCP/GVN/LICM and register allocation see the full
+// loop body without call overhead or aggregate parameter copies.
+
+fn kir_place_mentions_local(body: KirBody, p: KirPlace, lid: u32) bool {
+    if (p.base_kind == .Local && p.base == lid) { return true; }
+    for (pi in 0..(p.nproj as usize)) {
+        let pr = body.projs[(p.first_proj as usize) + pi];
+        if (pr.kind == .Index && pr.a == lid) { return true; }
+    }
+    return false;
+}
+
+fn kir_op_mentions_local(body: KirBody, op: KirOperand, lid: u32) bool {
+    return match (op) {
+        .Copy(c) => kir_place_mentions_local(body, c.place, lid),
+        .Move(m) => kir_place_mentions_local(body, m.place, lid),
+        .ConstInt(_) => false,
+        .ConstBool(_) => false,
+    };
+}
+
+fn kir_place_count_local(body: KirBody, p: KirPlace, lid: u32, must_deref: bool, bad: mut bool) u32 {
+    var c: u32 = 0;
+    if (p.base_kind == .Local && p.base == lid) {
+        c += 1;
+        if (must_deref && (p.nproj == 0 || body.projs[p.first_proj as usize].kind != .Deref)) {
+            bad = true;
+        }
+    }
+    for (pi in 0..(p.nproj as usize)) {
+        let pr = body.projs[(p.first_proj as usize) + pi];
+        if (pr.kind == .Index && pr.a == lid) {
+            c += 1;
+            if (must_deref) { bad = true; }
+        }
+    }
+    return c;
+}
+
+fn kir_op_count_local(body: KirBody, op: KirOperand, lid: u32, must_deref: bool, bad: mut bool) u32 {
+    return match (op) {
+        .Copy(c) => kir_place_count_local(body, c.place, lid, must_deref, mut bad),
+        .Move(m) => kir_place_count_local(body, m.place, lid, must_deref, mut bad),
+        .ConstInt(_) => 0,
+        .ConstBool(_) => 0,
+    };
+}
+
+fn kir_args_count_local(body: KirBody, start: u32, len: u32, lid: u32, must_deref: bool, bad: mut bool) u32 {
+    var c: u32 = 0;
+    for (i in 0..(len as usize)) {
+        c += kir_op_count_local(body, body.call_args[(start as usize) + i], lid, must_deref, mut bad);
+    }
+    return c;
+}
+
+fn kir_rvalue_count_local(body: KirBody, rv: KirRvalue, lid: u32, must_deref: bool, bad: mut bool) u32 {
+    return match (rv) {
+        .StaticAddr(_) => 0,
+        .OnceBegin => 0,
+        .Update(u) => kir_op_count_local(body, u.address, lid, must_deref, mut bad) + kir_op_count_local(body, u.value, lid, must_deref, mut bad),
+        .OrderedLoad(o) => kir_op_count_local(body, o.address, lid, must_deref, mut bad),
+        .Use(u) => kir_op_count_local(body, u.op, lid, must_deref, mut bad),
+        .Binary(b) => kir_op_count_local(body, b.lhs, lid, must_deref, mut bad) + kir_op_count_local(body, b.rhs, lid, must_deref, mut bad),
+        .Unary(u) => kir_op_count_local(body, u.val, lid, must_deref, mut bad),
+        .Cast(c) => kir_op_count_local(body, c.val, lid, must_deref, mut bad),
+        .Aggregate(ag) => kir_args_count_local(body, ag.fields_start, ag.fields_len, lid, must_deref, mut bad),
+        .Ref(r) => kir_place_count_local(body, r.place, lid, must_deref, mut bad),
+        .StrLit(_) => 0,
+        .CStrLit(_) => 0,
+        .BStrLit(_) => 0,
+        .ZeroValue => 0,
+        .Len(l) => kir_op_count_local(body, l.op, lid, must_deref, mut bad),
+        .Slice(s) => kir_place_count_local(body, s.place, lid, must_deref, mut bad) +
+            (if (s.lo != null) kir_op_count_local(body, s.lo!, lid, must_deref, mut bad) else 0) +
+            (if (s.hi != null) kir_op_count_local(body, s.hi!, lid, must_deref, mut bad) else 0),
+        .OptSome(o) => kir_op_count_local(body, o.val, lid, must_deref, mut bad),
+        .OptNull(_) => 0,
+        .OptIsSome(o) => kir_op_count_local(body, o.val, lid, must_deref, mut bad),
+        .ErrOk(e) => if (e.val != null) kir_op_count_local(body, e.val!, lid, must_deref, mut bad) else 0,
+        .ErrFail(e) => kir_op_count_local(body, e.err, lid, must_deref, mut bad) +
+            (if (e.prev_trace_src != null) kir_place_count_local(body, e.prev_trace_src!, lid, must_deref, mut bad) else 0),
+        .ErrIsErr(e) => kir_op_count_local(body, e.val, lid, must_deref, mut bad),
+        .Discriminant(d) => kir_place_count_local(body, d.place, lid, must_deref, mut bad),
+        .EnumVariant(ev) => kir_args_count_local(body, ev.fields_start, ev.fields_len, lid, must_deref, mut bad),
+        .BuiltinCall(bc) => kir_args_count_local(body, bc.args_start, bc.args_len, lid, must_deref, mut bad),
+        .FnValue(fv) => if (fv.env != null) kir_op_count_local(body, fv.env!, lid, must_deref, mut bad) else 0,
+        .FormatStr(fs) => kir_op_count_local(body, fs.fmt, lid, must_deref, mut bad) +
+            kir_args_count_local(body, fs.args_start, fs.args_len, lid, must_deref, mut bad),
+        .MakeDyn(md) => kir_op_count_local(body, md.val, lid, must_deref, mut bad),
+        .ConstWide(_) => 0,
+        .Spawn(sp) => kir_args_count_local(body, sp.args_start, sp.args_len, lid, must_deref, mut bad) +
+            kir_op_count_local(body, sp.task_scope, lid, must_deref, mut bad) +
+            kir_op_count_local(body, sp.stack, lid, must_deref, mut bad),
+    };
+}
+
+fn kir_body_scan_local(body: KirBody, lid: u32, must_deref: bool, bad: mut bool) u32 {
+    var c: u32 = 0;
+    for (blk in body.blocks) {
+        for (st in blk.stmts) {
+            match (st.kind) {
+                .Assign(a) => {
+                    c += kir_place_count_local(body, a.dst, lid, must_deref, mut bad);
+                    c += kir_rvalue_count_local(body, a.rvalue, lid, must_deref, mut bad);
+                },
+                .OrderedStore(os) => {
+                    c += kir_op_count_local(body, os.address, lid, must_deref, mut bad);
+                    c += kir_op_count_local(body, os.value, lid, must_deref, mut bad);
+                },
+                .CheckBounds(cb) => {
+                    c += kir_op_count_local(body, cb.index, lid, must_deref, mut bad);
+                    c += kir_op_count_local(body, cb.len, lid, must_deref, mut bad);
+                },
+                .Panic(p) => {
+                    if (p.msg != null) { c += kir_op_count_local(body, p.msg!, lid, must_deref, mut bad); }
+                },
+                .InitPtr(ip) => {
+                    if (ip.local_id == lid) { c += 1; if (must_deref) { bad = true; } }
+                    c += kir_op_count_local(body, ip.ptr, lid, must_deref, mut bad);
+                },
+                .Drop(d) => {
+                    c += kir_place_count_local(body, d.place, lid, must_deref, mut bad);
+                },
+                .ScopeDrop(sd) => {
+                    if (sd.local_id == lid) { c += 1; if (must_deref) { bad = true; } }
+                },
+                .Kprint(kp) => {
+                    c += kir_args_count_local(body, kp.args_start, kp.args_len, lid, must_deref, mut bad);
+                },
+                .IoPrint(ip) => {
+                    if (ip.fmt_ptr != null) { c += kir_op_count_local(body, ip.fmt_ptr!, lid, must_deref, mut bad); }
+                    c += kir_op_count_local(body, ip.fmt, lid, must_deref, mut bad);
+                    c += kir_args_count_local(body, ip.args_start, ip.args_len, lid, must_deref, mut bad);
+                },
+                .OnceEnd => {},
+                .Fence(_) => {},
+                .Assembly(_) => { bad = true; },
+            }
+        }
+        match (blk.term) {
+            .Branch(b) => { c += kir_op_count_local(body, b.cond, lid, must_deref, mut bad); },
+            .Call(cl) => {
+                c += kir_args_count_local(body, cl.args_start, cl.args_len, lid, must_deref, mut bad);
+                c += kir_place_count_local(body, cl.dst, lid, must_deref, mut bad);
+            },
+            .CallIndirect(cl) => {
+                c += kir_op_count_local(body, cl.callee, lid, must_deref, mut bad);
+                c += kir_args_count_local(body, cl.args_start, cl.args_len, lid, must_deref, mut bad);
+                c += kir_place_count_local(body, cl.dst, lid, must_deref, mut bad);
+            },
+            .CallDyn(cl) => {
+                c += kir_op_count_local(body, cl.receiver, lid, must_deref, mut bad);
+                c += kir_args_count_local(body, cl.args_start, cl.args_len, lid, must_deref, mut bad);
+                c += kir_place_count_local(body, cl.dst, lid, must_deref, mut bad);
+            },
+            _ => {},
+        }
+    }
+    return c;
+}
+
+fn kir_callee_writes_local(callee: KirBody, lid: u32) bool {
+    for (blk in callee.blocks) {
+        for (st in blk.stmts) {
+            match (st.kind) {
+                .Assign(a) => {
+                    if (a.dst.base_kind == .Local && a.dst.base == lid) { return true; }
+                    if let (.Ref(r) = a.rvalue) {
+                        if (r.is_mut && r.place.base_kind == .Local && r.place.base == lid) { return true; }
+                    }
+                },
+                _ => {},
+            }
+        }
+        match (blk.term) {
+            .Call(c) => {
+                if (c.dst.base_kind == .Local && c.dst.base == lid) { return true; }
+            },
+            .CallIndirect(c) => {
+                if (c.dst.base_kind == .Local && c.dst.base == lid) { return true; }
+            },
+            .CallDyn(c) => {
+                if (c.dst.base_kind == .Local && c.dst.base == lid) { return true; }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+struct InlineSummary {
+    eligible: bool;
+    is_inline: bool;
+    is_noinline: bool;
+    has_panic_or_bounds: bool;
+    has_arith: bool;
+    has_loop: bool;
+    has_indirect_call: bool;
+    has_owned_move_param: bool = false;
+    nblks: u32;
+    nstmts: u32;
+    ncalls: u32;
+    xblk: u32;
+    net_xblk: u32;
+    stack_bytes: u64;
+    ret_sz: u64;
+}
+
+fn note_xblk_place(body: KirBody, p: KirPlace, bi: u32, first_bb: mut List[u32], multi: mut List[bool]) {
+    let nl = first_bb.len();
+    if (p.base_kind == .Local && (p.base as usize) < nl) {
+        let l = p.base as usize;
+        if (first_bb[l] == KIR_LOCAL_NONE) { first_bb[l] = bi; }
+        else if (first_bb[l] != bi) { multi[l] = true; }
+    }
+    for (pi in 0..(p.nproj as usize)) {
+        let pr = body.projs[(p.first_proj as usize) + pi];
+        if (pr.kind == .Index && (pr.a as usize) < nl) {
+            let l = pr.a as usize;
+            if (first_bb[l] == KIR_LOCAL_NONE) { first_bb[l] = bi; }
+            else if (first_bb[l] != bi) { multi[l] = true; }
+        }
+    }
+}
+
+fn note_xblk_op(body: KirBody, op: KirOperand, bi: u32, first_bb: mut List[u32], multi: mut List[bool]) {
+    match (op) {
+        .Copy(c) => note_xblk_place(body, c.place, bi, mut first_bb, mut multi),
+        .Move(m) => note_xblk_place(body, m.place, bi, mut first_bb, mut multi),
+        _ => {},
+    }
+}
+
+fn note_xblk_args(body: KirBody, start: u32, len: u32, bi: u32, first_bb: mut List[u32], multi: mut List[bool]) {
+    for (i in 0..(len as usize)) {
+        note_xblk_op(body, body.call_args[(start as usize) + i], bi, mut first_bb, mut multi);
+    }
+}
+
+// Count cross-block scalar locals (1..8 bytes, non-flag), mirroring `bootstrap/src/kir_opt.c:kir_xblk_scalars`.
+fn kir_xblk_scalars(body: KirBody, types: TypeStore, syms: []Symbol, sym_fields: []SymField, sym_variants: []SymVariant) u32 {
+    let nl = body.locals.len();
+    if (nl <= 1 || body.blocks.len() <= 1) { return 0; }
+    var first_bb = List[u32].with_capacity(nl);
+    var multi = List[bool].with_capacity(nl);
+    for (_ in 0..nl) { first_bb.push(KIR_LOCAL_NONE); multi.push(false); }
+    for (bi, blk in body.blocks) {
+        let b = bi as u32;
+        for (st in blk.stmts) {
+            match (st.kind) {
+                .Assign(a) => {
+                    note_xblk_place(body, a.dst, b, mut first_bb, mut multi);
+                    match (a.rvalue) {
+                        .Use(u) => note_xblk_op(body, u.op, b, mut first_bb, mut multi),
+                        .Binary(bn) => { note_xblk_op(body, bn.lhs, b, mut first_bb, mut multi); note_xblk_op(body, bn.rhs, b, mut first_bb, mut multi); },
+                        .Unary(u) => note_xblk_op(body, u.val, b, mut first_bb, mut multi),
+                        .Cast(c) => note_xblk_op(body, c.val, b, mut first_bb, mut multi),
+                        .Ref(r) => note_xblk_place(body, r.place, b, mut first_bb, mut multi),
+                        .Aggregate(ag) => note_xblk_args(body, ag.fields_start, ag.fields_len, b, mut first_bb, mut multi),
+                        .Len(l) => note_xblk_op(body, l.op, b, mut first_bb, mut multi),
+                        .Slice(s) => {
+                            note_xblk_place(body, s.place, b, mut first_bb, mut multi);
+                            if (s.lo != null) { note_xblk_op(body, s.lo!, b, mut first_bb, mut multi); }
+                            if (s.hi != null) { note_xblk_op(body, s.hi!, b, mut first_bb, mut multi); }
+                        },
+                        .OptSome(o) => note_xblk_op(body, o.val, b, mut first_bb, mut multi),
+                        .OptIsSome(o) => note_xblk_op(body, o.val, b, mut first_bb, mut multi),
+                        .ErrOk(e) => { if (e.val != null) { note_xblk_op(body, e.val!, b, mut first_bb, mut multi); } },
+                        .ErrFail(e) => note_xblk_op(body, e.err, b, mut first_bb, mut multi),
+                        .ErrIsErr(e) => note_xblk_op(body, e.val, b, mut first_bb, mut multi),
+                        .Discriminant(d) => note_xblk_place(body, d.place, b, mut first_bb, mut multi),
+                        .EnumVariant(ev) => note_xblk_args(body, ev.fields_start, ev.fields_len, b, mut first_bb, mut multi),
+                        .BuiltinCall(bc) => note_xblk_args(body, bc.args_start, bc.args_len, b, mut first_bb, mut multi),
+                        .OrderedLoad(o) => note_xblk_op(body, o.address, b, mut first_bb, mut multi),
+                        .Update(u) => { note_xblk_op(body, u.address, b, mut first_bb, mut multi); note_xblk_op(body, u.value, b, mut first_bb, mut multi); },
+                        _ => {},
+                    }
+                },
+                .CheckBounds(cb) => { note_xblk_op(body, cb.index, b, mut first_bb, mut multi); note_xblk_op(body, cb.len, b, mut first_bb, mut multi); },
+                .InitPtr(ip) => {
+                    if ((ip.local_id as usize) < nl) {
+                        if (first_bb[ip.local_id as usize] == KIR_LOCAL_NONE) { first_bb[ip.local_id as usize] = b; }
+                        else if (first_bb[ip.local_id as usize] != b) { multi[ip.local_id as usize] = true; }
+                    }
+                    note_xblk_op(body, ip.ptr, b, mut first_bb, mut multi);
+                },
+                _ => {},
+            }
+        }
+        match (blk.term) {
+            .Branch(br) => note_xblk_op(body, br.cond, b, mut first_bb, mut multi),
+            .Call(cl) => {
+                note_xblk_args(body, cl.args_start, cl.args_len, b, mut first_bb, mut multi);
+                note_xblk_place(body, cl.dst, b, mut first_bb, mut multi);
+            },
+            .CallIndirect(cl) => {
+                note_xblk_op(body, cl.callee, b, mut first_bb, mut multi);
+                note_xblk_args(body, cl.args_start, cl.args_len, b, mut first_bb, mut multi);
+                note_xblk_place(body, cl.dst, b, mut first_bb, mut multi);
+            },
+            .CallDyn(cl) => {
+                note_xblk_op(body, cl.receiver, b, mut first_bb, mut multi);
+                note_xblk_args(body, cl.args_start, cl.args_len, b, mut first_bb, mut multi);
+                note_xblk_place(body, cl.dst, b, mut first_bb, mut multi);
+            },
+            _ => {},
+        }
+    }
+    var cnt: u32 = 0;
+    for (l in (1 as usize)..nl) {
+        if (!multi[l] || body.locals[l].is_flag) { continue; }
+        let lay = kir_type_layout_v(types, syms, sym_fields, sym_variants, body.locals[l].ty);
+        if (lay.size > 0 && lay.size <= 8) { cnt += 1; }
+    }
+    return cnt;
+}
+
+// Natural loop detection via RPO backedges + backward BFS (mirrors `bootstrap/src/kir_opt.c:kir_find_loop_blocks`).
+fn kir_find_loop_blocks(body: KirBody) List[bool] {
+    let nb = body.blocks.len();
+    var in_loop = List[bool].with_capacity(nb);
+    for (_ in 0..nb) { in_loop.push(false); }
+    if (nb < 2) { return move in_loop; }
+    var rpo_num = List[i32].with_capacity(nb);
+    var vis = List[bool].with_capacity(nb);
+    for (_ in 0..nb) { rpo_num.push(-1); vis.push(false); }
+    var stk_b = List[usize].new();
+    var stk_s = List[usize].new();
+    var post = List[usize].with_capacity(nb);
+    vis[0] = true;
+    stk_b.push(0);
+    stk_s.push(0);
+    while (stk_b.len() > 0) {
+        let top = stk_b.len() - 1;
+        let b = stk_b[top];
+        let st = stk_s[top];
+        stk_s[top] = st + 1;
+        var succ: usize = nb;
+        match (body.blocks[b].term) {
+            .Goto(g) => { if (st == 0) { succ = g.target as usize; } },
+            .Branch(br) => {
+                if (st == 0) { succ = br.true_bb as usize; }
+                else if (st == 1) { succ = br.false_bb as usize; }
+            },
+            .Call(c) => { if (st == 0) { succ = c.next_bb as usize; } },
+            .CallIndirect(c) => { if (st == 0) { succ = c.next_bb as usize; } },
+            .CallDyn(c) => { if (st == 0) { succ = c.next_bb as usize; } },
+            _ => {},
+        }
+        if (succ >= nb) {
+            _ = stk_b.pop();
+            _ = stk_s.pop();
+            post.push(b);
+        } else if (!vis[succ]) {
+            vis[succ] = true;
+            stk_b.push(succ);
+            stk_s.push(0);
+        }
+    }
+    let nrpo = post.len();
+    for (i in 0..nrpo) { rpo_num[post[nrpo - 1 - i]] = i as i32; }
+    // Build predecessor lists.
+    var preds = List[List[usize]].with_capacity(nb);
+    for (_ in 0..nb) { preds.push(List[usize].new()); }
+    for (b in 0..nb) {
+        if (rpo_num[b] < 0) { continue; }
+        match (body.blocks[b].term) {
+            .Goto(g) => { if ((g.target as usize) < nb) { preds[g.target as usize].push(b); } },
+            .Branch(br) => {
+                if ((br.true_bb as usize) < nb) { preds[br.true_bb as usize].push(b); }
+                if ((br.false_bb as usize) < nb) { preds[br.false_bb as usize].push(b); }
+            },
+            .Call(c) => { if ((c.next_bb as usize) < nb) { preds[c.next_bb as usize].push(b); } },
+            .CallIndirect(c) => { if ((c.next_bb as usize) < nb) { preds[c.next_bb as usize].push(b); } },
+            .CallDyn(c) => { if ((c.next_bb as usize) < nb) { preds[c.next_bb as usize].push(b); } },
+            _ => {},
+        }
+    }
+    // Backward BFS from each backedge (rpo_num[succ] <= rpo_num[b]).
+    var q = List[usize].new();
+    for (b in 0..nb) {
+        if (rpo_num[b] < 0) { continue; }
+        var s0: usize = nb;
+        var s1: usize = nb;
+        match (body.blocks[b].term) {
+            .Goto(g) => { s0 = g.target as usize; },
+            .Branch(br) => { s0 = br.true_bb as usize; s1 = br.false_bb as usize; },
+            .Call(c) => { s0 = c.next_bb as usize; },
+            .CallIndirect(c) => { s0 = c.next_bb as usize; },
+            .CallDyn(c) => { s0 = c.next_bb as usize; },
+            _ => {},
+        }
+        for (k in 0..(2 as usize)) {
+            let h = if (k == 0) s0 else s1;
+            if (h >= nb || rpo_num[h] < 0 || rpo_num[h] > rpo_num[b]) { continue; }
+            in_loop[h] = true;
+            if (!in_loop[b]) {
+                in_loop[b] = true;
+                q.push(b);
+            }
+            while (q.len() > 0) {
+                let cur = q.pop()!;
+                for (p in preds[cur]) {
+                    if (!in_loop[p]) {
+                        in_loop[p] = true;
+                        if (p != h) { q.push(p); }
+                    }
+                }
+            }
+        }
+    }
+    return move in_loop;
+}
+
+fn kir_summarize_callee(callee: KirBody, syms: []Symbol, sym_fields: []SymField, sym_variants: []SymVariant, types: TypeStore) InlineSummary {
+    let bad = InlineSummary{
+        eligible = false, is_inline = false, is_noinline = false, has_panic_or_bounds = false,
+        has_arith = false, has_loop = false, has_indirect_call = false, nblks = 0, nstmts = 0, ncalls = 0, xblk = 0, net_xblk = 0, stack_bytes = 0, ret_sz = 0,
+    };
+    if (callee.blocks.len() == 0 || callee.locals.len() == 0 || callee.name.starts_with("__bhop_tramp_")) { return bad; }
+    if (callee.param_locals.len() != 0 && callee.param_locals.len() != (callee.num_params as usize)) { return bad; }
+    if (callee.main_err_fmt_thunk != null) { return bad; }
+    var is_inline = false;
+    var is_noinline = false;
+    if ((callee.sym_id as usize) < syms.len()) {
+        let s = syms[callee.sym_id as usize];
+        if (s.is_track_caller || s.is_noinline || (s.kind == .Global && s.is_once)) { return bad; }
+        is_inline = s.is_inline;
+        is_noinline = s.is_noinline;
+    }
+    // Record whether any parameter is an owned `move` param (needs drop or retain);
+    // call sites may still inline such callees when every owned move arg is already `.Move`
+    // of a whole owned local (not an un-retained `_idx_copy`).
+    var has_owned_move_param = false;
+    for (pi in 0..(callee.num_params as usize)) {
+        let lid = pi + 1;
+        if (lid >= callee.locals.len()) { return bad; }
+        let loc = callee.locals[lid];
+        if (loc.is_move_param &&
+            (kir_type_needs_drop(types, syms, sym_fields, sym_variants, loc.ty, 0) ||
+             kir_type_needs_retain(types, syms, sym_fields, sym_variants, loc.ty, 0))) {
+            has_owned_move_param = true;
+        }
+    }
+    // Skip callees with workgroup locals.
+    for (loc in callee.locals) {
+        if (loc.is_workgroup) { return bad; }
+    }
+    var nblks: u32 = 0;
+    var nstmts: u32 = 0;
+    var ncalls: u32 = 0;
+    var has_return = false;
+    var has_indirect = false;
+    var has_pb = false;
+    var has_arith = false;
+    var has_loop = false;
+    let loop_blks = kir_find_loop_blocks(callee);
+    for (lb in loop_blks) { if (lb) { has_loop = true; break; } }
+    for (bi, blk in callee.blocks) {
+        if (!(blk.term is .Unreachable)) {
+            nblks += 1;
+            nstmts += blk.stmts.len() as u32;
+        }
+        for (st in blk.stmts) {
+            match (st.kind) {
+                .Assign(a) => {
+                    match (a.rvalue) {
+                        .OnceBegin => { return bad; },
+                        .Spawn(_) => { return bad; },
+                        .FormatStr(_) => { return bad; },
+                        .BuiltinCall(bc) => {
+                            if (bc.name == "builtin_buf_realloc" || bc.name == "builtin_buf_resize" || bc.name == "builtin_buf_alloc" ||
+                                bc.name == "buf_realloc" || bc.name == "buf_resize" || bc.name == "buf_alloc") {
+                                // Allocating/resizing cold paths (e.g. `List.grow`) are dominated by
+                                // allocator overhead; inlining them bloats hot wrappers like `List.push`
+                                // and prevents those wrappers from inlining into callers.
+                                return bad;
+                            }
+                            if (bc.name == "builtin_buf_free" || bc.name == "builtin_buf_move" || bc.name == "builtin_buf_copy" ||
+                                bc.name == "buf_free" || bc.name == "buf_move" || bc.name == "buf_copy" ||
+                                bc.name == "str_from_bytes" || bc.name == "str_clone") {
+                                ncalls += 1;
+                            }
+                        },
+                        .Binary(bn) => {
+                            if (bn.op == .Plus || bn.op == .Minus || bn.op == .Star || bn.op == .Slash || bn.op == .Percent) {
+                                has_arith = true;
+                            }
+                        },
+                        .Unary(u) => {
+                            if (u.op == .Minus) { has_arith = true; }
+                        },
+                        _ => {},
+                    }
+                },
+                .CheckBounds(_) => { has_pb = true; },
+                .Panic(_) => { has_pb = true; },
+                .OrderedStore(_) => {},
+                .Fence(_) => {},
+                .InitPtr(_) => {},
+                .ScopeDrop(_) => {},
+                .Drop(_) => {},
+                _ => { return bad; },
+            }
+        }
+        match (blk.term) {
+            .Return => { has_return = true; },
+            .Call(c) => {
+                if (c.callee_extern == null && c.callee_fn == callee.fn_idx) { return bad; }
+                ncalls += 1;
+            },
+            .CallIndirect(_) => {
+                ncalls += 1;
+                has_indirect = true;
+            },
+            .CallDyn(_) => { return bad; },
+            _ => {},
+        }
+    }
+    if (!has_return) { return bad; }
+    var stack_bytes: u64 = 0;
+    var l = (callee.num_params as usize) + 1;
+    while (l < callee.locals.len()) {
+        let lay = kir_type_layout_v(types, syms, sym_fields, sym_variants, callee.locals[l].ty);
+        stack_bytes += lay.size;
+        l += 1;
+    }
+    let ret_sz = kir_type_layout_v(types, syms, sym_fields, sym_variants, callee.locals[0].ty).size;
+    let xblk = kir_xblk_scalars(callee, types, syms, sym_fields, sym_variants);
+    let net_xblk = if (xblk > callee.num_params) xblk - callee.num_params else 0;
+    return InlineSummary{
+        eligible = true,
+        is_inline = is_inline,
+        is_noinline = is_noinline,
+        has_panic_or_bounds = has_pb,
+        has_arith = has_arith,
+        has_loop = has_loop,
+        has_indirect_call = has_indirect,
+        has_owned_move_param = has_owned_move_param,
+        nblks = nblks,
+        nstmts = nstmts,
+        ncalls = ncalls,
+        xblk = xblk,
+        net_xblk = net_xblk,
+        stack_bytes = stack_bytes,
+        ret_sz = ret_sz,
+    };
+}
+
+// Unified structural cost-benefit inlining decision derived from target GPR budget,
+// CFG/call structure, loop nesting, single-call-site zero-duplication, and sret overhead.
+fn callee_inline_eligible(sum: InlineSummary, caller_xblk: u32, call_cnt: u32, in_loop: bool, gpr_budget: u32) bool {
+    if (!sum.eligible || sum.is_noinline) { return false; }
+    // Keep caller stack frames within single-instruction immediate addressing (half of a 4 KiB page)
+    // unless explicitly marked `@inline`.
+    if (!sum.is_inline && sum.stack_bytes > 2048) { return false; }
+    var body_cost: u32 = sum.nstmts + sum.nblks * 2 + sum.ncalls * 8;
+    if (sum.has_loop && sum.ncalls > 0 && !sum.is_inline) { body_cost *= 2; }
+
+    var base_benefit: u32 = 48;
+    if (sum.ncalls == 0) { base_benefit += 24; }
+    if (sum.ret_sz > 16) { base_benefit += 48; }
+    if (sum.net_xblk == 0 && sum.ncalls == 0) { base_benefit += 24; }
+
+    var call_benefit = base_benefit;
+    if (sum.is_inline) { call_benefit *= 3; }
+    if (call_cnt == 1) { call_benefit *= 3; }
+    if (in_loop) { call_benefit *= 2; }
+
+    // Leaf callees with zero net cross-block scalars, or truly tiny helpers strictly cheaper
+    // than a call boundary whose own live pressure fits in half the target GPRs
+    // (e.g. `skip_space`, `bytes_eq`, `List.push`), do not bloat caller register pressure
+    // or L1 I-cache across disjoint match arms.
+    let small_low_pressure = (sum.ncalls == 0 && (sum.net_xblk == 0 || (sum.nblks == 1 && !sum.has_loop))) ||
+        (body_cost <= 48 && sum.net_xblk <= (gpr_budget / 2));
+    // Larger callees (including `@inline`) must fit within the target's physical GPR budget
+    // so they don't blow out large loop dispatchers like `Decoder.read_model` (mirrors bootstrap/src/kir_opt.c:1779).
+    if (!small_low_pressure && caller_xblk + sum.net_xblk > gpr_budget) { return false; }
+    if (sum.is_inline) { return true; }
+
+    return body_cost <= call_benefit;
+}
+
+// Bottom-up (post-order) call-graph traversal so callees inline their own leaf helpers before callers inspect them.
+fn kir_postorder_bodies(kir: KirModule) List[usize] {
+    let nb = kir.bodies.len();
+    var vis = List[bool].with_capacity(nb);
+    var order = List[usize].with_capacity(nb);
+    for (_ in 0..nb) { vis.push(false); }
+    var stk_fn = List[usize].new();
+    var stk_bi = List[usize].new();
+    for (root in 0..nb) {
+        if (vis[root]) { continue; }
+        vis[root] = true;
+        stk_fn.push(root);
+        stk_bi.push(0);
+        while (stk_fn.len() > 0) {
+            let top = stk_fn.len() - 1;
+            let fi = stk_fn[top];
+            var bi = stk_bi[top];
+            var pushed = false;
+            while (bi < kir.bodies[fi].blocks.len()) {
+                let term = kir.bodies[fi].blocks[bi].term;
+                bi += 1;
+                if let (.Call(cl) = term) {
+                    if (cl.callee_extern == null && (cl.callee_fn as usize) < nb && !vis[cl.callee_fn as usize]) {
+                        stk_bi[top] = bi;
+                        vis[cl.callee_fn as usize] = true;
+                        stk_fn.push(cl.callee_fn as usize);
+                        stk_bi.push(0);
+                        pushed = true;
+                        break;
+                    }
+                }
+            }
+            if (!pushed) {
+                _ = stk_fn.pop();
+                _ = stk_bi.pop();
+                order.push(fi);
+            }
+        }
+    }
+    return move order;
+}
+
+// Compute which functions participate in any direct or mutual recursion cycle in the
+// call graph (including FnValue references that may be devirtualized). Uses Kosaraju's
+// SCC algorithm so inlining is guaranteed to operate on a finite DAG without arbitrary caps.
+fn kir_call_graph_cyclic(kir: KirModule, fn_name_to_idx: Map[str, u32]) List[bool] {
+    let nb = kir.bodies.len();
+    var in_cycle = List[bool].with_capacity(nb);
+    var adj = List[List[usize]].with_capacity(nb);
+    var rev = List[List[usize]].with_capacity(nb);
+    for (_ in 0..nb) {
+        in_cycle.push(false);
+        adj.push(List[usize].new());
+        rev.push(List[usize].new());
+    }
+    for (fi in 0..nb) {
+        for (blk in kir.bodies[fi].blocks) {
+            if let (.Call(cl) = blk.term) {
+                if (cl.callee_extern == null && (cl.callee_fn as usize) < nb) {
+                    let ci = cl.callee_fn as usize;
+                    if (ci == fi) {
+                        in_cycle[fi] = true;
+                    } else {
+                        adj[fi].push(ci);
+                        rev[ci].push(fi);
+                    }
+                }
+            }
+            for (st in blk.stmts) {
+                if let (.Assign(a) = st.kind) {
+                    if let (.FnValue(fv) = a.rvalue) {
+                        fn_name_to_idx.with(fv.fn_name) do (c_idx) {
+                            let ci = c_idx as usize;
+                            if (ci < nb) {
+                                if (ci == fi) {
+                                    in_cycle[fi] = true;
+                                } else {
+                                    adj[fi].push(ci);
+                                    rev[ci].push(fi);
+                                }
+                            }
+                        };
+                    }
+                }
+            }
+        }
+    }
+    // Pass 1: iterative DFS post-order on forward graph.
+    var vis = List[bool].with_capacity(nb);
+    var finish = List[usize].with_capacity(nb);
+    for (_ in 0..nb) { vis.push(false); }
+    var stk_n = List[usize].new();
+    var stk_i = List[usize].new();
+    for (root in 0..nb) {
+        if (vis[root]) { continue; }
+        vis[root] = true;
+        stk_n.push(root);
+        stk_i.push(0);
+        while (stk_n.len() > 0) {
+            let top = stk_n.len() - 1;
+            let u = stk_n[top];
+            var ei = stk_i[top];
+            var pushed = false;
+            while (ei < adj[u].len()) {
+                let v = adj[u][ei];
+                ei += 1;
+                if (!vis[v]) {
+                    stk_i[top] = ei;
+                    vis[v] = true;
+                    stk_n.push(v);
+                    stk_i.push(0);
+                    pushed = true;
+                    break;
+                }
+            }
+            if (!pushed) {
+                _ = stk_n.pop();
+                _ = stk_i.pop();
+                finish.push(u);
+            }
+        }
+    }
+    // Pass 2: DFS on reverse graph in reverse finish order to identify SCCs.
+    for (i in 0..nb) { vis[i] = false; }
+    var comp = List[usize].new();
+    var q = List[usize].new();
+    var fi_idx = finish.len();
+    while (fi_idx > 0) {
+        fi_idx -= 1;
+        let root = finish[fi_idx];
+        if (vis[root]) { continue; }
+        vis[root] = true;
+        comp.clear();
+        q.clear();
+        q.push(root);
+        var qi: usize = 0;
+        while (qi < q.len()) {
+            let u = q[qi];
+            qi += 1;
+            comp.push(u);
+            for (v in rev[u]) {
+                if (!vis[v]) {
+                    vis[v] = true;
+                    q.push(v);
+                }
+            }
+        }
+        if (comp.len() > 1) {
+            for (u in comp) { in_cycle[u] = true; }
+        }
+    }
+    return move in_cycle;
+}
+
+fn clone_kir_place(dst: mut KirBody, src: KirBody, p: KirPlace, lmap: []u32, strip_deref: []i8) KirPlace {
+    let was_local = p.base_kind == .Local && (p.base as usize) < lmap.len();
+    let base = if (was_local) lmap[p.base as usize] else p.base;
+    let dmode: i8 = if (was_local && (p.base as usize) < strip_deref.len()) strip_deref[p.base as usize] else 0;
+    let do_strip = dmode == 1 && p.nproj > 0 && src.projs[p.first_proj as usize].kind == .Deref;
+    let do_add = dmode == 2;
+    let start_i: usize = if (do_strip) 1 else 0;
+    let new_nproj: u32 = if (do_strip) p.nproj - 1 else if (do_add) p.nproj + 1 else p.nproj;
+    if (new_nproj == 0) {
+        return KirPlace{ base_kind = p.base_kind, base = base, first_proj = 0, nproj = 0, ty = p.ty };
+    }
+    let first = dst.projs.len() as u32;
+    if (do_add) {
+        dst.projs.push(KirProj{ kind = .Deref, a = 0, b = 0 });
+    }
+    for (i in start_i..(p.nproj as usize)) {
+        var pr = src.projs[(p.first_proj as usize) + i];
+        if (pr.kind == .Index && (pr.a as usize) < lmap.len()) {
+            pr.a = lmap[pr.a as usize];
+        }
+        dst.projs.push(pr);
+    }
+    return KirPlace{ base_kind = p.base_kind, base = base, first_proj = first, nproj = new_nproj, ty = p.ty };
+}
+
+fn clone_kir_op(dst: mut KirBody, src: KirBody, op: KirOperand, lmap: []u32, strip_deref: []i8) KirOperand {
+    return match (op) {
+        .Copy(c) => .Copy{ place = clone_kir_place(mut dst, src, c.place, lmap, strip_deref) },
+        .Move(m) => .Move{ place = clone_kir_place(mut dst, src, m.place, lmap, strip_deref) },
+        .ConstInt(c) => .ConstInt{ val = c.val, ty = c.ty },
+        .ConstBool(b) => .ConstBool{ val = b.val },
+    };
+}
+
+fn clone_kir_args(dst: mut KirBody, src: KirBody, start: u32, len: u32, lmap: []u32, strip_deref: []i8) u32 {
+    let out = dst.call_args.len() as u32;
+    for (i in 0..(len as usize)) {
+        let op = clone_kir_op(mut dst, src, src.call_args[(start as usize) + i], lmap, strip_deref);
+        dst.call_args.push(op);
+    }
+    return out;
+}
+
+fn clone_kir_enum_tags(dst: mut KirBody, src: KirBody, tags: ?AstRange) ?AstRange {
+    if (tags == null) { return null; }
+    let tr = tags!;
+    let out = dst.enum_tags.len() as u32;
+    for (i in 0..(tr.len as usize)) {
+        dst.enum_tags.push(src.enum_tags[(tr.start as usize) + i]);
+    }
+    return AstRange{ start = out, len = tr.len };
+}
+
+fn clone_kir_rvalue(dst: mut KirBody, src: KirBody, rv: KirRvalue, lmap: []u32, strip_deref: []i8) KirRvalue {
+    return match (rv) {
+        .StaticAddr(s) => .StaticAddr{ sym = s.sym, task = s.task },
+        .OnceBegin => .OnceBegin,
+        .Update(u) => .Update{
+            address = clone_kir_op(mut dst, src, u.address, lmap, strip_deref),
+            value = clone_kir_op(mut dst, src, u.value, lmap, strip_deref),
+            width = u.width,
+            action = u.action,
+        },
+        .OrderedLoad(o) => .OrderedLoad{
+            address = clone_kir_op(mut dst, src, o.address, lmap, strip_deref),
+            mode = o.mode,
+            width = o.width,
+        },
+        .Use(u) => .Use{ op = clone_kir_op(mut dst, src, u.op, lmap, strip_deref) },
+        .Binary(b) => .Binary{
+            op = b.op,
+            lhs = clone_kir_op(mut dst, src, b.lhs, lmap, strip_deref),
+            rhs = clone_kir_op(mut dst, src, b.rhs, lmap, strip_deref),
+            ty = b.ty,
+        },
+        .Unary(u) => .Unary{
+            op = u.op,
+            val = clone_kir_op(mut dst, src, u.val, lmap, strip_deref),
+            ty = u.ty,
+        },
+        .Cast(c) => .Cast{
+            val = clone_kir_op(mut dst, src, c.val, lmap, strip_deref),
+            src = c.src,
+            dst = c.dst,
+            tags = clone_kir_enum_tags(mut dst, src, c.tags),
+        },
+        .Aggregate(ag) => .Aggregate{
+            ty = ag.ty,
+            fields_start = clone_kir_args(mut dst, src, ag.fields_start, ag.fields_len, lmap, strip_deref),
+            fields_len = ag.fields_len,
+        },
+        .Ref(r) => .Ref{
+            place = clone_kir_place(mut dst, src, r.place, lmap, strip_deref),
+            is_mut = r.is_mut,
+        },
+        .StrLit(s) => .StrLit{ raw = s.raw },
+        .CStrLit(s) => .CStrLit{ raw = s.raw },
+        .BStrLit(s) => .BStrLit{ raw = s.raw },
+        .ZeroValue => .ZeroValue,
+        .Len(l) => .Len{ op = clone_kir_op(mut dst, src, l.op, lmap, strip_deref) },
+        .Slice(s) => .Slice{
+            place = clone_kir_place(mut dst, src, s.place, lmap, strip_deref),
+            lo = if (s.lo != null) clone_kir_op(mut dst, src, s.lo!, lmap, strip_deref) else null,
+            hi = if (s.hi != null) clone_kir_op(mut dst, src, s.hi!, lmap, strip_deref) else null,
+            inclusive = s.inclusive,
+        },
+        .OptSome(o) => .OptSome{ val = clone_kir_op(mut dst, src, o.val, lmap, strip_deref), ty = o.ty },
+        .OptNull(o) => .OptNull{ ty = o.ty },
+        .OptIsSome(o) => .OptIsSome{ val = clone_kir_op(mut dst, src, o.val, lmap, strip_deref) },
+        .ErrOk(e) => .ErrOk{
+            val = if (e.val != null) clone_kir_op(mut dst, src, e.val!, lmap, strip_deref) else null,
+            ty = e.ty,
+        },
+        .ErrFail(e) => .ErrFail{
+            err = clone_kir_op(mut dst, src, e.err, lmap, strip_deref),
+            ty = e.ty,
+            prev_trace_src = if (e.prev_trace_src != null) clone_kir_place(mut dst, src, e.prev_trace_src!, lmap, strip_deref) else null,
+        },
+        .ErrIsErr(e) => .ErrIsErr{ val = clone_kir_op(mut dst, src, e.val, lmap, strip_deref) },
+        .Discriminant(d) => .Discriminant{ place = clone_kir_place(mut dst, src, d.place, lmap, strip_deref) },
+        .EnumVariant(ev) => .EnumVariant{
+            ty = ev.ty,
+            variant_idx = ev.variant_idx,
+            tag = ev.tag,
+            fields_start = clone_kir_args(mut dst, src, ev.fields_start, ev.fields_len, lmap, strip_deref),
+            fields_len = ev.fields_len,
+        },
+        .BuiltinCall(bc) => .BuiltinCall{
+            name = bc.name,
+            ty = bc.ty,
+            args_start = clone_kir_args(mut dst, src, bc.args_start, bc.args_len, lmap, strip_deref),
+            args_len = bc.args_len,
+        },
+        .FnValue(fv) => .FnValue{
+            fn_name = fv.fn_name,
+            env = if (fv.env != null) clone_kir_op(mut dst, src, fv.env!, lmap, strip_deref) else null,
+            ty = fv.ty,
+        },
+        .FormatStr(fs) => .FormatStr{
+            fmt = clone_kir_op(mut dst, src, fs.fmt, lmap, strip_deref),
+            args_start = clone_kir_args(mut dst, src, fs.args_start, fs.args_len, lmap, strip_deref),
+            args_len = fs.args_len,
+            vt_start = fs.vt_start,
+        },
+        .MakeDyn(md) => .MakeDyn{
+            val = clone_kir_op(mut dst, src, md.val, lmap, strip_deref),
+            vt_name = md.vt_name,
+            ty = md.ty,
+            is_ptr_val = md.is_ptr_val,
+        },
+        .ConstWide(cw) => .ConstWide{ lo = cw.lo, hi = cw.hi, ty = cw.ty },
+        .Spawn(sp) => .Spawn{
+            callee_fn = sp.callee_fn,
+            args_start = clone_kir_args(mut dst, src, sp.args_start, sp.args_len, lmap, strip_deref),
+            args_len = sp.args_len,
+            res_ty = sp.res_ty,
+            task_scope = clone_kir_op(mut dst, src, sp.task_scope, lmap, strip_deref),
+            stack = clone_kir_op(mut dst, src, sp.stack, lmap, strip_deref),
+            pinned = sp.pinned,
+            ty = sp.ty,
+        },
+    };
+}
+
+fn kir_inline_one_call(
+    caller: mut KirBody,
+    bi: usize,
+    callee: KirBody,
+    callee_file_idx: u32,
+    cl_args_start: u32,
+    cl_args_len: u32,
+    cl_dst: KirPlace,
+    cl_next_bb: u32,
+    cl_span: Span
+) {
+    let ncal_loc = callee.locals.len();
+    var lmap = List[u32].with_capacity(ncal_loc);
+    var strip_deref = List[i8].with_capacity(ncal_loc);
+    var mapped = List[bool].with_capacity(ncal_loc);
+    for (_ in 0..ncal_loc) { lmap.push(0); strip_deref.push(0); mapped.push(false); }
+    mapped[0] = true;
+
+    // Check if cl_dst is a plain local that does not alias any call argument.
+    var direct_ret = cl_dst.base_kind == .Local && cl_dst.nproj == 0 && cl_dst.ty == callee.ret_ty;
+    if (direct_ret) {
+        for (ai in 0..(cl_args_len as usize)) {
+            if (kir_op_mentions_local(caller, caller.call_args[(cl_args_start as usize) + ai], cl_dst.base)) {
+                direct_ret = false;
+                break;
+            }
+        }
+    }
+
+    if (direct_ret) {
+        lmap[0] = cl_dst.base;
+    } else {
+        let ret_id = caller.locals.len() as u32;
+        var rloc = callee.locals[0];
+        rloc.id = ret_id;
+        rloc.is_param = false;
+        rloc.is_user = false;
+        caller.locals.push(rloc);
+        lmap[0] = ret_id;
+    }
+
+    // Map parameters: alias read-only local arguments directly to avoid aggregate copies;
+    // for `by_pointer` (`mut self` / `mut`) parameters, substitute direct `Ref{ place = local }`
+    // targets (eliminating `addr_taken` stack spills!) or fall back to `InitPtr`.
+    var dead_ref_stmts = List[usize].new();
+    for (pi in 0..(cl_args_len as usize)) {
+        let cal_lid: u32 = if (pi < callee.param_locals.len()) callee.param_locals[pi] else (pi + 1) as u32;
+        mapped[cal_lid as usize] = true;
+        let arg_op = caller.call_args[(cl_args_start as usize) + pi];
+        let is_bp = callee.locals[cal_lid as usize].by_pointer;
+        var aliased = false;
+        if (is_bp) {
+            // Check if arg_op is `Copy/Move(tmp_ptr)` where `tmp_ptr` was just defined in
+            // `caller.blocks[bi]` as `tmp_ptr = Ref{ place = target_local }` (temp pointer).
+            var ptr_lid: u32 = KIR_LOCAL_NONE;
+            match (arg_op) {
+                .Copy(c) => { if (c.place.base_kind == .Local && c.place.nproj == 0) { ptr_lid = c.place.base; } },
+                .Move(m) => { if (m.place.base_kind == .Local && m.place.nproj == 0) { ptr_lid = m.place.base; } },
+                _ => {},
+            }
+            if (ptr_lid != KIR_LOCAL_NONE && (ptr_lid as usize) < caller.locals.len() && !caller.locals[ptr_lid as usize].is_user) {
+                var si = caller.blocks[bi].stmts.len();
+                while (si > 0) {
+                    si -= 1;
+                    if let (.Assign(a) = caller.blocks[bi].stmts[si].kind) {
+                        if (a.dst.base_kind == .Local && a.dst.nproj == 0 && a.dst.base == ptr_lid) {
+                            if let (.Ref(r) = a.rvalue) {
+                                if (r.place.base_kind == .Local && r.place.nproj == 0 &&
+                                    (r.place.base as usize) < caller.locals.len() &&
+                                    !caller.locals[r.place.base as usize].by_pointer &&
+                                    r.place.ty == callee.locals[cal_lid as usize].ty) {
+                                    // Verify `ptr_lid` is ONLY defined at `(bi, si)` and ONLY used as this call arg
+                                    // across the entire caller, and `cal_lid` is ONLY accessed via `.Deref` in callee.
+                                    var caller_bad = false;
+                                    let caller_uses = kir_body_scan_local(caller, ptr_lid, false, mut caller_bad);
+                                    var callee_bad = false;
+                                    _ = kir_body_scan_local(callee, cal_lid, true, mut callee_bad);
+                                    if (!caller_bad && caller_uses == 2 && !callee_bad) {
+                                        lmap[cal_lid as usize] = r.place.base;
+                                        strip_deref[cal_lid as usize] = 1;
+                                        dead_ref_stmts.push(si);
+                                        aliased = true;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if (!kir_callee_writes_local(callee, cal_lid)) {
+            var arg_p = KirPlace.local(0, TY_VOID);
+            var has_arg_p = false;
+            match (arg_op) {
+                .Copy(c) => { arg_p = c.place; has_arg_p = true; },
+                .Move(m) => { arg_p = m.place; has_arg_p = true; },
+                _ => {},
+            }
+            if (has_arg_p && arg_p.base_kind == .Local && arg_p.ty == callee.locals[cal_lid as usize].ty &&
+                (!direct_ret || arg_p.base != cl_dst.base)) {
+                if (arg_p.nproj == 0) {
+                    lmap[cal_lid as usize] = arg_p.base;
+                    aliased = true;
+                } else if (callee.is_pure && (arg_p.base as usize) < caller.locals.len()) {
+                    // Zero-copy aliasing for read-only aggregate args passed from `*self` or `(*self).field`
+                    // into pure helpers (e.g. `Graph.contains`, `Slab.contains`), eliminating large stack memcpys.
+                    if (arg_p.nproj == 1 && caller.projs[arg_p.first_proj as usize].kind == .Deref && caller.locals[arg_p.base as usize].by_pointer) {
+                        lmap[cal_lid as usize] = arg_p.base;
+                        strip_deref[cal_lid as usize] = 2;
+                        aliased = true;
+                    } else {
+                        let ptr_tmp = caller.locals.len() as u32;
+                        var pl = callee.locals[cal_lid as usize];
+                        pl.id = ptr_tmp; pl.name = "_ro_ptr"; pl.ty = TY_USIZE;
+                        pl.is_mut = false; pl.is_param = false; pl.is_user = false; pl.by_pointer = false; pl.is_move_param = false;
+                        caller.locals.push(pl);
+                        caller.blocks[bi].stmts.push(KirStmt{
+                            span = cl_span,
+                            kind = .Assign{ dst = KirPlace.local(ptr_tmp, TY_USIZE), rvalue = .Ref{ place = arg_p, is_mut = false } },
+                        });
+                        let alias_id = caller.locals.len() as u32;
+                        var aloc = callee.locals[cal_lid as usize];
+                        aloc.id = alias_id;
+                        aloc.is_param = false;
+                        // Preserve `is_user = true` on borrowed alias so copies out of it retain refcounted fields (str/shared).
+                        aloc.is_user = true;
+                        aloc.by_pointer = true;
+                        caller.locals.push(aloc);
+                        caller.blocks[bi].stmts.push(KirStmt{
+                            span = cl_span,
+                            kind = .InitPtr{ local_id = alias_id, ptr = .Copy{ place = KirPlace.local(ptr_tmp, TY_USIZE) } },
+                        });
+                        lmap[cal_lid as usize] = alias_id;
+                        strip_deref[cal_lid as usize] = 2;
+                        aliased = true;
+                    }
+                }
+            }
+        }
+        if (!aliased) {
+            let new_id = caller.locals.len() as u32;
+            var ploc = callee.locals[cal_lid as usize];
+            ploc.id = new_id;
+            ploc.is_param = false;
+            // Preserve `is_user` on inlined params so copies out of borrowed params retain refcounted values.
+            ploc.is_user = callee.locals[cal_lid as usize].is_user;
+            caller.locals.push(ploc);
+            lmap[cal_lid as usize] = new_id;
+            if (is_bp) {
+                caller.blocks[bi].stmts.push(KirStmt{
+                    span = cl_span,
+                    kind = .InitPtr{ local_id = new_id, ptr = arg_op },
+                });
+            } else {
+                let dst_p = KirPlace.local(new_id, ploc.ty);
+                caller.blocks[bi].stmts.push(KirStmt{
+                    span = cl_span,
+                    kind = .Assign{ dst = dst_p, rvalue = .Use{ op = arg_op } },
+                });
+            }
+        }
+    }
+    if (dead_ref_stmts.len() > 0) {
+        var kept = List[KirStmt].with_capacity(caller.blocks[bi].stmts.len());
+        for (si, st in caller.blocks[bi].stmts) {
+            var is_dead = false;
+            for (di in dead_ref_stmts) { if (di == si) { is_dead = true; break; } }
+            if (!is_dead) { kept.push(st); }
+        }
+        caller.blocks[bi].stmts = move kept;
+    }
+
+    // Clone remaining callee locals (preserve `is_user` so retain/drop balance stays exact).
+    for (li in (1 as usize)..ncal_loc) {
+        if (mapped[li]) { continue; }
+        let new_id = caller.locals.len() as u32;
+        var loc = callee.locals[li];
+        loc.id = new_id;
+        loc.is_param = false;
+        caller.locals.push(loc);
+        lmap[li] = new_id;
+    }
+
+    // Append cloned callee blocks.
+    let bb_base = caller.blocks.len() as u32;
+    let ncal_bb = callee.blocks.len();
+    for (ci in 0..ncal_bb) {
+        caller.blocks.push(KirBlock.new(bb_base + (ci as u32)));
+    }
+
+    for (ci in 0..ncal_bb) {
+        let dst_bi = (bb_base as usize) + ci;
+        for (st in callee.blocks[ci].stmts) {
+            let new_kind: KirStmtKind = match (st.kind) {
+                .Assign(a) => .Assign{
+                    dst = clone_kir_place(mut caller, callee, a.dst, lmap[..], strip_deref[..]),
+                    rvalue = clone_kir_rvalue(mut caller, callee, a.rvalue, lmap[..], strip_deref[..]),
+                },
+                .OrderedStore(os) => .OrderedStore{
+                    address = clone_kir_op(mut caller, callee, os.address, lmap[..], strip_deref[..]),
+                    value = clone_kir_op(mut caller, callee, os.value, lmap[..], strip_deref[..]),
+                    mode = os.mode,
+                    width = os.width,
+                },
+                .Fence(f) => .Fence{ hardware = f.hardware, order = f.order },
+                .CheckBounds(cb) => .CheckBounds{
+                    index = clone_kir_op(mut caller, callee, cb.index, lmap[..], strip_deref[..]),
+                    len = clone_kir_op(mut caller, callee, cb.len, lmap[..], strip_deref[..]),
+                    mod_id = if (cb.mod_id != 0xFFFFFFFF) cb.mod_id else if (callee.mod_id != caller.mod_id) callee.mod_id else 0xFFFFFFFF,
+                    file_idx = if (cb.file_idx != 0xFFFFFFFF) cb.file_idx else if (callee.mod_id != caller.mod_id) callee_file_idx else 0xFFFFFFFF,
+                },
+                .Panic(p) => .Panic{
+                    kind = p.kind,
+                    msg = if (p.msg != null) clone_kir_op(mut caller, callee, p.msg!, lmap[..], strip_deref[..]) else null,
+                    mod_id = if (p.mod_id != 0xFFFFFFFF) p.mod_id else if (callee.mod_id != caller.mod_id) callee.mod_id else 0xFFFFFFFF,
+                    file_idx = if (p.file_idx != 0xFFFFFFFF) p.file_idx else if (callee.mod_id != caller.mod_id) callee_file_idx else 0xFFFFFFFF,
+                },
+                .InitPtr(ip) => .InitPtr{
+                    local_id = if ((ip.local_id as usize) < lmap.len()) lmap[ip.local_id as usize] else ip.local_id,
+                    ptr = clone_kir_op(mut caller, callee, ip.ptr, lmap[..], strip_deref[..]),
+                },
+                .Drop(d) => .Drop{
+                    place = clone_kir_place(mut caller, callee, d.place, lmap[..], strip_deref[..]),
+                    drop_fn = d.drop_fn,
+                },
+                _ => continue,
+            };
+            caller.blocks[dst_bi].stmts.push(KirStmt{ kind = new_kind, span = st.span });
+        }
+
+        var new_term: KirTerm = .Unreachable;
+        match (callee.blocks[ci].term) {
+            .Unreachable => { new_term = .Unreachable; },
+            .Goto(g) => { new_term = .Goto{ target = bb_base + g.target }; },
+            .Branch(b) => {
+                new_term = .Branch{
+                    cond = clone_kir_op(mut caller, callee, b.cond, lmap[..], strip_deref[..]),
+                    true_bb = bb_base + b.true_bb,
+                    false_bb = bb_base + b.false_bb,
+                };
+            },
+            .Call(c) => {
+                new_term = .Call{
+                    callee_fn = c.callee_fn,
+                    callee_extern = c.callee_extern,
+                    args_start = clone_kir_args(mut caller, callee, c.args_start, c.args_len, lmap[..], strip_deref[..]),
+                    args_len = c.args_len,
+                    dst = clone_kir_place(mut caller, callee, c.dst, lmap[..], strip_deref[..]),
+                    next_bb = bb_base + c.next_bb,
+                    span = c.span,
+                    vararg_start = c.vararg_start,
+                };
+            },
+            .CallIndirect(ci) => {
+                new_term = .CallIndirect{
+                    callee = clone_kir_op(mut caller, callee, ci.callee, lmap[..], strip_deref[..]),
+                    is_extern = ci.is_extern,
+                    is_block_fn = ci.is_block_fn,
+                    args_start = clone_kir_args(mut caller, callee, ci.args_start, ci.args_len, lmap[..], strip_deref[..]),
+                    args_len = ci.args_len,
+                    dst = clone_kir_place(mut caller, callee, ci.dst, lmap[..], strip_deref[..]),
+                    next_bb = bb_base + ci.next_bb,
+                    span = ci.span,
+                };
+            },
+            .Return => {
+                if (!direct_ret && callee.ret_ty != TY_VOID && callee.ret_ty != TY_NEVER) {
+                    caller.blocks[dst_bi].stmts.push(KirStmt{
+                        span = cl_span,
+                        kind = .Assign{
+                            dst = cl_dst,
+                            rvalue = .Use{ op = .Move{ place = KirPlace.local(lmap[0], callee.ret_ty) } },
+                        },
+                    });
+                }
+                new_term = .Goto{ target = cl_next_bb };
+            },
+            _ => { new_term = .Unreachable; },
+        }
+        caller.blocks[dst_bi].term = new_term;
+    }
+
+    // Replace the call terminator with a jump to the inlined entry block.
+    caller.blocks[bi].term = .Goto{ target = bb_base };
+}
+
+// Pass A: Full KIR CFG simplification — constant-bool branch folding, empty-Goto
+// threading, linear Goto chain merging, and BFS unreachable-block compaction.
+fn kir_simplify_cfg_body(body: mut KirBody) {
+    let nb0 = body.blocks.len();
+    if (nb0 == 0) { return; }
+
+    // 1. Fold constant-boolean branches (direct ConstBool or intra-block `l = ConstBool(v)`).
+    for (bi in 0..nb0) {
+        var folded_target: ?u32 = null;
+        if let (.Branch(br) = body.blocks[bi].term) {
+            if (br.true_bb == br.false_bb) {
+                folded_target = br.true_bb;
+            } else {
+                match (br.cond) {
+                    .ConstBool(cb) => { folded_target = if (cb.val) br.true_bb else br.false_bb; },
+                    .Copy(c) => {
+                        if (c.place.base_kind == .Local && c.place.nproj == 0) {
+                            let lid = c.place.base;
+                            var si = body.blocks[bi].stmts.len();
+                            while (si > 0) {
+                                si -= 1;
+                                if let (.Assign(a) = body.blocks[bi].stmts[si].kind) {
+                                    if (a.dst.base_kind == .Local && a.dst.base == lid) {
+                                        if (a.dst.nproj == 0) {
+                                            if let (.Use(u) = a.rvalue) {
+                                                if let (.ConstBool(cb) = u.op) {
+                                                    folded_target = if (cb.val) br.true_bb else br.false_bb;
+                                                }
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .Move(m) => {
+                        if (m.place.base_kind == .Local && m.place.nproj == 0) {
+                            let lid = m.place.base;
+                            var si = body.blocks[bi].stmts.len();
+                            while (si > 0) {
+                                si -= 1;
+                                if let (.Assign(a) = body.blocks[bi].stmts[si].kind) {
+                                    if (a.dst.base_kind == .Local && a.dst.base == lid) {
+                                        if (a.dst.nproj == 0) {
+                                            if let (.Use(u) = a.rvalue) {
+                                                if let (.ConstBool(cb) = u.op) {
+                                                    folded_target = if (cb.val) br.true_bb else br.false_bb;
+                                                }
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if (folded_target != null) {
+            body.blocks[bi].term = .Goto{ target = folded_target! };
+        }
+    }
+
+    // 2. Thread edges through empty Goto blocks.
+    for (bi in 0..nb0) {
+        match (body.blocks[bi].term) {
+            .Goto(g) => {
+                var cur = g.target;
+                for (_ in 0..(8 as usize)) {
+                    if ((cur as usize) >= nb0 || body.blocks[cur as usize].stmts.len() != 0) { break; }
+                    if let (.Goto(ng) = body.blocks[cur as usize].term) {
+                        if (ng.target == cur) { break; }
+                        cur = ng.target;
+                    } else { break; }
+                }
+                if (cur != g.target) { body.blocks[bi].term = .Goto{ target = cur }; }
+            },
+            .Branch(br) => {
+                var tb = br.true_bb;
+                var fb = br.false_bb;
+                for (_ in 0..(8 as usize)) {
+                    if ((tb as usize) >= nb0 || body.blocks[tb as usize].stmts.len() != 0) { break; }
+                    if let (.Goto(ng) = body.blocks[tb as usize].term) {
+                        if (ng.target == tb) { break; }
+                        tb = ng.target;
+                    } else { break; }
+                }
+                for (_ in 0..(8 as usize)) {
+                    if ((fb as usize) >= nb0 || body.blocks[fb as usize].stmts.len() != 0) { break; }
+                    if let (.Goto(ng) = body.blocks[fb as usize].term) {
+                        if (ng.target == fb) { break; }
+                        fb = ng.target;
+                    } else { break; }
+                }
+                if (tb == fb) {
+                    body.blocks[bi].term = .Goto{ target = tb };
+                } else if (tb != br.true_bb || fb != br.false_bb) {
+                    body.blocks[bi].term = .Branch{ cond = br.cond, true_bb = tb, false_bb = fb };
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // 3. BFS reachability from block 0 + linear Goto merging.
+    var reach = List[bool].with_capacity(nb0);
+    for (_ in 0..nb0) { reach.push(false); }
+    var q = List[usize].new();
+    reach[0] = true;
+    q.push(0);
+    var qi: usize = 0;
+    while (qi < q.len()) {
+        let cur = q[qi];
+        qi += 1;
+        match (body.blocks[cur].term) {
+            .Goto(g) => { if ((g.target as usize) < nb0 && !reach[g.target as usize]) { reach[g.target as usize] = true; q.push(g.target as usize); } },
+            .Branch(br) => {
+                if ((br.true_bb as usize) < nb0 && !reach[br.true_bb as usize]) { reach[br.true_bb as usize] = true; q.push(br.true_bb as usize); }
+                if ((br.false_bb as usize) < nb0 && !reach[br.false_bb as usize]) { reach[br.false_bb as usize] = true; q.push(br.false_bb as usize); }
+            },
+            .Call(c) => { if ((c.next_bb as usize) < nb0 && !reach[c.next_bb as usize]) { reach[c.next_bb as usize] = true; q.push(c.next_bb as usize); } },
+            .CallIndirect(c) => { if ((c.next_bb as usize) < nb0 && !reach[c.next_bb as usize]) { reach[c.next_bb as usize] = true; q.push(c.next_bb as usize); } },
+            .CallDyn(c) => { if ((c.next_bb as usize) < nb0 && !reach[c.next_bb as usize]) { reach[c.next_bb as usize] = true; q.push(c.next_bb as usize); } },
+            _ => {},
+        }
+    }
+
+    var preds = List[u32].with_capacity(nb0);
+    var dead = List[bool].with_capacity(nb0);
+    var any_dead = false;
+    for (b in 0..nb0) {
+        preds.push(0);
+        dead.push(!reach[b]);
+        if (!reach[b]) { any_dead = true; }
+    }
+    for (b in 0..nb0) {
+        if (dead[b]) { continue; }
+        match (body.blocks[b].term) {
+            .Goto(g) => { if ((g.target as usize) < nb0) { preds[g.target as usize] += 1; } },
+            .Branch(br) => {
+                if ((br.true_bb as usize) < nb0) { preds[br.true_bb as usize] += 1; }
+                if ((br.false_bb as usize) < nb0) { preds[br.false_bb as usize] += 1; }
+            },
+            .Call(c) => { if ((c.next_bb as usize) < nb0) { preds[c.next_bb as usize] += 1; } },
+            .CallIndirect(c) => { if ((c.next_bb as usize) < nb0) { preds[c.next_bb as usize] += 1; } },
+            .CallDyn(c) => { if ((c.next_bb as usize) < nb0) { preds[c.next_bb as usize] += 1; } },
+            _ => {},
+        }
+    }
+    var any_merged = any_dead;
+    for (b in 0..nb0) {
+        if (dead[b]) { continue; }
+        while (true) {
+            var target: usize = nb0;
+            if let (.Goto(g) = body.blocks[b].term) { target = g.target as usize; }
+            if (target >= nb0 || target == 0 || target == b || dead[target] || preds[target] != 1) { break; }
+            let moved = take(mut body.blocks[target].stmts);
+            for (st in moved) { body.blocks[b].stmts.push(st); }
+            body.blocks[b].term = body.blocks[target].term;
+            body.blocks[target].term = .Unreachable;
+            dead[target] = true;
+            any_merged = true;
+        }
+    }
+    if (!any_merged) { return; }
+    var remap = List[u32].with_capacity(nb0);
+    var new_blocks = List[KirBlock].new();
+    for (b in 0..nb0) {
+        if (dead[b]) {
+            remap.push(0);
+        } else {
+            let ni = new_blocks.len() as u32;
+            remap.push(ni);
+            var blk = replace(mut body.blocks[b], KirBlock.new(0));
+            blk.id = ni;
+            new_blocks.push(move blk);
+        }
+    }
+    for (mut blk in new_blocks) {
+        match (blk.term) {
+            .Goto(g) => { blk.term = .Goto{ target = remap[g.target as usize] }; },
+            .Branch(br) => { blk.term = .Branch{ cond = br.cond, true_bb = remap[br.true_bb as usize], false_bb = remap[br.false_bb as usize] }; },
+            .Call(c) => {
+                blk.term = .Call{
+                    callee_fn = c.callee_fn,
+                    callee_extern = c.callee_extern,
+                    args_start = c.args_start,
+                    args_len = c.args_len,
+                    dst = c.dst,
+                    next_bb = remap[c.next_bb as usize],
+                    span = c.span,
+                    vararg_start = c.vararg_start,
+                };
+            },
+            .CallIndirect(c) => {
+                blk.term = .CallIndirect{
+                    callee = c.callee,
+                    is_extern = c.is_extern,
+                    is_block_fn = c.is_block_fn,
+                    args_start = c.args_start,
+                    args_len = c.args_len,
+                    dst = c.dst,
+                    next_bb = remap[c.next_bb as usize],
+                    span = c.span,
+                };
+            },
+            .CallDyn(c) => {
+                blk.term = .CallDyn{
+                    receiver = c.receiver,
+                    method_idx = c.method_idx,
+                    args_start = c.args_start,
+                    args_len = c.args_len,
+                    dst = c.dst,
+                    next_bb = remap[c.next_bb as usize],
+                };
+            },
+            _ => {},
+        }
+    }
+    body.blocks = move new_blocks;
+}
+
+// Pass B: Tagged Option/Result/Enum jump threading & intra-block tag folding.
+fn kir_fold_tagged_unwraps_body(body: mut KirBody) {
+    let nb = body.blocks.len();
+    if (nb == 0) { return; }
+
+    // 1. Intra-block tag folding:
+    //    `r = OptSome(_)` -> `OptIsSome(r)` becomes `ConstBool(true)`
+    //    `r = OptNull`    -> `OptIsSome(r)` becomes `ConstBool(false)`
+    //    `r = ErrOk(_)`   -> `ErrIsErr(r)`  becomes `ConstBool(false)`
+    //    `r = ErrFail(_)` -> `ErrIsErr(r)`  becomes `ConstBool(true)`
+    //    `r = EnumVariant{tag}` -> `Discriminant(r)` becomes `ConstInt(tag)`
+    for (bi in 0..nb) {
+        let n = body.blocks[bi].stmts.len();
+        for (si in 0..n) {
+            var new_rv: ?KirRvalue = null;
+            if let (.Assign(a) = body.blocks[bi].stmts[si].kind) {
+                match (a.rvalue) {
+                    .OptIsSome(o) => {
+                        var rl: ?u32 = null;
+                        match (o.val) {
+                            .Copy(c) => { if (c.place.base_kind == .Local && c.place.nproj == 0) { rl = c.place.base; } },
+                            .Move(m) => { if (m.place.base_kind == .Local && m.place.nproj == 0) { rl = m.place.base; } },
+                            _ => {},
+                        }
+                        if (rl != null) {
+                            var k = si;
+                            while (k > 0) {
+                                k -= 1;
+                                if let (.Assign(pa) = body.blocks[bi].stmts[k].kind) {
+                                    if (pa.dst.base_kind == .Local && pa.dst.base == rl!) {
+                                        if (pa.dst.nproj == 0) {
+                                            if (pa.rvalue is .OptSome) { new_rv = .Use{ op = .ConstBool{ val = true } }; }
+                                            else if (pa.rvalue is .OptNull) { new_rv = .Use{ op = .ConstBool{ val = false } }; }
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .ErrIsErr(e) => {
+                        var rl: ?u32 = null;
+                        match (e.val) {
+                            .Copy(c) => { if (c.place.base_kind == .Local && c.place.nproj == 0) { rl = c.place.base; } },
+                            .Move(m) => { if (m.place.base_kind == .Local && m.place.nproj == 0) { rl = m.place.base; } },
+                            _ => {},
+                        }
+                        if (rl != null) {
+                            var k = si;
+                            while (k > 0) {
+                                k -= 1;
+                                if let (.Assign(pa) = body.blocks[bi].stmts[k].kind) {
+                                    if (pa.dst.base_kind == .Local && pa.dst.base == rl!) {
+                                        if (pa.dst.nproj == 0) {
+                                            if (pa.rvalue is .ErrOk) { new_rv = .Use{ op = .ConstBool{ val = false } }; }
+                                            else if (pa.rvalue is .ErrFail) { new_rv = .Use{ op = .ConstBool{ val = true } }; }
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .Discriminant(d) => {
+                        if (d.place.base_kind == .Local && d.place.nproj == 0) {
+                            let rl = d.place.base;
+                            var k = si;
+                            while (k > 0) {
+                                k -= 1;
+                                if let (.Assign(pa) = body.blocks[bi].stmts[k].kind) {
+                                    if (pa.dst.base_kind == .Local && pa.dst.base == rl) {
+                                        if (pa.dst.nproj == 0) {
+                                            if let (.EnumVariant(ev) = pa.rvalue) {
+                                                new_rv = .Use{ op = .ConstInt{ val = ev.tag as i64, ty = a.dst.ty } };
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                if (new_rv != null) {
+                    body.blocks[bi].stmts[si].kind = .Assign{ dst = a.dst, rvalue = new_rv! };
+                }
+            }
+        }
+    }
+
+    // 2. Jump-thread `Goto(j)` into pure `cond = ErrIsErr(r) / OptIsSome(r); Branch(cond, t, f)` blocks.
+    for (bi in 0..nb) {
+        var jid: usize = nb;
+        if let (.Goto(g) = body.blocks[bi].term) { jid = g.target as usize; }
+        if (jid >= nb || jid == bi) { continue; }
+        var cond_l: ?u32 = null;
+        var j_t: u32 = 0;
+        var j_f: u32 = 0;
+        if let (.Branch(br) = body.blocks[jid].term) {
+            j_t = br.true_bb;
+            j_f = br.false_bb;
+            match (br.cond) {
+                .Copy(c) => { if (c.place.base_kind == .Local && c.place.nproj == 0) { cond_l = c.place.base; } },
+                .Move(m) => { if (m.place.base_kind == .Local && m.place.nproj == 0) { cond_l = m.place.base; } },
+                _ => {},
+            }
+        }
+        if (cond_l == null || body.blocks[jid].stmts.len() != 1) { continue; }
+        var want_err = false;
+        var test_r: ?u32 = null;
+        if let (.Assign(ja) = body.blocks[jid].stmts[0].kind) {
+            if (ja.dst.base_kind == .Local && ja.dst.nproj == 0 && ja.dst.base == cond_l!) {
+                match (ja.rvalue) {
+                    .ErrIsErr(e) => {
+                        want_err = true;
+                        match (e.val) {
+                            .Copy(c) => { if (c.place.base_kind == .Local && c.place.nproj == 0) { test_r = c.place.base; } },
+                            .Move(m) => { if (m.place.base_kind == .Local && m.place.nproj == 0) { test_r = m.place.base; } },
+                            _ => {},
+                        }
+                    },
+                    .OptIsSome(o) => {
+                        want_err = false;
+                        match (o.val) {
+                            .Copy(c) => { if (c.place.base_kind == .Local && c.place.nproj == 0) { test_r = c.place.base; } },
+                            .Move(m) => { if (m.place.base_kind == .Local && m.place.nproj == 0) { test_r = m.place.base; } },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if (test_r == null) { continue; }
+        let r = test_r!;
+        var known: i32 = -1;
+        var si = body.blocks[bi].stmts.len();
+        while (si > 0) {
+            si -= 1;
+            if let (.Assign(pa) = body.blocks[bi].stmts[si].kind) {
+                if (pa.dst.base_kind == .Local && pa.dst.base == r) {
+                    if (pa.dst.nproj == 0) {
+                        if (want_err) {
+                            if (pa.rvalue is .ErrOk) { known = 0; }
+                            else if (pa.rvalue is .ErrFail) { known = 1; }
+                        } else {
+                            if (pa.rvalue is .OptSome) { known = 1; }
+                            else if (pa.rvalue is .OptNull) { known = 0; }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if (known >= 0) {
+            body.blocks[bi].term = .Goto{ target = if (known == 1) j_t else j_f };
+        }
+    }
+}
+
+fn kir_tally_place_refs(body: KirBody, p: KirPlace, total_refs: mut List[u32]) {
+    let nl = total_refs.len();
+    if (p.base_kind == .Local && (p.base as usize) < nl) { total_refs[p.base as usize] += 1; }
+    for (pi in 0..(p.nproj as usize)) {
+        let pr = body.projs[(p.first_proj as usize) + pi];
+        if (pr.kind == .Index && (pr.a as usize) < nl) { total_refs[pr.a as usize] += 1; }
+    }
+}
+
+fn kir_tally_op_refs(body: KirBody, op: KirOperand, total_refs: mut List[u32]) {
+    match (op) {
+        .Copy(c) => { kir_tally_place_refs(body, c.place, mut total_refs); },
+        .Move(m) => { kir_tally_place_refs(body, m.place, mut total_refs); },
+        _ => {},
+    }
+}
+
+fn kir_tally_rvalue_refs(body: KirBody, rv: KirRvalue, total_refs: mut List[u32]) {
+    match (rv) {
+        .Use(u) => { kir_tally_op_refs(body, u.op, mut total_refs); },
+        .Binary(b) => { kir_tally_op_refs(body, b.lhs, mut total_refs); kir_tally_op_refs(body, b.rhs, mut total_refs); },
+        .Unary(u) => { kir_tally_op_refs(body, u.val, mut total_refs); },
+        .Cast(c) => { kir_tally_op_refs(body, c.val, mut total_refs); },
+        .Ref(r) => { kir_tally_place_refs(body, r.place, mut total_refs); },
+        .Len(l) => { kir_tally_op_refs(body, l.op, mut total_refs); },
+        .Slice(sl) => {
+            kir_tally_place_refs(body, sl.place, mut total_refs);
+            if let (lo = sl.lo) { kir_tally_op_refs(body, lo, mut total_refs); }
+            if let (hi = sl.hi) { kir_tally_op_refs(body, hi, mut total_refs); }
+        },
+        .Aggregate(ag) => {
+            for (i in 0..(ag.fields_len as usize)) { kir_tally_op_refs(body, body.call_args[(ag.fields_start as usize) + i], mut total_refs); }
+        },
+        .OptSome(o) => { kir_tally_op_refs(body, o.val, mut total_refs); },
+        .OptIsSome(o) => { kir_tally_op_refs(body, o.val, mut total_refs); },
+        .ErrOk(eo) => { if let (v = eo.val) { kir_tally_op_refs(body, v, mut total_refs); } },
+        .ErrFail(ef) => {
+            kir_tally_op_refs(body, ef.err, mut total_refs);
+            if let (ps = ef.prev_trace_src) { kir_tally_place_refs(body, ps, mut total_refs); }
+        },
+        .ErrIsErr(ei) => { kir_tally_op_refs(body, ei.val, mut total_refs); },
+        .Discriminant(d) => { kir_tally_place_refs(body, d.place, mut total_refs); },
+        .EnumVariant(ev) => {
+            for (i in 0..(ev.fields_len as usize)) { kir_tally_op_refs(body, body.call_args[(ev.fields_start as usize) + i], mut total_refs); }
+        },
+        .BuiltinCall(bc) => {
+            for (i in 0..(bc.args_len as usize)) { kir_tally_op_refs(body, body.call_args[(bc.args_start as usize) + i], mut total_refs); }
+        },
+        .FnValue(fv) => { if let (ev = fv.env) { kir_tally_op_refs(body, ev, mut total_refs); } },
+        .FormatStr(fs) => {
+            kir_tally_op_refs(body, fs.fmt, mut total_refs);
+            for (i in 0..(fs.args_len as usize)) { kir_tally_op_refs(body, body.call_args[(fs.args_start as usize) + i], mut total_refs); }
+        },
+        .MakeDyn(md) => { kir_tally_op_refs(body, md.val, mut total_refs); },
+        .Update(u) => { kir_tally_op_refs(body, u.address, mut total_refs); kir_tally_op_refs(body, u.value, mut total_refs); },
+        .OrderedLoad(ol) => { kir_tally_op_refs(body, ol.address, mut total_refs); },
+        .Spawn(sp) => {
+            kir_tally_op_refs(body, sp.task_scope, mut total_refs);
+            kir_tally_op_refs(body, sp.stack, mut total_refs);
+            for (i in 0..(sp.args_len as usize)) { kir_tally_op_refs(body, body.call_args[(sp.args_start as usize) + i], mut total_refs); }
+        },
+        _ => {},
+    }
+}
+
+fn kir_tally_stmt_refs(body: KirBody, st: KirStmt, total_refs: mut List[u32], addr_taken: mut List[bool]) {
+    let nl = total_refs.len();
+    match (st.kind) {
+        .Assign(a) => {
+            kir_tally_place_refs(body, a.dst, mut total_refs);
+            if let (.Ref(r) = a.rvalue) {
+                if (r.place.base_kind == .Local && (r.place.base as usize) < nl) { addr_taken[r.place.base as usize] = true; }
+            }
+            kir_tally_rvalue_refs(body, a.rvalue, mut total_refs);
+        },
+        .Drop(d) => { kir_tally_place_refs(body, d.place, mut total_refs); },
+        .ScopeDrop(sd) => { if ((sd.local_id as usize) < nl) { total_refs[sd.local_id as usize] += 1; } },
+        .InitPtr(ip) => {
+            if ((ip.local_id as usize) < nl) { total_refs[ip.local_id as usize] += 1; addr_taken[ip.local_id as usize] = true; }
+            kir_tally_op_refs(body, ip.ptr, mut total_refs);
+        },
+        .OrderedStore(os) => { kir_tally_op_refs(body, os.address, mut total_refs); kir_tally_op_refs(body, os.value, mut total_refs); },
+        .Kprint(kp) => {
+            for (i in 0..(kp.args_len as usize)) { kir_tally_op_refs(body, body.call_args[(kp.args_start as usize) + i], mut total_refs); }
+        },
+        .Assembly(site) => {
+            for (i in 0..(site.operands.len as usize)) {
+                let ao = body.asm_operands[(site.operands.start as usize) + i];
+                if (ao.reg != VREG_NONE && (ao.reg as usize) < nl) { total_refs[ao.reg as usize] += 1; addr_taken[ao.reg as usize] = true; }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn kir_tally_term_refs(body: KirBody, term: KirTerm, total_refs: mut List[u32]) {
+    match (term) {
+        .Branch(br) => { kir_tally_op_refs(body, br.cond, mut total_refs); },
+        .Call(c) => {
+            kir_tally_place_refs(body, c.dst, mut total_refs);
+            for (i in 0..(c.args_len as usize)) { kir_tally_op_refs(body, body.call_args[(c.args_start as usize) + i], mut total_refs); }
+        },
+        .CallIndirect(ci) => {
+            kir_tally_op_refs(body, ci.callee, mut total_refs);
+            kir_tally_place_refs(body, ci.dst, mut total_refs);
+            for (i in 0..(ci.args_len as usize)) { kir_tally_op_refs(body, body.call_args[(ci.args_start as usize) + i], mut total_refs); }
+        },
+        .CallDyn(cd) => {
+            kir_tally_op_refs(body, cd.receiver, mut total_refs);
+            kir_tally_place_refs(body, cd.dst, mut total_refs);
+            for (i in 0..(cd.args_len as usize)) { kir_tally_op_refs(body, body.call_args[(cd.args_start as usize) + i], mut total_refs); }
+        },
+        _ => {},
+    }
+}
+
+// Pass 3A & 0: Destination propagation (eliminates `tmp = rv; dst = Move/Copy(tmp)` and
+// `Call -> tmp; dst = Move/Copy(tmp)`) and intra-block last-use `.Copy -> .Move`.
+fn kir_dest_prop_and_move_body(body: mut KirBody) {
+    let nb = body.blocks.len();
+    let nl = body.locals.len();
+    if (nb == 0 || nl == 0) { return; }
+
+    // Count total references (reads/writes/drops) and Ref-address-taken flags per local in O(stmts).
+    var total_refs = List[u32].with_capacity(nl);
+    var addr_taken = List[bool].with_capacity(nl);
+    for (_ in 0..nl) { total_refs.push(0); addr_taken.push(false); }
+    for (blk in body.blocks) {
+        for (st in blk.stmts) {
+            kir_tally_stmt_refs(body, st, mut total_refs, mut addr_taken);
+        }
+        kir_tally_term_refs(body, blk.term, mut total_refs);
+    }
+
+    // 1. Adjacent intra-block destination propagation: `tmp = rv; dst = Move/Copy(tmp)` -> `dst = rv`
+    //    when `tmp` is a non-param, non-addr-taken temp with `total_refs == 2` (just these 2 stmts).
+    for (bi in 0..nb) {
+        let n = body.blocks[bi].stmts.len();
+        if (n < 2) { continue; }
+        var skip = List[bool].with_capacity(n);
+        for (_ in 0..n) { skip.push(false); }
+        var any_skip = false;
+        var si: usize = 0;
+        while (si + 1 < n) {
+            if (skip[si]) { si += 1; continue; }
+            if let (.Assign(a0) = body.blocks[bi].stmts[si].kind) {
+                if (a0.dst.base_kind == .Local && a0.dst.nproj == 0 &&
+                    a0.dst.base > body.num_params && (a0.dst.base as usize) < nl &&
+                    !addr_taken[a0.dst.base as usize] && total_refs[a0.dst.base as usize] == 2) {
+                    let tmp = a0.dst.base;
+                    if let (.Assign(a1) = body.blocks[bi].stmts[si + 1].kind) {
+                        var src_is_tmp = false;
+                        if let (.Use(u) = a1.rvalue) {
+                            if let (.Move(m) = u.op) {
+                                if (m.place.base_kind == .Local && m.place.nproj == 0 && m.place.base == tmp) { src_is_tmp = true; }
+                            }
+                        }
+                        if (src_is_tmp && a1.dst.ty == a0.dst.ty) {
+                            // Verify `a0.rvalue` doesn't mention `a1.dst`'s base local (aliasing safety).
+                            var alias_bad = false;
+                            if (a1.dst.base_kind == .Local) {
+                                var btmp = false;
+                                if (kir_rvalue_count_local(body, a0.rvalue, a1.dst.base, false, mut btmp) > 0) { alias_bad = true; }
+                            }
+                            if (!alias_bad) {
+                                body.blocks[bi].stmts[si].kind = .Assign{ dst = a1.dst, rvalue = a0.rvalue };
+                                skip[si + 1] = true;
+                                any_skip = true;
+                                total_refs[tmp as usize] = 0;
+                                si += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            si += 1;
+        }
+        if (any_skip) {
+            var kept = List[KirStmt].with_capacity(n);
+            for (i in 0..n) {
+                if (!skip[i]) { kept.push(body.blocks[bi].stmts[i]); }
+            }
+            body.blocks[bi].stmts = move kept;
+        }
+    }
+
+    // 2. Call-return destination propagation: `Call -> tmp; next_bb[0]: dst = Move/Copy(tmp)`
+    //    when `preds[next_bb] == 1` and `tmp` has `total_refs == 2`.
+    var preds = List[u32].with_capacity(nb);
+    for (_ in 0..nb) { preds.push(0); }
+    for (blk in body.blocks) {
+        match (blk.term) {
+            .Goto(g) => { if ((g.target as usize) < nb) { preds[g.target as usize] += 1; } },
+            .Branch(br) => {
+                if ((br.true_bb as usize) < nb) { preds[br.true_bb as usize] += 1; }
+                if ((br.false_bb as usize) < nb) { preds[br.false_bb as usize] += 1; }
+            },
+            .Call(c) => { if ((c.next_bb as usize) < nb) { preds[c.next_bb as usize] += 1; } },
+            .CallIndirect(c) => { if ((c.next_bb as usize) < nb) { preds[c.next_bb as usize] += 1; } },
+            .CallDyn(c) => { if ((c.next_bb as usize) < nb) { preds[c.next_bb as usize] += 1; } },
+            _ => {},
+        }
+    }
+    for (bi in 0..nb) {
+        if let (.Call(cl) = body.blocks[bi].term) {
+            let nbb = cl.next_bb as usize;
+            if (nbb < nb && preds[nbb] == 1 && body.blocks[nbb].stmts.len() > 0 &&
+                cl.dst.base_kind == .Local && cl.dst.nproj == 0 &&
+                cl.dst.base > body.num_params && (cl.dst.base as usize) < nl &&
+                !addr_taken[cl.dst.base as usize] && total_refs[cl.dst.base as usize] == 2) {
+                let tmp = cl.dst.base;
+                if let (.Assign(a1) = body.blocks[nbb].stmts[0].kind) {
+                    var src_is_tmp = false;
+                    if let (.Use(u) = a1.rvalue) {
+                        if let (.Move(m) = u.op) {
+                            if (m.place.base_kind == .Local && m.place.nproj == 0 && m.place.base == tmp) { src_is_tmp = true; }
+                        }
+                    }
+                    if (src_is_tmp && a1.dst.ty == cl.dst.ty && a1.dst.nproj == 0 && a1.dst.base_kind == .Local) {
+                        // Ensure `a1.dst.base` is not passed as an argument to `cl` (aliasing safety).
+                        var bad = false;
+                        if (kir_args_count_local(body, cl.args_start, cl.args_len, a1.dst.base, false, mut bad) == 0) {
+                            body.blocks[bi].term = .Call{
+                                callee_fn = cl.callee_fn,
+                                callee_extern = cl.callee_extern,
+                                args_start = cl.args_start,
+                                args_len = cl.args_len,
+                                dst = a1.dst,
+                                next_bb = cl.next_bb,
+                                span = cl.span,
+                                vararg_start = cl.vararg_start,
+                            };
+                            var kept = List[KirStmt].with_capacity(body.blocks[nbb].stmts.len() - 1);
+                            for (si in 1..body.blocks[nbb].stmts.len()) {
+                                kept.push(body.blocks[nbb].stmts[si]);
+                            }
+                            body.blocks[nbb].stmts = move kept;
+                            total_refs[tmp as usize] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn kir_stmt_mentions_local(body: KirBody, st: KirStmt, lid: u32) bool {
+    var bad = false;
+    return match (st.kind) {
+        .Assign(a) => kir_place_mentions_local(body, a.dst, lid) || kir_rvalue_count_local(body, a.rvalue, lid, false, mut bad) > 0,
+        .OrderedStore(os) => kir_op_mentions_local(body, os.address, lid) || kir_op_mentions_local(body, os.value, lid),
+        .CheckBounds(cb) => kir_op_mentions_local(body, cb.index, lid) || kir_op_mentions_local(body, cb.len, lid),
+        .Panic(p) => p.msg != null && kir_op_mentions_local(body, p.msg!, lid),
+        .Drop(d) => kir_place_mentions_local(body, d.place, lid),
+        .ScopeDrop(sd) => sd.local_id == lid,
+        .InitPtr(ip) => ip.local_id == lid || kir_op_mentions_local(body, ip.ptr, lid),
+        .IoPrint(ip) => kir_op_mentions_local(body, ip.fmt, lid) ||
+            (ip.fmt_ptr != null && kir_op_mentions_local(body, ip.fmt_ptr!, lid)) ||
+            kir_args_count_local(body, ip.args_start, ip.args_len, lid, false, mut bad) > 0,
+        .Kprint(kp) => kir_args_count_local(body, kp.args_start, kp.args_len, lid, false, mut bad) > 0,
+        _ => false,
+    };
+}
+
+fn kir_term_mentions_local(body: KirBody, term: KirTerm, lid: u32) bool {
+    var bad = false;
+    return match (term) {
+        .Branch(br) => kir_op_mentions_local(body, br.cond, lid),
+        .Call(c) => kir_place_mentions_local(body, c.dst, lid) || kir_args_count_local(body, c.args_start, c.args_len, lid, false, mut bad) > 0,
+        .CallIndirect(c) => kir_op_mentions_local(body, c.callee, lid) || kir_place_mentions_local(body, c.dst, lid) ||
+            kir_args_count_local(body, c.args_start, c.args_len, lid, false, mut bad) > 0,
+        .CallDyn(c) => kir_op_mentions_local(body, c.receiver, lid) || kir_place_mentions_local(body, c.dst, lid) ||
+            kir_args_count_local(body, c.args_start, c.args_len, lid, false, mut bad) > 0,
+        _ => false,
+    };
+}
+
+// Merge linear Goto chains (`b -> t` where `t` has a single predecessor) and compact
+// unreachable blocks so bottom-up inlined callees (e.g., `le64`/`be64`) report their
+// true block count and cross-block scalar pressure.
+fn kir_merge_linear_blocks(body: mut KirBody) {
+    kir_simplify_cfg_body(mut body);
+}
+
+fn empty_kir_body() KirBody {
+    return KirBody{
+        fn_idx = 0,
+        sym_id = SYM_NONE,
+        mod_id = 0,
+        name = "",
+        ret_ty = TY_VOID,
+        num_params = 0,
+        is_kernel = false,
+        inherits_overflow = false,
+        is_pure = false,
+        is_unsafe = false,
+        is_hermetic = false,
+        locals = List[KirLocal].new(),
+        projs = List[KirProj].new(),
+        asm_operands = List[AsmOperand].new(),
+        blocks = List[KirBlock].new(),
+        call_args = List[KirOperand].new(),
+        enum_tags = List[u64].new(),
+    };
+}
+
+// Returns true if a `do`-block body always returns `true` (never stops),
+// so a devirtualized call can omit the runtime `block-stopped` check.
+fn kir_block_always_continues(callee: KirBody) bool {
+    if (callee.ret_ty != TY_BOOL) { return false; }
+    var saw_true = false;
+    for (blk in callee.blocks) {
+        for (st in blk.stmts) {
+            match (st.kind) {
+                .Assign(a) => {
+                    if let (.Ref(r) = a.rvalue) {
+                        if (r.place.base_kind == .Local && r.place.base == 0) { return false; }
+                    }
+                    if (a.dst.base_kind == .Local && a.dst.base == 0) {
+                        if (a.dst.nproj != 0) { return false; }
+                        if let (.Use(u) = a.rvalue) {
+                            if let (.ConstBool(cb) = u.op) {
+                                if (!cb.val) { return false; }
+                                saw_true = true;
+                                continue;
+                            }
+                        }
+                        return false;
+                    }
+                },
+                _ => {},
+            }
+        }
+        match (blk.term) {
+            .Call(c) => { if (c.dst.base_kind == .Local && c.dst.base == 0) { return false; } },
+            .CallIndirect(ci) => { if (ci.dst.base_kind == .Local && ci.dst.base == 0) { return false; } },
+            .CallDyn(cd) => { if (cd.dst.base_kind == .Local && cd.dst.base == 0) { return false; } },
+            _ => {},
+        }
+    }
+    return saw_true;
+}
+
+// Devirtualize `.CallIndirect` terminators whose callee resolves to a single-definition
+// `.FnValue` local (including `do`-blocks exposed by inlining helpers like `fill_utf8_unchecked`).
+fn kir_devirtualize_calls_body(
+    body: mut KirBody,
+    fn_name_to_idx: Map[str, u32],
+    kir: KirModule,
+    self_fi: usize
+) bool {
+    let nloc = body.locals.len();
+    if (nloc == 0 || body.blocks.len() == 0) { return false; }
+    var def_cnt = List[u32].with_capacity(nloc);
+    var fn_target = List[u32].with_capacity(nloc);
+    var fn_has_env = List[bool].with_capacity(nloc);
+    var fn_env = List[KirOperand].with_capacity(nloc);
+    var alias_src = List[u32].with_capacity(nloc);
+    var ref_src = List[u32].with_capacity(nloc);
+    var agg_start = List[u32].with_capacity(nloc);
+    var agg_len = List[u32].with_capacity(nloc);
+    var has_const = List[bool].with_capacity(nloc);
+    var const_val = List[i64].with_capacity(nloc);
+    let dummy_op: KirOperand = .ConstInt{ val = 0, ty = TY_USIZE };
+    for (_ in 0..nloc) {
+        def_cnt.push(0);
+        fn_target.push(SYM_NONE);
+        fn_has_env.push(false);
+        fn_env.push(dummy_op);
+        alias_src.push(SYM_NONE);
+        ref_src.push(SYM_NONE);
+        agg_start.push(0);
+        agg_len.push(0);
+        has_const.push(false);
+        const_val.push(0);
+    }
+    for (blk in body.blocks) {
+        for (st in blk.stmts) {
+            if let (.Assign(a) = st.kind) {
+                if (a.dst.base_kind == .Local && (a.dst.base as usize) < nloc) {
+                    let lid = a.dst.base as usize;
+                    def_cnt[lid] += 1;
+                    if (a.dst.nproj == 0 && def_cnt[lid] == 1) {
+                        match (a.rvalue) {
+                            .FnValue(fv) => {
+                                fn_name_to_idx.with(fv.fn_name) do (tidx) {
+                                    fn_target[lid] = tidx;
+                                    if let (ev = fv.env) {
+                                        fn_has_env[lid] = true;
+                                        fn_env[lid] = ev;
+                                    }
+                                };
+                            },
+                            .Ref(r) => {
+                                if (r.place.base_kind == .Local && r.place.nproj == 0 && (r.place.base as usize) < nloc) {
+                                    ref_src[lid] = r.place.base;
+                                }
+                            },
+                            .Aggregate(ag) => {
+                                agg_start[lid] = ag.fields_start;
+                                agg_len[lid] = ag.fields_len;
+                            },
+                            .Use(u) => {
+                                match (u.op) {
+                                    .ConstInt(ci) => {
+                                        has_const[lid] = true;
+                                        const_val[lid] = ci.val;
+                                    },
+                                    .Copy(c) => {
+                                        if (c.place.base_kind == .Local && c.place.nproj == 0 && (c.place.base as usize) < nloc) {
+                                            alias_src[lid] = c.place.base;
+                                        }
+                                    },
+                                    .Move(m) => {
+                                        if (m.place.base_kind == .Local && m.place.nproj == 0 && (m.place.base as usize) < nloc) {
+                                            alias_src[lid] = m.place.base;
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            }
+        }
+        match (blk.term) {
+            .Call(c) => { if (c.dst.base_kind == .Local && (c.dst.base as usize) < nloc) { def_cnt[c.dst.base as usize] += 2; } },
+            .CallIndirect(ci) => { if (ci.dst.base_kind == .Local && (ci.dst.base as usize) < nloc) { def_cnt[ci.dst.base as usize] += 2; } },
+            .CallDyn(cd) => { if (cd.dst.base_kind == .Local && (cd.dst.base as usize) < nloc) { def_cnt[cd.dst.base as usize] += 2; } },
+            _ => {},
+        }
+    }
+    // Fixed-point pass: resolve closure-env loads `dst = Copy((*env_ref)[const_idx])`
+    // where `env_ref` points to a single-def `.Aggregate` (`env_slot`), so arbitrarily nested
+    // `do`-blocks and closures devirtualize cleanly without any fixed depth limit.
+    var resolved_env = true;
+    while (resolved_env) {
+        resolved_env = false;
+        for (blk in body.blocks) {
+            for (st in blk.stmts) {
+                if let (.Assign(a) = st.kind) {
+                    if (a.dst.base_kind != .Local || a.dst.nproj != 0 || (a.dst.base as usize) >= nloc) { continue; }
+                    let lid = a.dst.base as usize;
+                    if (def_cnt[lid] != 1 || alias_src[lid] != SYM_NONE) { continue; }
+                    if let (.Use(u) = a.rvalue) {
+                        var src_p = KirPlace.local(0, TY_VOID);
+                        var has_p = false;
+                        match (u.op) {
+                            .Copy(c) => { src_p = c.place; has_p = true; },
+                            .Move(m) => { src_p = m.place; has_p = true; },
+                            _ => {},
+                        }
+                        if (!has_p || src_p.base_kind != .Local || src_p.nproj != 2 || (src_p.base as usize) >= nloc) { continue; }
+                        let p0 = body.projs[src_p.first_proj as usize];
+                        let p1 = body.projs[(src_p.first_proj as usize) + 1];
+                        if (p0.kind != .Deref || p1.kind != .Index || (p1.a as usize) >= nloc) { continue; }
+                        if (def_cnt[p1.a as usize] != 1 || !has_const[p1.a as usize] || const_val[p1.a as usize] < 0) { continue; }
+                        let k = const_val[p1.a as usize] as u32;
+                        // Follow `src_p.base` through single-def aliases to `ref_src` -> `env_slot`.
+                        var eb = src_p.base;
+                        var ehops: u32 = 0;
+                        while (eb != SYM_NONE && (eb as usize) < nloc && ehops < 32 && def_cnt[eb as usize] == 1 && ref_src[eb as usize] == SYM_NONE) {
+                            eb = alias_src[eb as usize];
+                            ehops += 1;
+                        }
+                        if (eb == SYM_NONE || (eb as usize) >= nloc || def_cnt[eb as usize] != 1) { continue; }
+                        let env_slot = ref_src[eb as usize];
+                        if (env_slot == SYM_NONE || (env_slot as usize) >= nloc || def_cnt[env_slot as usize] != 1) { continue; }
+                        if (k >= agg_len[env_slot as usize]) { continue; }
+                        let fop = body.call_args[(agg_start[env_slot as usize] + k) as usize];
+                        match (fop) {
+                            .Copy(fc) => {
+                                if (fc.place.base_kind == .Local && fc.place.nproj == 0 && (fc.place.base as usize) < nloc) {
+                                    alias_src[lid] = fc.place.base;
+                                    resolved_env = true;
+                                }
+                            },
+                            .Move(fm) => {
+                                if (fm.place.base_kind == .Local && fm.place.nproj == 0 && (fm.place.base as usize) < nloc) {
+                                    alias_src[lid] = fm.place.base;
+                                    resolved_env = true;
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    var changed = false;
+    for (bi in 0..body.blocks.len()) {
+        if let (.CallIndirect(ci) = body.blocks[bi].term) {
+            if (ci.is_extern) { continue; }
+            var cur: u32 = SYM_NONE;
+            var need_deref = false;
+            match (ci.callee) {
+                .Copy(c) => {
+                    if (c.place.base_kind == .Local && c.place.nproj == 0) { cur = c.place.base; }
+                    else if (c.place.base_kind == .Local && c.place.nproj == 1 && body.projs[c.place.first_proj as usize].kind == .Deref) {
+                        cur = c.place.base;
+                        need_deref = true;
+                    }
+                },
+                .Move(m) => {
+                    if (m.place.base_kind == .Local && m.place.nproj == 0) { cur = m.place.base; }
+                    else if (m.place.base_kind == .Local && m.place.nproj == 1 && body.projs[m.place.first_proj as usize].kind == .Deref) {
+                        cur = m.place.base;
+                        need_deref = true;
+                    }
+                },
+                _ => {},
+            }
+            if (need_deref) {
+                var dhops: u32 = 0;
+                while (cur != SYM_NONE && (cur as usize) < nloc && dhops < 16 && def_cnt[cur as usize] == 1 && ref_src[cur as usize] == SYM_NONE) {
+                    cur = alias_src[cur as usize];
+                    dhops += 1;
+                }
+                if (cur != SYM_NONE && (cur as usize) < nloc && def_cnt[cur as usize] == 1 && ref_src[cur as usize] != SYM_NONE) {
+                    cur = ref_src[cur as usize];
+                } else {
+                    cur = SYM_NONE;
+                }
+            }
+            var hops: u32 = 0;
+            var target: u32 = SYM_NONE;
+            var env_op: KirOperand = dummy_op;
+            var has_env = false;
+            while (cur != SYM_NONE && (cur as usize) < nloc && hops < 16) {
+                let ci_u = cur as usize;
+                if (def_cnt[ci_u] != 1) { break; }
+                if (fn_target[ci_u] != SYM_NONE) {
+                    target = fn_target[ci_u];
+                    has_env = fn_has_env[ci_u];
+                    env_op = fn_env[ci_u];
+                    break;
+                }
+                cur = alias_src[ci_u];
+                hops += 1;
+            }
+            if (target == SYM_NONE || (target as usize) >= kir.bodies.len() || (target as usize) == self_fi) { continue; }
+            if (ci.is_block_fn && !kir_block_always_continues(kir.bodies[target as usize])) { continue; }
+            let want_params = kir.bodies[target as usize].num_params;
+            if (want_params != ci.args_len + 1) { continue; }
+            let new_start = body.call_args.len() as u32;
+            body.call_args.push(if (has_env) env_op else dummy_op);
+            for (ai in 0..(ci.args_len as usize)) {
+                body.call_args.push(body.call_args[(ci.args_start as usize) + ai]);
+            }
+            body.blocks[bi].term = .Call{
+                callee_fn = target,
+                callee_extern = null,
+                args_start = new_start,
+                args_len = want_params,
+                dst = ci.dst,
+                next_bb = ci.next_bb,
+                span = ci.span,
+            };
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+fn kir_eval_const_i64(op: KirOperand, has_int: []bool, val_int: []i64) ?i64 {
+    return match (op) {
+        .ConstInt(c) => c.val,
+        .Copy(c) => if (c.place.base_kind == .Local && c.place.nproj == 0 && (c.place.base as usize) < has_int.len() && has_int[c.place.base as usize]) val_int[c.place.base as usize] else null,
+        .Move(m) => if (m.place.base_kind == .Local && m.place.nproj == 0 && (m.place.base as usize) < has_int.len() && has_int[m.place.base as usize]) val_int[m.place.base as usize] else null,
+        _ => null,
+    };
+}
+
+fn kir_eval_const_bool(op: KirOperand, has_bool: []bool, val_bool: []bool) ?bool {
+    return match (op) {
+        .ConstBool(b) => b.val,
+        .Copy(c) => if (c.place.base_kind == .Local && c.place.nproj == 0 && (c.place.base as usize) < has_bool.len() && has_bool[c.place.base as usize]) val_bool[c.place.base as usize] else null,
+        .Move(m) => if (m.place.base_kind == .Local && m.place.nproj == 0 && (m.place.base as usize) < has_bool.len() && has_bool[m.place.base as usize]) val_bool[m.place.base as usize] else null,
+        _ => null,
+    };
+}
+
+// Block-local constant cast/comparison/branch folding after constant-argument specialization
+// (e.g. `StringBuilder.push_char(',')` folds `c as u32 < 0x80` -> `true` and prunes the 3 dead UTF-8 arms
+// before `caller_xblk` is recomputed).
+fn kir_fold_const_branches_body(body: mut KirBody) bool {
+    let nl = body.locals.len();
+    if (nl == 0 || body.blocks.len() == 0) { return false; }
+    var addr_taken = List[bool].with_capacity(nl);
+    for (_ in 0..nl) { addr_taken.push(false); }
+    for (blk in body.blocks) {
+        for (st in blk.stmts) {
+            if let (.Assign(a) = st.kind) {
+                if let (.Ref(r) = a.rvalue) {
+                    if (r.place.base_kind == .Local && (r.place.base as usize) < nl) {
+                        addr_taken[r.place.base as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    var has_int = List[bool].with_capacity(nl);
+    var val_int = List[i64].with_capacity(nl);
+    var has_bool = List[bool].with_capacity(nl);
+    var val_bool = List[bool].with_capacity(nl);
+    for (_ in 0..nl) {
+        has_int.push(false); val_int.push(0);
+        has_bool.push(false); val_bool.push(false);
+    }
+    var changed = false;
+    for (bi in 0..body.blocks.len()) {
+        for (l in 0..nl) { has_int[l] = false; has_bool[l] = false; }
+        for (st in body.blocks[bi].stmts) {
+            if let (.Assign(a) = st.kind) {
+                if (a.dst.base_kind == .Local && a.dst.nproj == 0 && (a.dst.base as usize) < nl) {
+                    let d = a.dst.base as usize;
+                    has_int[d] = false;
+                    has_bool[d] = false;
+                    if (addr_taken[d]) { continue; }
+                    match (a.rvalue) {
+                        .Use(u) => {
+                            if let (iv = kir_eval_const_i64(u.op, has_int[..], val_int[..])) {
+                                has_int[d] = true; val_int[d] = iv;
+                            } else if let (bv = kir_eval_const_bool(u.op, has_bool[..], val_bool[..])) {
+                                has_bool[d] = true; val_bool[d] = bv;
+                            }
+                        },
+                        .Cast(c) => {
+                            if (type_is_int(c.dst) || c.dst == TY_CHAR) {
+                                if let (iv = kir_eval_const_i64(c.val, has_int[..], val_int[..])) {
+                                    has_int[d] = true; val_int[d] = iv;
+                                }
+                            }
+                        },
+                        .Binary(bn) => {
+                            if let (lv = kir_eval_const_i64(bn.lhs, has_int[..], val_int[..])) {
+                                if let (rv = kir_eval_const_i64(bn.rhs, has_int[..], val_int[..])) {
+                                    let is_u = !type_is_signed_int(bn.lhs.value_type());
+                                    if (bn.op == .EqEq) { has_bool[d] = true; val_bool[d] = lv == rv; }
+                                    else if (bn.op == .BangEq) { has_bool[d] = true; val_bool[d] = lv != rv; }
+                                    else if (bn.op == .Lt) { has_bool[d] = true; val_bool[d] = if (is_u) (lv as u64) < (rv as u64) else lv < rv; }
+                                    else if (bn.op == .LtEq) { has_bool[d] = true; val_bool[d] = if (is_u) (lv as u64) <= (rv as u64) else lv <= rv; }
+                                    else if (bn.op == .Gt) { has_bool[d] = true; val_bool[d] = if (is_u) (lv as u64) > (rv as u64) else lv > rv; }
+                                    else if (bn.op == .GtEq) { has_bool[d] = true; val_bool[d] = if (is_u) (lv as u64) >= (rv as u64) else lv >= rv; }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        if let (.Branch(br) = body.blocks[bi].term) {
+            if let (bv = kir_eval_const_bool(br.cond, has_bool[..], val_bool[..])) {
+                body.blocks[bi].term = .Goto{ target = if (bv) br.true_bb else br.false_bb };
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+/// Optimize a `KirModule` in place using bottom-up, register-pressure-aware KIR inlining
+/// modeled on `bootstrap/src/kir_opt.c`.
+pub fn optimize_kir(kir: mut KirModule, types: TypeStore, syms: []Symbol, sym_fields: []SymField, sym_variants: []SymVariant, gpr_budget: u32, allow_poly_inline: bool) {
+    let nbodies = kir.bodies.len();
+    if (nbodies == 0) { return; }
+
+    var fn_name_to_idx = Map[str, u32].new();
+    var summaries = List[InlineSummary].with_capacity(nbodies);
+    var call_counts = List[u32].with_capacity(nbodies);
+    // Simplify every body's CFG first so dead `break_bb` stubs in `do`-blocks are
+    // pruned before `kir_block_always_continues` and `kir_summarize_callee` run.
+    for (i in 0..nbodies) {
+        kir_simplify_cfg_body(mut kir.bodies[i]);
+    }
+    for (i in 0..nbodies) {
+        _ = fn_name_to_idx.insert(kir.bodies[i].name, i as u32);
+        summaries.push(kir_summarize_callee(kir.bodies[i], syms, sym_fields, sym_variants, types));
+        call_counts.push(0);
+    }
+    for (i in 0..nbodies) {
+        for (blk in kir.bodies[i].blocks) {
+            if let (.Call(c) = blk.term) {
+                if (c.callee_extern == null && (c.callee_fn as usize) < nbodies) {
+                    call_counts[c.callee_fn as usize] += 1;
+                }
+            }
+        }
+    }
+
+    let in_cycle = kir_call_graph_cyclic(kir, fn_name_to_idx);
+    let order = kir_postorder_bodies(kir);
+    for (fi in order) {
+        var caller = replace(mut kir.bodies[fi], empty_kir_body());
+        var caller_has_indirect = false;
+        for (blk in caller.blocks) {
+            if (blk.term is .CallIndirect) { caller_has_indirect = true; break; }
+        }
+        if (caller_has_indirect) {
+            let _ = kir_devirtualize_calls_body(mut caller, fn_name_to_idx, kir, fi);
+            caller_has_indirect = false;
+            for (blk in caller.blocks) {
+                if (blk.term is .CallIndirect) { caller_has_indirect = true; break; }
+            }
+        }
+        var caller_xblk = kir_xblk_scalars(caller, types, syms, sym_fields, sym_variants);
+        var in_loop = kir_find_loop_blocks(caller);
+        var caller_has_loop = false;
+        for (il in in_loop) { if (il) { caller_has_loop = true; break; } }
+        var any_inlined = false;
+        var bi: usize = 0;
+        while (bi < caller.blocks.len()) {
+            let blk_in_loop = bi < in_loop.len() && in_loop[bi];
+            var do_inline = false;
+            var did_const_spec = false;
+            var c_fn: u32 = 0;
+            var c_astart: u32 = 0;
+            var c_alen: u32 = 0;
+            var c_dst = KirPlace.local(0, TY_VOID);
+            var c_next: u32 = 0;
+            var c_span = Span{ file = 0, start = 0, len = 0 };
+            if let (.Call(cl) = caller.blocks[bi].term) {
+                if (cl.callee_extern == null && (cl.callee_fn as usize) < nbodies &&
+                    (cl.callee_fn as usize) != fi && !in_cycle[cl.callee_fn as usize]) {
+                    let ci = cl.callee_fn as usize;
+                    let sum = summaries[ci];
+                    let policy_ok = !sum.has_arith ||
+                        (kir.bodies[ci].inherits_overflow && (allow_poly_inline || !caller.is_kernel)) ||
+                        (!kir.bodies[ci].inherits_overflow && kir.bodies[ci].is_kernel == caller.is_kernel);
+                    var move_params_ok = true;
+                    if (sum.has_owned_move_param) {
+                        for (ai in 0..(cl.args_len as usize)) {
+                            let lid = ai + 1;
+                            if (lid < kir.bodies[ci].locals.len() && kir.bodies[ci].locals[lid].is_move_param) {
+                                let pty = kir.bodies[ci].locals[lid].ty;
+                                if (kir_type_needs_drop(types, syms, sym_fields, sym_variants, pty, 0) ||
+                                    kir_type_needs_retain(types, syms, sym_fields, sym_variants, pty, 0)) {
+                                    let aop = caller.call_args[(cl.args_start as usize) + ai];
+                                    if let (.Move(mp) = aop) {
+                                        if (mp.place.base_kind != .Local || mp.place.nproj != 0 ||
+                                            (mp.place.base as usize) >= caller.locals.len() ||
+                                            caller.locals[mp.place.base as usize].name == "_idx_copy") {
+                                            move_params_ok = false; break;
+                                        }
+                                    } else {
+                                        move_params_ok = false; break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    var const_spec_ok = false;
+                    if (sum.eligible && !sum.is_noinline && sum.stack_bytes <= 2048 && !sum.has_loop &&
+                        caller_xblk + 2 <= gpr_budget &&
+                        ((sum.is_inline && (blk_in_loop || !caller_has_loop)) || (sum.ncalls == 0 && caller_xblk + sum.net_xblk <= gpr_budget))) {
+                        for (ai in 0..(cl.args_len as usize)) {
+                            let aop = caller.call_args[(cl.args_start as usize) + ai];
+                            if (aop is .ConstBool || aop is .ConstInt) {
+                                // Only specialize if the callee actually branches or compares on this parameter
+                                // (e.g. `StringBuilder.push_char(',')`, `Decoder.open(b'[')`).
+                                let plid = (ai as u32) + 1;
+                                for (cblk in kir.bodies[ci].blocks) {
+                                    if let (.Branch(cbr) = cblk.term) {
+                                        if (kir_op_mentions_local(kir.bodies[ci], cbr.cond, plid)) {
+                                            const_spec_ok = true;
+                                            break;
+                                        }
+                                    }
+                                    for (cst in cblk.stmts) {
+                                        if let (.Assign(ca) = cst.kind) {
+                                            if let (.Binary(cbn) = ca.rvalue) {
+                                                if (kir_op_mentions_local(kir.bodies[ci], cbn.lhs, plid) ||
+                                                    kir_op_mentions_local(kir.bodies[ci], cbn.rhs, plid)) {
+                                                    const_spec_ok = true;
+                                                    break;
+                                                }
+                                            } else if let (.Cast(cc) = ca.rvalue) {
+                                                if (kir_op_mentions_local(kir.bodies[ci], cc.val, plid)) {
+                                                    const_spec_ok = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (const_spec_ok) { break; }
+                                }
+                                if (const_spec_ok) { break; }
+                            }
+                        }
+                    }
+                    // Also specialize helpers with `.CallIndirect` when a caller passes a known `.FnValue`
+                    // (e.g. `fill_utf8_unchecked(n, do (dst) { ... })`, `Graph.each`, `Graph.neighbors`),
+                    // exposing devirtualization + inlining of the `do`-block.
+                    var fn_spec_ok = false;
+                    if (sum.has_indirect_call && sum.eligible && !sum.is_noinline && sum.stack_bytes <= 2048 &&
+                        sum.ncalls <= 2 && sum.nblks <= 16 && caller_xblk + sum.net_xblk <= gpr_budget + 2) {
+                        for (ai in 0..(cl.args_len as usize)) {
+                            let aop = caller.call_args[(cl.args_start as usize) + ai];
+                            var alid: u32 = SYM_NONE;
+                            match (aop) {
+                                .Copy(c) => { if (c.place.base_kind == .Local && c.place.nproj == 0) { alid = c.place.base; } },
+                                .Move(m) => { if (m.place.base_kind == .Local && m.place.nproj == 0) { alid = m.place.base; } },
+                                _ => {},
+                            }
+                            if (alid != SYM_NONE) {
+                                for (st in caller.blocks[bi].stmts) {
+                                    if let (.Assign(a) = st.kind) {
+                                        if (a.dst.base_kind == .Local && a.dst.nproj == 0 && a.dst.base == alid && a.rvalue is .FnValue) {
+                                            fn_spec_ok = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (fn_spec_ok) { break; }
+                            }
+                        }
+                    }
+                    let do_blk_ok = kir.bodies[ci].name.starts_with("__bhop_do_") && sum.eligible && !sum.is_noinline &&
+                        sum.stack_bytes <= 2048 && sum.nblks <= 32 && caller_xblk + sum.net_xblk <= gpr_budget + 4;
+                    if (cl.args_len == kir.bodies[ci].num_params &&
+                        policy_ok && move_params_ok &&
+                        (callee_inline_eligible(sum, caller_xblk, call_counts[ci], blk_in_loop, gpr_budget) || const_spec_ok || fn_spec_ok || do_blk_ok)) {
+                        do_inline = true;
+                        did_const_spec = const_spec_ok;
+                        c_fn = cl.callee_fn;
+                        c_astart = cl.args_start;
+                        c_alen = cl.args_len;
+                        c_dst = cl.dst;
+                        c_next = cl.next_bb;
+                        c_span = cl.span;
+                    }
+                }
+            }
+            if (do_inline) {
+                let old_nb = caller.blocks.len();
+                let c_sym = kir.bodies[c_fn as usize].sym_id;
+                let c_fidx: u32 = if ((c_sym as usize) < syms.len()) syms[c_sym as usize].file_idx as u32 else 0;
+                kir_inline_one_call(mut caller, bi, kir.bodies[c_fn as usize], c_fidx, c_astart, c_alen, c_dst, c_next, c_span);
+                any_inlined = true;
+                if (did_const_spec) {
+                    kir_simplify_cfg_body(mut caller);
+                    if (kir_fold_const_branches_body(mut caller)) {
+                        kir_simplify_cfg_body(mut caller);
+                    }
+                    in_loop = kir_find_loop_blocks(caller);
+                    caller_xblk = kir_xblk_scalars(caller, types, syms, sym_fields, sym_variants);
+                    bi = 0;
+                    continue;
+                }
+                // Propagate loop membership to newly appended blocks if the call site was in a loop.
+                while (in_loop.len() < caller.blocks.len()) { in_loop.push(blk_in_loop); }
+                let _ = old_nb;
+                if (summaries[c_fn as usize].has_indirect_call) { caller_has_indirect = true; }
+                if (caller_has_indirect && kir_devirtualize_calls_body(mut caller, fn_name_to_idx, kir, fi)) {
+                    caller_has_indirect = false;
+                    for (blk in caller.blocks) {
+                        if (blk.term is .CallIndirect) { caller_has_indirect = true; break; }
+                    }
+                    caller_xblk = kir_xblk_scalars(caller, types, syms, sym_fields, sym_variants);
+                    bi = 0;
+                    continue;
+                }
+                let added_xblk = summaries[c_fn as usize].net_xblk;
+                if (added_xblk > 0) {
+                    caller_xblk += added_xblk;
+                }
+            }
+            bi += 1;
+        }
+        kir_fold_tagged_unwraps_body(mut caller);
+        kir_dest_prop_and_move_body(mut caller);
+        kir_simplify_cfg_body(mut caller);
+        if (any_inlined) {
+            summaries[fi] = kir_summarize_callee(caller, syms, sym_fields, sym_variants, types);
+        }
+        kir.bodies[fi] = move caller;
+    }
+
+    kir_ipcp_module(mut kir, types, syms);
+}
+
+const IPCP_UNSEEN: u8 = 0;
+const IPCP_INT: u8 = 1;
+const IPCP_BOOL: u8 = 2;
+const IPCP_SLICE_LEN: u8 = 3;
+const IPCP_VARYING: u8 = 4;
+
+fn kir_op_is_plain_local(op: KirOperand, lid: u32) bool {
+    return match (op) {
+        .Copy(c) => c.place.base_kind == .Local && c.place.base == lid && c.place.nproj == 0,
+        .Move(m) => m.place.base_kind == .Local && m.place.base == lid && m.place.nproj == 0,
+        _ => false,
+    };
+}
+
+fn kir_known_slice_len(blk: KirBlock, types: TypeStore, op: KirOperand) ?i64 {
+    let lid: u32 = match (op) {
+        .Copy(c) => if (c.place.base_kind == .Local && c.place.nproj == 0) c.place.base else return null,
+        .Move(m) => if (m.place.base_kind == .Local && m.place.nproj == 0) m.place.base else return null,
+        _ => return null,
+    };
+    let ty = op.value_type();
+    let u = types.underlying(ty);
+    if ((u as usize) >= types.items.len() || types.items[u as usize].kind != .Slice) { return null; }
+    var si = blk.stmts.len();
+    while (si > 0) {
+        si -= 1;
+        if let (.Assign(a) = blk.stmts[si].kind) {
+            if (a.dst.base_kind == .Local && a.dst.base == lid && a.dst.nproj == 0) {
+                if let (.Slice(sl) = a.rvalue) {
+                    if (sl.lo == null && sl.hi == null) {
+                        let su = types.underlying(sl.place.ty);
+                        if ((su as usize) < types.items.len() && types.items[su as usize].kind == .Array) {
+                            return types.items[su as usize].n as i64;
+                        }
+                    } else if let (hi_op = sl.hi) {
+                        if let (.ConstInt(hc) = hi_op) {
+                            var lo_v: i64 = 0;
+                            var lo_ok = true;
+                            if let (lo_op = sl.lo) {
+                                if let (.ConstInt(lc) = lo_op) { lo_v = lc.val; }
+                                else { lo_ok = false; }
+                            }
+                            if (lo_ok) {
+                                let len = hc.val - lo_v + (if (sl.inclusive) 1 else 0);
+                                if (len >= 0) { return len; }
+                            }
+                        }
+                    }
+                }
+                return null;
+            }
+        }
+    }
+    return null;
+}
+
+fn kir_ipcp_subst_op(op: mut KirOperand, plid: u32, st: u8, val: i64, pty: TypeId) {
+    if (!kir_op_is_plain_local(op, plid)) { return; }
+    if (st == IPCP_INT) { op = .ConstInt{ val = val, ty = pty }; }
+    else if (st == IPCP_BOOL) { op = .ConstBool{ val = val != 0 }; }
+}
+
+// Whole-program Interprocedural Constant & Slice-Length Propagation (modeled on `bootstrap/src/lir_lower.c:7617`).
+fn kir_ipcp_module(kir: mut KirModule, types: TypeStore, syms: []Symbol) {
+    let nb = kir.bodies.len();
+    if (nb == 0) { return; }
+    var blocked = List[bool].with_capacity(nb);
+    var direct_calls = List[u32].with_capacity(nb);
+    var has_dyn = false;
+    for (i in 0..nb) {
+        blocked.push(false);
+        direct_calls.push(0);
+    }
+    for (i in 0..nb) {
+        if (kir.bodies[i].name == "main" || kir.bodies[i].param_locals.len() != 0 || kir.bodies[i].fn_idx >= (kir.host_count as u32)) {
+            blocked[i] = true;
+        }
+        if ((kir.bodies[i].sym_id as usize) < syms.len()) {
+            let sym = syms[kir.bodies[i].sym_id as usize];
+            if (sym.export_name != null || sym.retained) { blocked[i] = true; }
+        }
+        for (blk in kir.bodies[i].blocks) {
+            for (st in blk.stmts) {
+                match (st.kind) {
+                    .Assign(a) => {
+                        match (a.rvalue) {
+                            .FnValue(fv) => {
+                                for (j in 0..nb) {
+                                    if (kir.bodies[j].name == fv.fn_name) { blocked[j] = true; }
+                                }
+                            },
+                            .Spawn(sp) => {
+                                if ((sp.callee_fn as usize) < nb) { blocked[sp.callee_fn as usize] = true; }
+                            },
+                            .MakeDyn(_) => { has_dyn = true; },
+                            _ => {},
+                        }
+                    },
+                    .Drop(d) => {
+                        if ((d.drop_fn as usize) < nb) { blocked[d.drop_fn as usize] = true; }
+                    },
+                    _ => {},
+                }
+            }
+            if (blk.term is .CallDyn) { has_dyn = true; }
+        }
+    }
+    if (has_dyn) {
+        for (i in 0..nb) {
+            let sid = kir.bodies[i].sym_id as usize;
+            if (sid < syms.len() && syms[sid].owner_name.byte_len() != 0) { blocked[i] = true; }
+        }
+    }
+
+    var ipcp_st = List[u8].with_capacity(nb * 8);
+    var ipcp_val = List[i64].with_capacity(nb * 8);
+    for (_ in 0..(nb * 8)) { ipcp_st.push(IPCP_UNSEEN); ipcp_val.push(0); }
+
+    for (i in 0..nb) {
+        for (blk in kir.bodies[i].blocks) {
+            if let (.Call(cl) = blk.term) {
+                if (cl.callee_extern == null && (cl.callee_fn as usize) < nb) {
+                    let ci = cl.callee_fn as usize;
+                    direct_calls[ci] += 1;
+                    if (blocked[ci]) { continue; }
+                    if (cl.args_len != kir.bodies[ci].num_params) { blocked[ci] = true; continue; }
+                    let lim: usize = if ((cl.args_len as usize) < 8) (cl.args_len as usize) else 8;
+                    for (p in 0..lim) {
+                        let slot = ci * 8 + p;
+                        if (ipcp_st[slot] == IPCP_VARYING) { continue; }
+                        let aop = kir.bodies[i].call_args[(cl.args_start as usize) + p];
+                        var fact: u8 = IPCP_VARYING;
+                        var val: i64 = 0;
+                        match (aop) {
+                            .ConstInt(c) => { fact = IPCP_INT; val = c.val; },
+                            .ConstBool(b) => { fact = IPCP_BOOL; val = if (b.val) 1 else 0; },
+                            _ => {
+                                if let (slen = kir_known_slice_len(blk, types, aop)) {
+                                    fact = IPCP_SLICE_LEN;
+                                    val = slen;
+                                }
+                            },
+                        }
+                        if (ipcp_st[slot] == IPCP_UNSEEN) {
+                            ipcp_st[slot] = fact;
+                            ipcp_val[slot] = val;
+                        } else if (ipcp_st[slot] != fact || ipcp_val[slot] != val) {
+                            ipcp_st[slot] = IPCP_VARYING;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (ci in 0..nb) {
+        if (blocked[ci] || direct_calls[ci] == 0) { continue; }
+        let np: usize = if ((kir.bodies[ci].num_params as usize) < 8) (kir.bodies[ci].num_params as usize) else 8;
+        var any_fact = false;
+        for (p in 0..np) {
+            let st = ipcp_st[ci * 8 + p];
+            if (st == IPCP_INT || st == IPCP_BOOL || st == IPCP_SLICE_LEN) { any_fact = true; break; }
+        }
+        if (!any_fact) { continue; }
+        var kb = replace(mut kir.bodies[ci], empty_kir_body());
+        var p_ok = List[bool].with_capacity(np);
+        for (p in 0..np) {
+            let plid = (p as u32) + 1;
+            let st = ipcp_st[ci * 8 + p];
+            let ok = (st == IPCP_INT || st == IPCP_BOOL || st == IPCP_SLICE_LEN) &&
+                (plid as usize) < kb.locals.len() && !kb.locals[plid as usize].by_pointer;
+            p_ok.push(ok);
+        }
+        for (blk in kb.blocks) {
+            for (st in blk.stmts) {
+                match (st.kind) {
+                    .Assign(a) => {
+                        if (a.dst.base_kind == .Local && a.dst.base >= 1 && (a.dst.base as usize) <= np) {
+                            p_ok[(a.dst.base as usize) - 1] = false;
+                        }
+                        if let (.Ref(r) = a.rvalue) {
+                            if (r.place.base_kind == .Local && r.place.base >= 1 && (r.place.base as usize) <= np) {
+                                p_ok[(r.place.base as usize) - 1] = false;
+                            }
+                        }
+                    },
+                    .InitPtr(ip) => {
+                        if (ip.local_id >= 1 && (ip.local_id as usize) <= np) {
+                            p_ok[(ip.local_id as usize) - 1] = false;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            match (blk.term) {
+                .Call(c) => {
+                    if (c.dst.base_kind == .Local && c.dst.base >= 1 && (c.dst.base as usize) <= np) {
+                        p_ok[(c.dst.base as usize) - 1] = false;
+                    }
+                },
+                .CallIndirect(c) => {
+                    if (c.dst.base_kind == .Local && c.dst.base >= 1 && (c.dst.base as usize) <= np) {
+                        p_ok[(c.dst.base as usize) - 1] = false;
+                    }
+                },
+                .CallDyn(c) => {
+                    if (c.dst.base_kind == .Local && c.dst.base >= 1 && (c.dst.base as usize) <= np) {
+                        p_ok[(c.dst.base as usize) - 1] = false;
+                    }
+                },
+                _ => {},
+            }
+        }
+        var any_rw = false;
+        for (p in 0..np) {
+            if (!p_ok[p]) { continue; }
+            let plid = (p as u32) + 1;
+            let st = ipcp_st[ci * 8 + p];
+            let val = ipcp_val[ci * 8 + p];
+            let pty = kb.locals[plid as usize].ty;
+            if (st == IPCP_SLICE_LEN) {
+                // Also track simple local copies (`_tmp = Use(Copy/Move(plid))`) emitted by `for (x in slice)`.
+                var alias_ok = List[bool].with_capacity(kb.locals.len());
+                var alias_cnt = List[u32].with_capacity(kb.locals.len());
+                for (_ in 0..kb.locals.len()) { alias_ok.push(false); alias_cnt.push(0); }
+                alias_ok[plid as usize] = true;
+                for (blk in kb.blocks) {
+                    for (stmt in blk.stmts) {
+                        if let (.Assign(a) = stmt.kind) {
+                            if (a.dst.base_kind == .Local && a.dst.nproj == 0 && (a.dst.base as usize) < kb.locals.len()) {
+                                let dl = a.dst.base as usize;
+                                alias_cnt[dl] += 1;
+                                if let (.Use(u) = a.rvalue) {
+                                    if (kir_op_is_plain_local(u.op, plid)) { alias_ok[dl] = true; }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (li in 0..kb.locals.len()) {
+                    if (li != (plid as usize) && alias_cnt[li] != 1) { alias_ok[li] = false; }
+                }
+                for (bi in 0..kb.blocks.len()) {
+                    for (si in 0..kb.blocks[bi].stmts.len()) {
+                        if let (.Assign(a) = kb.blocks[bi].stmts[si].kind) {
+                            if let (.Len(lv) = a.rvalue) {
+                                let matched_lid: u32 = match (lv.op) {
+                                    .Copy(c) => if (c.place.base_kind == .Local && c.place.nproj == 0) c.place.base else KIR_LOCAL_NONE,
+                                    .Move(m) => if (m.place.base_kind == .Local && m.place.nproj == 0) m.place.base else KIR_LOCAL_NONE,
+                                    _ => KIR_LOCAL_NONE,
+                                };
+                                if (matched_lid != KIR_LOCAL_NONE && (matched_lid as usize) < alias_ok.len() && alias_ok[matched_lid as usize]) {
+                                    kb.blocks[bi].stmts[si].kind = .Assign{
+                                        dst = a.dst,
+                                        rvalue = .Use{ op = .ConstInt{ val = val, ty = TY_USIZE } },
+                                    };
+                                    any_rw = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (st == IPCP_INT || st == IPCP_BOOL) {
+                for (bi in 0..kb.blocks.len()) {
+                    for (si in 0..kb.blocks[bi].stmts.len()) {
+                        match (kb.blocks[bi].stmts[si].kind) {
+                            .Assign(a) => {
+                                match (a.rvalue) {
+                                    .Use(u) => {
+                                        if (kir_op_is_plain_local(u.op, plid)) {
+                                            var nop = u.op;
+                                            kir_ipcp_subst_op(mut nop, plid, st, val, pty);
+                                            kb.blocks[bi].stmts[si].kind = .Assign{ dst = a.dst, rvalue = .Use{ op = nop } };
+                                            any_rw = true;
+                                        }
+                                    },
+                                    .Binary(b) => {
+                                        if (kir_op_is_plain_local(b.lhs, plid) || kir_op_is_plain_local(b.rhs, plid)) {
+                                            var nl = b.lhs; var nr = b.rhs;
+                                            kir_ipcp_subst_op(mut nl, plid, st, val, pty);
+                                            kir_ipcp_subst_op(mut nr, plid, st, val, pty);
+                                            kb.blocks[bi].stmts[si].kind = .Assign{ dst = a.dst, rvalue = .Binary{ op = b.op, lhs = nl, rhs = nr, ty = b.ty } };
+                                            any_rw = true;
+                                        }
+                                    },
+                                    .Unary(u) => {
+                                        if (kir_op_is_plain_local(u.val, plid)) {
+                                            var nv = u.val;
+                                            kir_ipcp_subst_op(mut nv, plid, st, val, pty);
+                                            kb.blocks[bi].stmts[si].kind = .Assign{ dst = a.dst, rvalue = .Unary{ op = u.op, val = nv, ty = u.ty } };
+                                            any_rw = true;
+                                        }
+                                    },
+                                    .Cast(c) => {
+                                        if (kir_op_is_plain_local(c.val, plid)) {
+                                            var nv = c.val;
+                                            kir_ipcp_subst_op(mut nv, plid, st, val, pty);
+                                            kb.blocks[bi].stmts[si].kind = .Assign{ dst = a.dst, rvalue = .Cast{ val = nv, src = c.src, dst = c.dst, tags = c.tags } };
+                                            any_rw = true;
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            },
+                            .CheckBounds(cb) => {
+                                if (kir_op_is_plain_local(cb.index, plid) || kir_op_is_plain_local(cb.len, plid)) {
+                                    var ni = cb.index; var nl = cb.len;
+                                    kir_ipcp_subst_op(mut ni, plid, st, val, pty);
+                                    kir_ipcp_subst_op(mut nl, plid, st, val, pty);
+                                    kb.blocks[bi].stmts[si].kind = .CheckBounds{ index = ni, len = nl, mod_id = cb.mod_id, file_idx = cb.file_idx };
+                                    any_rw = true;
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    if let (.Branch(br) = kb.blocks[bi].term) {
+                        if (kir_op_is_plain_local(br.cond, plid)) {
+                            var nc = br.cond;
+                            kir_ipcp_subst_op(mut nc, plid, st, val, pty);
+                            kb.blocks[bi].term = .Branch{ cond = nc, true_bb = br.true_bb, false_bb = br.false_bb };
+                            any_rw = true;
+                        }
+                    }
+                }
+                for (ai in 0..kb.call_args.len()) {
+                    if (kir_op_is_plain_local(kb.call_args[ai], plid)) {
+                        var na = kb.call_args[ai];
+                        kir_ipcp_subst_op(mut na, plid, st, val, pty);
+                        kb.call_args[ai] = na;
+                        any_rw = true;
+                    }
+                }
+            }
+        }
+        if (any_rw) { kir_simplify_cfg_body(mut kb); }
+        kir.bodies[ci] = move kb;
+    }
+}

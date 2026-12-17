@@ -1,151 +1,36 @@
-// pkg/compiler: Pass 4e — Dominator Tree + Loop-Invariant Code Motion (LICM).
-//
-// Modeled after `bootstrap/src/lir_opt_prove.c`:
-//   - Computes immediate dominators via iterative intersection (Cooper-Harvey-Kennedy).
-//   - Identifies natural loops (backedge `latch -> header` where `header` dominates `latch`).
-//   - Hoists loop-invariant pure / immutable instructions (`ConstI64`, `StrLen`,
-//     and `ListLen` when the loop contains no calls) whose destination is uniquely
-//     defined in the loop header and whose operands are never modified inside the loop,
-//     into the unique outside pre-header block when one exists.
-
-fn lir_predecessors(f: LirFunc) List[List[usize]] {
-    let nb = f.blocks.len();
-    var preds = List[List[usize]].with_capacity(nb);
-    for (_ in 0..nb) { preds.push(List[usize].new()); }
-    for (bi in 0..nb) {
-        match (f.blocks[bi].term) {
-            .Br(br) => { preds[br.target as usize].push(bi); },
-            .BrCond(bc) => {
-                preds[bc.true_bb as usize].push(bi);
-                if (bc.false_bb != bc.true_bb) { preds[bc.false_bb as usize].push(bi); }
-            },
-            .BrZero(bz) => {
-                preds[bz.zero_bb as usize].push(bi);
-                if (bz.nonzero_bb != bz.zero_bb) { preds[bz.nonzero_bb as usize].push(bi); }
-            },
-            _ => {},
-        }
-    }
-
-    return move preds;
-}
-
-// Block IDs are storage indices. Intersect by following the current tree
-// toward entry, even when a parent has a larger ID than its child.
-fn dominator_depth(idom: []i32, start: i32) usize {
-    var depth: usize = 0;
-    var node = start;
-    while (node != 0) {
-        node = idom[node as usize];
-        depth += 1;
-    }
-    return depth;
-}
-
-fn common_dominator(idom: []i32, left: i32, right: i32) i32 {
-    var a = left;
-    var b = right;
-    let da = dominator_depth(idom, a);
-    let db = dominator_depth(idom, b);
-    if (da > db) {
-        for (_ in 0..(da - db)) { a = idom[a as usize]; }
-    } else {
-        for (_ in 0..(db - da)) { b = idom[b as usize]; }
-    }
-    while (a != b) {
-        a = idom[a as usize];
-        b = idom[b as usize];
-    }
-    return a;
-}
-
-fn compute_idoms(preds: []List[usize]) List[i32] {
-    let nb = preds.len();
-    var idom = List[i32].with_capacity(nb);
-    for (_ in 0..nb) { idom.push(-1); }
-    if (nb == 0) { return move idom; }
-    idom[0] = 0;
-
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (bi in 1..nb) {
-            var new_idom: i32 = -1;
-            for (p in preds[bi]) {
-                if (idom[p] == -1) { continue; }
-                if (new_idom == -1) {
-                    new_idom = p as i32;
-                } else {
-                    new_idom = common_dominator(idom[..], new_idom, p as i32);
-                }
-            }
-            if (new_idom != -1 && idom[bi] != new_idom) {
-                idom[bi] = new_idom;
-                changed = true;
-            }
-        }
-    }
-    return move idom;
-}
-
-fn dominates(idom: []i32, a: usize, b: usize) bool {
-    var cur = b as i32;
-    var guard: usize = 0;
-    while (cur >= 0 && guard <= idom.len()) {
-        if ((cur as usize) == a) { return true; }
-        if (cur == 0) { return false; }
-        cur = idom[cur as usize];
-        guard += 1;
-    }
-    return false;
-}
-
+// Natural-loop motion consumes a stable CFG. Moving an instruction does
+// not change edges, but loop-local definition and memory facts must be
+// rebuilt for each candidate, including nested loops.
 fn is_licm_hoistable_op(op: LirOp, loop_mutates_memory: bool) bool {
     // Never hoist `ConstI64`: rematerializing an immediate is 1 cycle, whereas
     // hoisting it turns it into a loop-carried vreg that increases register pressure
-    // (matches `bootstrap/src/lir_opt.c`).
-    if (op == .StrLen) { return true; }
+    // (matches `bootstrap/src/lir_opt.c`). `SlotAddr` is safe to hoist because `regalloc`
+    // rematerializes it on demand (`remat_slot`) and hoisting unlocks `SlotAddr + inv_off` LICM.
+    if (op == .StrLen || op == .SlotAddr || op == .StaticAddr || op == .LiteralAddr) { return true; }
     if (!loop_mutates_memory && op == .ListLen) { return true; }
-    if (op == .Add || op == .Sub || op == .Mul || op == .ShlImm || op == .IToF) { return true; }
+    if (op == .Add || op == .Sub || op == .Mul || op == .ShiftLeft || op == .ShiftRight || op == .ShlImm ||
+        op == .BitAnd || op == .BitOr || op == .BitXor ||
+        op == .IToF || op == .UToF || op == .FToI || op == .FToU || op == .FExt || op == .FTrunc) { return true; }
     return false;
 }
 
 /// Pass 4e: Hoist loop-invariant instructions out of natural loop headers into
 /// their unique outside pre-header block.
 pub fn opt_licm(f: mut LirFunc) {
-    // Multi-output definitions are not represented in loop_defs yet.
-    if (f.asm_sites.len() != 0) { return; }
+    var stats = LirPipelineStats{};
+    run_lir_function(mut f, 0, [_]LirPass{ .Licm } [..], LirPipelineOptions{}, mut stats) catch (reason) panic(reason);
+}
+
+fn licm_with_dominance(f: mut LirFunc, preds: []List[usize], idom: []i32) {
     let nb = f.blocks.len();
-    let nv = f.num_vregs as usize;
-    if (nb < 2 || nv == 0) { return; }
-
-    let preds = lir_predecessors(f);
-    let idom = compute_idoms(preds[..]);
-
     // Find natural loops via backedges `latch -> header` where `header` dominates `latch`.
     for (latch in 0..nb) {
         if (idom[latch] < 0) { continue; }
-        var hdrs = List[usize].new();
-        match (f.blocks[latch].term) {
-            .Br(br) => {
-                if (dominates(idom[..], br.target as usize, latch)) { hdrs.push(br.target as usize); }
-            },
-            .BrCond(bc) => {
-                if (dominates(idom[..], bc.true_bb as usize, latch)) { hdrs.push(bc.true_bb as usize); }
-                if (bc.false_bb != bc.true_bb && dominates(idom[..], bc.false_bb as usize, latch)) {
-                    hdrs.push(bc.false_bb as usize);
-                }
-            },
-            .BrZero(bz) => {
-                if (dominates(idom[..], bz.zero_bb as usize, latch)) { hdrs.push(bz.zero_bb as usize); }
-                if (bz.nonzero_bb != bz.zero_bb && dominates(idom[..], bz.nonzero_bb as usize, latch)) {
-                    hdrs.push(bz.nonzero_bb as usize);
-                }
-            },
-            _ => {},
-        }
-
-        for (hdr in hdrs) {
+        let edges = successors(f.blocks[latch].term);
+        for (i in 0..edges.count) {
+            let hdr = edges.targets[i];
+            if (!dominates(idom, hdr, latch)) { continue; }
+            let nv = f.num_vregs as usize;
             // Collect loop body via reverse BFS from `latch` stopping at `hdr`.
             var in_loop = List[bool].with_capacity(nb);
             for (_ in 0..nb) { in_loop.push(false); }
@@ -213,33 +98,140 @@ pub fn opt_licm(f: mut LirFunc) {
                 }
             }
 
-            // Hoist invariant instructions from `hdr` (which always executes on every iteration)
-            // when their destination is ONLY defined here (loop_defs[d] == 1 && outside_defs[d] == 0)
-            // and all operands have loop_defs == 0.
-            var kept = List[LirInst].with_capacity(f.blocks[hdr].insts.len());
-            var hoisted = List[LirInst].new();
-            for (inst in f.blocks[hdr].insts) {
-                var hoist = false;
-                if (is_licm_hoistable_op(inst.op, loop_mutates_memory) && vreg_defined(inst.dst, nv)) {
-                    let d = inst.dst as usize;
-                    let a_inv = !vreg_defined(inst.a, nv) || loop_defs[inst.a as usize] == 0;
-                    let b_inv = !vreg_defined(inst.b, nv) || loop_defs[inst.b as usize] == 0;
-                    if (loop_defs[d] == 1 && outside_defs[d] == 0 && a_inv && b_inv) {
-                        hoist = true;
+            // Identify non-escaping read-only LirSlots (never stored to or passed to calls
+            // anywhere in the loop) so `Load` from `SlotAddr(sid)` (e.g., slice `{ptr, len}`)
+            // can be hoisted out of the loop!
+            let ns = f.slots.len();
+            var vreg_slot = List[u32].with_capacity(nv);
+            var vreg_static = List[bool].with_capacity(nv);
+            for (_ in 0..nv) { vreg_slot.push(VREG_NONE); vreg_static.push(false); }
+            for (bi in 0..nb) {
+                for (inst in f.blocks[bi].insts) {
+                    if (inst.op == .SlotAddr && vreg_defined(inst.dst, nv) && (inst.extra_a as usize) < ns) {
+                        vreg_slot[inst.dst as usize] = inst.extra_a;
+                    } else if (inst.op == .StaticAddr && vreg_defined(inst.dst, nv)) {
+                        vreg_static[inst.dst as usize] = true;
+                    } else if (inst.op == .Copy && vreg_defined(inst.dst, nv) && vreg_defined(inst.a, nv)) {
+                        vreg_slot[inst.dst as usize] = vreg_slot[inst.a as usize];
+                        vreg_static[inst.dst as usize] = vreg_static[inst.a as usize];
+                    } else if (inst.op == .Add && vreg_defined(inst.dst, nv) && vreg_defined(inst.a, nv) && vreg_slot[inst.a as usize] != VREG_NONE) {
+                        vreg_slot[inst.dst as usize] = vreg_slot[inst.a as usize];
                     }
                 }
-                if (hoist) {
-                    hoisted.push(inst);
-                    loop_defs[inst.dst as usize] = 0;
-                    outside_defs[inst.dst as usize] = 1;
-                } else {
-                    kept.push(inst);
+            }
+            var slot_dirty = List[bool].with_capacity(ns);
+            for (_ in 0..ns) { slot_dirty.push(false); }
+            var loop_writes_global = false;
+            // Mark any slot whose address is stored to memory or passed to a call anywhere in the function
+            // (conservative escape check), or written to inside the loop.
+            for (bi in 0..nb) {
+                for (inst in f.blocks[bi].insts) {
+                    if (inst.op == .Store && vreg_defined(inst.b, nv) && vreg_slot[inst.b as usize] != VREG_NONE) {
+                        slot_dirty[vreg_slot[inst.b as usize] as usize] = true;
+                    }
+                    if (lir_op_is_call(inst.op)) {
+                        if (in_loop[bi]) { loop_writes_global = true; }
+                        let st = inst.extra_a as usize;
+                        let cnt = inst.extra_b as usize;
+                        for (ai in 0..cnt) {
+                            let ar = f.call_args[st + ai];
+                            if (vreg_defined(ar, nv) && vreg_slot[ar as usize] != VREG_NONE) {
+                                slot_dirty[vreg_slot[ar as usize] as usize] = true;
+                            }
+                        }
+                    }
+                    if (in_loop[bi]) {
+                        if (inst.op == .Store || inst.op == .Memcpy || inst.op == .Memzero || inst.op == .OrderedStore || inst.op.is_atomic_update()) {
+                            if (vreg_defined(inst.a, nv) && vreg_slot[inst.a as usize] != VREG_NONE) {
+                                slot_dirty[vreg_slot[inst.a as usize] as usize] = true;
+                            } else {
+                                loop_writes_global = true;
+                            }
+                        }
+                        if (inst.op == .Assembly) {
+                            loop_writes_global = true;
+                            for (si in 0..ns) { slot_dirty[si] = true; }
+                        }
+                    }
                 }
             }
-            for (hinst in hoisted) {
-                f.blocks[pre].insts.push(hinst);
+
+            // Track loop-local `ConstI64` definitions (`loop_defs == 1 && outside_defs == 0`).
+            // We do not hoist `ConstI64` on its own, but any hoistable instruction using a
+            // loop-local constant IS loop-invariant: we clone the constant into `pre` when hoisting.
+            var local_const_has = List[bool].with_capacity(nv);
+            var local_const_val = List[i64].with_capacity(nv);
+            var any_small_const = List[bool].with_capacity(nv);
+            for (_ in 0..nv) {
+                local_const_has.push(false);
+                local_const_val.push(0);
+                any_small_const.push(false);
             }
-            f.blocks[hdr].insts = move kept;
+            for (bi in 0..nb) {
+                for (inst in f.blocks[bi].insts) {
+                    if (inst.op == .ConstI64 && vreg_defined(inst.dst, nv)) {
+                        let d = inst.dst as usize;
+                        if (inst.imm >= 0 && inst.imm <= 4095 && loop_defs[d] + outside_defs[d] == 1) {
+                            any_small_const[d] = true;
+                        }
+                        if (in_loop[bi] && loop_defs[d] == 1 && outside_defs[d] == 0) {
+                            local_const_has[d] = true;
+                            local_const_val[d] = inst.imm;
+                        }
+                    }
+                }
+            }
+
+            // Hoist invariant instructions from `hdr` and any loop block that dominates `latch`
+            // (so it executes on every iteration that reaches the backedge) when their destination
+            // is ONLY defined there (`loop_defs[d] == 1 && outside_defs[d] == 0`) and all operands
+            // are loop-invariant (outside defs or loop-local constants).
+            for (bi in 0..nb) {
+                if (!in_loop[bi] || !dominates(idom, bi, latch)) { continue; }
+                var kept = List[LirInst].with_capacity(f.blocks[bi].insts.len());
+                var hoisted = List[LirInst].new();
+                for (inst in f.blocks[bi].insts) {
+                    var hoist = false;
+                    let is_ro_slot_load = inst.op == .Load && bi == hdr && vreg_defined(inst.a, nv) &&
+                        vreg_slot[inst.a as usize] != VREG_NONE && !slot_dirty[vreg_slot[inst.a as usize] as usize];
+                    let is_ro_static_load = inst.op == .Load && !loop_writes_global && vreg_defined(inst.a, nv) &&
+                        vreg_static[inst.a as usize];
+                    let is_pure_hdr_load = inst.op == .Load && bi == hdr && !loop_mutates_memory && vreg_defined(inst.a, nv);
+                    if ((is_licm_hoistable_op(inst.op, loop_mutates_memory) || is_ro_slot_load || is_ro_static_load || is_pure_hdr_load) && vreg_defined(inst.dst, nv)) {
+                        let d = inst.dst as usize;
+                        let a_lc = vreg_defined(inst.a, nv) && local_const_has[inst.a as usize];
+                        let b_lc = vreg_defined(inst.b, nv) && local_const_has[inst.b as usize];
+                        let a_inv = !vreg_defined(inst.a, nv) || loop_defs[inst.a as usize] == 0 || a_lc;
+                        let b_inv = !vreg_defined(inst.b, nv) || loop_defs[inst.b as usize] == 0 || b_lc;
+                        if (loop_defs[d] == 1 && outside_defs[d] == 0 && a_inv && b_inv) {
+                            hoist = true;
+                            var hinst = inst;
+                            if (a_lc) {
+                                let ca = f.num_vregs;
+                                f.num_vregs += 1;
+                                hoisted.push(LirInst.make(.ConstI64, ca, VREG_NONE, VREG_NONE, local_const_val[inst.a as usize]));
+                                hinst.a = ca;
+                            }
+                            if (b_lc) {
+                                let cb = f.num_vregs;
+                                f.num_vregs += 1;
+                                hoisted.push(LirInst.make(.ConstI64, cb, VREG_NONE, VREG_NONE, local_const_val[inst.b as usize]));
+                                hinst.b = cb;
+                            }
+                            hoisted.push(hinst);
+                            loop_defs[inst.dst as usize] = 0;
+                            outside_defs[inst.dst as usize] = 1;
+                        }
+                    }
+                    if (!hoist) {
+                        kept.push(inst);
+                    }
+                }
+                for (hinst in hoisted) {
+                    f.blocks[pre].insts.push(hinst);
+                }
+                f.blocks[bi].insts = move kept;
+            }
         }
     }
 }

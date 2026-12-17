@@ -12,6 +12,8 @@ pub struct BackendPlan {
     pub output: BuildOutput = .Object;
     pub runtime: RuntimeProfile = .Hosted;
     pub optimize: bool = true;
+    pub advanced_lir: bool = false;
+    pub verify_lir: bool = false;
 }
 
 pub fn BackendPlan.host() BackendPlan {
@@ -19,7 +21,7 @@ pub fn BackendPlan.host() BackendPlan {
 }
 
 fn BackendPlan.matches(self, other: BackendPlan) bool {
-    return self.target.same_target(other.target) && self.optimize == other.optimize &&
+    return self.target.same_target(other.target) && self.optimize == other.optimize && self.advanced_lir == other.advanced_lir && self.verify_lir == other.verify_lir &&
         (self.output is .Executable) == (other.output is .Executable) &&
         (self.runtime is .Hosted) == (other.runtime is .Hosted);
 }
@@ -78,11 +80,150 @@ fn BackendPlan.prepare(self, prog: Program, checked: CheckedProgram, diags: mut 
     return move kir;
 }
 
+fn map_str_usize_get(m: Map[str, usize], key: str) ?usize {
+    if let (v = m.get_ref(key)) { return *v; }
+    return null;
+}
+
+/// Whole-program dead-function pruning on LIR: keeps only functions transitively
+/// reachable from the entry point, `@export`/`@retain` functions, and retained/placed
+/// statics (following direct calls, address-taken function symbols, and static data
+/// relocations such as vtables).
+fn prune_dead_lir_functions(m: mut LirModule) {
+    let nf = m.fns.len();
+    let ns = m.statics.len();
+    if (nf == 0) { return; }
+    var fn_by_name = Map[str, usize].new();
+    for (fi, f in m.fns) {
+        _ = fn_by_name.insert(f.name, fi);
+        let sym = native_symbol(f);
+        if (sym != f.name) { _ = fn_by_name.insert(sym, fi); }
+    }
+    var static_by_name = Map[str, usize].new();
+    for (si, s in m.statics) {
+        _ = static_by_name.insert(s.name, si);
+        let sym = aot_symbol_name(s.name);
+        if (sym != s.name) { _ = static_by_name.insert(sym, si); }
+    }
+    var live_fn = List[bool].with_capacity(nf);
+    for (_ in 0..nf) { live_fn.push(false); }
+    var live_static = List[bool].with_capacity(ns);
+    for (_ in 0..ns) { live_static.push(false); }
+    var fn_work = List[usize].new();
+    var static_work = List[usize].new();
+    if ((m.entry as usize) < nf) {
+        let e = m.entry as usize;
+        live_fn[e] = true;
+        fn_work.push(e);
+    }
+    for (fi, f in m.fns) {
+        if ((f.export_name != null || f.retained) && !live_fn[fi]) {
+            live_fn[fi] = true;
+            fn_work.push(fi);
+        }
+    }
+    for (si, s in m.statics) {
+        if ((s.retained || s.placement != null) && !live_static[si]) {
+            live_static[si] = true;
+            static_work.push(si);
+        }
+    }
+    if (fn_work.len() == 0 && static_work.len() == 0) { return; }
+    while (fn_work.len() > 0 || static_work.len() > 0) {
+        while (fn_work.len() > 0) {
+            let fi = fn_work.pop()!;
+            let ne = m.fns[fi].extern_names.len();
+            for (blk in m.fns[fi].blocks) {
+                for (inst in blk.insts) {
+                    if (inst.op == .CallDirect && inst.imm >= 0 && (inst.imm as usize) < nf) {
+                        let target = inst.imm as usize;
+                        if (!live_fn[target]) {
+                            live_fn[target] = true;
+                            fn_work.push(target);
+                        }
+                    } else if ((inst.op == .StaticAddr || inst.op == .CallExternal) && inst.imm >= 0 && (inst.imm as usize) < ne) {
+                        let name = m.fns[fi].extern_names[inst.imm as usize];
+                        if let (idx = map_str_usize_get(fn_by_name, name)) {
+                            if (!live_fn[idx]) { live_fn[idx] = true; fn_work.push(idx); }
+                        }
+                        if let (idx = map_str_usize_get(static_by_name, name)) {
+                            if (!live_static[idx]) { live_static[idx] = true; static_work.push(idx); }
+                        }
+                    }
+                }
+            }
+        }
+        while (static_work.len() > 0) {
+            let si = static_work.pop()!;
+            for (part in m.statics[si].parts) {
+                if let (sym = part.symbol) {
+                    if let (idx = map_str_usize_get(fn_by_name, sym)) {
+                        if (!live_fn[idx]) { live_fn[idx] = true; fn_work.push(idx); }
+                    }
+                    if let (idx = map_str_usize_get(static_by_name, sym)) {
+                        if (!live_static[idx]) { live_static[idx] = true; static_work.push(idx); }
+                    }
+                }
+            }
+        }
+    }
+    var remap = List[u32].with_capacity(nf);
+    var live_count: u32 = 0;
+    for (fi in 0..nf) {
+        if (live_fn[fi]) { remap.push(live_count); live_count += 1; }
+        else { remap.push(VREG_NONE); }
+    }
+    var live_static_count: usize = 0;
+    for (si in 0..ns) {
+        if (live_static[si]) { live_static_count += 1; }
+    }
+    if (live_static_count < ns) {
+        var old_statics = take(mut m.statics);
+        var new_statics = List[StaticData].with_capacity(live_static_count);
+        for (si, s in move old_statics) {
+            if (live_static[si]) { new_statics.push(move s); }
+        }
+        m.statics = move new_statics;
+    }
+    if ((live_count as usize) == nf) { return; }
+    var old_fns = take(mut m.fns);
+    var new_fns = List[LirFunc].with_capacity(live_count as usize);
+    for (fi, mut f in move old_fns) {
+        let new_id = remap[fi];
+        if (new_id == VREG_NONE) { continue; }
+        f.fn_idx = new_id;
+        for (mut blk in f.blocks) {
+            for (mut inst in blk.insts) {
+                if (inst.op == .CallDirect && inst.imm >= 0 && (inst.imm as usize) < nf) {
+                    inst.imm = remap[inst.imm as usize] as i64;
+                }
+            }
+        }
+        new_fns.push(move f);
+    }
+    if ((m.entry as usize) < nf && remap[m.entry as usize] != VREG_NONE) {
+        m.entry = remap[m.entry as usize];
+    }
+    m.fns = move new_fns;
+}
+
 // Ownership passes to the host only after the last device reader has returned.
 fn BackendPlan.lower_host(self, kir: move KirModule, prog: Program, checked: CheckedProgram,
-kernels: move List[KernelArtifact], diags: mut DiagBag) ?BackendUnit {
-    var lir = lower_kir_with_sources(kir, checked.types, checked.syms[..], checked.sym_fields[..], prog.modules[..]);
-    if (self.optimize) { optimize_lir(mut lir); }
+kernels: move List[KernelArtifact], diags: mut DiagBag) ?BackendUnit ! str {
+    var opt_kir = move kir;
+    if (self.optimize) {
+        let gpr_budget: u32 = if (self.target.arch is .Aarch64) 16 else 10;
+        optimize_kir(mut opt_kir, checked.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], gpr_budget, self.advanced_lir);
+    }
+    var lir = lower_kir_with_sources(opt_kir, checked.types, checked.syms[..], checked.sym_fields[..], prog.modules[..]);
+    if (self.optimize && self.advanced_lir) { prune_dead_lir_functions(mut lir); }
+    let options = LirPipelineOptions{ verify_each = self.verify_lir };
+    if (self.optimize && self.advanced_lir) { _ = try optimize_lir_advanced(mut lir, options); }
+    else if (self.optimize) { _ = try optimize_lir_with(mut lir, options); }
+    else if (self.verify_lir) {
+        let empty = List[LirPass].new();
+        _ = try run_lir_pipeline(mut lir, empty[..], options);
+    }
     let unit = BackendUnit{ plan = self, lir = move lir, kernels = move kernels };
     if (self.runtime is .Freestanding && !unit.runtime_allowed(mut diags)) { return null; }
     return move unit;
@@ -116,7 +257,7 @@ fn BackendUnit.runtime_allowed(self, diags: mut DiagBag) bool {
 pub fn BackendPlan.compile_host(self, prog: Program, checked: CheckedProgram, diags: mut DiagBag) ?BackendUnit ! str {
     let prepared = try self.prepare(prog, checked, mut diags);
     let kir = move prepared ?? return null;
-    return self.lower_host(move kir, prog, checked, List[KernelArtifact].new(), mut diags);
+    return try self.lower_host(move kir, prog, checked, List[KernelArtifact].new(), mut diags);
 }
 
 // The caller resolves manifest names to checked symbols and expands versions.
@@ -136,5 +277,5 @@ diags: mut DiagBag) ?BackendUnit ! str {
         };
         artifacts.push(KernelArtifact{ job = job, payload = move payload });
     }
-    return self.lower_host(move kir, prog, checked, move artifacts, mut diags);
+    return try self.lower_host(move kir, prog, checked, move artifacts, mut diags);
 }
