@@ -11,6 +11,27 @@ clients for:
 - **Anthropic Messages** (`AnthropicClient`, `/v1/messages`) — supports system
   prompts, tool use/results, and SSE streaming.
 
+`Client.new(protocol, base_url, api_key, chat_profile)` dispatches `complete`
+and `stream` to the same adapter. Protocols are `.Responses`, `.Chat` and
+`.Messages`. Use `.Standard` unless opting into `.OpenRouter` or `.DeepSeek`
+for Chat. Both support `Request.reasoning_effort`. The adapter keeps ordered
+OpenRouter `reasoning_details` or concatenated DeepSeek `reasoning_content`
+in `ReasoningBlock.replay`. Encrypted Responses items use the same mechanism.
+Replay requires matching protocol, profile, endpoint, requested model and
+`Request.provider` (a stable provider or account identifier, never a secret).
+Set that identifier when sharing history between accounts on one endpoint.
+Missing replay provenance is not inferred from the current request.
+
+Keep text, images, reasoning and tool calls in order in `Message.content`.
+Each tool result is a separate message with any related images following
+its result block. Each protocol lowers these messages into a temporary wire
+representation without changing the source conversation.
+
+Use the client streaming method rather than single-event decoder helpers for
+whole streams. It delivers each indexed tool fragment, defers completion until
+the terminal marker and returns an error on premature EOF. `Done` includes
+reported usage. Breaking out of the callback cancels delivery.
+
 Built on `pkg/http` and `pkg/json` with no external dependencies. Run the unit
 tests with:
 
