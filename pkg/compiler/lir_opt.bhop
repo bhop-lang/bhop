@@ -475,6 +475,7 @@ fn opt_late_passes(f: mut LirFunc) {
     opt_if_convert(mut f);
     opt_fold_const_slots(mut f);
     opt_reassoc_and_strength_reduce(mut f);
+    opt_simplify_bitwise_select(mut f);
     opt_fold_copy_latches(mut f);
     opt_unroll_strided_store(mut f);
     opt_vec_i32_minmax(mut f);
@@ -1662,6 +1663,8 @@ struct ByteLeaf {
     idx_v: u32 = VREG_NONE;
     off: i64 = 0;
     rank: u32 = 0;
+    load_vreg: u32 = VREG_NONE;
+    aux_vreg: u32 = VREG_NONE;
 }
 
 fn byte_op_writes_mem(op: LirOp) bool {
@@ -1775,7 +1778,7 @@ fn collect_byte_leaves(
         var iv: u32 = VREG_NONE;
         var off: i64 = 0;
         decompose_byte_addr(f, def_blk, def_pos, d.a, d.imm, mut pb, mut iv, mut off);
-        leaves[pos] = ByteLeaf{ addr = d.a, load_imm = d.imm, ptr_base = pb, idx_v = iv, off = off, rank = rank };
+        leaves[pos] = ByteLeaf{ addr = d.a, load_imm = d.imm, ptr_base = pb, idx_v = iv, off = off, rank = rank, load_vreg = d.dst };
         return true;
     }
     if (d.op == .Load && (d.width is .Word) && !d.signed_load && nbytes == 8 && (shift == 0 || shift == 32)) {
@@ -1794,6 +1797,7 @@ fn collect_byte_leaves(
                 idx_v = iv,
                 off = off + (k as i64),
                 rank = rank,
+                load_vreg = if (k == 0) d.dst else VREG_NONE,
             };
         }
         return true;
@@ -1824,6 +1828,8 @@ fn collect_byte_leaves(
                         idx_v = iv,
                         off = off + (k as i64),
                         rank = lrank,
+                        load_vreg = if (k == 0) ld.dst else VREG_NONE,
+                        aux_vreg = if (k == 0) d.dst else VREG_NONE,
                     };
                 }
                 return true;
@@ -1852,6 +1858,7 @@ fn opt_combine_byte_loads(f: mut LirFunc) {
     }
 
     // Run twice: first 4-byte (`le32`/`be32`), then 8-byte (`le64`/`be64`).
+    var absorbed = List[u32].new();
     for (pass in 0..(2 as usize)) {
         let nbytes: u32 = if (pass == 0) 4 else 8;
         let full_mask: u8 = if (nbytes == 4) 0x0F else 0xFF;
@@ -1954,12 +1961,64 @@ fn opt_combine_byte_loads(f: mut LirFunc) {
                                     f.blocks[bi].insts[ii + 2] = bs;
                                     ii += 2;
                                 }
+                                for (k in 0..(nbytes as usize)) {
+                                    if (leaves[k].load_vreg != VREG_NONE) { absorbed.push(leaves[k].load_vreg); }
+                                    if (leaves[k].aux_vreg != VREG_NONE) { absorbed.push(leaves[k].aux_vreg); }
+                                }
                             }
                         }
                     }
                 }
                 ii += 1;
             }
+        }
+    }
+    if (absorbed.len() > 0) {
+        let cur_nv = f.num_vregs as usize;
+        var is_absorbed = List[bool].with_capacity(cur_nv);
+        for (_ in 0..cur_nv) { is_absorbed.push(false); }
+        for (av in absorbed) {
+            if ((av as usize) < cur_nv) { is_absorbed[av as usize] = true; }
+        }
+        var uses = List[u32].new();
+        for (_ in 0..(8 as usize)) {
+            lir_use_counts(f, mut uses);
+            if (!dce_round(mut f, uses[..])) { break; }
+        }
+        // Remove now-unused absorbed byte/word loads (and absorbed bswap calls) whose bytes
+        // are already loaded by the widened load on the same path, then clean up dead addresses.
+        for (_ in 0..(2 as usize)) {
+            lir_use_counts(f, mut uses);
+            var dropped_any = false;
+            for (bi in 0..nb) {
+                let n = f.blocks[bi].insts.len();
+                var any = false;
+                for (inst in f.blocks[bi].insts) {
+                    if ((inst.op == .Load || inst.op == .CallExternal) &&
+                        inst.dst != VREG_NONE && (inst.dst as usize) < cur_nv &&
+                        is_absorbed[inst.dst as usize] && uses[inst.dst as usize] == 0) {
+                        any = true; break;
+                    }
+                }
+                if (any) {
+                    var kept = List[LirInst].with_capacity(n);
+                    for (inst in f.blocks[bi].insts) {
+                        if ((inst.op == .Load || inst.op == .CallExternal) &&
+                            inst.dst != VREG_NONE && (inst.dst as usize) < cur_nv &&
+                            is_absorbed[inst.dst as usize] && uses[inst.dst as usize] == 0) {
+                            dropped_any = true;
+                        } else {
+                            kept.push(inst);
+                        }
+                    }
+                    f.blocks[bi].insts = move kept;
+                }
+            }
+            if (!dropped_any) { break; }
+        }
+        for (_ in 0..(8 as usize)) {
+            lir_use_counts(f, mut uses);
+            if (!dce_round(mut f, uses[..])) { break; }
         }
     }
 }
@@ -5514,6 +5573,124 @@ fn opt_reassoc_and_strength_reduce(f: mut LirFunc) {
                     if let (ex = const_vreg.get_ref(cur_i.imm)) { let _ = ex; } else { _ = const_vreg.insert(cur_i.imm, cur_i.dst); }
                 }
             }
+        }
+        for (r in dirty_def) { last_def[r] = -1; }
+        dirty_def.clear();
+    }
+}
+
+// Simplify bitwise select `(sel & c) | (~sel & d)` -> `((c ^ d) & sel) ^ d`
+// (and all commutative operand orderings of `BitOr` and `BitAnd`).
+// Reduces 4 ops (6 x86-64 insts + 2 scratch regs) to 3 ops (4 x86-64 insts + 1 scratch reg).
+fn opt_simplify_bitwise_select(f: mut LirFunc) {
+    let nv = f.num_vregs as usize;
+    if (nv == 0 || f.asm_sites.len() != 0) { return; }
+    var cval = List[?i64].with_capacity(nv);
+    var def_cnt = List[u32].with_capacity(nv);
+    for (_ in 0..nv) { cval.push(null); def_cnt.push(0); }
+    for (blk in f.blocks) {
+        for (inst in blk.insts) {
+            if (lir_op_has_dst(inst.op) && (inst.dst as usize) < nv) {
+                def_cnt[inst.dst as usize] += 1;
+                if (inst.op == .ConstI64) { cval[inst.dst as usize] = inst.imm; }
+            }
+        }
+    }
+    for (v in 0..nv) {
+        if (def_cnt[v] != 1) { cval[v] = null; }
+    }
+
+    var last_def = List[i64].with_capacity(nv);
+    for (_ in 0..nv) { last_def.push(-1); }
+    var dirty_def = List[usize].new();
+
+    for (bi in 0..f.blocks.len()) {
+        let n = f.blocks[bi].insts.len();
+        var changed = false;
+        var out = List[LirInst].new();
+        for (ii in 0..n) {
+            let inst = f.blocks[bi].insts[ii];
+            var matched = false;
+            var sel_v = VREG_NONE;
+            var c_v = VREG_NONE;
+            var d_v = VREG_NONE;
+            if (inst.op == .BitOr && inst.dst != VREG_NONE &&
+                inst.a != VREG_NONE && inst.b != VREG_NONE &&
+                (inst.a as usize) < nv && (inst.b as usize) < nv) {
+                let ka = last_def[inst.a as usize];
+                let kb = last_def[inst.b as usize];
+                if (ka >= 0 && kb >= 0) {
+                    let pa = f.blocks[bi].insts[ka as usize];
+                    let pb = f.blocks[bi].insts[kb as usize];
+                    if (pa.op == .BitAnd && pb.op == .BitAnd && pa.imm == inst.imm && pb.imm == inst.imm) {
+                        let is_32 = (inst.imm & 255) == 32;
+                        let is_64 = inst.imm == 0 || (inst.imm & 255) == 64;
+                        if (is_32 || is_64) {
+                            // Try both sides as the `~sel & d` term and both operands of each `BitAnd`.
+                            for (side in 0..(2 as usize)) {
+                                if (matched) { break; }
+                                let neg_and = if (side == 0) pa else pb;
+                                let pos_and = if (side == 0) pb else pa;
+                                let k_neg = if (side == 0) ka else kb;
+                                let k_pos = if (side == 0) kb else ka;
+                                for (op_idx in 0..(2 as usize)) {
+                                    if (matched) { break; }
+                                    let cand_not = if (op_idx == 0) neg_and.a else neg_and.b;
+                                    let cand_d = if (op_idx == 0) neg_and.b else neg_and.a;
+                                    if (cand_not == VREG_NONE || (cand_not as usize) >= nv) { continue; }
+                                    let k_not = last_def[cand_not as usize];
+                                    if (k_not < 0 || k_not >= k_neg) { continue; }
+                                    let pnot = f.blocks[bi].insts[k_not as usize];
+                                    if (pnot.op != .BitXor || pnot.imm != inst.imm) { continue; }
+                                    var cand_sel = VREG_NONE;
+                                    if (pnot.b != VREG_NONE && (pnot.b as usize) < nv && cval[pnot.b as usize] != null) {
+                                        let m = cval[pnot.b as usize]!;
+                                        if ((is_32 && (m == -1 || m == 0xFFFFFFFF)) || (is_64 && m == -1)) { cand_sel = pnot.a; }
+                                    } else if (pnot.a != VREG_NONE && (pnot.a as usize) < nv && cval[pnot.a as usize] != null) {
+                                        let m = cval[pnot.a as usize]!;
+                                        if ((is_32 && (m == -1 || m == 0xFFFFFFFF)) || (is_64 && m == -1)) { cand_sel = pnot.b; }
+                                    }
+                                    if (cand_sel == VREG_NONE || (cand_sel as usize) >= nv) { continue; }
+                                    var cand_c = VREG_NONE;
+                                    if (pos_and.a == cand_sel) { cand_c = pos_and.b; }
+                                    else if (pos_and.b == cand_sel) { cand_c = pos_and.a; }
+                                    else { continue; }
+                                    if (cand_c == VREG_NONE || cand_d == VREG_NONE || (cand_c as usize) >= nv || (cand_d as usize) >= nv) { continue; }
+                                    // Verify `cand_sel`, `cand_c`, `cand_d` were not redefined between their uses and `ii`.
+                                    if (last_def[cand_sel as usize] >= k_not || last_def[cand_sel as usize] >= k_pos) { continue; }
+                                    if (last_def[cand_c as usize] >= k_pos) { continue; }
+                                    if (last_def[cand_d as usize] >= k_neg) { continue; }
+                                    sel_v = cand_sel;
+                                    c_v = cand_c;
+                                    d_v = cand_d;
+                                    matched = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (matched) {
+                if (!changed) {
+                    out = List[LirInst].with_capacity(n + 8);
+                    for (j in 0..ii) { out.push(f.blocks[bi].insts[j]); }
+                    changed = true;
+                }
+                let t1 = f.num_vregs; f.num_vregs += 1;
+                let t2 = f.num_vregs; f.num_vregs += 1;
+                out.push(LirInst.make(.BitXor, t1, c_v, d_v, inst.imm));
+                out.push(LirInst.make(.BitAnd, t2, t1, sel_v, inst.imm));
+                out.push(LirInst.make(.BitXor, inst.dst, t2, d_v, inst.imm));
+            } else if (changed) {
+                out.push(inst);
+            }
+            if (lir_op_has_dst(inst.op) && inst.dst != VREG_NONE && (inst.dst as usize) < nv) {
+                last_def[inst.dst as usize] = ii as i64;
+                dirty_def.push(inst.dst as usize);
+            }
+        }
+        if (changed) {
+            f.blocks[bi].insts = move out;
         }
         for (r in dirty_def) { last_def[r] = -1; }
         dirty_def.clear();

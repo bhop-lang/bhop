@@ -53,12 +53,33 @@ the targets. Targets that need the compiler build it first.
 
 | Command | When to use it |
 |---|---|
-| `make -j4` or `make compiler` | Build `bootstrap/build/bhopc` and the runtime archive. |
+| `make -j4` or `make compiler` | Build verified Stage-3 self-hosted `build/bhopc` (bit-exact Stage 2 == Stage 3). |
+| `make -j4 bootstrap` | Build the Stage-0 C11 seed compiler (`bootstrap/build/bhopc`) and runtime archive. |
 | `make test` | Check compiler driver behavior and incremental builds. |
 | `make conformance` | Check language and library behavior against the specification. |
 | `make lean` | Build the Lean proofs and differential oracle with the pinned toolchain. |
 | `make bench-build BENCH=algorithms` | Build the algorithm comparison binaries into `build/bench/algorithms/`. |
 | `make bench BENCH=algorithms` | Build and run the algorithm comparisons. |
+
+### Iterating on `pkg/compiler` with a utility compiler
+
+Running the full Stage-1/2/3 pipeline on every edit is unnecessary during
+active `pkg/compiler` development. Build the Stage-3 compiler once (or use a
+recent pre-built nightly binary once releases are available) and keep it as a
+utility compiler to rebuild `pkg/compiler` in a single pass per iteration:
+
+```sh
+make -j4 compiler
+cp build/bhopc build/bhopc-util
+
+# Per-iteration rebuild of pkg/compiler (~25s instead of full 3-stage):
+./build/bhopc-util build --opt=3 --emit-obj build/dev.o pkg/compiler/cmd/bhopc-ng
+cc -o build/bhopc-dev build/dev.o bootstrap/build/obj/embedded_bundle.o \
+   bootstrap/build/obj/version.o bootstrap/build/runtime/libbhop_rt.a -lm -pthread
+```
+
+Run the full 3-stage bit-exact verification (`make -j4 compiler`) once before
+opening a PR.
 
 Start with a relevant case or group. Quote globs so the test runner receives
 the pattern. The runner matches case names, test basenames, or paths relative
