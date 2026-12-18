@@ -637,6 +637,7 @@ decorator (4.8); on any other declaration it is an error.
 | `@align(n)` | structs, fields | minimum alignment `n` |
 | `@inline` | functions | makes the function's body available for inlining into other modules; a change to the body regenerates the code of the modules that call it. A hint: it never changes what the program does |
 | `@noinline` | functions | asks that the function not be inlined. A hint: it never changes what the program does |
+| `@target_feature(.F, ...)` | functions | requires the listed `std/target.CpuFeature` CPU features; never inlined into callers lacking them; calling without them requires `unsafe` |
 | `@track_caller` | functions | a panic in the function is reported at the function's call (below) |
 | `@deprecated`, `@deprecated("msg")` | any | warn on use |
 | `@extensible` | `pub` enums | later versions may add variants, so a `match` on the enum outside its module must have a `_` arm (6.6) |
@@ -663,6 +664,14 @@ each appears once, and checks nothing else about them. The arguments of `@align`
   `n`, and the struct's alignment is the largest such `n`, as with GCC's and
   Clang's `aligned` on a field of a packed struct.
 - `@deprecated` takes no argument, or one string literal.
+- `@target_feature(.F1, ...)` takes one or more `std/target.CpuFeature`
+  variant names (such as `.Avx2`, `.Fma`, `.X86Sha`, `.ArmSha256`, `.ArmDotProd`).
+  A function marked `@target_feature` is never inlined into a caller whose own
+  `@target_feature` set is not a superset of the callee's, preventing
+  architecture-specific instructions from being hoisted above a runtime
+  `target.has(...)` guard. Calling it from a caller that does not declare all
+  of its features requires `unsafe` (`unsafe-required`), asserting that the
+  running CPU provides them.
 
 ### Conditional declarations
 

@@ -1156,3 +1156,86 @@ uint8_t bhop_cpu_has_x86_sha(void)
     __atomic_store_n(&cached, res, __ATOMIC_RELAXED);
     return (uint8_t)res;
 }
+
+/* ---- Unified runtime CPU feature bitmask (std/target.has) ---- */
+
+uint64_t bhop_cpu_features(void)
+{
+    static int cached_init = 0;
+    static uint64_t cached_mask = 0;
+    if (__atomic_load_n(&cached_init, __ATOMIC_ACQUIRE))
+        return cached_mask;
+    uint64_t mask = 0;
+#if defined(__x86_64__)
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0u), "c"(0u));
+    unsigned int max_leaf = eax;
+    if (max_leaf >= 1u) {
+        unsigned int eax1 = 0, ebx1 = 0, ecx1 = 0, edx1 = 0;
+        __asm__ __volatile__("cpuid" : "=a"(eax1), "=b"(ebx1), "=c"(ecx1), "=d"(edx1) : "a"(1u), "c"(0u));
+        if (ecx1 & (1u << 20)) mask |= (1ULL << 0); /* Sse42 */
+        if (ecx1 & (1u << 25)) mask |= (1ULL << 6); /* Aes */
+        int os_avx = 0;
+        int os_avx512 = 0;
+        if (ecx1 & (1u << 27)) { /* OSXSAVE */
+            unsigned int xcr0_lo = 0, xcr0_hi = 0;
+            __asm__ __volatile__("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0u));
+            os_avx = (xcr0_lo & 0x6u) == 0x6u;
+            os_avx512 = (xcr0_lo & 0xE6u) == 0xE6u;
+        }
+        if (os_avx && (ecx1 & (1u << 28))) {
+            mask |= (1ULL << 1); /* Avx */
+            if (ecx1 & (1u << 12)) mask |= (1ULL << 3); /* Fma */
+        }
+        if (max_leaf >= 7u) {
+            unsigned int eax7 = 0, ebx7 = 0, ecx7 = 0, edx7 = 0;
+            __asm__ __volatile__("cpuid" : "=a"(eax7), "=b"(ebx7), "=c"(ecx7), "=d"(edx7) : "a"(7u), "c"(0u));
+            if (ebx7 & (1u << 3)) mask |= (1ULL << 4); /* Bmi1 */
+            if (os_avx && (ecx1 & (1u << 28)) && (ebx7 & (1u << 5))) mask |= (1ULL << 2); /* Avx2 */
+            if (ebx7 & (1u << 8)) mask |= (1ULL << 5); /* Bmi2 */
+            if ((ecx1 & (1u << 9)) && (ebx7 & (1u << 29))) mask |= (1ULL << 7); /* X86Sha */
+            if (os_avx512 && (ebx7 & (1u << 16))) mask |= (1ULL << 8); /* Avx512f */
+        }
+    }
+#elif defined(__APPLE__) && defined(__aarch64__)
+    mask |= (1ULL << 16); /* Neon (AArch64 baseline) */
+    int val = 0;
+    size_t sz = sizeof val;
+    if (sysctlbyname("hw.optional.arm.FEAT_AES", &val, &sz, NULL, 0) == 0 && val) mask |= (1ULL << 17);
+    val = 0; sz = sizeof val;
+    if (sysctlbyname("hw.optional.arm.FEAT_SHA256", &val, &sz, NULL, 0) == 0 && val) mask |= (1ULL << 18);
+    val = 0; sz = sizeof val;
+    if (sysctlbyname("hw.optional.arm.FEAT_SHA512", &val, &sz, NULL, 0) == 0 && val) mask |= (1ULL << 19);
+    val = 0; sz = sizeof val;
+    if (sysctlbyname("hw.optional.arm.FEAT_SHA3", &val, &sz, NULL, 0) == 0 && val) mask |= (1ULL << 20);
+    val = 0; sz = sizeof val;
+    if (sysctlbyname("hw.optional.armv8_crc32", &val, &sz, NULL, 0) == 0 && val) mask |= (1ULL << 21);
+    val = 0; sz = sizeof val;
+    if (sysctlbyname("hw.optional.arm.FEAT_DotProd", &val, &sz, NULL, 0) == 0 && val) mask |= (1ULL << 22);
+    val = 0; sz = sizeof val;
+    if (sysctlbyname("hw.optional.arm.FEAT_I8MM", &val, &sz, NULL, 0) == 0 && val) mask |= (1ULL << 23);
+#elif defined(__linux__) && defined(__aarch64__)
+    mask |= (1ULL << 16); /* Neon (AArch64 baseline) */
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    if (hwcap & (1UL << 3))  mask |= (1ULL << 17); /* ArmAes */
+    if (hwcap & (1UL << 6))  mask |= (1ULL << 18); /* ArmSha256 */
+    if (hwcap & (1UL << 21)) mask |= (1ULL << 19); /* ArmSha512 */
+    if (hwcap & (1UL << 17)) mask |= (1ULL << 20); /* ArmSha3 */
+    if (hwcap & (1UL << 7))  mask |= (1ULL << 21); /* ArmCrc32 */
+    if (hwcap & (1UL << 20)) mask |= (1ULL << 22); /* ArmDotProd */
+    if (hwcap & (1UL << 22)) mask |= (1ULL << 24); /* ArmSve */
+#ifdef AT_HWCAP2
+    unsigned long hwcap2 = getauxval(AT_HWCAP2);
+    if (hwcap2 & (1UL << 13)) mask |= (1ULL << 23); /* ArmI8mm */
+#endif
+#endif
+    cached_mask = mask;
+    __atomic_store_n(&cached_init, 1, __ATOMIC_RELEASE);
+    return mask;
+}
+
+uint8_t bhop_cpu_has_feature(uint8_t feature)
+{
+    if (feature >= 64) return 0;
+    return (uint8_t)((bhop_cpu_features() >> feature) & 1ULL);
+}
