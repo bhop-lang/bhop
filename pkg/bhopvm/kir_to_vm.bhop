@@ -1,0 +1,1346 @@
+// pkg/bhopvm: Lower monomorphized, flow-checked `pkg/compiler` KIR into
+// `pkg/bhopvm` fixed-shape register bytecode (`Program`).
+//
+// Security architecture:
+//   Source -> pkg/compiler (parse + SandboxPolicy + sema + KIR)
+//          -> kir_to_vm (this file)
+//          -> verify.bhop (independent static bytecode verifier, tiny TCB)
+//          -> vm.bhop (interpreter) / Tier-0 / Tier-1 JIT
+//
+// Every emitted `Program` is independently checked by `verify(prog)` before
+// execution, so even a bug in `pkg/compiler` cannot violate type safety,
+// register bounds, or handle-heap isolation.
+
+import "std/fmt";
+import "pkg/compiler";
+
+struct PendingJump {
+    inst_idx: usize;
+    target_bb: u32;
+}
+
+struct LowerCtx {
+    kir: *const compiler.KirModule;
+    checked: *const compiler.CheckedProgram;
+    hosts: *const List[HostFn];
+    prog: Program;
+    // Maps compiler TypeId -> StructProto index or EnumProto index
+    struct_keys: List[u32];
+    struct_vals: List[u32];
+    enum_keys: List[u32];
+    enum_vals: List[u32];
+    // Maps compiler KirBody index -> bhopvm.Program.fns index
+    fn_keys: List[u32];
+    fn_vals: List[u32];
+    // Queue of reachable KirBody indices to lower
+    fn_queue: List[u32];
+}
+
+fn lookup_u32_pair(keys: []u32, vals: []u32, k: u32) ?u32 {
+    for (i, ek in keys) {
+        if (ek == k) { return vals[i]; }
+    }
+    return null;
+}
+
+fn LowerCtx.add_str(mut self, s: str) i64 {
+    for (i, existing in self.prog.strings) {
+        if (existing == s) { return i as i64; }
+    }
+    let idx = self.prog.strings.len() as i64;
+    self.prog.strings.push(s);
+    return idx;
+}
+
+fn LowerCtx.add_float(mut self, f: f64) i64 {
+    let idx = self.prog.floats.len() as i64;
+    self.prog.floats.push(f);
+    return idx;
+}
+
+fn LowerCtx.find_host_idx(self, name: str) ?u32 {
+    let n = unsafe { (*self.hosts).len() };
+    for (i in 0..n) {
+        let hname = unsafe { (*self.hosts)[i].sig.name };
+        if (hname == name) { return i as u32; }
+    }
+    return null;
+}
+
+fn LowerCtx.resolve_struct_fields(self, ty: compiler.TypeId) List[compiler.TypeId] {
+    var out = List[compiler.TypeId].new();
+    let t = unsafe { (*self.kir).types.items[ty as usize] };
+    let sym = unsafe { (*self.checked).syms[t.a as usize] };
+    let nfields = sym.field_len as usize;
+    for (fi in 0..nfields) {
+        let sf = unsafe { (*self.checked).sym_fields[(sym.field_start as usize) + fi] };
+        let ft = unsafe { compiler.kir_struct_field_ty((*self.kir).types, ty, sf.ty) };
+        out.push(ft);
+    }
+    return move out;
+}
+
+fn LowerCtx.lower_type(mut self, raw_ty: compiler.TypeId) ValType ! str {
+    let ty = unsafe { (*self.kir).types.underlying(raw_ty) };
+    if (ty == compiler.TY_VOID || ty == compiler.TY_NEVER || ty == compiler.TY_NONE) { return .Void; }
+    if (ty == compiler.TY_BOOL) { return .Bool; }
+    if (ty == compiler.TY_I8 || ty == compiler.TY_I16 || ty == compiler.TY_I32 || ty == compiler.TY_I64 ||
+        ty == compiler.TY_ISIZE || ty == compiler.TY_U8 || ty == compiler.TY_U16 || ty == compiler.TY_U32 ||
+        ty == compiler.TY_U64 || ty == compiler.TY_USIZE || ty == compiler.TY_CHAR || ty == compiler.TY_UNTYPED_INT) {
+        return .Int;
+    }
+    if (ty == compiler.TY_F32 || ty == compiler.TY_F64 || ty == compiler.TY_UNTYPED_FLOAT) {
+        return .Float;
+    }
+    if (ty == compiler.TY_STR) { return .Str; }
+    if (ty == compiler.TY_STRING_BUILDER) { return .Builder; }
+
+    let t = unsafe { (*self.kir).types.items[ty as usize] };
+    if (t.kind == .List) {
+        let elem = try self.lower_type(t.a);
+        return .List(elem);
+    }
+    if (t.kind == .Map) {
+        let kt = try self.lower_type(t.a);
+        if (!(kt is .Str)) {
+            fail "VM bytecode currently supports Map[str, V] keys only";
+        }
+        let vt = try self.lower_type(t.b);
+        return .Map(vt);
+    }
+    if (t.kind == .Optional) {
+        let inner = try self.lower_type(t.a);
+        return .Opt(inner);
+    }
+    if (t.kind == .ErrUnion) {
+        let ok_t = try self.lower_type(t.a);
+        let err_t = try self.lower_type(t.b);
+        return .Res{ ok = move ok_t, err = move err_t };
+    }
+    if (t.kind == .Borrow) {
+        return try self.lower_type(t.a);
+    }
+    if (t.kind == .Struct) {
+        if let (existing = lookup_u32_pair(self.struct_keys[..], self.struct_vals[..], ty)) {
+            return .Struct(existing);
+        }
+        let sid = self.prog.structs.len() as u32;
+        self.struct_keys.push(ty);
+        self.struct_vals.push(sid);
+        let sym = unsafe { (*self.checked).syms[t.a as usize] };
+        var fnames = List[str].new();
+        var ftypes = List[ValType].new();
+        let nfields = sym.field_len as usize;
+        // Reserve slot first to handle recursive references cleanly.
+        self.prog.structs.push(StructProto{ name = sym.name, field_names = List[str].new(), field_types = List[ValType].new() });
+        let raw_fts = self.resolve_struct_fields(ty);
+        for (fi in 0..nfields) {
+            let sf = unsafe { (*self.checked).sym_fields[(sym.field_start as usize) + fi] };
+            fnames.push(sf.name);
+            ftypes.push(try self.lower_type(raw_fts[fi]));
+        }
+        self.prog.structs[sid as usize].field_names = move fnames;
+        self.prog.structs[sid as usize].field_types = move ftypes;
+        return .Struct(sid);
+    }
+    if (t.kind == .Enum) {
+        if let (existing = lookup_u32_pair(self.enum_keys[..], self.enum_vals[..], ty)) {
+            return .Enum(existing);
+        }
+        let eid = self.prog.enums.len() as u32;
+        self.enum_keys.push(ty);
+        self.enum_vals.push(eid);
+        let sym = unsafe { (*self.checked).syms[t.a as usize] };
+        let nvars = sym.var_len as usize;
+        self.prog.enums.push(EnumProto{ name = sym.name, variant_names = List[str].new(), payload_types = List[ValType].new() });
+        var vnames = List[str].new();
+        var ptypes = List[ValType].new();
+        for (vi in 0..nvars) {
+            let sv = unsafe { (*self.checked).sym_variants[(sym.var_start as usize) + vi] };
+            vnames.push(sv.name);
+            if (sv.payload_ty == compiler.TY_NONE || sv.payload_ty == compiler.TY_VOID) {
+                ptypes.push(.Void);
+            } else {
+                let pty = unsafe { compiler.kir_struct_field_ty((*self.kir).types, ty, sv.payload_ty) };
+                ptypes.push(try self.lower_type(pty));
+            }
+        }
+        self.prog.enums[eid as usize].variant_names = move vnames;
+        self.prog.enums[eid as usize].payload_types = move ptypes;
+        return .Enum(eid);
+    }
+    fail fmt.str("unsupported type in verified VM bytecode (TypeKind={})", t.kind as u8);
+}
+
+fn LowerCtx.enqueue_fn(mut self, kir_idx: u32) u32 {
+    if let (existing = lookup_u32_pair(self.fn_keys[..], self.fn_vals[..], kir_idx)) {
+        return existing;
+    }
+    let vm_idx = self.prog.fns.len() as u32;
+    self.fn_keys.push(kir_idx);
+    self.fn_vals.push(vm_idx);
+    let bname = unsafe { (*self.kir).bodies[kir_idx as usize].name };
+    self.prog.fns.push(FnProto{
+        name = bname,
+        params = List[ValType].new(),
+        ret_type = .Void,
+        reg_types = List[ValType].new(),
+        code = List[Inst].new(),
+    });
+    self.fn_queue.push(kir_idx);
+    return vm_idx;
+}
+
+// ---- Per-Function Lowering State -------------------------------------------
+
+struct FnLower {
+    ctx: *LowerCtx;
+    body: *const compiler.KirBody;
+    vm_fn_idx: u32;
+    reg_types: List[ValType];
+    code: List[Inst];
+    // Maps KIR local_id -> VM register
+    local_to_reg: List[u16];
+    // Maps KIR local_id (holding Ref/Borrow) -> aliased VM register
+    ref_alias: List[?u16];
+    // Maps KIR local_id (holding Ref/Borrow) -> aliased KIR local_id
+    ref_local: List[?u32];
+    block_pcs: List[usize];
+    pending_jumps: List[PendingJump];
+}
+
+fn FnLower.alloc_reg(mut self, vt: ValType) u16 {
+    let r = self.reg_types.len() as u16;
+    self.reg_types.push(vt.clone());
+    return r;
+}
+
+fn FnLower.emit(mut self, op: Op, dst: u16, a: u16, b: u16, imm: i64) {
+    self.code.push(Inst{ op = op, dst = dst, a = a, b = b, imm = imm, line = 1 });
+}
+
+fn FnLower.emit_jmp(mut self, target_bb: u32) {
+    let idx = self.code.len();
+    self.code.push(Inst{ op = .Jmp, dst = 0, a = 0, b = 0, imm = 0, line = 1 });
+    self.pending_jumps.push(PendingJump{ inst_idx = idx, target_bb = target_bb });
+}
+
+fn FnLower.emit_jmp_if_false(mut self, cond_reg: u16, target_bb: u32) {
+    let idx = self.code.len();
+    self.code.push(Inst{ op = .JmpIfFalse, dst = 0, a = cond_reg, b = 0, imm = 0, line = 1 });
+    self.pending_jumps.push(PendingJump{ inst_idx = idx, target_bb = target_bb });
+}
+
+fn FnLower.resolve_alias_reg(self, lid: u32) u16 {
+    var cur = lid;
+    for (_ in 0..8) {
+        if ((cur as usize) < self.ref_local.len()) {
+            if let (next = self.ref_local[cur as usize]) {
+                cur = next;
+                continue;
+            }
+        }
+        break;
+    }
+    if ((cur as usize) < self.ref_alias.len()) {
+        if let (r = self.ref_alias[cur as usize]) { return r; }
+    }
+    return self.local_to_reg[cur as usize];
+}
+
+fn FnLower.eval_place_read(mut self, p: compiler.KirPlace) u16 ! str {
+    if (p.base_kind != .Local) {
+        fail "global places are not supported in verified VM bytecode";
+    }
+    var cur_reg = self.local_to_reg[p.base as usize];
+    if (p.nproj == 0) {
+        return cur_reg;
+    }
+    for (pi in 0..(p.nproj as usize)) {
+        let proj = unsafe { (*self.body).projs[(p.first_proj as usize) + pi] };
+        let cur_vt = self.reg_types[cur_reg as usize].clone();
+        match (proj.kind) {
+            .Deref => {
+                if (pi == 0) {
+                    if let (ar = self.ref_alias[p.base as usize]) {
+                        cur_reg = ar;
+                    }
+                }
+            },
+            .Field => {
+                let sid = match (cur_vt) { .Struct(id) => id, _ => fail "field projection on non-struct" };
+                let fvt = unsafe { (*self.ctx).prog.structs[sid as usize].field_types[proj.a as usize].clone() };
+                let dst = self.alloc_reg(fvt);
+                self.emit(.GetField, dst, cur_reg, proj.a as u16, 0);
+                cur_reg = dst;
+            },
+            .Index => {
+                let ev = match (cur_vt) { .List(elem) => elem.clone(), _ => fail "index projection on non-list" };
+                let idx_reg = self.local_to_reg[proj.a as usize];
+                let dst = self.alloc_reg(ev);
+                self.emit(.ListGet, dst, cur_reg, idx_reg, 0);
+                cur_reg = dst;
+            },
+            .OptValue => {
+                let inner = match (cur_vt) { .Opt(x) => x.clone(), _ => fail "OptValue on non-optional" };
+                let dst = self.alloc_reg(inner);
+                self.emit(.UnwrapOpt, dst, cur_reg, 0, 0);
+                cur_reg = dst;
+            },
+            .ErrValue => {
+                let ok_t = match (cur_vt) { .Res(r) => r.ok.clone(), _ => fail "ErrValue on non-result" };
+                let dst = self.alloc_reg(ok_t);
+                self.emit(.UnwrapOk, dst, cur_reg, 0, 0);
+                cur_reg = dst;
+            },
+            .ErrError => {
+                let err_t = match (cur_vt) { .Res(r) => r.err.clone(), _ => fail "ErrError on non-result" };
+                let dst = self.alloc_reg(err_t);
+                self.emit(.UnwrapErr, dst, cur_reg, 0, 0);
+                cur_reg = dst;
+            },
+            .Payload => {
+                let eid = match (cur_vt) { .Enum(id) => id, _ => fail "Payload projection on non-enum" };
+                let pvt = unsafe { (*self.ctx).prog.enums[eid as usize].payload_types[proj.a as usize].clone() };
+                let dst = self.alloc_reg(pvt);
+                self.emit(.EnumPayload, dst, cur_reg, proj.a as u16, 0);
+                cur_reg = dst;
+            },
+            _ => fail "unsupported place projection in verified VM bytecode",
+        }
+    }
+    return cur_reg;
+}
+
+fn FnLower.eval_operand(mut self, op: compiler.KirOperand) u16 ! str {
+    return match (op) {
+        .Copy(c) => try self.eval_place_read(c.place),
+        .Move(m) => try self.eval_place_read(m.place),
+        .ConstBool(cb) => {
+            let r = self.alloc_reg(.Bool);
+            self.emit(.LoadBool, r, 0, 0, if (cb.val) 1 else 0);
+            return r;
+        },
+        .ConstInt(ci) => {
+            let u = unsafe { (*(*self.ctx).kir).types.underlying(ci.ty) };
+            if (u == compiler.TY_VOID) {
+                let r = self.alloc_reg(.Void);
+                self.emit(.LoadVoid, r, 0, 0, 0);
+                return r;
+            }
+            if (u == compiler.TY_F64 || u == compiler.TY_F32 || u == compiler.TY_UNTYPED_FLOAT) {
+                let fv: f64 = if (u == compiler.TY_F32) (unsafe { bitcast[f32](ci.val as u32) } as f64) else unsafe { bitcast[f64](ci.val) };
+                let fidx = unsafe { (*self.ctx).add_float(fv) };
+                let r = self.alloc_reg(.Float);
+                self.emit(.LoadFloat, r, 0, 0, fidx);
+                return r;
+            }
+            if (u == compiler.TY_BOOL) {
+                let r = self.alloc_reg(.Bool);
+                self.emit(.LoadBool, r, 0, 0, if (ci.val != 0) 1 else 0);
+                return r;
+            }
+            let tk = unsafe { (*(*self.ctx).kir).types.items[u as usize].kind };
+            if (tk == .Enum) {
+                let evt = unsafe { try (*self.ctx).lower_type(ci.ty) };
+                let eid = match (evt) { .Enum(id) => id, _ => fail "expected enum type" };
+                let vr = self.alloc_reg(.Void);
+                self.emit(.LoadVoid, vr, 0, 0, 0);
+                let r = self.alloc_reg(evt);
+                self.emit(.MakeEnum, r, ci.val as u16, vr, eid as i64);
+                return r;
+            }
+            let r = self.alloc_reg(.Int);
+            self.emit(.LoadInt, r, 0, 0, ci.val);
+            return r;
+        },
+    };
+}
+
+fn FnLower.emit_zero(mut self, dst_reg: u16, vt: ValType) void ! str {
+    match (vt) {
+        .Void => self.emit(.LoadVoid, dst_reg, 0, 0, 0),
+        .Int => self.emit(.LoadInt, dst_reg, 0, 0, 0),
+        .Float => {
+            let fidx = unsafe { (*self.ctx).add_float(0.0) };
+            self.emit(.LoadFloat, dst_reg, 0, 0, fidx);
+        },
+        .Bool => self.emit(.LoadBool, dst_reg, 0, 0, 0),
+        .Str => {
+            let sidx = unsafe { (*self.ctx).add_str("") };
+            self.emit(.LoadStr, dst_reg, 0, 0, sidx);
+        },
+        .Builder => self.emit(.NewBuilder, dst_reg, 0, 0, 0),
+        .List(_) => self.emit(.NewList, dst_reg, 0, 0, 0),
+        .Map(_) => self.emit(.NewMap, dst_reg, 0, 0, 0),
+        .Opt(_) => self.emit(.MakeNull, dst_reg, 0, 0, 0),
+        _ => fail "unsupported ZeroValue type in verified VM bytecode",
+    }
+}
+
+fn FnLower.store_to_place(mut self, dst: compiler.KirPlace, val_reg: u16) void ! str {
+    if (dst.base_kind != .Local) {
+        fail "cannot store to global place in verified VM bytecode";
+    }
+    if (dst.nproj == 0) {
+        let dr = self.local_to_reg[dst.base as usize];
+        if (dr != val_reg) {
+            self.emit(.Move, dr, val_reg, 0, 0);
+        }
+        return;
+    }
+    // Walk projections up to the last one to find the target container register.
+    var cur_reg = self.local_to_reg[dst.base as usize];
+    let last_pi = (dst.nproj as usize) - 1;
+    for (pi in 0..last_pi) {
+        let proj = unsafe { (*self.body).projs[(dst.first_proj as usize) + pi] };
+        let cur_vt = self.reg_types[cur_reg as usize].clone();
+        match (proj.kind) {
+            .Deref => {
+                if (pi == 0) {
+                    if let (ar = self.ref_alias[dst.base as usize]) { cur_reg = ar; }
+                }
+            },
+            .Field => {
+                let sid = match (cur_vt) { .Struct(id) => id, _ => fail "field store on non-struct" };
+                let fvt = unsafe { (*self.ctx).prog.structs[sid as usize].field_types[proj.a as usize].clone() };
+                let tmp = self.alloc_reg(fvt);
+                self.emit(.GetField, tmp, cur_reg, proj.a as u16, 0);
+                cur_reg = tmp;
+            },
+            .Index => {
+                let ev = match (cur_vt) { .List(elem) => elem.clone(), _ => fail "index store on non-list" };
+                let idx_reg = self.local_to_reg[proj.a as usize];
+                let tmp = self.alloc_reg(ev);
+                self.emit(.ListGet, tmp, cur_reg, idx_reg, 0);
+                cur_reg = tmp;
+            },
+            _ => fail "unsupported nested store projection in verified VM bytecode",
+        }
+    }
+    let last_proj = unsafe { (*self.body).projs[(dst.first_proj as usize) + last_pi] };
+    match (last_proj.kind) {
+        .Deref => {
+            if (last_pi == 0) {
+                let target = self.resolve_alias_reg(dst.base);
+                if (target != val_reg) { self.emit(.Move, target, val_reg, 0, 0); }
+            }
+        },
+        .Field => {
+            self.emit(.SetField, cur_reg, last_proj.a as u16, val_reg, 0);
+        },
+        .Index => {
+            let idx_reg = self.local_to_reg[last_proj.a as usize];
+            self.emit(.ListSet, cur_reg, idx_reg, val_reg, 0);
+        },
+        _ => fail "unsupported store projection in verified VM bytecode",
+    }
+}
+
+fn FnLower.lower_builtin_call(mut self, name: str, dst: compiler.KirPlace, astart: u32, alen: u32) void ! str {
+    let dst_vt = unsafe { try (*self.ctx).lower_type(dst.ty) };
+    let target_reg: u16 = if (dst.nproj == 0) self.local_to_reg[dst.base as usize] else self.alloc_reg(dst_vt.clone());
+
+    if (name == "list_with_capacity") {
+        self.emit(.NewList, target_reg, 0, 0, 0);
+        if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+        return;
+    }
+    if (name == "sb_with_capacity") {
+        self.emit(.NewBuilder, target_reg, 0, 0, 0);
+        if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+        return;
+    }
+    if (name == "list_push" && alen == 2) {
+        let a0 = unsafe { (*self.body).call_args[astart as usize] };
+        let a1 = unsafe { (*self.body).call_args[(astart as usize) + 1] };
+        let lreg = try self.resolve_ref_operand(a0);
+        let vreg = try self.eval_operand(a1);
+        self.emit(.ListPush, 0, lreg, vreg, 0);
+        if (dst_vt is .Void) { self.emit(.LoadVoid, target_reg, 0, 0, 0); }
+        return;
+    }
+    if (name == "list_pop" && alen == 1) {
+        let a0 = unsafe { (*self.body).call_args[astart as usize] };
+        let lreg = try self.resolve_ref_operand(a0);
+        self.emit(.ListPop, target_reg, lreg, 0, 0);
+        if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+        return;
+    }
+    if (name == "list_is_empty" && alen == 1) {
+        let a0 = unsafe { (*self.body).call_args[astart as usize] };
+        let lreg = try self.eval_operand(a0);
+        let len_r = self.alloc_reg(.Int);
+        let zero_r = self.alloc_reg(.Int);
+        self.emit(.ListLen, len_r, lreg, 0, 0);
+        self.emit(.LoadInt, zero_r, 0, 0, 0);
+        self.emit(.EqI64, target_reg, len_r, zero_r, 0);
+        if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+        return;
+    }
+    if (name == "sb_push" && alen == 2) {
+        let a0 = unsafe { (*self.body).call_args[astart as usize] };
+        let a1 = unsafe { (*self.body).call_args[(astart as usize) + 1] };
+        let breg = try self.resolve_ref_operand(a0);
+        let sreg = try self.eval_operand(a1);
+        self.emit(.BuilderPush, breg, sreg, 0, 0);
+        if (dst_vt is .Void) { self.emit(.LoadVoid, target_reg, 0, 0, 0); }
+        return;
+    }
+    if (name == "sb_finish" && alen == 1) {
+        let a0 = unsafe { (*self.body).call_args[astart as usize] };
+        let breg = try self.resolve_ref_operand(a0);
+        self.emit(.BuilderFinish, target_reg, breg, 0, 0);
+        if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+        return;
+    }
+    if (name == "str_len" && alen == 1) {
+        let a0 = unsafe { (*self.body).call_args[astart as usize] };
+        let sreg = try self.eval_operand(a0);
+        self.emit(.StrLen, target_reg, sreg, 0, 0);
+        if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+        return;
+    }
+    if (name == "str_byte_len" && alen == 1) {
+        let a0 = unsafe { (*self.body).call_args[astart as usize] };
+        let sreg = try self.eval_operand(a0);
+        self.emit(.StrByteLen, target_reg, sreg, 0, 0);
+        if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+        return;
+    }
+    if (name == "str_is_empty" && alen == 1) {
+        let a0 = unsafe { (*self.body).call_args[astart as usize] };
+        let sreg = try self.eval_operand(a0);
+        let len_r = self.alloc_reg(.Int);
+        let zero_r = self.alloc_reg(.Int);
+        self.emit(.StrByteLen, len_r, sreg, 0, 0);
+        self.emit(.LoadInt, zero_r, 0, 0, 0);
+        self.emit(.EqI64, target_reg, len_r, zero_r, 0);
+        if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+        return;
+    }
+    if (name == "str_clone" && alen == 1) {
+        let a0 = unsafe { (*self.body).call_args[astart as usize] };
+        let sreg = try self.eval_operand(a0);
+        self.emit(.Move, target_reg, sreg, 0, 0);
+        if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+        return;
+    }
+    if (name == "str_slice_bytes" && alen == 3) {
+        let a0 = unsafe { (*self.body).call_args[astart as usize] };
+        let a1 = unsafe { (*self.body).call_args[(astart as usize) + 1] };
+        let a2 = unsafe { (*self.body).call_args[(astart as usize) + 2] };
+        let sreg = try self.eval_operand(a0);
+        let lo_r = try self.eval_operand(a1);
+        let hi_r = try self.eval_operand(a2);
+        self.emit(.StrSliceBytes, target_reg, sreg, lo_r, hi_r as i64);
+        if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+        return;
+    }
+    fail fmt.str("unsupported builtin '{}' in verified VM bytecode", name);
+}
+
+fn FnLower.resolve_ref_operand(mut self, op: compiler.KirOperand) u16 ! str {
+    match (op) {
+        .Copy(c) => {
+            if (c.place.base_kind == .Local && c.place.nproj == 0) {
+                return self.resolve_alias_reg(c.place.base);
+            }
+        },
+        .Move(m) => {
+            if (m.place.base_kind == .Local && m.place.nproj == 0) {
+                return self.resolve_alias_reg(m.place.base);
+            }
+        },
+        _ => {},
+    }
+    return try self.eval_operand(op);
+}
+
+fn FnLower.lower_format_str(mut self, dst: compiler.KirPlace, fmt_op: compiler.KirOperand, astart: u32, alen: u32) void ! str {
+    // Parse `{}` placeholders from the format string literal at compile time if possible,
+    // or build via StringBuilder + ToStr.
+    let fmt_str = self.try_const_str(fmt_op) ?? fail "fmt.str requires a constant format string in verified VM bytecode";
+    let sb_reg = self.alloc_reg(.Builder);
+    self.emit(.NewBuilder, sb_reg, 0, 0, 0);
+
+    var fbytes = List[u8].with_capacity(fmt_str.byte_len());
+    for (b in fmt_str.bytes()) { fbytes.push(b); }
+    var arg_i: usize = 0;
+    var pos: usize = 0;
+    let n = fbytes.len();
+    var lit_start: usize = 0;
+    while (pos < n) {
+        let b = fbytes[pos];
+        if (b == ('{' as u8) && pos + 1 < n && fbytes[pos + 1] == ('}' as u8)) {
+            if (pos > lit_start) {
+                let sidx = unsafe { (*self.ctx).add_str(fmt_str.slice_bytes(lit_start, pos)) };
+                let lr = self.alloc_reg(.Str);
+                self.emit(.LoadStr, lr, 0, 0, sidx);
+                self.emit(.BuilderPush, sb_reg, lr, 0, 0);
+            }
+            if (arg_i < (alen as usize)) {
+                let aop = unsafe { (*self.body).call_args[(astart as usize) + arg_i] };
+                let ar = try self.eval_operand(aop);
+                let sr = self.alloc_reg(.Str);
+                self.emit(.ToStr, sr, ar, 0, 0);
+                self.emit(.BuilderPush, sb_reg, sr, 0, 0);
+                arg_i += 1;
+            }
+            pos += 2;
+            lit_start = pos;
+        } else {
+            pos += 1;
+        }
+    }
+    if (n > lit_start) {
+        let sidx = unsafe { (*self.ctx).add_str(fmt_str.slice_bytes(lit_start, n)) };
+        let lr = self.alloc_reg(.Str);
+        self.emit(.LoadStr, lr, 0, 0, sidx);
+        self.emit(.BuilderPush, sb_reg, lr, 0, 0);
+    }
+
+    let out_reg: u16 = if (dst.nproj == 0) self.local_to_reg[dst.base as usize] else self.alloc_reg(.Str);
+    self.emit(.BuilderFinish, out_reg, sb_reg, 0, 0);
+    if (dst.nproj > 0) { try self.store_to_place(dst, out_reg); }
+}
+
+fn FnLower.try_const_str(self, op: compiler.KirOperand) ?str {
+    var cur_lid: ?u32 = match (op) {
+        .Copy(c) => if (c.place.base_kind == .Local && c.place.nproj == 0) c.place.base else null,
+        .Move(m) => if (m.place.base_kind == .Local && m.place.nproj == 0) m.place.base else null,
+        _ => null,
+    };
+    for (_ in 0..8) {
+        let target = cur_lid ?? return null;
+        var next_lid: ?u32 = null;
+        let nb = unsafe { (*self.body).blocks.len() };
+        for (bi in 0..nb) {
+            let ns = unsafe { (*self.body).blocks[bi].stmts.len() };
+            for (si in 0..ns) {
+                let st = unsafe { (*self.body).blocks[bi].stmts[si] };
+                match (st.kind) {
+                    .Assign(asgn) => {
+                        if (asgn.dst.base_kind == .Local && asgn.dst.nproj == 0 && asgn.dst.base == target) {
+                            match (asgn.rvalue) {
+                                .StrLit(sl) => return unescape_kir_str(sl.raw),
+                                .Use(u) => {
+                                    next_lid = match (u.op) {
+                                        .Copy(c) => if (c.place.base_kind == .Local && c.place.nproj == 0) c.place.base else null,
+                                        .Move(m) => if (m.place.base_kind == .Local && m.place.nproj == 0) m.place.base else null,
+                                        _ => null,
+                                    };
+                                },
+                                _ => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        cur_lid = next_lid;
+    }
+    return null;
+}
+
+fn unescape_kir_str(raw: str) str {
+    var rbytes = List[u8].with_capacity(raw.byte_len());
+    for (b in raw.bytes()) { rbytes.push(b); }
+    let n = rbytes.len();
+    if (n >= 2 && rbytes[0] == ('"' as u8) && rbytes[n - 1] == ('"' as u8)) {
+        var out = List[u8].with_capacity(n - 2);
+        var i: usize = 1;
+        while (i < n - 1) {
+            let b = rbytes[i];
+            if (b == ('\\' as u8) && i + 1 < n - 1) {
+                let nxt = rbytes[i + 1];
+                if (nxt == ('n' as u8)) { out.push(10); i += 2; continue; }
+                if (nxt == ('r' as u8)) { out.push(13); i += 2; continue; }
+                if (nxt == ('t' as u8)) { out.push(9); i += 2; continue; }
+                if (nxt == ('\\' as u8)) { out.push(92); i += 2; continue; }
+                if (nxt == ('"' as u8)) { out.push(34); i += 2; continue; }
+                if (nxt == ('0' as u8)) { out.push(0); i += 2; continue; }
+            }
+            out.push(b);
+            i += 1;
+        }
+        return str.from_utf8(out[..]) catch raw;
+    }
+    return raw;
+}
+
+fn FnLower.lower_assign(mut self, dst: compiler.KirPlace, rv: compiler.KirRvalue) void ! str {
+    let dst_vt = unsafe { try (*self.ctx).lower_type(dst.ty) };
+
+    match (rv) {
+        .Ref(rf) => {
+            // Record alias so subsequent Deref/builtin calls operate directly on the target VM reg.
+            if (dst.base_kind == .Local && dst.nproj == 0 && rf.place.base_kind == .Local && rf.place.nproj == 0) {
+                let target_reg = self.resolve_alias_reg(rf.place.base);
+                self.ref_alias[dst.base as usize] = target_reg;
+                self.ref_local[dst.base as usize] = rf.place.base;
+                return;
+            }
+            fail "complex Ref places are not yet supported in verified VM bytecode";
+        },
+        .Use(u) => {
+            // Propagate ref alias if copying a Ref temp.
+            if (dst.base_kind == .Local && dst.nproj == 0) {
+                let src_lid: ?u32 = match (u.op) {
+                    .Copy(c) => if (c.place.base_kind == .Local && c.place.nproj == 0) c.place.base else null,
+                    .Move(m) => if (m.place.base_kind == .Local && m.place.nproj == 0) m.place.base else null,
+                    _ => null,
+                };
+                if let (sl = src_lid) {
+                    if (self.ref_alias[sl as usize] != null) {
+                        self.ref_alias[dst.base as usize] = self.ref_alias[sl as usize];
+                        self.ref_local[dst.base as usize] = self.ref_local[sl as usize];
+                        return;
+                    }
+                }
+            }
+            let vr = try self.eval_operand(u.op);
+            try self.store_to_place(dst, vr);
+        },
+        .StrLit(sl) => {
+            let s = unescape_kir_str(sl.raw);
+            let sidx = unsafe { (*self.ctx).add_str(s) };
+            let r = self.alloc_reg(.Str);
+            self.emit(.LoadStr, r, 0, 0, sidx);
+            try self.store_to_place(dst, r);
+        },
+        .ZeroValue => {
+            if (dst.nproj == 0) {
+                let dr = self.local_to_reg[dst.base as usize];
+                try self.emit_zero(dr, dst_vt);
+            } else {
+                let r = self.alloc_reg(dst_vt.clone());
+                try self.emit_zero(r, dst_vt);
+                try self.store_to_place(dst, r);
+            }
+        },
+        .Unary(un) => {
+            let vr = try self.eval_operand(un.val);
+            let r = self.alloc_reg(dst_vt.clone());
+            if (un.op == .Minus || un.op == .MinusPct) {
+                if (dst_vt is .Float) { self.emit(.NegF64, r, vr, 0, 0); }
+                else { self.emit(.NegI64, r, vr, 0, 0); }
+            } else if (un.op == .Bang) {
+                self.emit(.Not, r, vr, 0, 0);
+            } else {
+                fail "unsupported unary op in verified VM bytecode";
+            }
+            try self.store_to_place(dst, r);
+        },
+        .Binary(bin) => {
+            let lr = try self.eval_operand(bin.lhs);
+            let rr = try self.eval_operand(bin.rhs);
+            let lvt = self.reg_types[lr as usize].clone();
+            let r = self.alloc_reg(dst_vt.clone());
+            if (bin.op == .Plus || bin.op == .PlusPct) {
+                if (lvt is .Float) { self.emit(.AddF64, r, lr, rr, 0); }
+                else { self.emit(.AddI64, r, lr, rr, 0); }
+            } else if (bin.op == .Minus || bin.op == .MinusPct) {
+                if (lvt is .Float) { self.emit(.SubF64, r, lr, rr, 0); }
+                else { self.emit(.SubI64, r, lr, rr, 0); }
+            } else if (bin.op == .Star || bin.op == .StarPct) {
+                if (lvt is .Float) { self.emit(.MulF64, r, lr, rr, 0); }
+                else { self.emit(.MulI64, r, lr, rr, 0); }
+            } else if (bin.op == .Slash) {
+                if (lvt is .Float) { self.emit(.DivF64, r, lr, rr, 0); }
+                else { self.emit(.DivI64, r, lr, rr, 0); }
+            } else if (bin.op == .Percent) {
+                self.emit(.ModI64, r, lr, rr, 0);
+            } else if (bin.op == .EqEq) {
+                if (lvt is .Int) { self.emit(.EqI64, r, lr, rr, 0); }
+                else if (lvt is .Float) { self.emit(.EqF64, r, lr, rr, 0); }
+                else if (lvt is .Bool) { self.emit(.EqBool, r, lr, rr, 0); }
+                else if (lvt is .Str) { self.emit(.EqStr, r, lr, rr, 0); }
+                else { fail "unsupported == operand type in verified VM bytecode"; }
+            } else if (bin.op == .BangEq) {
+                let eq_r = self.alloc_reg(.Bool);
+                if (lvt is .Int) { self.emit(.EqI64, eq_r, lr, rr, 0); }
+                else if (lvt is .Float) { self.emit(.EqF64, eq_r, lr, rr, 0); }
+                else if (lvt is .Bool) { self.emit(.EqBool, eq_r, lr, rr, 0); }
+                else if (lvt is .Str) { self.emit(.EqStr, eq_r, lr, rr, 0); }
+                else { fail "unsupported != operand type in verified VM bytecode"; }
+                self.emit(.Not, r, eq_r, 0, 0);
+            } else if (bin.op == .Lt) {
+                if (lvt is .Float) { self.emit(.LtF64, r, lr, rr, 0); }
+                else { self.emit(.LtI64, r, lr, rr, 0); }
+            } else if (bin.op == .LtEq) {
+                if (lvt is .Float) { self.emit(.LeF64, r, lr, rr, 0); }
+                else { self.emit(.LeI64, r, lr, rr, 0); }
+            } else if (bin.op == .Gt) {
+                if (lvt is .Float) { self.emit(.LtF64, r, rr, lr, 0); }
+                else { self.emit(.LtI64, r, rr, lr, 0); }
+            } else if (bin.op == .GtEq) {
+                if (lvt is .Float) { self.emit(.LeF64, r, rr, lr, 0); }
+                else { self.emit(.LeI64, r, rr, lr, 0); }
+            } else {
+                fail "unsupported binary op in verified VM bytecode";
+            }
+            try self.store_to_place(dst, r);
+        },
+        .Cast(cs) => {
+            let vr = try self.eval_operand(cs.val);
+            let svt = self.reg_types[vr as usize].clone();
+            let r = self.alloc_reg(dst_vt.clone());
+            if ((svt is .Int) && (dst_vt is .Float)) {
+                self.emit(.IntToFloat, r, vr, 0, 0);
+            } else if ((svt is .Float) && (dst_vt is .Int)) {
+                self.emit(.FloatToInt, r, vr, 0, 0);
+            } else if (svt.eq(dst_vt)) {
+                self.emit(.Move, r, vr, 0, 0);
+            } else {
+                fail "unsupported cast in verified VM bytecode";
+            }
+            try self.store_to_place(dst, r);
+        },
+        .Len(ln) => {
+            let vr = try self.eval_operand(ln.op);
+            let svt = self.reg_types[vr as usize].clone();
+            let r = self.alloc_reg(.Int);
+            if (svt is .List) { self.emit(.ListLen, r, vr, 0, 0); }
+            else if (svt is .Str) { self.emit(.StrByteLen, r, vr, 0, 0); }
+            else if (svt is .Map) { self.emit(.MapLen, r, vr, 0, 0); }
+            else { fail "unsupported Len target in verified VM bytecode"; }
+            try self.store_to_place(dst, r);
+        },
+        .OptSome(os) => {
+            let vr = try self.eval_operand(os.val);
+            let r = self.alloc_reg(dst_vt.clone());
+            self.emit(.MakeSome, r, vr, 0, 0);
+            try self.store_to_place(dst, r);
+        },
+        .OptNull(_) => {
+            let r = self.alloc_reg(dst_vt.clone());
+            self.emit(.MakeNull, r, 0, 0, 0);
+            try self.store_to_place(dst, r);
+        },
+        .OptIsSome(oi) => {
+            let vr = try self.eval_operand(oi.val);
+            let is_n = self.alloc_reg(.Bool);
+            let r = self.alloc_reg(.Bool);
+            self.emit(.IsNull, is_n, vr, 0, 0);
+            self.emit(.Not, r, is_n, 0, 0);
+            try self.store_to_place(dst, r);
+        },
+        .ErrOk(eo) => {
+            var vr: u16 = 0;
+            if let (vop = eo.val) {
+                vr = try self.eval_operand(vop);
+            } else {
+                vr = self.alloc_reg(.Void);
+                self.emit(.LoadVoid, vr, 0, 0, 0);
+            }
+            let r = self.alloc_reg(dst_vt.clone());
+            self.emit(.MakeOk, r, vr, 0, 0);
+            try self.store_to_place(dst, r);
+        },
+        .ErrFail(ef) => {
+            let vr = try self.eval_operand(ef.err);
+            let r = self.alloc_reg(dst_vt.clone());
+            self.emit(.MakeErr, r, vr, 0, 0);
+            try self.store_to_place(dst, r);
+        },
+        .ErrIsErr(ei) => {
+            let vr = try self.eval_operand(ei.val);
+            let r = self.alloc_reg(.Bool);
+            self.emit(.IsErr, r, vr, 0, 0);
+            try self.store_to_place(dst, r);
+        },
+        .Aggregate(agg) => {
+            let sid = match (dst_vt) { .Struct(id) => id, _ => fail "Aggregate on non-struct" };
+            let n = agg.fields_len as usize;
+            var fregs = List[u16].with_capacity(n);
+            for (fi in 0..n) {
+                let fop = unsafe { (*self.body).call_args[(agg.fields_start as usize) + fi] };
+                fregs.push(try self.eval_operand(fop));
+            }
+            let base = self.reg_types.len() as u16;
+            for (fi in 0..n) {
+                let ft = unsafe { (*self.ctx).prog.structs[sid as usize].field_types[fi].clone() };
+                let sr = self.alloc_reg(ft);
+                self.emit(.Move, sr, fregs[fi], 0, 0);
+            }
+            let r = self.alloc_reg(dst_vt.clone());
+            self.emit(.NewStruct, r, base, n as u16, sid as i64);
+            try self.store_to_place(dst, r);
+        },
+        .Discriminant(dc) => {
+            let er = try self.eval_place_read(dc.place);
+            let r = self.alloc_reg(.Int);
+            self.emit(.EnumTag, r, er, 0, 0);
+            try self.store_to_place(dst, r);
+        },
+        .EnumVariant(ev) => {
+            let eid = match (dst_vt) { .Enum(id) => id, _ => fail "EnumVariant on non-enum" };
+            var preg: u16 = 0;
+            if (ev.fields_len == 0) {
+                preg = self.alloc_reg(.Void);
+                self.emit(.LoadVoid, preg, 0, 0, 0);
+            } else {
+                let pop = unsafe { (*self.body).call_args[ev.fields_start as usize] };
+                preg = try self.eval_operand(pop);
+            }
+            let r = self.alloc_reg(dst_vt.clone());
+            self.emit(.MakeEnum, r, ev.variant_idx as u16, preg, eid as i64);
+            try self.store_to_place(dst, r);
+        },
+        .BuiltinCall(bc) => {
+            try self.lower_builtin_call(bc.name, dst, bc.args_start, bc.args_len);
+        },
+        .FormatStr(fs) => {
+            try self.lower_format_str(dst, fs.fmt, fs.args_start, fs.args_len);
+        },
+        _ => fail "unsupported KIR rvalue in verified VM bytecode",
+    }
+}
+
+fn FnLower.try_lower_stdlib_call(mut self, callee_fn: u32, astart: u32, alen: u32, dst: compiler.KirPlace) bool ! str {
+    let cbody_sym_id = unsafe { (*self.ctx).kir.bodies[callee_fn as usize].sym_id };
+    if ((cbody_sym_id as usize) >= unsafe { (*self.ctx).checked.syms.len() }) { return false; }
+    let sym = unsafe { (*self.ctx).checked.syms[cbody_sym_id as usize] };
+    if (sym.kind != .Method) { return false; }
+
+    let dst_vt = unsafe { try (*self.ctx).lower_type(dst.ty) };
+    let target_reg: u16 = if (dst.nproj == 0) self.local_to_reg[dst.base as usize] else self.alloc_reg(dst_vt.clone());
+
+    if (sym.owner_name == "Map") {
+        if (sym.name == "insert" && alen == 3) {
+            let mreg = try self.resolve_ref_operand(unsafe { (*self.body).call_args[astart as usize] });
+            let kreg = try self.eval_operand(unsafe { (*self.body).call_args[(astart as usize) + 1] });
+            let vreg = try self.eval_operand(unsafe { (*self.body).call_args[(astart as usize) + 2] });
+            self.emit(.MapSet, mreg, kreg, vreg, 0);
+            if (dst_vt is .Opt) { self.emit(.MakeNull, target_reg, 0, 0, 0); }
+            else if (dst_vt is .Void) { self.emit(.LoadVoid, target_reg, 0, 0, 0); }
+            if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+            return true;
+        }
+        if ((sym.name == "get" || sym.name == "get_ref") && alen == 2) {
+            let mreg = try self.eval_operand(unsafe { (*self.body).call_args[astart as usize] });
+            let kreg = try self.eval_operand(unsafe { (*self.body).call_args[(astart as usize) + 1] });
+            self.emit(.MapGet, target_reg, mreg, kreg, 0);
+            if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+            return true;
+        }
+        if (sym.name == "contains" && alen == 2) {
+            let mreg = try self.eval_operand(unsafe { (*self.body).call_args[astart as usize] });
+            let kreg = try self.eval_operand(unsafe { (*self.body).call_args[(astart as usize) + 1] });
+            self.emit(.MapHas, target_reg, mreg, kreg, 0);
+            if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+            return true;
+        }
+        if (sym.name == "len" && alen == 1) {
+            let mreg = try self.eval_operand(unsafe { (*self.body).call_args[astart as usize] });
+            self.emit(.MapLen, target_reg, mreg, 0, 0);
+            if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+            return true;
+        }
+        if (sym.name == "remove" && alen == 2) {
+            let mreg = try self.resolve_ref_operand(unsafe { (*self.body).call_args[astart as usize] });
+            let kreg = try self.eval_operand(unsafe { (*self.body).call_args[(astart as usize) + 1] });
+            self.emit(.MapRemove, 0, mreg, kreg, 0);
+            if (dst_vt is .Opt) { self.emit(.MakeNull, target_reg, 0, 0, 0); }
+            else if (dst_vt is .Void) { self.emit(.LoadVoid, target_reg, 0, 0, 0); }
+            if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+            return true;
+        }
+    }
+
+    if (sym.owner_name == "Str") {
+        if (sym.name == "contains" && alen == 2) {
+            let s0 = try self.eval_operand(unsafe { (*self.body).call_args[astart as usize] });
+            let s1 = try self.eval_operand(unsafe { (*self.body).call_args[(astart as usize) + 1] });
+            self.emit(.StrContains, target_reg, s0, s1, 0);
+            if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+            return true;
+        }
+        if (sym.name == "starts_with" && alen == 2) {
+            let s0 = try self.eval_operand(unsafe { (*self.body).call_args[astart as usize] });
+            let s1 = try self.eval_operand(unsafe { (*self.body).call_args[(astart as usize) + 1] });
+            self.emit(.StrStartsWith, target_reg, s0, s1, 0);
+            if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+            return true;
+        }
+        if (sym.name == "ends_with" && alen == 2) {
+            let s0 = try self.eval_operand(unsafe { (*self.body).call_args[astart as usize] });
+            let s1 = try self.eval_operand(unsafe { (*self.body).call_args[(astart as usize) + 1] });
+            self.emit(.StrEndsWith, target_reg, s0, s1, 0);
+            if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+            return true;
+        }
+        if (sym.name == "trim" && alen == 1) {
+            let s0 = try self.eval_operand(unsafe { (*self.body).call_args[astart as usize] });
+            self.emit(.StrTrim, target_reg, s0, 0, 0);
+            if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+            return true;
+        }
+        if (sym.name == "replace" && alen == 3) {
+            let s0 = try self.eval_operand(unsafe { (*self.body).call_args[astart as usize] });
+            let s1 = try self.eval_operand(unsafe { (*self.body).call_args[(astart as usize) + 1] });
+            let s2 = try self.eval_operand(unsafe { (*self.body).call_args[(astart as usize) + 2] });
+            self.emit(.StrReplace, target_reg, s0, s1, s2 as i64);
+            if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+            return true;
+        }
+        if (sym.name == "split" && alen == 2) {
+            let s0 = try self.eval_operand(unsafe { (*self.body).call_args[astart as usize] });
+            let s1 = try self.eval_operand(unsafe { (*self.body).call_args[(astart as usize) + 1] });
+            self.emit(.StrSplit, target_reg, s0, s1, 0);
+            if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+            return true;
+        }
+        if (sym.name == "byte_at" && alen == 2) {
+            let s0 = try self.eval_operand(unsafe { (*self.body).call_args[astart as usize] });
+            let s1 = try self.eval_operand(unsafe { (*self.body).call_args[(astart as usize) + 1] });
+            self.emit(.StrByteAt, target_reg, s0, s1, 0);
+            if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+            return true;
+        }
+        if (sym.name == "slice" && alen == 3) {
+            let s0 = try self.eval_operand(unsafe { (*self.body).call_args[astart as usize] });
+            let s1 = try self.eval_operand(unsafe { (*self.body).call_args[(astart as usize) + 1] });
+            let s2 = try self.eval_operand(unsafe { (*self.body).call_args[(astart as usize) + 2] });
+            self.emit(.StrSlice, target_reg, s0, s1, s2 as i64);
+            if (dst.nproj > 0) { try self.store_to_place(dst, target_reg); }
+            return true;
+        }
+    }
+    return false;
+}
+
+fn LowerCtx.lower_body(mut self, kir_idx: u32, vm_fn_idx: u32) void ! str {
+    let body_ptr = unsafe { ptr_of((*self.kir).bodies[kir_idx as usize]) };
+    let nlocals = unsafe { (*body_ptr).locals.len() };
+    let nblocks = unsafe { (*body_ptr).blocks.len() };
+
+    var fl = FnLower{
+        ctx = unsafe { ptr_of(mut self) },
+        body = body_ptr,
+        vm_fn_idx = vm_fn_idx,
+        reg_types = List[ValType].new(),
+        code = List[Inst].new(),
+        local_to_reg = List[u16].with_capacity(nlocals),
+        ref_alias = List[?u16].with_capacity(nlocals),
+        ref_local = List[?u32].with_capacity(nlocals),
+        block_pcs = List[usize].with_capacity(nblocks),
+        pending_jumps = List[PendingJump].new(),
+    };
+    for (_ in 0..nlocals) {
+        fl.local_to_reg.push(0);
+        fl.ref_alias.push(null);
+        fl.ref_local.push(null);
+    }
+    for (_ in 0..nblocks) { fl.block_pcs.push(0); }
+
+    // 1. Assign parameter registers 0..num_params-1 first (verifier invariant).
+    var params = List[ValType].new();
+    for (li in 0..nlocals) {
+        let loc = unsafe { (*body_ptr).locals[li] };
+        if (loc.is_param) {
+            let vt = try self.lower_type(loc.ty);
+            let r = fl.alloc_reg(vt.clone());
+            fl.local_to_reg[li] = r;
+            params.push(move vt);
+        }
+    }
+    // 2. Assign registers for non-param locals (including local 0 = return slot).
+    for (li in 0..nlocals) {
+        let loc = unsafe { (*body_ptr).locals[li] };
+        if (!loc.is_param) {
+            let vt = try self.lower_type(loc.ty);
+            let r = fl.alloc_reg(vt);
+            fl.local_to_reg[li] = r;
+        }
+    }
+    let ret_vt = try self.lower_type(unsafe { (*body_ptr).ret_ty });
+
+    // Initialize local 0 to Void when returning Void so Ret always reads a valid slot.
+    if ((ret_vt is .Void) && nlocals > 0) {
+        fl.emit(.LoadVoid, fl.local_to_reg[0], 0, 0, 0);
+    }
+
+    // 3. Lower every basic block in order.
+    for (bi in 0..nblocks) {
+        fl.block_pcs[bi] = fl.code.len();
+        let ns = unsafe { (*body_ptr).blocks[bi].stmts.len() };
+        for (si in 0..ns) {
+            let st = unsafe { (*body_ptr).blocks[bi].stmts[si] };
+            match (st.kind) {
+                .Assign(a) => try fl.lower_assign(a.dst, a.rvalue),
+                .Drop(_) => {}, // VmHeap manages all handles safely
+                .ScopeDrop(_) => {},
+                .CheckBounds(_) => {}, // VM ListGet/ListSet/StrSlice are always bounds-checked
+                .Panic(pn) => {
+                    var mreg: u16 = 0;
+                    if let (mop = pn.msg) {
+                        mreg = try fl.eval_operand(mop);
+                    } else {
+                        let sidx = self.add_str(pn.kind);
+                        mreg = fl.alloc_reg(.Str);
+                        fl.emit(.LoadStr, mreg, 0, 0, sidx);
+                    }
+                    fl.emit(.Trap, 0, mreg, 0, 0);
+                },
+                _ => fail "unsupported KIR statement in verified VM bytecode",
+            }
+        }
+        let term = unsafe { (*body_ptr).blocks[bi].term };
+        match (term) {
+            .Goto(g) => {
+                fl.emit_jmp(g.target);
+            },
+            .Branch(br) => {
+                let cr = try fl.eval_operand(br.cond);
+                fl.emit_jmp_if_false(cr, br.false_bb);
+                fl.emit_jmp(br.true_bb);
+            },
+            .Return => {
+                fl.emit(.Ret, 0, fl.local_to_reg[0], 0, 0);
+            },
+            .Unreachable => {
+                let sidx = self.add_str("unreachable");
+                let mr = fl.alloc_reg(.Str);
+                fl.emit(.LoadStr, mr, 0, 0, sidx);
+                fl.emit(.Trap, 0, mr, 0, 0);
+            },
+            .Call(cl) => {
+                if let (ext_name = cl.callee_extern) {
+                    fail fmt.str("extern call '{}' is not allowed in verified VM bytecode", ext_name);
+                } else {
+                    // Check if callee is a registered host function stub from our prelude.
+                    let cbody_sym_id = unsafe { (*self.kir).bodies[cl.callee_fn as usize].sym_id };
+                    var host_match: ?u32 = null;
+                    if ((cbody_sym_id as usize) < unsafe { (*self.checked).syms.len() }) {
+                        let csym = unsafe { (*self.checked).syms[cbody_sym_id as usize] };
+                        if (csym.kind == .Fn) {
+                            host_match = self.find_host_idx(csym.name);
+                        }
+                    }
+                    if let (hidx = host_match) {
+                        let nargs = cl.args_len as usize;
+                        var aregs = List[u16].with_capacity(nargs);
+                        for (ai in 0..nargs) {
+                            let aop = unsafe { (*body_ptr).call_args[(cl.args_start as usize) + ai] };
+                            aregs.push(try fl.eval_operand(aop));
+                        }
+                        let base = fl.reg_types.len() as u16;
+                        for (ai in 0..nargs) {
+                            let pt = self.prog.hosts[hidx as usize].params[ai].clone();
+                            let sr = fl.alloc_reg(pt);
+                            fl.emit(.Move, sr, aregs[ai], 0, 0);
+                        }
+                        let hret = self.prog.hosts[hidx as usize].ret_type.clone();
+                        let dst_r: u16 = if (cl.dst.nproj == 0 && cl.dst.base_kind == .Local) fl.local_to_reg[cl.dst.base as usize] else fl.alloc_reg(hret);
+                        fl.emit(.CallHost, dst_r, base, nargs as u16, hidx as i64);
+                        if (cl.dst.nproj > 0) { try fl.store_to_place(cl.dst, dst_r); }
+                        fl.emit_jmp(cl.next_bb);
+                    } else {
+                        let handled = try fl.try_lower_stdlib_call(cl.callee_fn, cl.args_start, cl.args_len, cl.dst);
+                        if (!handled) {
+                            let callee_vm = self.enqueue_fn(cl.callee_fn);
+                            let nargs = cl.args_len as usize;
+                            var aregs = List[u16].with_capacity(nargs);
+                            for (ai in 0..nargs) {
+                                let aop = unsafe { (*body_ptr).call_args[(cl.args_start as usize) + ai] };
+                                aregs.push(try fl.eval_operand(aop));
+                            }
+                            let base = fl.reg_types.len() as u16;
+                            for (ai in 0..nargs) {
+                                let avt = fl.reg_types[aregs[ai] as usize].clone();
+                                let sr = fl.alloc_reg(avt);
+                                fl.emit(.Move, sr, aregs[ai], 0, 0);
+                            }
+                            let dst_vt = try self.lower_type(cl.dst.ty);
+                            let dst_r: u16 = if (cl.dst.nproj == 0 && cl.dst.base_kind == .Local) fl.local_to_reg[cl.dst.base as usize] else fl.alloc_reg(dst_vt);
+                            fl.emit(.Call, dst_r, base, nargs as u16, callee_vm as i64);
+                            if (cl.dst.nproj > 0) { try fl.store_to_place(cl.dst, dst_r); }
+                        }
+                        fl.emit_jmp(cl.next_bb);
+                    }
+                }
+            },
+            _ => fail "unsupported KIR terminator in verified VM bytecode",
+        }
+    }
+
+    // 4. Patch all jump targets.
+    for (pj in fl.pending_jumps) {
+        fl.code[pj.inst_idx].imm = fl.block_pcs[pj.target_bb as usize] as i64;
+    }
+
+    // 5. Ensure function physically ends with Ret or Trap (verifier invariant).
+    if (fl.code.len() == 0 || (fl.code[fl.code.len() - 1].op != .Ret && fl.code[fl.code.len() - 1].op != .Trap)) {
+        let sidx = self.add_str("unreachable");
+        let mr = fl.alloc_reg(.Str);
+        fl.emit(.LoadStr, mr, 0, 0, sidx);
+        fl.emit(.Trap, 0, mr, 0, 0);
+    }
+
+    self.prog.fns[vm_fn_idx as usize].params = move params;
+    self.prog.fns[vm_fn_idx as usize].ret_type = move ret_vt;
+    self.prog.fns[vm_fn_idx as usize].reg_types = move fl.reg_types;
+    self.prog.fns[vm_fn_idx as usize].code = move fl.code;
+}
+
+/// Generate a tiny trusted prelude declaring each registered host capability
+/// as a safe BunnyHopper wrapper around `extern fn __bhopvm_host_<name>`.
+fn valtype_to_bhop(t: ValType) str {
+    return match (t) {
+        .Void => "void",
+        .Int => "i64",
+        .Float => "f64",
+        .Bool => "bool",
+        .Str => "str",
+        .List(elem) => fmt.str("List[{}]", valtype_to_bhop(elem)),
+        .Map(v) => fmt.str("Map[str, {}]", valtype_to_bhop(v)),
+        .Opt(inner) => fmt.str("?{}", valtype_to_bhop(inner)),
+        .Res(r) => fmt.str("{} ! {}", valtype_to_bhop(r.ok), valtype_to_bhop(r.err)),
+        _ => "i64",
+    };
+}
+
+/// Generate a pure safe BunnyHopper prelude declaring each registered host
+/// capability as a typed stub function (intercepted as `Op.CallHost` during
+/// KIR-to-bytecode lowering). Zero `extern fn`, zero `unsafe`.
+fn generate_kir_vm_prelude(hosts: []HostFn, main_ret: str) str {
+    var sb = StringBuilder.new();
+    for (h in hosts) {
+        sb.push(fmt.str("fn {}(", h.sig.name));
+        for (pi, pt in h.sig.params) {
+            if (pi > 0) { sb.push(", "); }
+            sb.push(fmt.str("p{}: {}", pi, valtype_to_bhop(pt)));
+        }
+        if (h.sig.ret_type is .Void) {
+            sb.push(") {\n");
+        } else {
+            sb.push(fmt.str(") {} {{\n", valtype_to_bhop(h.sig.ret_type)));
+        }
+        for (pi in 0..h.sig.params.len()) {
+            sb.push(fmt.str("    _ = p{};\n", pi));
+        }
+        sb.push("    panic(\"__bhopvm_host\");\n}\n");
+    }
+    if (main_ret == "" || main_ret == "void") {
+        sb.push("pub fn main() { __bhopvm_user_main(); }\n");
+    } else {
+        sb.push("pub fn main() { _ = __bhopvm_user_main(); }\n");
+    }
+    return sb.finish();
+}
+
+/// Lower a prepared `pkg/compiler` `KirModule` into a `pkg/bhopvm` `Program`
+/// ready for independent verification via `verify(prog)` and execution in
+/// `vm.bhop` / Tier-0 / Tier-1 JIT.
+pub fn lower_kir_to_vm(prep: compiler.PreparedKir, hosts: []HostFn, entry_name: str) Program ! str {
+    var host_sigs = List[HostSig].with_capacity(hosts.len());
+    for (h in hosts) {
+        var ps = List[ValType].with_capacity(h.sig.params.len());
+        for (pt in h.sig.params) { ps.push(pt.clone()); }
+        host_sigs.push(HostSig{ name = h.sig.name, params = move ps, ret_type = h.sig.ret_type.clone() });
+    }
+    var host_list = List[HostFn].with_capacity(hosts.len());
+    for (h in hosts) {
+        var ps = List[ValType].with_capacity(h.sig.params.len());
+        for (pt in h.sig.params) { ps.push(pt.clone()); }
+        host_list.push(HostFn{
+            sig = HostSig{ name = h.sig.name, params = move ps, ret_type = h.sig.ret_type.clone() },
+            handler = h.handler,
+        });
+    }
+
+    var ctx = LowerCtx{
+        kir = unsafe { ptr_of(prep.kir) },
+        checked = unsafe { ptr_of(prep.checked) },
+        hosts = unsafe { ptr_of(host_list) },
+        prog = Program{
+            structs = List[StructProto].new(),
+            enums = List[EnumProto].new(),
+            hosts = move host_sigs,
+            fns = List[FnProto].new(),
+            strings = List[str].new(),
+            floats = List[f64].new(),
+            entry = 0,
+        },
+        struct_keys = List[u32].new(),
+        struct_vals = List[u32].new(),
+        enum_keys = List[u32].new(),
+        enum_vals = List[u32].new(),
+        fn_keys = List[u32].new(),
+        fn_vals = List[u32].new(),
+        fn_queue = List[u32].new(),
+    };
+
+    var entry_kir: ?u32 = null;
+    for (bi, b in prep.kir.bodies) {
+        if (b.name == entry_name || b.name.ends_with(entry_name)) {
+            entry_kir = bi as u32;
+            break;
+        }
+    }
+    let ek = entry_kir ?? fail fmt.str("entry function '{}' not found in KIR", entry_name);
+    ctx.prog.entry = ctx.enqueue_fn(ek);
+
+    var qi: usize = 0;
+    while (qi < ctx.fn_queue.len()) {
+        let kidx = ctx.fn_queue[qi];
+        let vidx = lookup_u32_pair(ctx.fn_keys[..], ctx.fn_vals[..], kidx)!;
+        try ctx.lower_body(kidx, vidx);
+        qi += 1;
+    }
+
+    return move ctx.prog;
+}
+
+/// Compile a BunnyHopper script through `pkg/compiler` (`SandboxPolicy` + `sema`
+/// + `KIR`), lower KIR to verified `pkg/bhopvm` bytecode, run the independent
+/// static bytecode verifier `verify(prog)`, and execute via `vm.bhop` (interpreter
+/// or Tier-0/Tier-1 JIT).
+pub fn Vm.compile_kir_program(mut self, source: str) Program ! VmError {
+    let info = compiler.inspect_script_main(source, "__bhopvm_user_main") catch (msg) {
+        fail .Compile(CompileError{ line = 1, col = 1, message = msg });
+    };
+    if (!info.found) {
+        fail .Compile(CompileError{ line = 1, col = 1, message = "script must define a `fn main()` entry point" });
+    }
+    let prelude = generate_kir_vm_prelude(self.hosts[..], info.ret_type_text);
+    let opts = compiler.ScriptCompileOptions{
+        sandbox = true,
+        policy = compiler.SandboxPolicy.default(),
+        optimize = self.config.optimize,
+        advanced_lir = false,
+    };
+    let std_dir = compiler.resolve_std_dir();
+    let prep = compiler.prepare_script_kir(
+        move info.ast,
+        source,
+        prelude,
+        std_dir,
+        opts,
+        mut self.std_cache,
+    ) catch (msg) {
+        fail .Compile(CompileError{ line = 1, col = 1, message = msg });
+    };
+    let prog = lower_kir_to_vm(move prep, self.hosts[..], "__bhopvm_user_main") catch (msg) {
+        fail .Compile(CompileError{ line = 1, col = 1, message = msg });
+    };
+    verify(prog) catch (ve) fail .Verify(ve);
+    return move prog;
+}
+
+/// Compile via `pkg/compiler` KIR -> verified bytecode, and execute in the
+/// handle-heap interpreter (`vm.bhop`).
+pub fn Vm.eval_kir(mut self, source: str) RunResult ! VmError {
+    let prog = try self.compile_kir_program(source);
+    return try self.run(prog);
+}
+
+/// Compile via `pkg/compiler` KIR -> verified bytecode, and execute with the
+/// tiered JIT (`jit.bhop`: Tier-0 baseline + Tier-1 optimizing JIT).
+pub fn Vm.eval_kir_jit(mut self, source: str) RunResult ! VmError {
+    let prog = try self.compile_kir_program(source);
+    return try self.run_jit(prog);
+}
