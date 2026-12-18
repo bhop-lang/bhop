@@ -46,8 +46,10 @@ cache.
 
 ## Build and run
 
-BunnyHopper is built from source using its bootstrap compiler, **`bhopc`** (written in
-C11, so you don't need an existing BunnyHopper compiler to get started). All commands
+BunnyHopper's self-hosted compiler (**`build/bhopc`**) is bootstrapped from source
+using a small C11 seed compiler (`make bootstrap`), then compiled through Stage 1,
+Stage 2, and Stage 3—verifying that Stage 2 and Stage 3 produce bit-identical
+object files before linking the final standalone `build/bhopc` binary. All commands
 below run from the root of this repository.
 
 ### macOS
@@ -64,7 +66,7 @@ Then build the compiler:
 make -j4
 ```
 
-This creates `bootstrap/build/bhopc`.
+This builds and verifies the Stage-3 self-hosted compiler at `build/bhopc`.
 
 ### Linux
 
@@ -80,7 +82,7 @@ Then build the compiler:
 make -j4
 ```
 
-This creates `bootstrap/build/bhopc`.
+This builds and verifies the Stage-3 self-hosted compiler at `build/bhopc`.
 
 ### Windows (ARM64)
 
@@ -122,8 +124,8 @@ pub fn main() {
 Check the program for errors, build an executable, and run it:
 
 ```sh
-./bootstrap/build/bhopc check hello.bhop
-./bootstrap/build/bhopc build hello.bhop -o hello
+./build/bhopc check hello.bhop
+./build/bhopc build hello.bhop -o hello
 ./hello
 ```
 
