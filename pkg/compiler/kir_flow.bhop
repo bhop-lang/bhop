@@ -1,4 +1,5 @@
 // pkg/compiler: KIR CFG flow checking & drop elaboration.
+import "std/fmt";
 
 // =========================================================================
 // KIR CFG Flow Analysis (Definite Assignment, Partial-Field Moves, Drops)
@@ -267,6 +268,28 @@ fn flow_transfer_block(
 
 /// Run CFG flow analysis (definite assignment + partial-field move checking) and
 /// elaborate `Drop` statements (with drop flags for conditionally-moved fields) on `kir`.
+struct KirFlowBucketResult {
+    bodies: List[KirBody];
+    diags: DiagBag;
+}
+
+fn run_kir_flow_bucket(
+    bodies_in: move List[KirBody],
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    sym_to_fn_idx: []u32,
+    sym_variants: []SymVariant,
+    struct_has_own_drop: []bool
+) KirFlowBucketResult {
+    var bodies = move bodies_in;
+    var diags = DiagBag.new();
+    for (mut body in bodies) {
+        elaborate_kir_body_flow(mut body, types, syms, sym_fields, sym_to_fn_idx, sym_variants, struct_has_own_drop, mut diags);
+    }
+    return KirFlowBucketResult{ bodies = move bodies, diags = move diags };
+}
+
 pub fn check_and_elaborate_kir_flow(
     kir: mut KirModule,
     _types: TypeStore,
@@ -274,41 +297,110 @@ pub fn check_and_elaborate_kir_flow(
     sym_fields: []SymField,
     diags: mut DiagBag
 ) {
+    check_and_elaborate_kir_flow_with_jobs(mut kir, _types, syms, sym_fields, mut diags, 0);
+}
+
+pub fn check_and_elaborate_kir_flow_with_jobs(
+    kir: mut KirModule,
+    _types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    diags: mut DiagBag,
+    jobs: usize
+) {
     let types = kir.types.clone_store();
     for (body in kir.bodies) { if (!validate_assembly(body, mut diags)) { return; } }
-    for (bi in 0..kir.bodies.len()) {
-        let nb = kir.bodies[bi].blocks.len();
-        if (nb == 0) { continue; }
+
+    // Precompute `struct_has_own_drop[sym_id]` in O(|syms|) instead of scanning all symbols per local.
+    var drop_owners = Map[str, bool].new();
+    for (s in syms) {
+        if (s.kind == .Method && s.name == "drop") {
+            _ = drop_owners.insert(fmt.str("{}:{}", s.mod_id, s.owner_name), true);
+        }
+    }
+    var struct_has_own_drop = List[bool].with_capacity(syms.len());
+    for (s in syms) {
+        let has_d = s.kind == .Struct && drop_owners.contains(fmt.str("{}:{}", s.mod_id, s.name));
+        struct_has_own_drop.push(has_d);
+    }
+
+    let nbodies = kir.bodies.len();
+    let nw = effective_worker_count(jobs, nbodies, 16);
+    if (nw <= 1) {
+        for (bi in 0..nbodies) {
+            elaborate_kir_body_flow(mut kir.bodies[bi], types, syms, sym_fields, kir.sym_to_fn_idx[..], kir.sym_variants[..], struct_has_own_drop[..], mut diags);
+        }
+    } else {
+        var all_bodies = take(mut kir.bodies);
+        var buckets = List[List[KirBody]].with_capacity(nw);
+        for (_ in 0..nw) { buckets.push(List[KirBody].with_capacity(nbodies / nw + 1)); }
+        while (all_bodies.len() > 0) {
+            let idx = all_bodies.len() - 1;
+            buckets[idx % nw].push(all_bodies.pop()!);
+        }
+        var done_bodies = List[List[KirBody]].with_capacity(nw);
+        var done_diags = List[DiagBag].with_capacity(nw);
+        scope {
+            var handles = List[Task[KirFlowBucketResult]].with_capacity(nw);
+            for (b in move buckets) {
+                handles.push(spawn (stack = 4 * 1024 * 1024) run_kir_flow_bucket(
+                    move b, types, syms, sym_fields, kir.sym_to_fn_idx[..], kir.sym_variants[..], struct_has_own_drop[..]
+                ));
+            }
+            for (h in move handles) {
+                let res = h.join();
+                done_bodies.push(move res.bodies);
+                done_diags.push(move res.diags);
+            }
+        }
+        var out = List[KirBody].with_capacity(nbodies);
+        for (i in 0..nbodies) {
+            out.push(done_bodies[i % nw].pop()!);
+        }
+        kir.bodies = move out;
+        for (db in done_diags) {
+            for (d in db.items) { diags.items.push(d); }
+        }
+    }
+    analyze_kir_effects(mut kir);
+}
+
+fn elaborate_kir_body_flow(
+    body: mut KirBody,
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    sym_to_fn_idx: []u32,
+    sym_variants: []SymVariant,
+    struct_has_own_drop: []bool,
+    diags: mut DiagBag
+) {
+        let nb = body.blocks.len();
+        if (nb == 0) { return; }
 
         // Build per-local/per-field flow slots for all user locals
-        let nloc = kir.bodies[bi].locals.len();
+        let nloc = body.locals.len();
         var local_slot_start = List[usize].with_capacity(nloc);
         var local_slot_count = List[usize].with_capacity(nloc);
         var slots = List[FlowSlotInfo].new();
 
         for (li in 0..nloc) {
-            let loc = kir.bodies[bi].locals[li];
+            let loc = body.locals[li];
             local_slot_start.push(slots.len());
             if (!loc.is_user) {
                 local_slot_count.push(0);
                 continue;
             }
-            let whole_drop = kir_find_drop_fn(types, syms, kir.sym_to_fn_idx[..], loc.ty);
-            let whole_needs = kir_type_needs_drop(types, syms, sym_fields, kir.sym_variants[..], loc.ty, 0);
+            let whole_drop = kir_find_drop_fn(types, syms, sym_to_fn_idx, loc.ty);
+            let whole_needs = kir_type_needs_drop(types, syms, sym_fields, sym_variants, loc.ty, 0);
             if (whole_drop == SYM_NONE && (loc.ty as usize) < types.items.len() && types.items[loc.ty as usize].kind == .Struct && (types.items[loc.ty as usize].a as usize) < syms.len()) {
                 let ssym = syms[types.items[loc.ty as usize].a as usize];
-                var has_own_drop = false;
-                for (s in syms) {
-                    if (s.kind == .Method && s.mod_id == ssym.mod_id && s.owner_name == ssym.name && s.name == "drop") {
-                        has_own_drop = true;
-                        break;
-                    }
-                }
+                let has_own_drop = struct_has_own_drop[types.items[loc.ty as usize].a as usize];
                 if (!has_own_drop && ssym.field_len > 0) {
                     for (fi in 0..(ssym.field_len as usize)) {
                         let fty = kir_struct_field_ty(types, loc.ty, sym_fields[(ssym.field_start as usize) + fi].ty);
-                        let fdrop = kir_find_drop_fn(types, syms, kir.sym_to_fn_idx[..], fty);
-                        let fneeds = kir_type_needs_drop(types, syms, sym_fields, kir.sym_variants[..], fty, 0);
+                        let fdrop = kir_find_drop_fn(types, syms, sym_to_fn_idx, fty);
+                        let fneeds = kir_type_needs_drop(types, syms, sym_fields, sym_variants, fty, 0);
                         slots.push(FlowSlotInfo{
                             local_id = li as u32,
                             field_idx = fi as u32,
@@ -326,14 +418,14 @@ pub fn check_and_elaborate_kir_flow(
                 let pt = types.items[loc.ty as usize];
                 let esym = syms[pt.a as usize];
                 let vi = pt.n as usize;
-                if ((esym.var_start as usize) + vi < kir.sym_variants.len()) {
-                    let sv = kir.sym_variants[(esym.var_start as usize) + vi];
+                if ((esym.var_start as usize) + vi < sym_variants.len()) {
+                    let sv = sym_variants[(esym.var_start as usize) + vi];
                     if (sv.kind == .Struct && sv.field_len > 0) {
                         for (fi in 0..(sv.field_len as usize)) {
                             let fty = kir_struct_field_ty(types, loc.ty, sym_fields[(sv.field_start as usize) + fi].ty);
-                            let fdrop = kir_find_drop_fn(types, syms, kir.sym_to_fn_idx[..], fty);
-                            let fneeds = kir_enum_field_is_indirect(types, syms, sym_fields, kir.sym_variants[..], fty, loc.ty) ||
-                                kir_type_needs_drop(types, syms, sym_fields, kir.sym_variants[..], fty, 0);
+                            let fdrop = kir_find_drop_fn(types, syms, sym_to_fn_idx, fty);
+                            let fneeds = kir_enum_field_is_indirect(types, syms, sym_fields, sym_variants, fty, loc.ty) ||
+                                kir_type_needs_drop(types, syms, sym_fields, sym_variants, fty, 0);
                             slots.push(FlowSlotInfo{
                                 local_id = li as u32,
                                 field_idx = fi as u32,
@@ -352,8 +444,8 @@ pub fn check_and_elaborate_kir_flow(
                 let tt = types.items[loc.ty as usize];
                 for (fi in 0..(tt.list_len as usize)) {
                     let fty = types.list_pool[(tt.list_start as usize) + fi];
-                    let fdrop = kir_find_drop_fn(types, syms, kir.sym_to_fn_idx[..], fty);
-                    let fneeds = kir_type_needs_drop(types, syms, sym_fields, kir.sym_variants[..], fty, 0);
+                    let fdrop = kir_find_drop_fn(types, syms, sym_to_fn_idx, fty);
+                    let fneeds = kir_type_needs_drop(types, syms, sym_fields, sym_variants, fty, 0);
                     slots.push(FlowSlotInfo{
                         local_id = li as u32,
                         field_idx = fi as u32,
@@ -379,7 +471,7 @@ pub fn check_and_elaborate_kir_flow(
         }
 
         let ns = slots.len();
-        if (ns == 0) { continue; }
+        if (ns == 0) { return; }
 
         // Forward dataflow fixpoint over blocks (plus conservative `may_live_in` bitset
         // tracking whether a slot could be initialized and unmoved on ANY path reaching `b`,
@@ -394,7 +486,7 @@ pub fn check_and_elaborate_kir_flow(
         for (_ in 0..nb) { reachable.push(false); }
         reachable[0] = true;
         for (si in 0..ns) {
-            let loc = kir.bodies[bi].locals[slots[si].local_id as usize];
+            let loc = body.locals[slots[si].local_id as usize];
             if (loc.is_param) { in_state[si] = FLOW_LIVE; may_live_in[si] = true; }
         }
 
@@ -411,12 +503,12 @@ pub fn check_and_elaborate_kir_flow(
                 if (!queued[b]) { continue; }
                 queued[b] = false;
                 for (si in 0..ns) { work[si] = in_state[b * ns + si]; may_work[si] = may_live_in[b * ns + si]; }
-                flow_transfer_block(kir.bodies[bi], b, slots[..], local_slot_start[..], local_slot_count[..], mut work[..], false, mut diags);
-                flow_may_live_block(kir.bodies[bi], b, local_slot_start[..], local_slot_count[..], mut may_work[..]);
+                flow_transfer_block(body, b, slots[..], local_slot_start[..], local_slot_count[..], mut work[..], false, mut diags);
+                flow_may_live_block(body, b, local_slot_start[..], local_slot_count[..], mut may_work[..]);
 
                 var successors = [2]u32{ 0, 0 };
                 var count: usize = 0;
-                match (kir.bodies[bi].blocks[b].term) {
+                match (body.blocks[b].term) {
                     .Goto(g) => { successors[0] = g.target; count = 1; },
                     .Call(c) => { successors[0] = c.next_bb; count = 1; },
                     .CallIndirect(ci) => { successors[0] = ci.next_bb; count = 1; },
@@ -453,18 +545,18 @@ pub fn check_and_elaborate_kir_flow(
         for (b in 0..nb) {
             if (!reachable[b]) { continue; }
             for (si in 0..ns) { work[si] = in_state[b * ns + si]; }
-            flow_transfer_block(kir.bodies[bi], b, slots[..], local_slot_start[..], local_slot_count[..], mut work[..], true, mut diags);
+            flow_transfer_block(body, b, slots[..], local_slot_start[..], local_slot_count[..], mut work[..], true, mut diags);
         }
 
         // Drop elaboration: allocate drop flags for owned slots (user locals and `move` params,
         // NOT borrowed `self`/`mut self`/read params) that have a `drop` method.
         var has_any_drop = false;
         for (si in 0..ns) {
-            let sl_loc = kir.bodies[bi].locals[slots[si].local_id as usize];
+            let sl_loc = body.locals[slots[si].local_id as usize];
             let is_owned_by_callee = (!sl_loc.is_param || sl_loc.is_move_param) && !sl_loc.by_pointer;
             if (is_owned_by_callee && slots[si].needs_drop) {
-                let fl_id = kir.bodies[bi].locals.len() as u32;
-                kir.bodies[bi].locals.push(KirLocal{
+                let fl_id = body.locals.len() as u32;
+                body.locals.push(KirLocal{
                     id = fl_id,
                     name = "_drop_flag",
                     ty = TY_BOOL,
@@ -480,13 +572,13 @@ pub fn check_and_elaborate_kir_flow(
                 has_any_drop = true;
             }
         }
-        if (!has_any_drop) { continue; }
+        if (!has_any_drop) { return; }
 
         // Initialize drop flags in block 0 (1 for params, 0 for uninit locals)
         var init_stmts = List[KirStmt].new();
         for (si in 0..ns) {
             if (slots[si].flag_local == KIR_LOCAL_NONE) { continue; }
-            let loc = kir.bodies[bi].locals[slots[si].local_id as usize];
+            let loc = body.locals[slots[si].local_id as usize];
             let init_v = loc.is_param;
             init_stmts.push(KirStmt{
                 kind = .Assign{
@@ -496,16 +588,16 @@ pub fn check_and_elaborate_kir_flow(
                 span = loc.span,
             });
         }
-        for (old_st in kir.bodies[bi].blocks[0].stmts) { init_stmts.push(old_st); }
-        kir.bodies[bi].blocks[0].stmts = move init_stmts;
+        for (old_st in body.blocks[0].stmts) { init_stmts.push(old_st); }
+        body.blocks[0].stmts = move init_stmts;
 
         // Maintain drop flags, overwrite drops, and ScopeDrop expansion
         var b: usize = 0;
         let orig_nb = nb;
         while (b < orig_nb) {
             for (si in 0..ns) { may_work[si] = may_live_in[b * ns + si]; }
-            let old_stmts = take(mut kir.bodies[bi].blocks[b].stmts);
-            let old_term = kir.bodies[bi].blocks[b].term;
+            let old_stmts = take(mut body.blocks[b].stmts);
+            let old_term = body.blocks[b].term;
             var cur_b = b;
             for (st in old_stmts) {
                 if let (.ScopeDrop(sd) = st.kind) {
@@ -523,38 +615,38 @@ pub fn check_and_elaborate_kir_flow(
                             may_work[s0 + k] = false;
                             var drop_p = KirPlace.local(sl.local_id, sl.ty);
                             if (sl.field_idx != 0xFFFFFFFF) {
-                                let pstart = kir.bodies[bi].projs.len() as u32;
-                                kir.bodies[bi].projs.push(KirProj{ kind = if (sl.is_tuple) .Tuple else .Field, a = sl.field_idx, b = 0 });
+                                let pstart = body.projs.len() as u32;
+                                body.projs.push(KirProj{ kind = if (sl.is_tuple) .Tuple else .Field, a = sl.field_idx, b = 0 });
                                 drop_p = KirPlace{ base_kind = .Local, base = sl.local_id, first_proj = pstart, nproj = 1, ty = sl.ty };
                             }
-                            let drop_bb = kir.bodies[bi].blocks.len() as u32;
-                            kir.bodies[bi].blocks.push(KirBlock.new(drop_bb));
-                            let cont_bb = kir.bodies[bi].blocks.len() as u32;
-                            kir.bodies[bi].blocks.push(KirBlock.new(cont_bb));
-                            kir.bodies[bi].blocks[cur_b].term = .Branch{
+                            let drop_bb = body.blocks.len() as u32;
+                            body.blocks.push(KirBlock.new(drop_bb));
+                            let cont_bb = body.blocks.len() as u32;
+                            body.blocks.push(KirBlock.new(cont_bb));
+                            body.blocks[cur_b].term = .Branch{
                                 cond = .Copy{ place = KirPlace.local(sl.flag_local, TY_BOOL) },
                                 true_bb = drop_bb,
                                 false_bb = cont_bb,
                             };
-                            kir.bodies[bi].blocks[drop_bb as usize].stmts.push(KirStmt{
+                            body.blocks[drop_bb as usize].stmts.push(KirStmt{
                                 kind = .Assign{ dst = KirPlace.local(sl.flag_local, TY_BOOL), rvalue = .Use{ op = .ConstBool{ val = false } } },
                                 span = st.span,
                             });
-                            kir.bodies[bi].blocks[drop_bb as usize].stmts.push(KirStmt{
+                            body.blocks[drop_bb as usize].stmts.push(KirStmt{
                                 kind = .Drop{ place = drop_p, drop_fn = sl.drop_fn },
                                 span = st.span,
                             });
-                            kir.bodies[bi].blocks[drop_bb as usize].term = .Goto{ target = cont_bb };
+                            body.blocks[drop_bb as usize].term = .Goto{ target = cont_bb };
                             cur_b = cont_bb as usize;
                         }
                     }
                     continue;
                 }
                 if let (.Assign(a) = st.kind) {
-                    let (d0, dn) = kir_place_slot_range(kir.bodies[bi], local_slot_start[..], local_slot_count[..], a.dst);
+                    let (d0, dn) = kir_place_slot_range(body, local_slot_start[..], local_slot_count[..], a.dst);
                     var dst_has_flag = false;
                     let is_direct_dst = a.dst.base_kind == .Local && (a.dst.base as usize) < local_slot_count.len() &&
-                        (a.dst.nproj == 0 || (a.dst.nproj == 1 && local_slot_count[a.dst.base as usize] > 1 && kir.bodies[bi].projs[a.dst.first_proj as usize].kind == .Field));
+                        (a.dst.nproj == 0 || (a.dst.nproj == 1 && local_slot_count[a.dst.base as usize] > 1 && body.projs[a.dst.first_proj as usize].kind == .Field));
                     if (is_direct_dst) {
                         for (k in 0..dn) {
                             if (slots[d0 + k].flag_local != KIR_LOCAL_NONE && may_work[d0 + k]) { dst_has_flag = true; break; }
@@ -562,20 +654,20 @@ pub fn check_and_elaborate_kir_flow(
                     }
                     if (dst_has_flag) {
                         // Evaluate RHS into a fresh temp, clear Move flags, drop old dst if live, then store temp into dst!
-                        let tmp_id = kir.bodies[bi].locals.len() as u32;
-                        kir.bodies[bi].locals.push(KirLocal{
+                        let tmp_id = body.locals.len() as u32;
+                        body.locals.push(KirLocal{
                             id = tmp_id, name = "_ovw_tmp", ty = a.dst.ty,
                             is_param = false, is_mut = true, is_move_param = false, is_user = false,
                             is_workgroup = false, is_flag = false, span = st.span,
                         });
                         let tmp_p = KirPlace.local(tmp_id, a.dst.ty);
-                        kir.bodies[bi].blocks[cur_b].stmts.push(KirStmt{
+                        body.blocks[cur_b].stmts.push(KirStmt{
                             kind = .Assign{ dst = tmp_p, rvalue = a.rvalue },
                             span = st.span,
                         });
                         var clr = List[KirStmt].new();
-                        flow_emit_clear_rvalue_moves(kir.bodies[bi], slots[..], local_slot_start[..], local_slot_count[..], a.rvalue, st.span, mut clr);
-                        for (cst in clr) { kir.bodies[bi].blocks[cur_b].stmts.push(cst); }
+                        flow_emit_clear_rvalue_moves(body, slots[..], local_slot_start[..], local_slot_count[..], a.rvalue, st.span, mut clr);
+                        for (cst in clr) { body.blocks[cur_b].stmts.push(cst); }
                         // Guarded drop of old dst slots in reverse order
                         var k = dn;
                         while (k > 0) {
@@ -584,76 +676,76 @@ pub fn check_and_elaborate_kir_flow(
                             if (sl.flag_local == KIR_LOCAL_NONE) { continue; }
                             var drop_p = KirPlace.local(sl.local_id, sl.ty);
                             if (sl.field_idx != 0xFFFFFFFF) {
-                                let pstart = kir.bodies[bi].projs.len() as u32;
-                                kir.bodies[bi].projs.push(KirProj{ kind = if (sl.is_tuple) .Tuple else .Field, a = sl.field_idx, b = 0 });
+                                let pstart = body.projs.len() as u32;
+                                body.projs.push(KirProj{ kind = if (sl.is_tuple) .Tuple else .Field, a = sl.field_idx, b = 0 });
                                 drop_p = KirPlace{ base_kind = .Local, base = sl.local_id, first_proj = pstart, nproj = 1, ty = sl.ty };
                             }
-                            let drop_bb = kir.bodies[bi].blocks.len() as u32;
-                            kir.bodies[bi].blocks.push(KirBlock.new(drop_bb));
-                            let cont_bb = kir.bodies[bi].blocks.len() as u32;
-                            kir.bodies[bi].blocks.push(KirBlock.new(cont_bb));
-                            kir.bodies[bi].blocks[cur_b].term = .Branch{
+                            let drop_bb = body.blocks.len() as u32;
+                            body.blocks.push(KirBlock.new(drop_bb));
+                            let cont_bb = body.blocks.len() as u32;
+                            body.blocks.push(KirBlock.new(cont_bb));
+                            body.blocks[cur_b].term = .Branch{
                                 cond = .Copy{ place = KirPlace.local(sl.flag_local, TY_BOOL) },
                                 true_bb = drop_bb,
                                 false_bb = cont_bb,
                             };
-                            kir.bodies[bi].blocks[drop_bb as usize].stmts.push(KirStmt{
+                            body.blocks[drop_bb as usize].stmts.push(KirStmt{
                                 kind = .Drop{ place = drop_p, drop_fn = sl.drop_fn },
                                 span = st.span,
                             });
-                            kir.bodies[bi].blocks[drop_bb as usize].term = .Goto{ target = cont_bb };
+                            body.blocks[drop_bb as usize].term = .Goto{ target = cont_bb };
                             cur_b = cont_bb as usize;
                         }
-                        kir.bodies[bi].blocks[cur_b].stmts.push(KirStmt{
+                        body.blocks[cur_b].stmts.push(KirStmt{
                             kind = .Assign{ dst = a.dst, rvalue = .Use{ op = .Move{ place = tmp_p } } },
                             span = st.span,
                         });
                         for (k2 in 0..dn) {
                             if (slots[d0 + k2].flag_local != KIR_LOCAL_NONE) {
-                                kir.bodies[bi].blocks[cur_b].stmts.push(KirStmt{
+                                body.blocks[cur_b].stmts.push(KirStmt{
                                     kind = .Assign{ dst = KirPlace.local(slots[d0 + k2].flag_local, TY_BOOL), rvalue = .Use{ op = .ConstBool{ val = true } } },
                                     span = st.span,
                                 });
                             }
                         }
                     } else {
-                        kir.bodies[bi].blocks[cur_b].stmts.push(st);
+                        body.blocks[cur_b].stmts.push(st);
                 if let (.OrderedStore(os) = st.kind) {
                     var oclr = List[KirStmt].new();
-                    flow_emit_clear_op_move(kir.bodies[bi], slots[..], local_slot_start[..], local_slot_count[..], os.value, st.span, mut oclr);
-                    for (cst in oclr) { kir.bodies[bi].blocks[cur_b].stmts.push(cst); }
+                    flow_emit_clear_op_move(body, slots[..], local_slot_start[..], local_slot_count[..], os.value, st.span, mut oclr);
+                    for (cst in oclr) { body.blocks[cur_b].stmts.push(cst); }
                 }
                         var clr = List[KirStmt].new();
-                        flow_emit_clear_rvalue_moves(kir.bodies[bi], slots[..], local_slot_start[..], local_slot_count[..], a.rvalue, st.span, mut clr);
-                        for (cst in clr) { kir.bodies[bi].blocks[cur_b].stmts.push(cst); }
+                        flow_emit_clear_rvalue_moves(body, slots[..], local_slot_start[..], local_slot_count[..], a.rvalue, st.span, mut clr);
+                        for (cst in clr) { body.blocks[cur_b].stmts.push(cst); }
                         for (k in 0..dn) {
                             if (slots[d0 + k].flag_local != KIR_LOCAL_NONE) {
-                                kir.bodies[bi].blocks[cur_b].stmts.push(KirStmt{
+                                body.blocks[cur_b].stmts.push(KirStmt{
                                     kind = .Assign{ dst = KirPlace.local(slots[d0 + k].flag_local, TY_BOOL), rvalue = .Use{ op = .ConstBool{ val = true } } },
                                     span = st.span,
                                 });
                             }
                         }
                     }
-                    flow_may_live_stmt(kir.bodies[bi], st, local_slot_start[..], local_slot_count[..], mut may_work[..]);
+                    flow_may_live_stmt(body, st, local_slot_start[..], local_slot_count[..], mut may_work[..]);
                     continue;
                 }
-                kir.bodies[bi].blocks[cur_b].stmts.push(st);
+                body.blocks[cur_b].stmts.push(st);
                 if let (.OrderedStore(os) = st.kind) {
                     var oclr = List[KirStmt].new();
-                    flow_emit_clear_op_move(kir.bodies[bi], slots[..], local_slot_start[..], local_slot_count[..], os.value, st.span, mut oclr);
-                    for (cst in oclr) { kir.bodies[bi].blocks[cur_b].stmts.push(cst); }
+                    flow_emit_clear_op_move(body, slots[..], local_slot_start[..], local_slot_count[..], os.value, st.span, mut oclr);
+                    for (cst in oclr) { body.blocks[cur_b].stmts.push(cst); }
                 }
-                flow_may_live_stmt(kir.bodies[bi], st, local_slot_start[..], local_slot_count[..], mut may_work[..]);
+                flow_may_live_stmt(body, st, local_slot_start[..], local_slot_count[..], mut may_work[..]);
             }
             // Clear flags for Move args and set flags for dst in Call / CallIndirect / CallDyn terminator
             var tclr = List[KirStmt].new();
             match (old_term) {
                 .Call(cl) => {
                     for (ai in 0..(cl.args_len as usize)) {
-                        flow_emit_clear_op_move(kir.bodies[bi], slots[..], local_slot_start[..], local_slot_count[..], kir.bodies[bi].call_args[(cl.args_start as usize) + ai], Span{ file = 0, start = 0, len = 0 }, mut tclr);
+                        flow_emit_clear_op_move(body, slots[..], local_slot_start[..], local_slot_count[..], body.call_args[(cl.args_start as usize) + ai], Span{ file = 0, start = 0, len = 0 }, mut tclr);
                     }
-                    let (d0, dn) = kir_place_slot_range(kir.bodies[bi], local_slot_start[..], local_slot_count[..], cl.dst);
+                    let (d0, dn) = kir_place_slot_range(body, local_slot_start[..], local_slot_count[..], cl.dst);
                     for (k in 0..dn) {
                         if (slots[d0 + k].flag_local != KIR_LOCAL_NONE) {
                             tclr.push(KirStmt{ span = cl.span, kind = .Assign{ dst = KirPlace.local(slots[d0 + k].flag_local, TY_BOOL), rvalue = .Use{ op = .ConstBool{ val = true } } } });
@@ -662,9 +754,9 @@ pub fn check_and_elaborate_kir_flow(
                 },
                 .CallIndirect(ci) => {
                     for (ai in 0..(ci.args_len as usize)) {
-                        flow_emit_clear_op_move(kir.bodies[bi], slots[..], local_slot_start[..], local_slot_count[..], kir.bodies[bi].call_args[(ci.args_start as usize) + ai], Span{ file = 0, start = 0, len = 0 }, mut tclr);
+                        flow_emit_clear_op_move(body, slots[..], local_slot_start[..], local_slot_count[..], body.call_args[(ci.args_start as usize) + ai], Span{ file = 0, start = 0, len = 0 }, mut tclr);
                     }
-                    let (d0, dn) = kir_place_slot_range(kir.bodies[bi], local_slot_start[..], local_slot_count[..], ci.dst);
+                    let (d0, dn) = kir_place_slot_range(body, local_slot_start[..], local_slot_count[..], ci.dst);
                     for (k in 0..dn) {
                         if (slots[d0 + k].flag_local != KIR_LOCAL_NONE) {
                             tclr.push(KirStmt{ span = Span{ file = 0, start = 0, len = 0 }, kind = .Assign{ dst = KirPlace.local(slots[d0 + k].flag_local, TY_BOOL), rvalue = .Use{ op = .ConstBool{ val = true } } } });
@@ -673,9 +765,9 @@ pub fn check_and_elaborate_kir_flow(
                 },
                 .CallDyn(cd) => {
                     for (ai in 0..(cd.args_len as usize)) {
-                        flow_emit_clear_op_move(kir.bodies[bi], slots[..], local_slot_start[..], local_slot_count[..], kir.bodies[bi].call_args[(cd.args_start as usize) + ai], Span{ file = 0, start = 0, len = 0 }, mut tclr);
+                        flow_emit_clear_op_move(body, slots[..], local_slot_start[..], local_slot_count[..], body.call_args[(cd.args_start as usize) + ai], Span{ file = 0, start = 0, len = 0 }, mut tclr);
                     }
-                    let (d0, dn) = kir_place_slot_range(kir.bodies[bi], local_slot_start[..], local_slot_count[..], cd.dst);
+                    let (d0, dn) = kir_place_slot_range(body, local_slot_start[..], local_slot_count[..], cd.dst);
                     for (k in 0..dn) {
                         if (slots[d0 + k].flag_local != KIR_LOCAL_NONE) {
                             tclr.push(KirStmt{ span = Span{ file = 0, start = 0, len = 0 }, kind = .Assign{ dst = KirPlace.local(slots[d0 + k].flag_local, TY_BOOL), rvalue = .Use{ op = .ConstBool{ val = true } } } });
@@ -684,15 +776,15 @@ pub fn check_and_elaborate_kir_flow(
                 },
                 _ => {},
             }
-            for (cst in tclr) { kir.bodies[bi].blocks[cur_b].stmts.push(cst); }
-            kir.bodies[bi].blocks[cur_b].term = old_term;
+            for (cst in tclr) { body.blocks[cur_b].stmts.push(cst); }
+            body.blocks[cur_b].term = old_term;
             b += 1;
         }
 
         // Emit guarded drops before every `.Return` terminator (in reverse slot order)
-        let cur_nb = kir.bodies[bi].blocks.len();
+        let cur_nb = body.blocks.len();
         for (rb in 0..cur_nb) {
-            if (!(kir.bodies[bi].blocks[rb].term is .Return)) { continue; }
+            if (!(body.blocks[rb].term is .Return)) { continue; }
             var cur_b = rb;
             var si_rev = ns;
             while (si_rev > 0) {
@@ -701,34 +793,32 @@ pub fn check_and_elaborate_kir_flow(
                 if (sl.flag_local == KIR_LOCAL_NONE) { continue; }
                 var drop_p = KirPlace.local(sl.local_id, sl.ty);
                 if (sl.field_idx != 0xFFFFFFFF) {
-                    let pstart = kir.bodies[bi].projs.len() as u32;
-                    kir.bodies[bi].projs.push(KirProj{ kind = if (sl.is_tuple) .Tuple else .Field, a = sl.field_idx, b = 0 });
+                    let pstart = body.projs.len() as u32;
+                    body.projs.push(KirProj{ kind = if (sl.is_tuple) .Tuple else .Field, a = sl.field_idx, b = 0 });
                     drop_p = KirPlace{ base_kind = .Local, base = sl.local_id, first_proj = pstart, nproj = 1, ty = sl.ty };
                 }
-                let drop_bb = kir.bodies[bi].blocks.len() as u32;
-                kir.bodies[bi].blocks.push(KirBlock.new(drop_bb));
-                let cont_bb = kir.bodies[bi].blocks.len() as u32;
-                kir.bodies[bi].blocks.push(KirBlock.new(cont_bb));
-                kir.bodies[bi].blocks[cur_b].term = .Branch{
+                let drop_bb = body.blocks.len() as u32;
+                body.blocks.push(KirBlock.new(drop_bb));
+                let cont_bb = body.blocks.len() as u32;
+                body.blocks.push(KirBlock.new(cont_bb));
+                body.blocks[cur_b].term = .Branch{
                     cond = .Copy{ place = KirPlace.local(sl.flag_local, TY_BOOL) },
                     true_bb = drop_bb,
                     false_bb = cont_bb,
                 };
-                kir.bodies[bi].blocks[drop_bb as usize].stmts.push(KirStmt{
+                body.blocks[drop_bb as usize].stmts.push(KirStmt{
                     kind = .Assign{ dst = KirPlace.local(sl.flag_local, TY_BOOL), rvalue = .Use{ op = .ConstBool{ val = false } } },
                     span = Span{ file = 0, start = 0, len = 0 },
                 });
-                kir.bodies[bi].blocks[drop_bb as usize].stmts.push(KirStmt{
+                body.blocks[drop_bb as usize].stmts.push(KirStmt{
                     kind = .Drop{ place = drop_p, drop_fn = sl.drop_fn },
                     span = Span{ file = 0, start = 0, len = 0 },
                 });
-                kir.bodies[bi].blocks[drop_bb as usize].term = .Goto{ target = cont_bb };
-                kir.bodies[bi].blocks[cont_bb as usize].term = .Return;
+                body.blocks[drop_bb as usize].term = .Goto{ target = cont_bb };
+                body.blocks[cont_bb as usize].term = .Return;
                 cur_b = cont_bb as usize;
             }
         }
-    }
-    analyze_kir_effects(mut kir);
 }
 
 fn flow_emit_clear_op_move(

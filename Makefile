@@ -19,7 +19,11 @@ run = $1
 MKHOST = mkdir -p "$(HOST_BUILD)"
 endif
 LAKE ?= lake
+ifeq ($(OS),Windows_NT)
 JOBS ?= 4
+else
+JOBS ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+endif
 PATTERN ?= *
 BENCH ?= *
 BENCH_DIR ?= build/bench
