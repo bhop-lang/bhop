@@ -350,6 +350,19 @@ int main(int argc, char **argv)
     fputs("const char bhop_runtime_notices_text[] = ", out);
     bytes(notices, count + 1);
     free(notices);
+    fputs("\nconst char *bhop_bundle_get_id(void) { return bhop_bundle_id; }\n"
+          "size_t bhop_bundle_get_entry_count(void) { return bhop_bundle_entry_count; }\n"
+          "const char *bhop_bundle_get_entry_path(size_t i) { return i < bhop_bundle_entry_count ? bhop_bundle_entries[i].path : \"\"; }\n"
+          "const uint8_t *bhop_bundle_get_entry_data(size_t i) { return i < bhop_bundle_entry_count ? bhop_bundle_entries[i].data : NULL; }\n"
+          "size_t bhop_bundle_get_entry_len(size_t i) { return i < bhop_bundle_entry_count ? bhop_bundle_entries[i].len : 0; }\n"
+          "const char *bhop_bundle_get_cheatsheet(void) { return bhop_cheatsheet_text; }\n"
+          "const char *bhop_bundle_get_runtime_notices(void) { return bhop_runtime_notices_text; }\n"
+          "size_t bhop_bundle_get_doc_count(void) { return bhop_doc_entry_count; }\n"
+          "const char *bhop_bundle_get_doc_module(size_t i) { return i < bhop_doc_entry_count ? bhop_doc_entries[i].module : \"\"; }\n"
+          "const char *bhop_bundle_get_doc_name(size_t i) { return i < bhop_doc_entry_count ? bhop_doc_entries[i].name : \"\"; }\n"
+          "const char *bhop_bundle_get_doc_kind(size_t i) { return i < bhop_doc_entry_count ? bhop_doc_entries[i].kind : \"\"; }\n"
+          "const char *bhop_bundle_get_doc_signature(size_t i) { return i < bhop_doc_entry_count ? bhop_doc_entries[i].signature : \"\"; }\n"
+          "const char *bhop_bundle_get_doc_text(size_t i) { return i < bhop_doc_entry_count ? bhop_doc_entries[i].doc : \"\"; }\n", out);
     if (ferror(out) || fclose(out)) fatal("cannot finish %s", argv[1]);
 
     /* Directory prerequisites detect additions and removals. Empty rules let

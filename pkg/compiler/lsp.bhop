@@ -1,0 +1,925 @@
+// pkg/compiler: Language Server Protocol (LSP) server over stdio (`bhopc lsp`).
+// Mirrors `bootstrap/src/lsp.c`: JSON-RPC 2.0 framing, in-process diagnostics,
+// formatting, hover, documentSymbol, definition, and completion.
+
+import "std/fmt";
+import "std/fs";
+import "std/fs/path" as paths;
+import "std/io";
+
+// ---- JSON helpers ----------------------------------------------------------
+
+fn lsp_json_escape(s: str) str {
+    var sb = StringBuilder.new();
+    for (ch in s.chars()) {
+        let b = ch as u32;
+        if (b == 34) { sb.push("\\\""); }
+        else if (b == 92) { sb.push("\\\\"); }
+        else if (b == 10) { sb.push("\\n"); }
+        else if (b == 13) { sb.push("\\r"); }
+        else if (b == 9) { sb.push("\\t"); }
+        else if (b < 32) { sb.push(fmt.str("\\u{:04x}", b)); }
+        else { sb.push_char(ch); }
+    }
+    return (move sb).finish();
+}
+
+fn j_skip_ws(s: str, pos: usize) usize {
+    var i = pos;
+    let n = s.byte_len();
+    while (i < n) {
+        let b = s.bytes()[i];
+        if (b == 32 || b == 9 || b == 13 || b == 10) { i += 1; } else { break; }
+    }
+    return i;
+}
+
+fn j_skip_string(s: str, pos: usize) usize {
+    let n = s.byte_len();
+    if (pos >= n || s.bytes()[pos] != 34) { return pos; }
+    var i = pos + 1;
+    while (i < n && s.bytes()[i] != 34) {
+        if (s.bytes()[i] == 92 && i + 1 < n) { i += 2; } else { i += 1; }
+    }
+    return if (i < n && s.bytes()[i] == 34) i + 1 else i;
+}
+
+fn j_skip_value(s: str, pos: usize) usize {
+    let n = s.byte_len();
+    var i = j_skip_ws(s, pos);
+    if (i >= n) { return i; }
+    let b = s.bytes()[i];
+    if (b == 34) { return j_skip_string(s, i); }
+    if (b == 123 || b == 91) {
+        let open = b;
+        let close: u8 = if (b == 123) 125 else 93;
+        var depth: i32 = 1;
+        i += 1;
+        while (i < n && depth > 0) {
+            if (s.bytes()[i] == 34) { i = j_skip_string(s, i); }
+            else if (s.bytes()[i] == open) { depth += 1; i += 1; }
+            else if (s.bytes()[i] == close) { depth -= 1; i += 1; }
+            else { i += 1; }
+        }
+        return i;
+    }
+    while (i < n) {
+        let c = s.bytes()[i];
+        if (c == 44 || c == 125 || c == 93 || c == 32 || c == 9 || c == 13 || c == 10) { break; }
+        i += 1;
+    }
+    return i;
+}
+
+fn j_decode_string(s: str, pos: usize) ?str {
+    let n = s.byte_len();
+    let start = j_skip_ws(s, pos);
+    if (start >= n || s.bytes()[start] != 34) { return null; }
+    var out = List[u8].new();
+    var i = start + 1;
+    while (i < n && s.bytes()[i] != 34) {
+        if (s.bytes()[i] == 92 && i + 1 < n) {
+            let esc = s.bytes()[i + 1];
+            if (esc == 110) { out.push(10); i += 2; }
+            else if (esc == 114) { out.push(13); i += 2; }
+            else if (esc == 116) { out.push(9); i += 2; }
+            else if (esc == 34) { out.push(34); i += 2; }
+            else if (esc == 92) { out.push(92); i += 2; }
+            else if (esc == 47) { out.push(47); i += 2; }
+            else if (esc == 117 && i + 5 < n) {
+                var cp: u32 = 0;
+                for (k in (0 as usize)..(4 as usize)) {
+                    let h = s.bytes()[i + 2 + k];
+                    let v: u32 = if (h >= 48 && h <= 57) (h - 48) as u32
+                                 else if (h >= 97 && h <= 102) (h - 87) as u32
+                                 else if (h >= 65 && h <= 70) (h - 55) as u32
+                                 else 0;
+                    cp = (cp << 4) | v;
+                }
+                if (cp < 0x80) { out.push(cp as u8); }
+                else if (cp < 0x800) {
+                    out.push((0xC0 | (cp >> 6)) as u8);
+                    out.push((0x80 | (cp & 0x3F)) as u8);
+                } else {
+                    out.push((0xE0 | (cp >> 12)) as u8);
+                    out.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
+                    out.push((0x80 | (cp & 0x3F)) as u8);
+                }
+                i += 6;
+            } else {
+                out.push(esc);
+                i += 2;
+            }
+        } else {
+            out.push(s.bytes()[i]);
+            i += 1;
+        }
+    }
+    return str.from_utf8(out[..]) catch "";
+}
+
+fn j_find_field(s: str, obj_pos: usize, key: str) ?usize {
+    let n = s.byte_len();
+    var i = j_skip_ws(s, obj_pos);
+    if (i >= n || s.bytes()[i] != 123) { return null; }
+    i += 1;
+    while (i < n) {
+        i = j_skip_ws(s, i);
+        if (i >= n || s.bytes()[i] == 125) { return null; }
+        if (s.bytes()[i] == 44) { i += 1; continue; }
+        if (s.bytes()[i] != 34) { return null; }
+        let k = j_decode_string(s, i) ?? return null;
+        i = j_skip_string(s, i);
+        i = j_skip_ws(s, i);
+        if (i >= n || s.bytes()[i] != 58) { return null; }
+        i = j_skip_ws(s, i + 1);
+        if (k == key) { return i; }
+        i = j_skip_value(s, i);
+    }
+    return null;
+}
+
+fn j_raw_slice(s: str, pos: usize) str {
+    let start = j_skip_ws(s, pos);
+    let end = j_skip_value(s, start);
+    return s.slice_bytes(start, end);
+}
+
+fn j_parse_int(s: str, pos: usize) ?i64 {
+    let n = s.byte_len();
+    var i = j_skip_ws(s, pos);
+    if (i >= n) { return null; }
+    var neg = false;
+    if (s.bytes()[i] == 45) { neg = true; i += 1; }
+    if (i >= n || s.bytes()[i] < 48 || s.bytes()[i] > 57) { return null; }
+    var v: i64 = 0;
+    while (i < n && s.bytes()[i] >= 48 && s.bytes()[i] <= 57) {
+        v = v * 10 + ((s.bytes()[i] - 48) as i64);
+        i += 1;
+    }
+    return if (neg) -v else v;
+}
+
+fn j_array_first(s: str, arr_pos: usize) ?usize {
+    let n = s.byte_len();
+    var i = j_skip_ws(s, arr_pos);
+    if (i >= n || s.bytes()[i] != 91) { return null; }
+    i = j_skip_ws(s, i + 1);
+    if (i >= n || s.bytes()[i] == 93) { return null; }
+    return i;
+}
+
+// ---- URI helpers -----------------------------------------------------------
+
+fn lsp_hex_val(b: u8) ?u8 {
+    if (b >= 48 && b <= 57) { return b - 48; }
+    if (b >= 97 && b <= 102) { return b - 87; }
+    if (b >= 65 && b <= 70) { return b - 55; }
+    return null;
+}
+
+fn lsp_uri_to_path(uri: str) str {
+    var p = uri;
+    if (p.starts_with("file://")) { p = p.slice_bytes_from(7); }
+    var out = List[u8].new();
+    let n = p.byte_len();
+    var i: usize = 0;
+    while (i < n) {
+        if (p.bytes()[i] == 37 && i + 2 < n) {
+            if let (hi = lsp_hex_val(p.bytes()[i + 1])) {
+                if let (lo = lsp_hex_val(p.bytes()[i + 2])) {
+                    out.push((((hi as u32) << 4) | (lo as u32)) as u8);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(p.bytes()[i]);
+        i += 1;
+    }
+    return str.from_utf8(out[..]) catch p;
+}
+
+// ---- Buffered stdio reader & writer ----------------------------------------
+
+struct LspReader {
+    sin: io.Stdin;
+    buf: List[u8];
+    pos: usize;
+}
+
+fn LspReader.new() LspReader {
+    return LspReader{ sin = io.stdin(), buf = List[u8].with_capacity(8192), pos = 0 };
+}
+
+fn LspReader.ensure(mut self, need: usize) bool {
+    while (self.buf.len() - self.pos < need) {
+        if (self.pos > 0 && self.pos >= 4096) {
+            var rest = List[u8].with_capacity(self.buf.len() - self.pos + 4096);
+            for (i in self.pos..self.buf.len()) { rest.push(self.buf[i]); }
+            self.buf = move rest;
+            self.pos = 0;
+        }
+        self.buf.reserve(need + 4096);
+        let got = self.sin.fill(mut self.buf) catch { return false; };
+        if (got == 0) { return false; }
+    }
+    return true;
+}
+
+fn LspReader.read_line(mut self) ?str {
+    var line = List[u8].new();
+    while (true) {
+        if (!self.ensure(1)) {
+            if (line.len() == 0) { return null; }
+            break;
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
+        if (b == 10) { break; }
+        if (b != 13) { line.push(b); }
+    }
+    return str.from_utf8(line[..]) catch "";
+}
+
+fn LspReader.read_message(mut self) ?str {
+    var content_len: i64 = -1;
+    while (true) {
+        let line = self.read_line() ?? return null;
+        if (line.byte_len() == 0) {
+            if (content_len >= 0) { break; }
+            continue;
+        }
+        if (ci_starts_with(line, "content-length:")) {
+            let val = manifest_trim_ws(line.slice_bytes_from(15));
+            if let (n = j_parse_int(val, 0)) { content_len = n; }
+        }
+    }
+    if (content_len < 0) { return null; }
+    let need = content_len as usize;
+    if (!self.ensure(need)) { return null; }
+    var body = List[u8].with_capacity(need);
+    for (i in 0..need) { body.push(self.buf[self.pos + i]); }
+    self.pos += need;
+    return str.from_utf8(body[..]) catch "";
+}
+
+fn lsp_send(body: str) {
+    io.print("Content-Length: {}\r\n\r\n{}", body.byte_len(), body);
+    io.flush();
+}
+
+// ---- Open document store ---------------------------------------------------
+
+struct LspDoc {
+    uri: str;
+    path: str;
+    text: str;
+}
+
+struct LspState {
+    docs: List[LspDoc];
+    shutdown: bool;
+    std_dir: str;
+    builtin_docs: List[DocEntry];
+}
+
+fn LspState.set_doc(mut self, uri: str, path: str, text: str) {
+    for (i in 0..self.docs.len()) {
+        if (self.docs[i].uri == uri) {
+            self.docs[i].text = text;
+            return;
+        }
+    }
+    self.docs.push(LspDoc{ uri = uri, path = path, text = text });
+}
+
+fn LspState.find_doc(self, uri: str) ?LspDoc {
+    for (d in self.docs) {
+        if (d.uri == uri) { return d; }
+    }
+    return null;
+}
+
+fn LspState.remove_doc(mut self, uri: str) {
+    for (i in 0..self.docs.len()) {
+        if (self.docs[i].uri == uri) {
+            let last = self.docs.len() - 1;
+            if (i != last) { self.docs[i] = self.docs[last]; }
+            _ = self.docs.pop();
+            return;
+        }
+    }
+}
+
+// ---- Diagnostics (`textDocument/publishDiagnostics`) -----------------------
+
+fn lsp_publish_empty_diags(uri: str) {
+    lsp_send(fmt.str("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[]}}}}", lsp_json_escape(uri)));
+}
+
+fn lsp_try_read(p: str) ?str {
+    let s = fs.read_to_str(p) catch { return null; };
+    return s;
+}
+
+fn lsp_try_load_manifest(mp: str) ?ProjectManifest {
+    let pm = manifest_load(mp) catch { return null; };
+    return move pm;
+}
+
+fn lsp_publish_diags(st: LspState, doc: LspDoc) {
+    var diags = DiagBag.new();
+    let plan = BackendPlan.host();
+    var dep_roots = List[DepRoot].new();
+    var lib_root: ?str = null;
+    let parent = paths.parent(doc.path) ?? ".";
+    if let (mp = manifest_find_project(if (parent.byte_len() == 0) "." else parent)) {
+        if let (pm = lsp_try_load_manifest(mp)) {
+            dep_roots = manifest_build_dep_roots(pm);
+            lib_root = manifest_lib_root(pm);
+        }
+    }
+    let src = SourceFile.new(0, doc.path, doc.text);
+    let prog = plan.load_source_program_with_deps(move src, st.std_dir, dep_roots[..], lib_root, mut diags);
+    if (!diags.has_errors()) {
+        let _ = check_program(prog, mut diags);
+    }
+
+    var sb = StringBuilder.new();
+    sb.push("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"");
+    sb.push(lsp_json_escape(doc.uri));
+    sb.push("\",\"diagnostics\":[");
+    var first = true;
+    if (prog.modules.len() > 0 && prog.modules[0].sources.len() > 0) {
+        for (d in diags.items) {
+            if (d.span.file != 0) { continue; }
+            let slc = prog.modules[0].sources[0].line_col(d.span.start);
+            let elc = prog.modules[0].sources[0].line_col(d.span.start + d.span.len);
+            let sl: u32 = if (slc.line > 0) slc.line - 1 else 0;
+            let sc: u32 = if (slc.col > 0) slc.col - 1 else 0;
+            let el: u32 = if (elc.line > 0) elc.line - 1 else 0;
+            var ec: u32 = if (elc.col > 0) elc.col - 1 else 0;
+            if (el == sl && ec <= sc) { ec = sc + 1; }
+            let sev: i32 = if (d.level == .Error) 1 else if (d.level == .Warning) 2 else 3;
+            if (!first) { sb.push(","); }
+            first = false;
+            sb.push("{\"range\":{\"start\":{\"line\":");
+            sb.push(fmt.str("{}", sl));
+            sb.push(",\"character\":");
+            sb.push(fmt.str("{}", sc));
+            sb.push("},\"end\":{\"line\":");
+            sb.push(fmt.str("{}", el));
+            sb.push(",\"character\":");
+            sb.push(fmt.str("{}", ec));
+            sb.push("}},\"severity\":");
+            sb.push(fmt.str("{}", sev));
+            sb.push(",\"code\":\"");
+            sb.push(lsp_json_escape(d.slug));
+            sb.push("\",\"source\":\"bhopc\",\"message\":\"");
+            sb.push(lsp_json_escape(d.message));
+            sb.push("\"}");
+        }
+    }
+    sb.push("]}}");
+    lsp_send((move sb).finish());
+}
+
+// ---- Local declaration scanning (for documentSymbol, definition, hover) ----
+
+struct LocalSym {
+    name: str;
+    kind: str;
+    lsp_kind: i32;
+    sig: str;
+    doc: str;
+    line: usize;
+    col: usize;
+}
+
+fn lsp_parse_any_decl(line: str) ?ParsedPubDecl {
+    if let (d = info_parse_pub_decl(line)) { return d; }
+    // Also match non-pub top-level declarations for local go-to-definition / hover / documentSymbol
+    let n = line.byte_len();
+    var p = info_skip_ws_idx(line, 0);
+    while (p < n && line.bytes()[p] == 64) {
+        p += 1;
+        while (p < n && info_is_ident_byte(line.bytes()[p])) { p += 1; }
+        if (p < n && line.bytes()[p] == 40) {
+            var depth: i32 = 1;
+            p += 1;
+            while (p < n && depth > 0) {
+                if (line.bytes()[p] == 40) { depth += 1; }
+                else if (line.bytes()[p] == 41) { depth -= 1; }
+                p += 1;
+            }
+        }
+        p = info_skip_ws_idx(line, p);
+    }
+    while (true) {
+        if let (np = info_match_word(line, p, "pure")) { p = np; continue; }
+        if let (np = info_match_word(line, p, "hermetic")) { p = np; continue; }
+        if let (np = info_match_word(line, p, "unsafe")) { p = np; continue; }
+        if let (np = info_match_word(line, p, "extern")) { p = np; continue; }
+        if let (np = info_match_word(line, p, "kernel")) { p = np; continue; }
+        break;
+    }
+    var kind = "";
+    for (kw in [_]str{ "fn", "struct", "enum", "interface", "type", "const" }) {
+        if let (np = info_match_word(line, p, kw)) { kind = kw; p = np; break; }
+    }
+    if (kind.byte_len() == 0) { return null; }
+    var name_sb = StringBuilder.new();
+    while (p < n) {
+        let b = line.bytes()[p];
+        if (b == 91) {
+            var depth: i32 = 1;
+            p += 1;
+            while (p < n && depth > 0) {
+                if (line.bytes()[p] == 91) { depth += 1; }
+                else if (line.bytes()[p] == 93) { depth -= 1; }
+                p += 1;
+            }
+            continue;
+        }
+        if (info_is_ident_byte(b) || b == 46) { name_sb.push_char(b as char); p += 1; }
+        else { break; }
+    }
+    let name = (move name_sb).finish();
+    if (name.byte_len() == 0) { return null; }
+    return ParsedPubDecl{ kind = kind, name = name };
+}
+
+fn lsp_kind_code(kind: str) i32 {
+    if (kind == "fn") { return 12; }
+    if (kind == "struct") { return 23; }
+    if (kind == "enum") { return 10; }
+    if (kind == "interface") { return 11; }
+    if (kind == "const") { return 14; }
+    return 26;
+}
+
+fn lsp_scan_local_syms(text: str) List[LocalSym] {
+    var out = List[LocalSym].new();
+    let lines = split_text_lines(text);
+    var doc_sb = StringBuilder.new();
+    var brace_depth: i32 = 0;
+    for (li, raw in lines) {
+        let trimmed = manifest_trim_ws(raw);
+        if (brace_depth == 0) {
+            if (trimmed.starts_with("///")) {
+                var body = trimmed.slice_bytes_from(3);
+                if (body.starts_with(" ")) { body = body.slice_bytes_from(1); }
+                if (doc_sb.len() > 0) { doc_sb.push("\n"); }
+                doc_sb.push(body);
+                continue;
+            }
+            if (trimmed.byte_len() == 0) {
+                doc_sb = StringBuilder.new();
+                continue;
+            }
+            if let (decl = lsp_parse_any_decl(trimmed)) {
+                let sig = info_extract_signature(trimmed, decl.kind);
+                let doc = (move doc_sb).finish();
+                doc_sb = StringBuilder.new();
+                let col = raw.find(decl.name) ?? 0;
+                out.push(LocalSym{
+                    name = decl.name,
+                    kind = decl.kind,
+                    lsp_kind = lsp_kind_code(decl.kind),
+                    sig = sig,
+                    doc = doc,
+                    line = li,
+                    col = col,
+                });
+            } else if (!trimmed.starts_with("@") && !trimmed.starts_with("//")) {
+                doc_sb = StringBuilder.new();
+            }
+        }
+        let n = raw.byte_len();
+        var i: usize = 0;
+        var in_str = false;
+        while (i < n) {
+            let b = raw.bytes()[i];
+            if (!in_str && b == 47 && i + 1 < n && raw.bytes()[i + 1] == 47) { break; }
+            if (b == 34) { in_str = !in_str; }
+            else if (in_str && b == 92 && i + 1 < n) { i += 1; }
+            else if (!in_str) {
+                if (b == 123) { brace_depth += 1; }
+                else if (b == 125 && brace_depth > 0) { brace_depth -= 1; }
+            }
+            i += 1;
+        }
+    }
+    return move out;
+}
+
+struct WordAtCursor {
+    word: str;
+    qualifier: str;
+}
+
+fn lsp_word_at(text: str, line_idx: usize, col_idx: usize) WordAtCursor {
+    let lines = split_text_lines(text);
+    if (line_idx >= lines.len()) { return WordAtCursor{ word = "", qualifier = "" }; }
+    let ln = lines[line_idx];
+    let n = ln.byte_len();
+    var c = if (col_idx < n) col_idx else if (n > 0) n - 1 else 0;
+    if (n == 0) { return WordAtCursor{ word = "", qualifier = "" }; }
+    if (!info_is_ident_byte(ln.bytes()[c]) && c > 0 && info_is_ident_byte(ln.bytes()[c - 1])) {
+        c -= 1;
+    }
+    if (!info_is_ident_byte(ln.bytes()[c])) { return WordAtCursor{ word = "", qualifier = "" }; }
+    var start = c;
+    while (start > 0 && info_is_ident_byte(ln.bytes()[start - 1])) { start -= 1; }
+    var end = c + 1;
+    while (end < n && info_is_ident_byte(ln.bytes()[end])) { end += 1; }
+    let word = ln.slice_bytes(start, end);
+    var qual = "";
+    if (start >= 2 && ln.bytes()[start - 1] == 46) {
+        var qs = start - 1;
+        while (qs > 0 && info_is_ident_byte(ln.bytes()[qs - 1])) { qs -= 1; }
+        qual = ln.slice_bytes(qs, start - 1);
+    }
+    return WordAtCursor{ word = word, qualifier = qual };
+}
+
+// ---- LSP Request Handlers --------------------------------------------------
+
+fn lsp_handle_formatting(id_raw: str, doc: LspDoc) {
+    let formatted_opt = fmt_source(doc.path, doc.text);
+    if (formatted_opt == null) {
+        lsp_send(fmt.str("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":[]}}", id_raw));
+        return;
+    }
+    let formatted = formatted_opt ?? "";
+    if (formatted == doc.text) {
+        lsp_send(fmt.str("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":[]}}", id_raw));
+        return;
+    }
+    let lines = split_text_lines(doc.text);
+    let end_line = lines.len() + 1;
+    var sb = StringBuilder.new();
+    sb.push("{\"jsonrpc\":\"2.0\",\"id\":");
+    sb.push(id_raw);
+    sb.push(",\"result\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":");
+    sb.push(fmt.str("{}", end_line));
+    sb.push(",\"character\":0}},\"newText\":\"");
+    sb.push(lsp_json_escape(formatted));
+    sb.push("\"}]}");
+    lsp_send((move sb).finish());
+}
+
+fn lsp_handle_hover(st: LspState, id_raw: str, doc: LspDoc, line: usize, ch: usize) {
+    let w = lsp_word_at(doc.text, line, ch);
+    if (w.word.byte_len() == 0) {
+        lsp_send(fmt.str("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":null}}", id_raw));
+        return;
+    }
+    // 1. Check local symbols first
+    let lsyms = lsp_scan_local_syms(doc.text);
+    for (ls in lsyms) {
+        if (ls.name == w.word) {
+            var md = StringBuilder.new();
+            md.push("```bhop\n");
+            md.push(ls.sig);
+            md.push("\n```");
+            if (ls.doc.byte_len() > 0) {
+                md.push("\n\n");
+                md.push(ls.doc);
+            }
+            lsp_send(fmt.str("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"{}\"}}}}}}", id_raw, lsp_json_escape((move md).finish())));
+            return;
+        }
+    }
+    // 2. Check bundled docs (qualified first, then unqualified)
+    let q = if (w.qualifier.byte_len() > 0) fmt.str("{}.{}", w.qualifier, w.word) else w.word;
+    for (e in st.builtin_docs) {
+        if (e.kind == "spec" || e.kind == "guide" || e.kind == "tutorial" || e.kind == "topic") { continue; }
+        if (info_entry_matches_exact(e, q) || (w.qualifier.byte_len() == 0 && ci_eq(e.name, w.word))) {
+            var md = StringBuilder.new();
+            md.push("```bhop\n");
+            md.push(e.signature);
+            md.push("\n```");
+            if (e.doc.byte_len() > 0) {
+                md.push("\n\n");
+                md.push(e.doc);
+            }
+            lsp_send(fmt.str("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"{}\"}}}}}}", id_raw, lsp_json_escape((move md).finish())));
+            return;
+        }
+    }
+    lsp_send(fmt.str("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":null}}", id_raw));
+}
+
+fn lsp_handle_document_symbol(id_raw: str, doc: LspDoc) {
+    let lsyms = lsp_scan_local_syms(doc.text);
+    var sb = StringBuilder.new();
+    sb.push("{\"jsonrpc\":\"2.0\",\"id\":");
+    sb.push(id_raw);
+    sb.push(",\"result\":[");
+    for (i, ls in lsyms) {
+        if (i > 0) { sb.push(","); }
+        let end_col = ls.col + ls.name.byte_len();
+        sb.push("{\"name\":\"");
+        sb.push(lsp_json_escape(ls.name));
+        sb.push("\",\"kind\":");
+        sb.push(fmt.str("{}", ls.lsp_kind));
+        sb.push(",\"range\":{\"start\":{\"line\":");
+        sb.push(fmt.str("{}", ls.line));
+        sb.push(",\"character\":");
+        sb.push(fmt.str("{}", ls.col));
+        sb.push("},\"end\":{\"line\":");
+        sb.push(fmt.str("{}", ls.line));
+        sb.push(",\"character\":");
+        sb.push(fmt.str("{}", end_col));
+        sb.push("}},\"selectionRange\":{\"start\":{\"line\":");
+        sb.push(fmt.str("{}", ls.line));
+        sb.push(",\"character\":");
+        sb.push(fmt.str("{}", ls.col));
+        sb.push("},\"end\":{\"line\":");
+        sb.push(fmt.str("{}", ls.line));
+        sb.push(",\"character\":");
+        sb.push(fmt.str("{}", end_col));
+        sb.push("}}}");
+    }
+    sb.push("]}");
+    lsp_send((move sb).finish());
+}
+
+fn lsp_handle_definition(id_raw: str, doc: LspDoc, line: usize, ch: usize) {
+    let w = lsp_word_at(doc.text, line, ch);
+    if (w.word.byte_len() == 0) {
+        lsp_send(fmt.str("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":null}}", id_raw));
+        return;
+    }
+    let lsyms = lsp_scan_local_syms(doc.text);
+    for (ls in lsyms) {
+        if (ls.name == w.word) {
+            let end_col = ls.col + ls.name.byte_len();
+            lsp_send(fmt.str("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"uri\":\"{}\",\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}}}}}",
+                id_raw, lsp_json_escape(doc.uri), ls.line, ls.col, ls.line, end_col));
+            return;
+        }
+    }
+    lsp_send(fmt.str("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":null}}", id_raw));
+}
+
+fn lsp_handle_completion(st: LspState, id_raw: str, doc: LspDoc, line: usize, ch: usize) {
+    let lines = split_text_lines(doc.text);
+    let ln = if (line < lines.len()) lines[line] else "";
+    let prefix_line = if (ch <= ln.byte_len()) ln.slice_bytes(0, ch) else ln;
+
+    var sb = StringBuilder.new();
+    sb.push("{\"jsonrpc\":\"2.0\",\"id\":");
+    sb.push(id_raw);
+    sb.push(",\"result\":[");
+    var first = true;
+    var seen = Map[str, bool].new();
+
+    // Case 1: import "prefix...
+    if (prefix_line.contains("import ")) {
+        if let (qpos = prefix_line.find("\"")) {
+            let imp_prefix = prefix_line.slice_bytes_from(qpos + 1);
+            for (e in st.builtin_docs) {
+                let m = e.module;
+                if (!m.starts_with("std/") && !m.starts_with("pkg/")) { continue; }
+                if (!ci_starts_with(m, imp_prefix)) { continue; }
+                if (seen.insert(m, true) != null) { continue; }
+                if (!first) { sb.push(","); }
+                first = false;
+                sb.push("{\"label\":\"");
+                sb.push(lsp_json_escape(m));
+                sb.push("\",\"kind\":9}");
+            }
+            sb.push("]}");
+            lsp_send((move sb).finish());
+            return;
+        }
+    }
+
+    // Extract identifier prefix and optional `qual.` before cursor
+    var pstart = prefix_line.byte_len();
+    while (pstart > 0 && info_is_ident_byte(prefix_line.bytes()[pstart - 1])) { pstart -= 1; }
+    let ident_prefix = prefix_line.slice_bytes_from(pstart);
+    var qual = "";
+    if (pstart >= 2 && prefix_line.bytes()[pstart - 1] == 46) {
+        var qs = pstart - 1;
+        while (qs > 0 && info_is_ident_byte(prefix_line.bytes()[qs - 1])) { qs -= 1; }
+        qual = prefix_line.slice_bytes(qs, pstart - 1);
+    }
+
+    // Case 2: member completion after `qual.`
+    if (qual.byte_len() > 0) {
+        let type_dot = fmt.str("{}.", qual);
+        for (e in st.builtin_docs) {
+            if (e.kind == "spec" || e.kind == "guide" || e.kind == "tutorial" || e.kind == "topic") { continue; }
+            var label = "";
+            if (ci_eq(info_short_mod(e.module), qual) && e.name.find(".") == null) {
+                label = e.name;
+            } else if (ci_starts_with(e.name, type_dot)) {
+                label = e.name.slice_bytes_from(type_dot.byte_len());
+            }
+            if (label.byte_len() == 0 || !ci_starts_with(label, ident_prefix)) { continue; }
+            if (seen.insert(label, true) != null) { continue; }
+            if (!first) { sb.push(","); }
+            first = false;
+            sb.push("{\"label\":\"");
+            sb.push(lsp_json_escape(label));
+            sb.push("\",\"kind\":");
+            sb.push(fmt.str("{}", if (e.kind == "fn") 3 else 7));
+            sb.push(",\"detail\":\"");
+            sb.push(lsp_json_escape(e.signature));
+            sb.push("\"}");
+        }
+        sb.push("]}");
+        lsp_send((move sb).finish());
+        return;
+    }
+
+    // Case 3: local symbols + prelude docs
+    let lsyms = lsp_scan_local_syms(doc.text);
+    for (ls in lsyms) {
+        if (!ci_starts_with(ls.name, ident_prefix)) { continue; }
+        if (seen.insert(ls.name, true) != null) { continue; }
+        if (!first) { sb.push(","); }
+        first = false;
+        sb.push("{\"label\":\"");
+        sb.push(lsp_json_escape(ls.name));
+        sb.push("\",\"kind\":3,\"detail\":\"");
+        sb.push(lsp_json_escape(ls.sig));
+        sb.push("\"}");
+    }
+    for (e in st.builtin_docs) {
+        if (e.module != "std/prelude") { continue; }
+        if (e.name.find(".") != null || !ci_starts_with(e.name, ident_prefix)) { continue; }
+        if (seen.insert(e.name, true) != null) { continue; }
+        if (!first) { sb.push(","); }
+        first = false;
+        sb.push("{\"label\":\"");
+        sb.push(lsp_json_escape(e.name));
+        sb.push("\",\"kind\":7,\"detail\":\"");
+        sb.push(lsp_json_escape(e.signature));
+        sb.push("\"}");
+    }
+    sb.push("]}");
+    lsp_send((move sb).finish());
+}
+
+pub fn run_lsp(args: []str) i32 {
+    for (i in 2..args.len()) {
+        if (args[i] == "-h" || args[i] == "--help") {
+            io.print("{}", command_help_text("lsp") ?? "");
+            return 0;
+        }
+    }
+    var reader = LspReader.new();
+    var st = LspState{
+        docs = List[LspDoc].new(),
+        shutdown = false,
+        std_dir = resolve_std_dir(),
+        builtin_docs = bundle_doc_entries(),
+    };
+    while (true) {
+        let msg = reader.read_message() ?? break;
+        let id_pos = j_find_field(msg, 0, "id");
+        var id_raw = "";
+        if let (ip = id_pos) { id_raw = j_raw_slice(msg, ip); }
+        var method = "";
+        if let (mp = j_find_field(msg, 0, "method")) { method = j_decode_string(msg, mp) ?? ""; }
+        let params_pos = j_find_field(msg, 0, "params");
+
+        if (method == "initialize") {
+            lsp_send(fmt.str("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":{{\"openClose\":true,\"change\":1,\"save\":true}},\"documentFormattingProvider\":true,\"hoverProvider\":true,\"documentSymbolProvider\":true,\"definitionProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\",\"\\\"\",\"/\"]}}}},\"serverInfo\":{{\"name\":\"bhopc\",\"version\":\"{}\"}}}}}}", id_raw, lsp_json_escape(compiler_version())));
+        } else if (method == "shutdown") {
+            st.shutdown = true;
+            lsp_send(fmt.str("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":null}}", id_raw));
+        } else if (method == "exit") {
+            return if (st.shutdown) 0 else 1;
+        } else if (method == "textDocument/didOpen") {
+            if let (pp = params_pos) {
+                if let (td = j_find_field(msg, pp, "textDocument")) {
+                    var uri = "";
+                    if let (up = j_find_field(msg, td, "uri")) { uri = j_decode_string(msg, up) ?? ""; }
+                    var text = "";
+                    if let (tp = j_find_field(msg, td, "text")) { text = j_decode_string(msg, tp) ?? ""; }
+                    if (uri.byte_len() > 0) {
+                        let p = lsp_uri_to_path(uri);
+                        st.set_doc(uri, p, text);
+                        if let (doc = st.find_doc(uri)) { lsp_publish_diags(st, doc); }
+                    }
+                }
+            }
+        } else if (method == "textDocument/didChange") {
+            if let (pp = params_pos) {
+                if let (td = j_find_field(msg, pp, "textDocument")) {
+                    var uri = "";
+                    if let (up = j_find_field(msg, td, "uri")) { uri = j_decode_string(msg, up) ?? ""; }
+                    if let (cc = j_find_field(msg, pp, "contentChanges")) {
+                        if let (first_el = j_array_first(msg, cc)) {
+                            if let (tp = j_find_field(msg, first_el, "text")) {
+                                let text = j_decode_string(msg, tp) ?? "";
+                                let p = lsp_uri_to_path(uri);
+                                st.set_doc(uri, p, text);
+                                if let (doc = st.find_doc(uri)) { lsp_publish_diags(st, doc); }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (method == "textDocument/didSave") {
+            if let (pp = params_pos) {
+                if let (td = j_find_field(msg, pp, "textDocument")) {
+                    var uri = "";
+                    if let (up = j_find_field(msg, td, "uri")) { uri = j_decode_string(msg, up) ?? ""; }
+                    if (uri.byte_len() > 0) {
+                        let p = lsp_uri_to_path(uri);
+                        if let (tp = j_find_field(msg, pp, "text")) {
+                            st.set_doc(uri, p, j_decode_string(msg, tp) ?? "");
+                        } else if let (disk = lsp_try_read(p)) {
+                            st.set_doc(uri, p, disk);
+                        }
+                        if let (doc = st.find_doc(uri)) { lsp_publish_diags(st, doc); }
+                    }
+                }
+            }
+        } else if (method == "textDocument/didClose") {
+            if let (pp = params_pos) {
+                if let (td = j_find_field(msg, pp, "textDocument")) {
+                    var uri = "";
+                    if let (up = j_find_field(msg, td, "uri")) { uri = j_decode_string(msg, up) ?? ""; }
+                    if (uri.byte_len() > 0) {
+                        st.remove_doc(uri);
+                        lsp_publish_empty_diags(uri);
+                    }
+                }
+            }
+        } else if (method == "textDocument/formatting" && id_pos != null) {
+            if let (pp = params_pos) {
+                if let (td = j_find_field(msg, pp, "textDocument")) {
+                    var uri = "";
+                    if let (up = j_find_field(msg, td, "uri")) { uri = j_decode_string(msg, up) ?? ""; }
+                    if let (doc = st.find_doc(uri)) { lsp_handle_formatting(id_raw, doc); }
+                    else { lsp_send(fmt.str("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":[]}}", id_raw)); }
+                }
+            }
+        } else if (method == "textDocument/hover" && id_pos != null) {
+            if let (pp = params_pos) {
+                if let (td = j_find_field(msg, pp, "textDocument")) {
+                    var uri = "";
+                    if let (up = j_find_field(msg, td, "uri")) { uri = j_decode_string(msg, up) ?? ""; }
+                    var ln: usize = 0;
+                    var ch: usize = 0;
+                    if let (pos_p = j_find_field(msg, pp, "position")) {
+                        if let (lv = j_find_field(msg, pos_p, "line")) { ln = (j_parse_int(msg, lv) ?? 0) as usize; }
+                        if let (cv = j_find_field(msg, pos_p, "character")) { ch = (j_parse_int(msg, cv) ?? 0) as usize; }
+                    }
+                    if let (doc = st.find_doc(uri)) { lsp_handle_hover(st, id_raw, doc, ln, ch); }
+                    else { lsp_send(fmt.str("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":null}}", id_raw)); }
+                }
+            }
+        } else if (method == "textDocument/documentSymbol" && id_pos != null) {
+            if let (pp = params_pos) {
+                if let (td = j_find_field(msg, pp, "textDocument")) {
+                    var uri = "";
+                    if let (up = j_find_field(msg, td, "uri")) { uri = j_decode_string(msg, up) ?? ""; }
+                    if let (doc = st.find_doc(uri)) { lsp_handle_document_symbol(id_raw, doc); }
+                    else { lsp_send(fmt.str("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":[]}}", id_raw)); }
+                }
+            }
+        } else if (method == "textDocument/definition" && id_pos != null) {
+            if let (pp = params_pos) {
+                if let (td = j_find_field(msg, pp, "textDocument")) {
+                    var uri = "";
+                    if let (up = j_find_field(msg, td, "uri")) { uri = j_decode_string(msg, up) ?? ""; }
+                    var ln: usize = 0;
+                    var ch: usize = 0;
+                    if let (pos_p = j_find_field(msg, pp, "position")) {
+                        if let (lv = j_find_field(msg, pos_p, "line")) { ln = (j_parse_int(msg, lv) ?? 0) as usize; }
+                        if let (cv = j_find_field(msg, pos_p, "character")) { ch = (j_parse_int(msg, cv) ?? 0) as usize; }
+                    }
+                    if let (doc = st.find_doc(uri)) { lsp_handle_definition(id_raw, doc, ln, ch); }
+                    else { lsp_send(fmt.str("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":null}}", id_raw)); }
+                }
+            }
+        } else if (method == "textDocument/completion" && id_pos != null) {
+            if let (pp = params_pos) {
+                if let (td = j_find_field(msg, pp, "textDocument")) {
+                    var uri = "";
+                    if let (up = j_find_field(msg, td, "uri")) { uri = j_decode_string(msg, up) ?? ""; }
+                    var ln: usize = 0;
+                    var ch: usize = 0;
+                    if let (pos_p = j_find_field(msg, pp, "position")) {
+                        if let (lv = j_find_field(msg, pos_p, "line")) { ln = (j_parse_int(msg, lv) ?? 0) as usize; }
+                        if let (cv = j_find_field(msg, pos_p, "character")) { ch = (j_parse_int(msg, cv) ?? 0) as usize; }
+                    }
+                    if let (doc = st.find_doc(uri)) { lsp_handle_completion(st, id_raw, doc, ln, ch); }
+                    else { lsp_send(fmt.str("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":[]}}", id_raw)); }
+                }
+            }
+        } else if (id_pos != null) {
+            lsp_send(fmt.str("{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":-32601,\"message\":\"Method not found\"}}}}", id_raw));
+        }
+    }
+    return if (st.shutdown) 0 else 1;
+}
