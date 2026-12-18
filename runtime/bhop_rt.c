@@ -1094,11 +1094,11 @@ void bhop_par_for(size_t count, bhop_par_fn fn, void *ctx)
 
 /* ---- Runtime CPU crypto feature detection (std/target.has_sha256 / has_sha512) ---- */
 
-uint8_t bhop_cpu_has_sha256(void)
+uint64_t bhop_cpu_has_sha256(void)
 {
     static int cached = -1;
     int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
-    if (v >= 0) return (uint8_t)v;
+    if (v >= 0) return (uint64_t)v;
     int res = 0;
 #if defined(__APPLE__) && defined(__aarch64__)
     int val = 0;
@@ -1111,14 +1111,14 @@ uint8_t bhop_cpu_has_sha256(void)
         res = 1;
 #endif
     __atomic_store_n(&cached, res, __ATOMIC_RELAXED);
-    return (uint8_t)res;
+    return (uint64_t)res;
 }
 
-uint8_t bhop_cpu_has_sha512(void)
+uint64_t bhop_cpu_has_sha512(void)
 {
     static int cached = -1;
     int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
-    if (v >= 0) return (uint8_t)v;
+    if (v >= 0) return (uint64_t)v;
     int res = 0;
 #if defined(__APPLE__) && defined(__aarch64__)
     int val = 0;
@@ -1131,14 +1131,14 @@ uint8_t bhop_cpu_has_sha512(void)
         res = 1;
 #endif
     __atomic_store_n(&cached, res, __ATOMIC_RELAXED);
-    return (uint8_t)res;
+    return (uint64_t)res;
 }
 
-uint8_t bhop_cpu_has_x86_sha(void)
+uint64_t bhop_cpu_has_x86_sha(void)
 {
     static int cached = -1;
     int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
-    if (v >= 0) return (uint8_t)v;
+    if (v >= 0) return (uint64_t)v;
     int res = 0;
 #if defined(__x86_64__)
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
@@ -1154,7 +1154,7 @@ uint8_t bhop_cpu_has_x86_sha(void)
     }
 #endif
     __atomic_store_n(&cached, res, __ATOMIC_RELAXED);
-    return (uint8_t)res;
+    return (uint64_t)res;
 }
 
 /* ---- Unified runtime CPU feature bitmask (std/target.has) ---- */
@@ -1234,8 +1234,8 @@ uint64_t bhop_cpu_features(void)
     return mask;
 }
 
-uint8_t bhop_cpu_has_feature(uint8_t feature)
+uint64_t bhop_cpu_has_feature(uint64_t feature)
 {
     if (feature >= 64) return 0;
-    return (uint8_t)((bhop_cpu_features() >> feature) & 1ULL);
+    return (bhop_cpu_features() >> feature) & 1ULL;
 }
