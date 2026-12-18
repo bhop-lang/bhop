@@ -2100,6 +2100,12 @@ static bool stage_runtime_archive(Compiler *c, const char *dir, CStrs *temps, co
     return true;
 }
 
+#ifndef _WIN32
+static uint32_t cc_jobs(void);
+static int run_marked_shards(Compiler *c, const Options *o, const char *dir, char **args, uint32_t nargs,
+                             char *const *kcs, char *const *stems, char *const *objs, uint32_t nshards, CStrs *temps);
+#endif
+
 static int compile_c(Compiler *c, const KirProgram *kp, const Options *o)
 {
     char *runtime = find_runtime(c);
@@ -2120,7 +2126,7 @@ static int compile_c(Compiler *c, const KirProgram *kp, const Options *o)
     snprintf(rt_c, sizeof rt_c, "%s/%s", runtime, runtime_source(target_host()->os));
     CStrs temps = { 0 };            /* files to remove on success */
     CStrs objects = { 0 };          /* the C imports' wrappers, compiled */
-    vec_push(&c->arena, &temps, cpath);
+    CStrs pobjs = { 0 };            /* the program's compiled object(s) */
     vec_push(&c->arena, &temps, log);
     int status = 2;
     cc_kind(c, o, dir, log, &temps);    /* before any cc_command */
@@ -2130,24 +2136,45 @@ static int compile_c(Compiler *c, const KirProgram *kp, const Options *o)
     if (!configure_lto(c, &configured, dir, log, &temps))
         goto out;
     o = &configured;
-    FILE *f = platform_open_write(cpath);
-    if (!f) {
-        tool_fail("cannot-write", "cannot write %s", cpath);
-        goto out;
-    }
-    const CgRecord *rec = cgen_program(c, kp, f);
+    const CgRecord *rec = cgen_program_record(c, kp);
     if (c->incr && rec)
         incr_note_codegen(c, kp, rec->types.items, rec->types.len);
-    if (fclose(f) != 0 || !rec)
+    if (!rec)
         goto out;
     configured.native_stack &= !rec->c_exports;
     bool unoptimized = rec->long_fn;
-    if (o->emit_c)
-        write_c(cpath, NULL, 0, o->emit_c, DM_COMMENTS, NULL);
+
+    uint32_t nshards = 1;
+#ifndef _WIN32
+    if (!o->emit_c && !o->lto) {
+        uint32_t jobs = cc_jobs();
+        if (jobs > 16)
+            jobs = 16;
+        if (jobs > 1) {
+            size_t total_code = 0;
+            uint32_t shardable = 0;
+            for (uint32_t i = 0; i < rec->pieces.len; i++) {
+                const CgPiece *pc = &rec->pieces.items[i];
+                if (pc->kind != CK_TYPE && !pc->ext && pc->sec[CG_CODE]) {
+                    total_code += strlen(pc->sec[CG_CODE]);
+                    if (pc->kind == CK_MAIN || (pc->sec[CG_PROTO] && !strncmp(pc->sec[CG_PROTO], "BHOP_DECL ", 10)))
+                        shardable++;
+                }
+            }
+            uint32_t by_size = (uint32_t)(total_code / (512 * 1024));
+            if (by_size > 1 && shardable >= 8) {
+                nshards = jobs < by_size ? jobs : by_size;
+                if (shardable < nshards * 4)
+                    nshards = shardable / 4;
+                if (nshards < 2)
+                    nshards = 1;
+            }
+        }
+    }
+#endif
 
     char inc[4200];
     snprintf(inc, sizeof inc, "-I%s", runtime);
-    char *pobj = path_in(c, dir, "program.o", 0);
     CStrs pargs = { 0 };
     cc_command(c, o, maps, &pargs);
     /* A function too long to optimize: the optimizers' cost grows faster
@@ -2156,10 +2183,59 @@ static int compile_c(Compiler *c, const KirProgram *kp, const Options *o)
     if (unoptimized && !cc_unopt_one(c, o, dir, log, &temps))
         vec_push(&c->arena, &pargs, "-O0");
     vec_push(&c->arena, &pargs, inc);
-    if (compile_marked(c, o, dir, log, pargs.items, pargs.len, path_in(c, dir, "program", 0), cpath, NULL, 0, pobj,
-                       &temps))
-        return 2;                   /* keep the generated C for inspection */
-    vec_push(&c->arena, &temps, pobj);
+
+    if (nshards == 1) {
+        vec_push(&c->arena, &temps, cpath);
+        FILE *f = platform_open_write(cpath);
+        if (!f) {
+            tool_fail("cannot-write", "cannot write %s", cpath);
+            goto out;
+        }
+        const CgRecord *one = rec;
+        bool wrote = cg_write_tu(c, &one, 1, false, NULL, NULL, NULL, f);
+        if (fclose(f) != 0 || !wrote)
+            goto out;
+        if (o->emit_c)
+            write_c(cpath, NULL, 0, o->emit_c, DM_COMMENTS, NULL);
+        char *pobj = path_in(c, dir, "program.o", 0);
+        if (compile_marked(c, o, dir, log, pargs.items, pargs.len, path_in(c, dir, "program", 0), cpath, NULL, 0, pobj,
+                           &temps))
+            return 2;                   /* keep the generated C for inspection */
+        vec_push(&c->arena, &temps, pobj);
+        vec_push(&c->arena, &pobjs, pobj);
+    } else {
+#ifndef _WIN32
+        FILE **outs = arena_alloc(&c->arena, nshards * sizeof *outs);
+        char **kcs = arena_alloc(&c->arena, nshards * sizeof *kcs);
+        char **stems = arena_alloc(&c->arena, nshards * sizeof *stems);
+        char **objs = arena_alloc(&c->arena, nshards * sizeof *objs);
+        memset(outs, 0, nshards * sizeof *outs);
+        bool open_ok = true;
+        for (uint32_t s = 0; s < nshards; s++) {
+            kcs[s] = path_in(c, dir, "program_%u.kc", s);
+            stems[s] = path_in(c, dir, "program_%u", s);
+            objs[s] = path_in(c, dir, "program_%u.o", s);
+            vec_push(&c->arena, &temps, kcs[s]);
+            vec_push(&c->arena, &temps, objs[s]);
+            outs[s] = platform_open_write(kcs[s]);
+            if (!outs[s]) {
+                tool_fail("cannot-write", "cannot write %s", kcs[s]);
+                open_ok = false;
+                break;
+            }
+        }
+        bool wrote = open_ok && cg_write_program_shards(c, rec, outs, nshards);
+        for (uint32_t s = 0; s < nshards; s++)
+            if (outs[s] && fclose(outs[s]) != 0)
+                wrote = false;
+        if (!wrote)
+            goto out;
+        if (run_marked_shards(c, o, dir, pargs.items, pargs.len, kcs, stems, objs, nshards, &temps))
+            return 2;                   /* keep the generated C for inspection */
+        for (uint32_t s = 0; s < nshards; s++)
+            vec_push(&c->arena, &pobjs, objs[s]);
+#endif
+    }
     const char *prebuilt_rt = find_prebuilt_runtime_archive(c, o);
     CStrs extra_libs = { 0 };
     if (compile_shims(c, o, dir, log, maps, inc, &temps, &objects, &extra_libs, NULL,
@@ -2208,7 +2284,8 @@ static int compile_c(Compiler *c, const KirProgram *kp, const Options *o)
         vec_push(&c->arena, &aargs, target_host()->os == BHOP_OS_WINDOWS ? "llvm-ar" : "ar");
         vec_push(&c->arena, &aargs, "rcs");
         vec_push(&c->arena, &aargs, (char *)o->output);
-        vec_push(&c->arena, &aargs, pobj);
+        for (uint32_t i = 0; i < pobjs.len; i++)
+            vec_push(&c->arena, &aargs, pobjs.items[i]);
         vec_push(&c->arena, &aargs, (char *)rt_input);
         for (uint32_t i = 0; i < objects.len; i++)
             vec_push(&c->arena, &aargs, objects.items[i]);
@@ -2236,7 +2313,8 @@ static int compile_c(Compiler *c, const KirProgram *kp, const Options *o)
 #endif
     }
     vec_push(&c->arena, &args, inc);
-    vec_push(&c->arena, &args, pobj);
+    for (uint32_t i = 0; i < pobjs.len; i++)
+        vec_push(&c->arena, &args, pobjs.items[i]);
     vec_push(&c->arena, &args, (char *)rt_input);
     for (uint32_t i = 0; i < objects.len; i++)
         vec_push(&c->arena, &args, objects.items[i]);
@@ -2342,7 +2420,7 @@ typedef struct CcJob {
     char **args;
     uint32_t nargs;
     Hash key;
-    const char *src, *module, *text;
+    const char *src, *module, *text, *stem;
     size_t len;
     const char *obj, *log, *err;
     int status;
@@ -2371,7 +2449,7 @@ static int lookup_cached(Compiler *c, const char *dir, char **args, uint32_t nar
         return 2;
     }
     uint32_t n = jobs->len;
-    CcJob j = { args, nargs, key, src, module, text, len, obj, path_in(c, dir, "cc%u.log", n),
+    CcJob j = { args, nargs, key, src, module, text, NULL, len, obj, path_in(c, dir, "cc%u.log", n),
                 path_in(c, dir, "cc%u.err", n), .status = 0 };
     vec_push(&c->arena, temps, (char *)j.log);
     vec_push(&c->arena, temps, (char *)j.err);
@@ -2393,6 +2471,8 @@ static int compile_job(Compiler *c, const Options *o, const char *dir, const CcJ
     if (j->text)
         return compile_marked(c, o, dir, j->log, j->args, j->nargs, path_in(c, dir, hex_name(c, j->key, ""), 0),
                               NULL, j->text, j->len, j->obj, &temps);
+    if (j->stem)
+        return compile_marked(c, o, dir, j->log, j->args, j->nargs, j->stem, j->src, NULL, 0, j->obj, &temps);
     char **args = j->args;
     args[j->nargs] = "-c";
     args[j->nargs + 1] = (char *)j->src;
@@ -2479,8 +2559,9 @@ static int run_jobs(Compiler *c, const Options *o, const char *dir, CcJobs *jobs
     for (uint32_t i = 0; i < jobs->len; i++) {
         CcJob *j = &jobs->items[i];
         if (j->status == 0) {
-            incr_file_put(c, "obj", j->key, j->obj);
-            if (j->text)
+            if (!hash_zero(j->key))
+                incr_file_put(c, "obj", j->key, j->obj);
+            if (j->text && j->module)
                 incr_note_compile(c, j->module);
             continue;
         }
@@ -2503,6 +2584,25 @@ static int run_jobs(Compiler *c, const Options *o, const char *dir, CcJobs *jobs
     }
     return 0;
 }
+
+#ifndef _WIN32
+static int run_marked_shards(Compiler *c, const Options *o, const char *dir, char **args, uint32_t nargs,
+                             char *const *kcs, char *const *stems, char *const *objs, uint32_t nshards, CStrs *temps)
+{
+    CcJobs jobs = { 0 };
+    static const char *const ext[] = { ".c", ".s", ".k.s" };
+    for (uint32_t s = 0; s < nshards; s++) {
+        CcJob j = { args, nargs, (Hash){ 0, 0 }, kcs[s], NULL, NULL, stems[s], 0, objs[s],
+                    path_in(c, dir, "shard%u.log", s), path_in(c, dir, "shard%u.err", s), .status = 0 };
+        vec_push(&c->arena, temps, (char *)j.log);
+        vec_push(&c->arena, temps, (char *)j.err);
+        for (int k = 0; k < 3; k++)
+            vec_push(&c->arena, temps, (char *)concat_arg(c, stems[s], ext[k]));
+        vec_push(&c->arena, &jobs, j);
+    }
+    return run_jobs(c, o, dir, &jobs);
+}
+#endif
 
 /* Partial links. The linker's memory grows with the number of objects
  * it reads, so a program of many modules is linked from groups of

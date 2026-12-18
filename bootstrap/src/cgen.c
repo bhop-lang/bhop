@@ -9469,23 +9469,8 @@ static void tu_define(Tu *tu, uint32_t ei, FILE *out)
     tu->e.items[ei].state = 2;
 }
 
-bool cg_write_tu(Compiler *c, const CgRecord *const *recs, uint32_t n, bool split, CgResolve resolve,
-                 CgResolve inl, void *ctx, FILE *out)
+static void cg_write_tu_header(Tu *tu, const NamedEnt *ord, bool split, FILE *out)
 {
-    Tu tu = { .c = c, .resolve = resolve, .inl = inl, .ctx = ctx, .ok = true };
-    for (uint32_t i = 0; i < n; i++) {
-        for (uint32_t p = 0; p < recs[i]->pieces.len; p++)
-            tu_add(&tu, recs[i], p, recs[i]->pieces.items[p].kind == CK_TYPE);
-    }
-    if (inl)
-        tu_copy_inline(&tu);
-    tu_close(&tu);
-    if (!tu.ok)
-        return false;
-    NamedEnt *ord = arena_alloc(&c->arena, (tu.e.len + 1) * sizeof *ord);
-    for (uint32_t i = 0; i < tu.e.len; i++)
-        ord[i] = (NamedEnt){ ent_name(&tu.e.items[i]), i };
-    qsort(ord, tu.e.len, sizeof *ord, cmp_named);
     /* gcc's jump threading copies blocks along paths through the drop
      * flags, which grows a function's code faster than linearly in its
      * nesting (DESIGN.md 6); clang ignores the pragma. */
@@ -9522,26 +9507,26 @@ bool cg_write_tu(Compiler *c, const CgRecord *const *recs, uint32_t n, bool spli
           out);
     fputs("#ifndef BHOP_TRAMP_SLOT\n#define BHOP_TRAMP_SLOT(f)\n"
           "#define BHOP_TRAMP_ADDR(f) ((void (*)(void))f)\n#endif\n", out);
-    for (uint32_t i = 0; i < tu.e.len; i++)
-        if (tu.e.items[i].how == TU_COPY) {
+    for (uint32_t i = 0; i < tu->e.len; i++)
+        if (tu->e.items[i].how == TU_COPY) {
             fputs("#define BHOP_INL static inline\n", out);
             break;
         }
     fputs("\n", out);
-    for (uint32_t i = 0; i < tu.e.len; i++) {
-        const CgPiece *pc = ent_piece(&tu.e.items[ord[i].e]);
+    for (uint32_t i = 0; i < tu->e.len; i++) {
+        const CgPiece *pc = ent_piece(&tu->e.items[ord[i].e]);
         if (pc->kind == CK_TYPE && pc->sec[CG_TDECL])
             fputs(pc->sec[CG_TDECL], out);
     }
     fputs("\n", out);
-    for (uint32_t i = 0; i < tu.e.len; i++) {
-        const TuEnt *e = &tu.e.items[ord[i].e];
+    for (uint32_t i = 0; i < tu->e.len; i++) {
+        const TuEnt *e = &tu->e.items[ord[i].e];
         if (ent_piece(e)->kind == CK_TYPE && e->full)
-            tu_define(&tu, ord[i].e, out);
+            tu_define(tu, ord[i].e, out);
     }
     fputs("\n", out);
-    for (uint32_t i = 0; i < tu.e.len; i++) {
-        const TuEnt *e = &tu.e.items[ord[i].e];
+    for (uint32_t i = 0; i < tu->e.len; i++) {
+        const TuEnt *e = &tu->e.items[ord[i].e];
         const CgPiece *pc = ent_piece(e);
         if (pc->kind == CK_TYPE || !pc->sec[CG_PROTO])
             continue;
@@ -9552,6 +9537,26 @@ bool cg_write_tu(Compiler *c, const CgRecord *const *recs, uint32_t n, bool spli
             fputs(pc->sec[CG_PROTO], out);
         }
     }
+}
+
+bool cg_write_tu(Compiler *c, const CgRecord *const *recs, uint32_t n, bool split, CgResolve resolve,
+                 CgResolve inl, void *ctx, FILE *out)
+{
+    Tu tu = { .c = c, .resolve = resolve, .inl = inl, .ctx = ctx, .ok = true };
+    for (uint32_t i = 0; i < n; i++) {
+        for (uint32_t p = 0; p < recs[i]->pieces.len; p++)
+            tu_add(&tu, recs[i], p, recs[i]->pieces.items[p].kind == CK_TYPE);
+    }
+    if (inl)
+        tu_copy_inline(&tu);
+    tu_close(&tu);
+    if (!tu.ok)
+        return false;
+    NamedEnt *ord = arena_alloc(&c->arena, (tu.e.len + 1) * sizeof *ord);
+    for (uint32_t i = 0; i < tu.e.len; i++)
+        ord[i] = (NamedEnt){ ent_name(&tu.e.items[i]), i };
+    qsort(ord, tu.e.len, sizeof *ord, cmp_named);
+    cg_write_tu_header(&tu, ord, split, out);
     /* Code without a `.bhop` line of its own (glue, tables, helpers) is
      * not attributed to the last line of the function before it. */
     bool lined = false;
@@ -9575,6 +9580,136 @@ bool cg_write_tu(Compiler *c, const CgRecord *const *recs, uint32_t n, bool spli
         }
     }
     return !ferror(out);
+}
+
+typedef struct ShardItem {
+    uint32_t ord_idx;
+    size_t size;
+} ShardItem;
+
+static int cmp_shard_item(const void *a, const void *b)
+{
+    const ShardItem *x = a, *y = b;
+    if (x->size != y->size)
+        return x->size < y->size ? 1 : -1;
+    return x->ord_idx < y->ord_idx ? -1 : x->ord_idx > y->ord_idx ? 1 : 0;
+}
+
+static bool piece_is_inline_copy(const CgPiece *pc)
+{
+    if (!pc->inl || !inline_code(pc))
+        return false;
+    /* Exported functions append a second prototype line and C wrapper. */
+    const char *nl = strchr(pc->sec[CG_PROTO], '\n');
+    return nl && nl[1] == '\0';
+}
+
+static bool piece_is_shardable(const CgPiece *pc)
+{
+    if (pc->kind == CK_MAIN)
+        return true;
+    return pc->sec[CG_PROTO] && strncmp(pc->sec[CG_PROTO], "BHOP_DECL ", 10) == 0 && !piece_is_inline_copy(pc);
+}
+
+bool cg_write_program_shards(Compiler *c, const CgRecord *rec, FILE *const *outs, uint32_t nshards)
+{
+    Tu tu = { .c = c, .ok = true };
+    for (uint32_t p = 0; p < rec->pieces.len; p++)
+        tu_add(&tu, rec, p, rec->pieces.items[p].kind == CK_TYPE);
+    tu_close(&tu);
+    if (!tu.ok)
+        return false;
+    for (uint32_t i = 0; i < tu.e.len; i++) {
+        TuEnt *e = &tu.e.items[i];
+        const CgPiece *pc = ent_piece(e);
+        if (pc->kind != CK_TYPE && !pc->ext && e->how != TU_DECL && piece_is_inline_copy(pc))
+            e->how = TU_COPY;
+    }
+    NamedEnt *ord = arena_alloc(&c->arena, (tu.e.len + 1) * sizeof *ord);
+    for (uint32_t i = 0; i < tu.e.len; i++)
+        ord[i] = (NamedEnt){ ent_name(&tu.e.items[i]), i };
+    qsort(ord, tu.e.len, sizeof *ord, cmp_named);
+
+    /* Capture the shared split header once and write it to every shard. */
+    char *hdr = NULL;
+    size_t hdr_len = 0;
+    FILE *hf = platform_capture_open(&hdr, &hdr_len);
+    if (!hf)
+        return false;
+    cg_write_tu_header(&tu, ord, true, hf);
+    cg_finish_capture(hf, &hdr, &hdr_len);
+    for (uint32_t s = 0; s < nshards; s++) {
+        if (hdr_len && fwrite(hdr, 1, hdr_len, outs[s]) != hdr_len) {
+            free(hdr);
+            return false;
+        }
+    }
+    free(hdr);
+
+    /* Greedy LPT assignment of shardable pieces by CG_CODE byte size. */
+    uint32_t *owner = arena_alloc(&c->arena, (tu.e.len + 1) * sizeof *owner);
+    ShardItem *items = arena_alloc(&c->arena, (tu.e.len + 1) * sizeof *items);
+    uint32_t nitems = 0;
+    for (uint32_t i = 0; i < tu.e.len; i++) {
+        owner[i] = UINT32_MAX;
+        const TuEnt *e = &tu.e.items[ord[i].e];
+        const CgPiece *pc = ent_piece(e);
+        if (pc->kind != CK_TYPE && !pc->ext && e->how != TU_DECL && pc->sec[CG_CODE] && piece_is_shardable(pc))
+            items[nitems++] = (ShardItem){ i, strlen(pc->sec[CG_CODE]) };
+    }
+    qsort(items, nitems, sizeof *items, cmp_shard_item);
+    size_t *load = arena_alloc(&c->arena, nshards * sizeof *load);
+    memset(load, 0, nshards * sizeof *load);
+    for (uint32_t k = 0; k < nitems; k++) {
+        uint32_t best = 0;
+        for (uint32_t s = 1; s < nshards; s++)
+            if (load[s] < load[best])
+                best = s;
+        owner[items[k].ord_idx] = best;
+        load[best] += items[k].size;
+    }
+
+    bool *lined = arena_alloc(&c->arena, nshards * sizeof *lined);
+    memset(lined, 0, nshards * sizeof *lined);
+    for (uint32_t i = 0; i < tu.e.len; i++) {
+        const TuEnt *e = &tu.e.items[ord[i].e];
+        const CgPiece *pc = ent_piece(e);
+        if (pc->kind == CK_TYPE || pc->ext || e->how == TU_DECL || !pc->sec[CG_CODE])
+            continue;
+        const char *code = pc->sec[CG_CODE];
+        bool has_line = strstr(code, "#line ") != NULL;
+        if (owner[i] != UINT32_MAX) {
+            uint32_t s = owner[i];
+            if (lined[s])
+                fputs("#line 1 \"<generated>\"\n", outs[s]);
+            fputs(code, outs[s]);
+            lined[s] = has_line;
+        } else if (e->how == TU_COPY) {
+            /* Inline helper copied into every shard as static inline. */
+            const char *sig = inline_code(pc);
+            size_t pre = (size_t)(strstr(code, "BHOP_DEF ") - code);
+            for (uint32_t s = 0; s < nshards; s++) {
+                if (lined[s])
+                    fputs("#line 1 \"<generated>\"\n", outs[s]);
+                fwrite(code, 1, pre, outs[s]);
+                fputs("BHOP_INL ", outs[s]);
+                fputs(sig, outs[s]);
+                lined[s] = has_line;
+            }
+        } else {
+            /* TU-local (static / weak trampoline) pieces go to every shard. */
+            for (uint32_t s = 0; s < nshards; s++) {
+                if (lined[s])
+                    fputs("#line 1 \"<generated>\"\n", outs[s]);
+                fputs(code, outs[s]);
+                lined[s] = has_line;
+            }
+        }
+    }
+    for (uint32_t s = 0; s < nshards; s++)
+        if (ferror(outs[s]))
+            return false;
+    return true;
 }
 
 /* ---- Records in the cache ---------------------------------------------------------- */
@@ -9637,7 +9772,7 @@ CgRecord *cg_decode(Arena *a, Rd *rd)
 
 /* ---- The whole program --------------------------------------------------------------- */
 
-const CgRecord *cgen_program(Compiler *c, const KirProgram *kp, FILE *out)
+CgRecord *cgen_program_record(Compiler *c, const KirProgram *kp)
 {
     Cgen *g = cg_begin(c, kp, (CgOpts){ 0 });
     /* Only what the program reaches (DESIGN.md 6.2): `bhop_main` and the
@@ -9651,7 +9786,12 @@ const CgRecord *cgen_program(Compiler *c, const KirProgram *kp, FILE *out)
             cg_add_body(g, kp->bodies.items[i]);
     if (kp->main)
         cg_add_main(g);
-    CgRecord *r = cg_end(g);
+    return cg_end(g);
+}
+
+const CgRecord *cgen_program(Compiler *c, const KirProgram *kp, FILE *out)
+{
+    CgRecord *r = cgen_program_record(c, kp);
     if (!r)
         return NULL;
     const CgRecord *one = r;
