@@ -52,13 +52,13 @@ confusable identifiers.
 The following are reserved and cannot be used as identifiers:
 
 ```
-as        assert    break     catch     const     continue  defer     distinct
-do        dyn       else      enum      errdefer  extern    fail      false
-fn        for       hermetic  if        import    in        interface is
-kernel    let       match     move      mut       not       null      parallel
-pub       pure      return    scope     select    self      Self      shared
-spawn     struct    true      try       type      union     unsafe    var
-while
+as        asm       assert    break     catch     const     continue  defer
+distinct  do        dyn       else      enum      errdefer  extern    fail
+false     fn        for       hermetic  if        import    in        interface
+is        kernel    let       match     move      mut       not       null
+parallel  pub       pure      return    scope     select    self      Self
+shared    spawn     struct    true      try       type      union     unsafe
+var       while
 ```
 
 The following are *contextual* keywords. They have special meaning only in the
