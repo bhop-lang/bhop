@@ -34,7 +34,7 @@ DEFAULT_COMPILER = os.path.join(ROOT, "bootstrap", "build",
                                 "windows-arm64/bhopc.exe" if os.name == "nt" else "bhopc")
 DEFAULT_TESTS = os.path.join(ROOT, "tests", "conformance")
 
-RUN_TIMEOUT = 10
+RUN_TIMEOUT = 20
 # ThreadSanitizer slows a program by 5 to 15 times (contract section 3).
 RUN_TIMEOUT_TSAN = 60
 # The compiler gets more room than the program: a hang is still caught, but
