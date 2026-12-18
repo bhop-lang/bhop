@@ -411,3 +411,92 @@ There is no safe channel-based callback push API. A synchronous C adapter can
 collect its own result and return it; any asynchronous foreign-side handoff
 requires an explicitly unsafe adapter that upholds its own synchronization and
 lifetime contract.
+
+## 13.7 Inline assembly
+
+An `asm` statement embeds short target-specific machine instructions directly
+inside `unsafe` code:
+
+```c
+fn add_asm(a: u64, b: u64) u64 {
+    var sum = a;
+    unsafe {
+        asm (
+            "add {sum}, {b}",
+            inout(reg) mut sum,
+            in(reg) b,
+            clobber("cc"),
+        );
+    }
+    return sum;
+}
+```
+
+The general form is:
+
+```
+asm [volatile] ( template_string [, clause, ...] );
+```
+
+### Clauses
+
+| Clause | Meaning |
+|---|---|
+| `in(reg_spec) expr` | Read-only input operand |
+| `out(reg_spec) mut place` | Write-only output (early-clobber: never aliases an input register) |
+| `lateout(reg_spec) mut place` | Write-only output written after all inputs are read (may reuse an input register) |
+| `inout(reg_spec) mut place` | Read-modify-write operand (same register for input and output) |
+| `inout(reg_spec) expr => mut place` | Read `expr` into a register and write the result back to `place` |
+| `const expr` | Compile-time integer constant interpolated directly as a literal |
+| `clobber("...")` | Declared side effect (`"memory"`, `"cc"`) or clobbered register name |
+
+### Interpolation and dialects
+
+Placeholders in `template_string` use `{name}`. Literal braces are written `{{`
+and `}}`. An operand whose expression or place is a simple identifier (`b`,
+`mut sum`) automatically binds `{b}` or `{sum}`; any operand can also be named
+explicitly with `name = clause` (for example `addr = in(reg) ptr_to_int(p)`).
+Unmatched braces or references to undeclared operand names are errors
+(`asm-operand-reference`).
+
+Target assembly syntax is Intel syntax on x86-64 (destination-first, no `%`
+prefix on registers) and standard AArch64 assembly syntax on ARM64.
+
+### Register specifications
+
+`reg_spec` is either a register class identifier or a quoted architectural
+register name:
+
+- `reg` — general-purpose integer register
+- `freg` — floating-point register (`sN`/`dN` on AArch64, `xmmN` on x86-64)
+- `"x0"`, `"w0"`, `"rax"`, `"eax"`, `"ax"`, `"al"`, `"dx"`, etc. — a specific
+  architectural register (`asm-constraint` if unknown or incompatible with the
+  target or operand bank)
+
+### Safety and semantics
+
+- `asm` requires an `unsafe` block or `unsafe fn` (`unsafe-required`).
+- `asm` is rejected in `kernel fn` (`asm-in-kernel`), `pure` or `hermetic`
+  code (`impure-operation`), and `assert`.
+- Every `out`, `lateout`, and `inout` target must be written with `mut` and
+  name a mutable place (`assign-to-immutable`).
+- Operands must have a supported scalar type: integers up to 64 bits
+  (`i8`..`i64`, `u8`..`u64`, `isize`, `usize`), `bool`, `char`, raw pointers,
+  `f32`, `f64`, or distinct types over those (`asm-operand-type`). `f32`/`f64`
+  use `freg` or a floating-point register; integer/pointer scalars use `reg` or
+  a general-purpose register.
+- `asm volatile` cannot be removed, duplicated, or reordered past other
+  `asm volatile`, `volatile_load`, or `volatile_store`. An `asm` statement with
+  no outputs is implicitly `volatile`. `clobber("memory")` acts as a compiler
+  memory barrier for ordinary loads and stores.
+- Modifying undeclared registers or memory, leaving the stack pointer
+  unbalanced, jumping out of the `asm` block, or producing an invalid
+  representation for `bool`, `char`, or a non-null raw pointer is undefined
+  behavior.
+
+## 13.8 Assembly source files
+
+For whole assembly routines (boot stubs, trap handlers, context switches, or
+hand-tuned SIMD kernels), `.S` (C-preprocessed) and `.s` (raw) assembly files
+can be listed alongside `.c` files in `bhop.manifest` `src` entries and called
+through `extern fn` (13.4) or call into `@export` functions (13.5).

@@ -200,7 +200,8 @@ stmt            = binding
                 | "continue" IDENT? ";"
                 | "defer" stmt
                 | "errdefer" ( "(" IDENT ")" )? stmt \ "("
-                | "assert" "(" expr ")" ";" ;
+                | "assert" "(" expr ")" ";"
+                | asm_stmt ;
 
 assign_op       = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "+%=" | "-%=" | "*%="
                 | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
@@ -232,6 +233,18 @@ option          = IDENT ( "=" expr )? ;
 
 parallel_stmt   = "parallel" "(" ( IDENT "," )? parallel_bind ( "," parallel_bind )* ")" block ;
 parallel_bind   = "mut" IDENT "in" expr ;
+
+asm_stmt        = "asm" IDENT? "(" STRING ( "," asm_clause )* ","? ")" ";" ;
+asm_clause      = "in" "(" asm_reg ")" expr
+                | "const" expr
+                | IDENT "=" asm_named_rhs
+                | IDENT "(" asm_reg ")" asm_operand? ;
+asm_named_rhs   = "in" "(" asm_reg ")" expr
+                | "const" expr
+                | IDENT "(" asm_reg ")" asm_operand ;
+asm_operand     = "mut" expr
+                | expr ( "=>" "mut" expr )? ;
+asm_reg         = IDENT | STRING ;
 ```
 
 ## A.5 Expressions
