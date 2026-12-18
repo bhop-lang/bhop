@@ -25,6 +25,7 @@ The following operations are allowed only in an `unsafe` block or an
 - converting between raw pointers and integers (`ptr_to_int(p) usize`,
   `int_to_ptr[T](n) *T`), between raw pointer types (`ptr_cast[U](p)`), and
   between raw pointers and `shared` handles (see 13.6);
+- volatile memory accesses (`volatile_load(p)` and `volatile_store(p, v)`, below);
 - unchecked operations such as `xs.get_unchecked(i)` and
   `builtin.from_utf8_unchecked(b)` (3.5). The latter requires valid UTF-8
   across the complete input slice; std membership does not waive `unsafe`.
@@ -88,6 +89,41 @@ returns. Nothing checks this.
 A raw pointer `*T` converts implicitly to `*const T`, to `*c_void` and to
 `*const c_void`, and a `*const T` to `*const c_void`, also under `?`
 (3.10 rule 8). The other directions need `ptr_cast`.
+
+### Volatile accesses
+
+Memory-mapped hardware registers and similar non-ordinary storage need loads
+and stores that the optimizer neither removes, merges, splits, nor hoists out
+of a loop. Two built-ins in `unsafe` perform a single volatile access through
+a raw pointer:
+
+- `volatile_load(p)` reads a value of type `T` from `p` of type `*T` or
+  `*const T`.
+- `volatile_store(p, v)` writes `v` of type `T` through `p` of type `*T`.
+
+`T` (or its underlying type, for a `distinct` type) must be an integer type up
+to 64 bits (`i8`–`i64`, `isize`, `u8`–`u64`, `usize`), `bool`, `char`, `f32`,
+`f64`, or a raw pointer (`*U` or `*const U`). Any other pointee type, a
+`volatile_store` through `*const T`, a wrong argument count, or a value `v`
+not assignable to `T` is `type-mismatch`. Both require `unsafe`
+(`unsafe-required`).
+
+Each executed call performs exactly one access of the width of `T`, in program
+order with respect to other volatile accesses. Like C's `volatile`, it is
+neither atomic nor a memory fence, and ordinary memory accesses may still be
+reordered around it.
+
+```c
+fn wait_ready(status: *const u32) u32 {
+    var spins: u32 = 0;
+    unsafe {
+        while (volatile_load(status) == 0) {
+            spins +%= 1;
+        }
+    }
+    return spins;
+}
+```
 
 ### Raw memory as slices and strings
 
