@@ -139,6 +139,13 @@ bool cg_write_tu(Compiler *c, const CgRecord *const *recs, uint32_t n, bool spli
 void cg_encode(const CgRecord *r, Buf *b);
 CgRecord *cg_decode(Arena *a, Rd *rd);
 
+/* Builds the whole-program record without writing a translation unit. */
+CgRecord *cgen_program_record(Compiler *c, const KirProgram *kp);
+
+/* Writes a whole-program record as `nshards` split translation units so
+ * the C compiler can compile them in parallel. Returns false on I/O error. */
+bool cg_write_program_shards(Compiler *c, const CgRecord *rec, FILE *const *outs, uint32_t nshards);
+
 /* Writes the program as C to `out`: one record, one translation unit,
  * holding only the code that `bhop_main` and the `@export` functions reach
  * (DESIGN.md 6.2). Returns the record (whose long_fn says that the file
