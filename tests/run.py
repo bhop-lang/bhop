@@ -904,6 +904,11 @@ def run_test(test, compiler, sanitize, workdir, opt=None, cache=None, backend=No
     status, out, err, timed_out, peak = run_program(
         [exe] + (test.args or []), limit, cwd=cwd, workers=test.workers,
         stack_fault=sanitize == "address" and test.panic == "stack-overflow")
+    check_run_output(test, status, out, err, timed_out, peak, limit, sanitize)
+
+
+def check_run_output(test, status, out, err, timed_out, peak, limit, sanitize,
+                     reported_path=None):
     if timed_out:
         raise Failure("program killed after %d seconds (time limit)"
                       % limit)
@@ -950,9 +955,14 @@ def run_test(test, compiler, sanitize, workdir, opt=None, cache=None, backend=No
             if file is None:
                 problems.append("panic[%s] has no '  at file:line:col' line"
                                 % kind)
-            elif (file_key(test, file), at) != (key, line):
-                problems.append("panic reported at %s:%d, expected %s"
-                                % (file, at, show_loc(test, key, line)))
+            else:
+                if reported_path is not None:
+                    rep_key = "" if os.path.abspath(file) == os.path.abspath(reported_path) else file
+                else:
+                    rep_key = file_key(test, file)
+                if (rep_key, at) != (key, line):
+                    problems.append("panic reported at %s:%d, expected %s"
+                                    % (file, at, show_loc(test, key, line)))
     if test.error_text is not None:
         check_error(test, err, problems)
     expected_exit = test.exit
@@ -965,6 +975,113 @@ def run_test(test, compiler, sanitize, workdir, opt=None, cache=None, backend=No
                         % (expected_exit, describe_status(status)))
     if problems:
         raise Failure("; ".join(problems))
+
+
+BATCH_MAIN_RE = re.compile(r"^(\s*)(?:pub\s+)?fn\s+main\s*\(\s*\)\s*\{", re.MULTILINE)
+BATCH_MAIN_CALL_RE = re.compile(r"\bmain\s*\(")
+BATCH_TOPLEVEL_VAR_RE = re.compile(r"^(?:pub\s+)?var\s+", re.MULTILINE)
+BATCH_TOPLEVEL_LET_CALL_RE = re.compile(r"^(?:pub\s+)?let\s+[^\n]*\(", re.MULTILINE)
+
+
+def prepare_batched_source(test):
+    """Returns rewritten source for batching, or None if test must run standalone."""
+    if not os.path.isfile(test.path):
+        return None
+    if test.error or test.parse_only or test.diags or not needs_executable(test):
+        return None
+    if (test.c_options is not None or test.args is not None
+            or test.error_text is not None or test.requires_file_symlink):
+        return None
+    try:
+        with open(test.path, "rb") as f:
+            raw = f.read()
+        src = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    for forbidden in ("extern ", "@export", "@link_name", "@embed_", "asm(", "asm (",
+                      "os.args", "__bhop_batch_entry"):
+        if forbidden in src:
+            return None
+    if BATCH_TOPLEVEL_VAR_RE.search(src) or BATCH_TOPLEVEL_LET_CALL_RE.search(src):
+        return None
+    matches = list(BATCH_MAIN_RE.finditer(src))
+    if len(matches) != 1:
+        return None
+    # Avoid tests that call main() recursively or take main as a function value.
+    if len(BATCH_MAIN_CALL_RE.findall(src)) != 1:
+        return None
+    m = matches[0]
+    rewritten = src[:m.start()] + m.group(1) + "@noinline pub fn __bhop_batch_entry() {" + src[m.end():]
+    return rewritten
+
+
+def run_batch(batch_items, compiler, sanitize, opt=None, backend=None):
+    """Compiles a batch of (orig_idx, test, src) into one dispatched binary and runs each test.
+
+    Returns a list of (orig_idx, reason_or_None). If the batch fails to compile,
+    falls back to standalone execution so each failing test reports its own error.
+    """
+    with execution_directory() as workdir:
+        pkg_dir = os.path.join(workdir, "pkg")
+        os.mkdir(pkg_dir)
+        mod_paths = []
+        imports = ['import "std/os";']
+        cases = []
+        for slot, (_, test, src) in enumerate(batch_items):
+            mod_name = "t%03d" % slot
+            mod_dir = os.path.join(pkg_dir, mod_name)
+            os.mkdir(mod_dir)
+            mod_path = os.path.join(mod_dir, os.path.basename(test.path))
+            with open(mod_path, "wb") as f:
+                f.write(src.encode("utf-8"))
+            mod_paths.append(mod_path)
+            imports.append('import "%s";' % mod_name)
+            cond = "if" if slot == 0 else "else if"
+            cases.append('    %s (idx == "%d") { %s.__bhop_batch_entry(); }' % (cond, slot, mod_name))
+        main_src = (
+            "\n".join(imports) + "\n\n"
+            "pub fn main() {\n"
+            "    if let (idx = os.arg(1)) {\n"
+            + "\n".join("    " + c for c in cases) + "\n"
+            "        else { os.exit(2); }\n"
+            "    } else { os.exit(2); }\n"
+            "}\n"
+        )
+        with open(os.path.join(pkg_dir, "main.bhop"), "wb") as f:
+            f.write(main_src.encode("utf-8"))
+
+        exe = os.path.join(workdir, "batch_runner")
+        flags = SANITIZE_FLAGS[sanitize][:]
+        if backend:
+            flags.append("--backend=" + backend)
+        if opt is not None:
+            flags.append("--opt=" + opt)
+        cmd = compiler + ["build", pkg_dir, "--diagnostics=json", "-o", exe] + flags
+        status, _, _, timed_out = run_process(cmd, COMPILE_TIMEOUT * 2)
+        if timed_out or status != 0 or not os.path.isfile(exe):
+            # Fallback to standalone execution for exact per-test diagnostics.
+            return [
+                (orig_idx, execute(test, compiler, sanitize, opt, None, backend, False))
+                for orig_idx, test, _ in batch_items
+            ]
+
+        limit = RUN_TIMEOUT_TSAN if sanitize == "thread" else RUN_TIMEOUT
+        out_results = []
+        for slot, (orig_idx, test, _) in enumerate(batch_items):
+            cwd = os.path.join(workdir, "cwd_%03d" % slot)
+            os.mkdir(cwd)
+            try:
+                st, out, err, to, peak = run_program(
+                    [exe, str(slot)], limit, cwd=cwd, workers=test.workers,
+                    stack_fault=sanitize == "address" and test.panic == "stack-overflow")
+                check_run_output(test, st, out, err, to, peak, limit, sanitize,
+                                 reported_path=mod_paths[slot])
+                out_results.append((orig_idx, None))
+            except Failure as e:
+                out_results.append((orig_idx, str(e)))
+            except OSError as e:
+                out_results.append((orig_idx, "cannot run: %s" % e))
+        return out_results
 
 
 def needs_executable(test):
@@ -1071,6 +1188,12 @@ def main(argv=None):
                     "build must report the same and make the same "
                     "executable. A cache per test, not per worker, keeps "
                     "each failure reproducible on its own")
+    ap.add_argument("--batch-size", type=int, default=64,
+                    help="compile up to N eligible runnable tests into one dispatched "
+                    "binary (default 64; 0 disables batching)")
+    ap.add_argument("--standalone", action="store_true",
+                    help="compile and run every executable test as its own binary "
+                    "(disables batching)")
     ap.add_argument("--verbose", action="store_true",
                     help="also list passing and skipped tests")
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -1131,12 +1254,45 @@ def main(argv=None):
             return None
         return os.path.join(cache_root, "t%05d" % i)
 
+    use_batch = (not args.standalone and args.batch_size > 1
+                 and not args.cache and not args.frontend_only
+                 and not args.check_only and args.sanitize is None)
+    results = [None] * len(tests)
+    standalone_items = []
+    batchable_items = []
+    if use_batch:
+        for i, t in enumerate(tests):
+            src = prepare_batched_source(t)
+            if src is not None:
+                batchable_items.append((i, t, src))
+            else:
+                standalone_items.append((i, t))
+        if len(batchable_items) < 2:
+            for i, t, _ in batchable_items:
+                standalone_items.append((i, t))
+            batchable_items = []
+    else:
+        standalone_items = list(enumerate(tests))
+
+    batches = [batchable_items[k:k + args.batch_size]
+               for k in range(0, len(batchable_items), args.batch_size)]
+
     try:
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-            results = list(pool.map(
-                lambda it: execute(it[1], compiler, args.sanitize, args.opt,
-                                   cache_of(it[0]), args.backend, args.frontend_only),
-                enumerate(tests)))
+            futs = []
+            for batch in batches:
+                futs.append(("batch", pool.submit(
+                    run_batch, batch, compiler, args.sanitize, args.opt, args.backend)))
+            for i, t in standalone_items:
+                futs.append(("single", i, pool.submit(
+                    execute, t, compiler, args.sanitize, args.opt,
+                    cache_of(i), args.backend, args.frontend_only)))
+            for item in futs:
+                if item[0] == "batch":
+                    for orig_idx, reason in item[1].result():
+                        results[orig_idx] = reason
+                else:
+                    results[item[1]] = item[2].result()
     finally:
         if cache_root is not None:
             shutil.rmtree(cache_root, ignore_errors=True)
