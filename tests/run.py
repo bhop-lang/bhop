@@ -445,14 +445,19 @@ def run_windows_process(cmd, timeout, cwd=None, env=None):
         return win.GetExitCodeProcess(proc), chunks["out"], chunks["err"], expired, memory.peak_working_set
 
 
-def run_process(cmd, timeout, cwd=None):
+# Set to {"BHOPC_JOBS": "1"} overlay when the runner itself runs multiple
+# compiler jobs in parallel, avoiding N x N CPU oversubscription.
+COMPILER_ENV = None
+
+
+def run_process(cmd, timeout, cwd=None, env=None):
     """(status, stdout, stderr, timed_out); kills the whole process group on
     timeout, so a program's children cannot keep the pipes open."""
     if os.name == "nt":
-        return run_windows_process(cmd, timeout, cwd)[:4]
+        return run_windows_process(cmd, timeout, cwd, env=env)[:4]
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            start_new_session=True, cwd=cwd)
+                            start_new_session=True, cwd=cwd, env=env)
     try:
         out, err = proc.communicate(timeout=timeout)
         return proc.returncode, out, err, False
@@ -559,7 +564,7 @@ def show_loc(test, key, line):
 def compile_step(test, compiler, command, extra):
     """Runs the compiler; returns (diagnostics, status) or raises Failure."""
     cmd = compiler + [command, test.path, "--diagnostics=json"] + extra
-    status, _, err, timed_out = run_process(cmd, COMPILE_TIMEOUT)
+    status, _, err, timed_out = run_process(cmd, COMPILE_TIMEOUT, env=COMPILER_ENV)
     if timed_out:
         raise Failure("bhopc %s did not finish in %d seconds"
                       % (command, COMPILE_TIMEOUT))
@@ -1057,7 +1062,7 @@ def run_batch(batch_items, compiler, sanitize, opt=None, backend=None):
         if opt is not None:
             flags.append("--opt=" + opt)
         cmd = compiler + ["build", pkg_dir, "--diagnostics=json", "-o", exe] + flags
-        status, _, _, timed_out = run_process(cmd, COMPILE_TIMEOUT * 2)
+        status, _, _, timed_out = run_process(cmd, COMPILE_TIMEOUT * 2, env=COMPILER_ENV)
         if timed_out or status != 0 or not os.path.isfile(exe):
             # Fallback to standalone execution for exact per-test diagnostics.
             return [
@@ -1276,6 +1281,14 @@ def main(argv=None):
 
     batches = [batchable_items[k:k + args.batch_size]
                for k in range(0, len(batchable_items), args.batch_size)]
+
+    global COMPILER_ENV
+    if args.jobs > 1 and "BHOPC_JOBS" not in os.environ:
+        env = dict(os.environ)
+        env["BHOPC_JOBS"] = "1"
+        COMPILER_ENV = env
+    else:
+        COMPILER_ENV = None
 
     try:
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
