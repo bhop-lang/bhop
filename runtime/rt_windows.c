@@ -281,3 +281,14 @@ int wmain(int argc, wchar_t **argv)
 uint8_t bhop_cpu_has_sha256(void) { return 0; }
 uint8_t bhop_cpu_has_sha512(void) { return 0; }
 uint8_t bhop_cpu_has_x86_sha(void) { return 0; }
+uint64_t bhop_cpu_features(void) {
+#if defined(_M_ARM64) || defined(__aarch64__)
+    return (1ULL << 16); /* Neon */
+#else
+    return 0;
+#endif
+}
+uint8_t bhop_cpu_has_feature(uint8_t feature) {
+    if (feature >= 64) return 0;
+    return (uint8_t)((bhop_cpu_features() >> feature) & 1ULL);
+}
