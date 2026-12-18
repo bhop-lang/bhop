@@ -27,15 +27,16 @@ BENCH_BACKEND ?= auto
 
 export PATTERN BENCH BENCH_DIR
 
-.PHONY: help compiler bhopc-ng test test-host-bundle test-host-cache test-host-path test-host-process test-host-target test-driver test-build conformance lean bench-build bench
+.PHONY: help bootstrap compiler bhopc-ng test test-host-bundle test-host-cache test-host-path test-host-process test-host-target test-driver test-build conformance lean bench-build bench
 
 define HELP
-make compiler                Build bhopc and the runtime archive (default)
-make bhopc-ng                Build standalone self-hosted bhopc-ng with embedded bundle
+make compiler                Build verified Stage-3 self-hosted build/bhopc (default)
+make bootstrap               Build the Stage-0 C11 seed compiler (bootstrap/build/bhopc)
+make bhopc-ng                Alias for make compiler
 make test                    Run driver and incremental-build tests
 make test-driver PATTERN=... Run matching driver cases
 make test-build PATTERN=...  Run matching incremental-build scenarios
-make conformance PATTERN=... Run conformance tests
+make conformance PATTERN=... Run conformance tests against build/bhopc
 make lean                    Build the Lean proofs and oracle
 make bench-build BENCH=...   Build benchmark binaries into BENCH_DIR
 make bench BENCH=...         Build and run benchmark comparisons
@@ -48,14 +49,25 @@ endef
 help:
 	$(info $(HELP))
 
-compiler:
+bootstrap:
 	+$(MAKE) -C bootstrap
 
-bhopc-ng: compiler
+ifeq ($(OS),Windows_NT)
+compiler: bootstrap
+else
+compiler: bootstrap
 	mkdir -p build
-	$(HOST_BUILD)/bhopc$(EXE) build --backend=c --opt=2 -o build/bhopc-ng-s1$(EXE) pkg/compiler/cmd/bhopc-ng
-	./build/bhopc-ng-s1$(EXE) build --opt=3 --emit-obj build/bhopc-ng.o pkg/compiler/cmd/bhopc-ng
-	$(CC) -o build/bhopc-ng$(EXE) build/bhopc-ng.o $(HOST_BUILD)/obj/embedded_bundle.o $(HOST_BUILD)/obj/version.o $(HOST_BUILD)/runtime/libbhop_rt.a -lm -pthread
+	$(HOST_BUILD)/bhopc$(EXE) build --backend=c --opt=2 -o build/bhopc-s1$(EXE) pkg/compiler/cmd/bhopc-ng
+	./build/bhopc-s1$(EXE) build --opt=3 --emit-obj build/stage2.o pkg/compiler/cmd/bhopc-ng
+	$(CC) -o build/bhopc-s2$(EXE) build/stage2.o $(HOST_BUILD)/obj/embedded_bundle.o $(HOST_BUILD)/obj/version.o $(HOST_BUILD)/runtime/libbhop_rt.a -lm -pthread
+	./build/bhopc-s2$(EXE) build --opt=3 --emit-obj build/stage3.o pkg/compiler/cmd/bhopc-ng
+	cmp -s build/stage2.o build/stage3.o || (echo "ERROR: Stage 2 and Stage 3 object files differ!" >&2; exit 1)
+	$(CC) -o build/bhopc$(EXE) build/stage3.o $(HOST_BUILD)/obj/embedded_bundle.o $(HOST_BUILD)/obj/version.o $(HOST_BUILD)/runtime/libbhop_rt.a -lm -pthread
+	ln -sf bhopc$(EXE) build/bhopc-ng$(EXE)
+	@echo "Stage 2 and Stage 3 object files match (bit-exact). Built build/bhopc$(EXE)"
+endif
+
+bhopc-ng: compiler
 
 test: test-host-bundle test-host-cache test-host-path test-host-process test-host-target test-driver test-build
 
@@ -84,14 +96,19 @@ test-host-target:
 	$(CC) $(HOST_CPPFLAGS) -std=c11 -Wall -Wextra -Werror bootstrap/src/target.c tests/driver/host-target.c -o $(HOST_BUILD)/host-target$(EXE)
 	$(call run,$(HOST_BUILD)/host-target$(EXE))
 
-test-driver: compiler
+test-driver: bootstrap
 	$(PYTHON) tests/driver/run.py --pattern "$(PATTERN)" $(TEST_ARGS)
 
-test-build: compiler
+test-build: bootstrap
 	$(PYTHON) tests/build/run.py --jobs $(JOBS) --pattern "$(PATTERN)" $(TEST_ARGS)
 
+ifeq ($(OS),Windows_NT)
 conformance: compiler
 	$(PYTHON) tests/run.py --jobs $(JOBS) --pattern "$(PATTERN)" $(TEST_ARGS)
+else
+conformance: compiler
+	$(PYTHON) tests/run.py --compiler ./build/bhopc$(EXE) --opt 3 --jobs $(JOBS) --pattern "$(PATTERN)" $(TEST_ARGS)
+endif
 
 lean:
 	cd formal/lean && $(LAKE) build
