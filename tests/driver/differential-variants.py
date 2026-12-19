@@ -131,10 +131,12 @@ def check_expectation(key, exp):
     if stage != "run":
         return f"build failed (stage={stage}, rc={rc})"
     if exp["expect_panic"] is not None:
-        if rc == 0:
-            return f"expected panic[{exp['expect_panic']}], but exited 0"
+        if rc != 101:
+            return f"expected panic exit 101 (panic[{exp['expect_panic']}]), got exit {rc}"
         if exp["expect_panic"] != "*" and panic != exp["expect_panic"]:
             return f"expected panic[{exp['expect_panic']}], got panic={panic!r}"
+        if exp["expect_stdout"] is not None and stdout != exp["expect_stdout"]:
+            return f"expected stdout {exp['expect_stdout']!r}, got {stdout!r}"
         return None
     if panic is not None:
         return f"unexpected panic[{panic}]"
@@ -326,6 +328,12 @@ def main():
             )
             assert r.returncode != 0, ("self-test: universal build failure must exit nonzero!", r.stdout, r.stderr)
             assert (art_dir / "conf_0" / "repro.txt").is_file(), ("self-test: repro artifact must persist after exit!", list(art_dir.rglob("*")))
+        # Verify expected-panic requires exit 101 (rejects SIGSEGV / exit 139) and validates stdout.
+        panic_exp = {"expect_panic": "integer-overflow", "expect_exit": 0, "expect_stdout": "before\n"}
+        assert check_expectation(("run", 139, "before\n", "integer-overflow"), panic_exp) is not None, "must reject exit 139 on expected panic"
+        assert check_expectation(("run", -11, "before\n", "integer-overflow"), panic_exp) is not None, "must reject signal -11 on expected panic"
+        assert check_expectation(("run", 101, "wrong\n", "integer-overflow"), panic_exp) is not None, "must reject wrong stdout on expected panic"
+        assert check_expectation(("run", 101, "before\n", "integer-overflow"), panic_exp) is None, "exact exit 101 + panic kind + stdout must pass"
         print("differential-variants: self-test passed")
         return
 
