@@ -124,6 +124,7 @@ endif
 
 test-ng-regressions: compiler
 	$(PYTHON) tests/driver/bhopc-ng-regressions.py --compiler ./build/bhopc$(EXE)
+	$(PYTHON) tests/driver/differential-variants.py --self-test
 	$(PYTHON) tests/driver/differential-variants.py --compiler ./build/bhopc$(EXE) --bootstrap $(HOST_BUILD)/bhopc$(EXE)
 	$(PYTHON) tests/driver/parallel-determinism-and-abi.py --compiler ./build/bhopc$(EXE)
 	$(PYTHON) tests/driver/robustness-corpus.py --compiler ./build/bhopc$(EXE)

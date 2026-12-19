@@ -76,6 +76,75 @@ def build_and_run(label, compiler, build_flags, target_path, work_dir, verify_ba
     }
 
 
+def parse_fixture_expectation(target_path):
+    """Parse test-contract expectation headers from a conformance fixture (matching tests/run.py)."""
+    src_file = target_path / "main.bhop" if target_path.is_dir() else target_path
+    if not src_file.is_file():
+        return {"expect_panic": None, "expect_exit": 0, "expect_stdout": None}
+    expect_panic = None
+    expect_exit = 0
+    expect_stdout = None
+    lines = src_file.read_text(encoding="utf-8").splitlines()
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        s = raw.strip()
+        if not s.startswith("//"):
+            if s:
+                break
+            i += 1
+            continue
+        body = s[2:].strip()
+        i += 1
+        if body.startswith("expect-panic:"):
+            expect_panic = body.split(":", 1)[1].strip() or "*"
+        elif body == "expect-panic":
+            expect_panic = "*"
+        elif body.startswith("expect-exit:"):
+            expect_exit = int(body.split(":", 1)[1].strip())
+        elif body == "expect-stdout:":
+            block = []
+            while i < len(lines):
+                if lines[i].startswith("//   "):
+                    block.append(lines[i][5:] + "\n")
+                elif lines[i] == "//":
+                    block.append("\n")
+                else:
+                    break
+                i += 1
+            expect_stdout = "".join(block)
+        elif body.startswith("expect:"):
+            spec = body.split(":", 1)[1].strip()
+            if spec.startswith("panic"):
+                parts = spec.split(None, 1)
+                expect_panic = parts[1].strip() if len(parts) > 1 else "*"
+    return {
+        "expect_panic": expect_panic,
+        "expect_exit": expect_exit,
+        "expect_stdout": expect_stdout,
+    }
+
+
+def check_expectation(key, exp):
+    """Return error string if observable_key violates fixture expectation, else None."""
+    stage, rc, stdout, panic = key
+    if stage != "run":
+        return f"build failed (stage={stage}, rc={rc})"
+    if exp["expect_panic"] is not None:
+        if rc == 0:
+            return f"expected panic[{exp['expect_panic']}], but exited 0"
+        if exp["expect_panic"] != "*" and panic != exp["expect_panic"]:
+            return f"expected panic[{exp['expect_panic']}], got panic={panic!r}"
+        return None
+    if panic is not None:
+        return f"unexpected panic[{panic}]"
+    if rc != exp["expect_exit"]:
+        return f"expected exit {exp['expect_exit']}, got {rc}"
+    if exp["expect_stdout"] is not None and stdout != exp["expect_stdout"]:
+        return f"expected stdout {exp['expect_stdout']!r}, got {stdout!r}"
+    return None
+
+
 def observable_key(res):
     return (res["stage"], res["returncode"], res["stdout"], res["panic"])
 
@@ -234,15 +303,39 @@ pub fn main() {
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--compiler", required=True, help="Path to self-hosted bhopc")
+    ap.add_argument("--compiler", default=None, help="Path to self-hosted bhopc")
     ap.add_argument("--bootstrap", default=None, help="Optional path to bootstrap C compiler")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--artifact-dir", default=None, help="Directory to save mismatch reproducers")
+    ap.add_argument("--corpus-limit", type=int, default=0, help="Optional limit on conformance corpus cases (0 = all)")
+    ap.add_argument("--self-test", action="store_true", help="Verify runner rejects universal build failure and persists artifacts")
     args = ap.parse_args()
+
+    if args.self_test:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_comp = td_path / "fail_compiler.py"
+            fake_comp.write_text("#!/usr/bin/env python3\nimport sys\nsys.stderr.write('simulated build failure\\n')\nsys.exit(1)\n", encoding="utf-8")
+            fake_comp.chmod(0o755)
+            art_dir = td_path / "persisted_artifacts"
+            r = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()),
+                 "--compiler", str(fake_comp), "--bootstrap", str(fake_comp),
+                 "--corpus-limit", "1", "--artifact-dir", str(art_dir)],
+                capture_output=True, text=True, timeout=60,
+            )
+            assert r.returncode != 0, ("self-test: universal build failure must exit nonzero!", r.stdout, r.stderr)
+            assert (art_dir / "conf_0" / "repro.txt").is_file(), ("self-test: repro artifact must persist after exit!", list(art_dir.rglob("*")))
+        print("differential-variants: self-test passed")
+        return
+
+    if not args.compiler:
+        ap.error("--compiler is required unless --self-test is passed")
 
     compiler = Path(args.compiler).resolve()
     bootstrap = Path(args.bootstrap).resolve() if args.bootstrap else None
     rng = random.Random(args.seed)
+    persistent_art_dir = Path(args.artifact_dir).resolve() if args.artifact_dir else (ROOT / "build" / "differential-failures")
 
     configs = [
         ("self-debug", compiler, ["--opt=debug"], "native"),
@@ -261,21 +354,24 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         base = Path(td)
 
-        # Part A: Conformance corpus across all configs
-        for rel in DEFAULT_CONFORMANCE_CORPUS:
+        # Part A: Conformance corpus across all configs (must agree AND satisfy fixture expectations)
+        corpus = DEFAULT_CONFORMANCE_CORPUS[:args.corpus_limit] if args.corpus_limit > 0 else DEFAULT_CONFORMANCE_CORPUS
+        for rel in corpus:
             target = ROOT / rel
             if not target.exists():
                 skipped.append(f"{rel} (missing)")
                 continue
+            exp = parse_fixture_expectation(target)
             cdir = base / f"conf_{checked}"
             cdir.mkdir()
             results = {}
             for label, comp, flags, vback in configs:
                 results[label] = build_and_run(label, comp, flags, target, cdir, verify_backend=vback)
             keys = {label: observable_key(res) for label, res in results.items()}
-            if len(set(keys.values())) != 1:
-                art = save_mismatch(args.artifact_dir or (base / "mismatches"), f"conf_{checked}", args.seed, {}, results)
-                failures.append((rel, keys, art))
+            exp_errs = {label: err for label, k in keys.items() if (err := check_expectation(k, exp)) is not None}
+            if len(set(keys.values())) != 1 or exp_errs:
+                art = save_mismatch(persistent_art_dir, f"conf_{checked}", args.seed, {}, results)
+                failures.append((rel, keys, exp_errs, art))
             checked += 1
 
         # Part B: Source-variant families across all configs AND across variants
@@ -295,16 +391,22 @@ def main():
                     full_label = f"{vname}:{label}"
                     fam_results[full_label] = res
                     fam_keys[full_label] = observable_key(res)
-            # Every variant under every config must succeed (exit 0) and match identically
-            if len(set(fam_keys.values())) != 1 or next(iter(fam_keys.values()))[1] != 0:
-                art = save_mismatch(args.artifact_dir or (base / "mismatches"), fam_name, args.seed, fam_sources, fam_results)
-                failures.append((fam_name, fam_keys, art))
+            # Every variant under every config must build, exit 0 without panic, and match identically
+            bad_runs = {
+                k: v for k, v in fam_keys.items()
+                if v[0] != "run" or v[1] != 0 or v[3] is not None
+            }
+            if len(set(fam_keys.values())) != 1 or bad_runs:
+                art = save_mismatch(persistent_art_dir, fam_name, args.seed, fam_sources, fam_results)
+                failures.append((fam_name, fam_keys, bad_runs, art))
             checked += 1
 
     print(f"differential-variants: checked={checked} configs={[c[0] for c in configs]} skipped={skipped} failures={len(failures)}")
     if failures:
-        for name, keys, art in failures:
+        for name, keys, extra, art in failures:
             print(f"MISMATCH in {name} (repro: {art}):")
+            if extra:
+                print(f"  expectation_errors: {extra}")
             for k, v in keys.items():
                 print(f"  {k}: {v}")
         sys.exit(1)
