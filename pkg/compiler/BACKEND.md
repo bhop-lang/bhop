@@ -21,29 +21,43 @@ resolved expressions and selected bodies) to `BackendPlan.compile_host`.
 
 ```
 source + checked body order
-  -> lower_program_to_kir -> flow checks and drop elaboration
+  -> lower_program_to_kir -> optional verify_kir (Initial)
+  -> flow checks, drop elaboration & effect analysis -> optional verify_kir (FlowElaborated)
   -> typed control-flow graph (KirModule)
        | borrow for zero or more device jobs -> owned KernelArtifact list
        | move to host after last borrow
        v
-     lower_kir_with_sources -> CPU LirModule -> optional optimize_lir
-       + validated TargetSpec + device artifacts = BackendUnit
-       -> emit_object (host code and relocations -> Mach-O or ELF bytes)
-       -> driver installs object or links with hosted runtime
+     optional run_kir_opt_pipeline -> optional verify_kir (Optimized)
+       -> lower_kir_with_sources -> CPU LirModule -> optional dead-fn prune
+       -> optional LIR pipeline (default or advanced SSA/SCCP/GVN/Ranges/LICM, --verify-lir)
+       + validated TargetSpec + device artifacts + cached validated AOTObject (freestanding) = BackendUnit
+       -> emit_object (host code and relocations -> Mach-O or ELF bytes; freestanding reuses validated object)
+       -> driver installs object or links with hosted runtime & pkg/* native shims
 ```
 
 A source error returns null with `DiagBag` populated. Target or emitter failure
 returns an error, never a partial unit. The driver owns paths, link arguments,
 runtime discovery and installing the executable. It does **not** request devices
-or embed artifacts yet. `emit_object` serializes only the CPU product. The device
-callback in `backend_test.bhop` tests the boundary, not a shader compiler.
+or embed artifacts yet. `emit_object` serializes only the CPU product. For freestanding builds, `runtime_allowed` validates the emitted `AOTObject` once
+and caches it so `emit_object` serializes that validated object without re-emitting
+in the standard CLI flow. (Library callers that mutate `unit.lir` directly after
+validation should not rely on the current structural fingerprint for full
+invalidation — separating mutable LIR from an immutable finalized object is
+tracked in #78.) The device callback in `backend_test.bhop` tests the boundary,
+not a shader compiler.
 
-The host runs the existing local propagation, CFG simplification, loop-invariant
-code motion, local common-subexpression elimination and dead-code cleanup in
-`lir_opt.bhop`. `optimize = false` bypasses these, not flow checks, drops or
-language semantics. This is not a mapping of bootstrap's optimization levels.
-The current AOT emitters use frame slots; the separate VM JIT paths use
-`regalloc.bhop`. Sharing LIR does not imply identical entry, trap or frame ABIs.
+`verify_kir` (`--verify-kir`) currently enforces structural and stage-boundary
+invariants (`Initial`, `FlowElaborated`, `Optimized`); richer semantic pass
+contracts (call arity/mode, arithmetic-policy, and target-feature preservation)
+are tracked in #73.
+
+The host runs the LIR pipeline in `lir_pipeline.bhop` / `lir_opt.bhop`:
+default (`--opt=1`) runs `Propagate`, `SimplifyCfg`, `Licm`, `LocalCse`,
+`LateOpt`, `Dce`, `Layout`; advanced (`--opt=2`/`--opt=3`) adds `EarlyMem`,
+`Sroa`, `Sccp`, `Gvn`, and `Ranges`. `optimize = false` (`--opt=debug`/`--no-opt`)
+bypasses KIR and LIR optimization passes, not flow checks, drops or language
+semantics. `lir_oracle_test.bhop` provides a bounded scalar LIR execution oracle
+to verify pass-by-pass semantic equivalence.
 
 ## Information that must survive
 
