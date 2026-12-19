@@ -133,7 +133,7 @@ In `read_model[Value]`, self-hosted emits 19 paired-load copy loops versus
 different strides and execution frequencies. Inlining also changes the set
 of functions. Static copy counts do not explain the whole timing gap.
 
-## Next experiment
+## Guarded-index experiment
 
 Target the guarded index, not the JSON source. Separate the proofs:
 
@@ -147,8 +147,27 @@ Target the guarded index, not the JSON source. Separate the proofs:
    cleanup. Check if a single address survives into native code. Measure the
    contribution of each proof separately, including live-range and spill cost.
 
-Test zero, one, high-bit lengths, intervening writes and calls, shared joins,
-trapping exits and unrelated-field stores. Require differential results,
-paired workload timings, compiler and conformance tests on the fixed-point
-compiler, and identical stage 2/3 before adopting a production change.
-The measurements above are not native x86-64 execution results.
+The range walk now consumes `u_lo` even when the signed interval spans the
+high bit. It records the unsigned relation before rewriting `SubOvf` to
+`Sub`. A same-base store can retain a dominating load when the byte ranges
+are disjoint. This does not mark the base readonly. Later passes see plain
+SSA operations and copies, not a table keyed by obsolete register numbers.
+
+ARM64 parent-frame path in `Decoder.close`, excluding the earlier pop and
+its unrelated arithmetic. Timing columns are median paired changes in
+record decode time relative to neither proof (30 samples per mode, two
+warmups, shuffled then reversed order, checked output and checksums).
+The two endpoint binaries matched the uninstrumented builds byte for byte.
+
+| Proof enabled | Underflow branches | Bounds branches | Parent address arithmetic | Typed | Dynamic |
+| --- | ---: | ---: | --- | ---: | ---: |
+| Neither | 4 | 4 | 4 MADD | baseline | baseline |
+| Unsigned only | 0 | 4 | 1 MUL + 2 ADD | −2.00% | +0.09% |
+| Disjoint stores only | 1 | 0 | 4 MADD | −0.53% | −0.03% |
+| Both | 0 | 0 | 1 MADD | −1.24% | −0.30% |
+
+All four use a 144-byte frame with no spills in the parent access sequence.
+Both proofs together recover bootstrap's address shape, but unsigned alone
+was faster on typed records in this run. A separate baseline-vs-both run
+measured −1.12% typed and −0.77% dynamic. These are small whole-workload
+changes, not additive speedups or native x86-64 measurements.
