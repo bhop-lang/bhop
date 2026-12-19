@@ -145,6 +145,14 @@ def test_issue_67_test_discovery(compiler):
         assert r_deep.returncode != 0, (r_deep.returncode, r_deep.stdout, r_deep.stderr)
         assert "depth limit" in r_deep.stderr, r_deep.stderr
 
+        # 7. Dangling symlink matching a test filename must fail nonzero rather than disappearing.
+        dangling = d / "dangling"
+        dangling.mkdir()
+        (dangling / "broken_link_test.bhop").symlink_to(dangling / "does_not_exist.bhop")
+        r_dang = subprocess.run([str(compiler), "test", str(dangling)], capture_output=True, text=True)
+        assert r_dang.returncode != 0, (r_dang.returncode, r_dang.stdout, r_dang.stderr)
+        assert "cannot stat entry" in r_dang.stderr, r_dang.stderr
+
 
 def test_issue_69_lsp_module_context(compiler):
     with tempfile.TemporaryDirectory() as td:
@@ -155,6 +163,7 @@ def test_issue_69_lsp_module_context(compiler):
         main_p.write_text("pub fn main() { helper(); }\n", encoding="utf-8")
         helper_uri = helper_p.as_uri()
         main_uri = main_p.as_uri()
+        new_sibling_uri = (d / "new_sibling.bhop").as_uri()
 
         payload = b"".join([
             frame_msg({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
@@ -170,10 +179,14 @@ def test_issue_69_lsp_module_context(compiler):
             frame_msg({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {
                 "textDocument": {"uri": helper_uri}
             }}),
-            # 4. Introduce genuine missing symbol in main.bhop -> undefined-name.
+            # 4. Introduce missing symbol in main.bhop -> undefined-name.
             frame_msg({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
                 "textDocument": {"uri": main_uri, "version": 2},
                 "contentChanges": [{"text": "pub fn main() { helper(); really_missing(); }\n"}]
+            }}),
+            # 5. Open a brand-new unsaved sibling file (absent from disk) defining really_missing() -> clears error.
+            frame_msg({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                "textDocument": {"uri": new_sibling_uri, "languageId": "bhop", "version": 1, "text": "fn really_missing() {}\n"}
             }}),
             frame_msg({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": None}),
             frame_msg({"jsonrpc": "2.0", "method": "exit", "params": None}),
@@ -184,11 +197,12 @@ def test_issue_69_lsp_module_context(compiler):
             for m in msgs
             if m.get("method") == "textDocument/publishDiagnostics" and m["params"]["uri"] == main_uri
         ]
-        assert len(main_diags) == 4, main_diags
+        assert len(main_diags) == 5, main_diags
         assert main_diags[0] == [], ("saved sibling should satisfy helper()", main_diags[0])
         assert any(diag["code"] == "undefined-name" for diag in main_diags[1]), ("unsaved sibling removal should break main", main_diags[1])
         assert main_diags[2] == [], ("closing sibling should revert to disk and clear error", main_diags[2])
         assert any(diag["code"] == "undefined-name" for diag in main_diags[3]), ("genuine missing name should report error", main_diags[3])
+        assert main_diags[4] == [], ("new unsaved sibling buffer should satisfy really_missing()", main_diags[4])
 
 
 def test_issue_70_lsp_positions(compiler):
