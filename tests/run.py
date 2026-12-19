@@ -302,6 +302,12 @@ def load(path):
             if key == main_key:
                 parse_directives(test, lines)
             parse_annotations(test, key, lines)
+        # Standalone package examples predate the language conformance metadata.
+        # Keep all execution/diagnostic assertions and strict conformance checks.
+        if (test.spec is None and test.milestone is None
+                and os.path.relpath(path, ROOT).replace(os.sep, '/').startswith('tests/packages/')):
+            test.spec = 'package'
+            test.milestone = 0
         if test.spec is None:
             raise Malformed("missing the // Spec: header")
         if test.milestone is None:
