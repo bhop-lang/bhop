@@ -53,6 +53,8 @@ item            = attribute* ( import | "pub"? declaration ) ;
 
 declaration     = function
                 | extern_function
+                | extern_global
+                | static_assert
                 | struct
                 | enum
                 | union
@@ -102,6 +104,10 @@ mode            = "mut" | "move" ;
 extern_function = "extern" "fn" IDENT
                   "(" ( param ( "," param )* ( "," ".." )? | ".." )? ")"
                   return_type? ";" ;
+
+extern_global   = "extern" ( "var" | "const" ) IDENT ":" type ";" ;
+
+static_assert   = "static_assert" "(" expr ( "," STRING )? ")" ";" ;
 
 generic_params  = "[" generic_param ( "," generic_param )* "]" ;
 generic_param   = "scoped"? IDENT ( ":" type ( "+" type )* )? ;
