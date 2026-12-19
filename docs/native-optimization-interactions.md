@@ -251,7 +251,11 @@ other three rows retained the same refresh and productive counts.
 Across the seven replay targets (including the compiler), unconditional
 replay removed three checked operations, all already reached selectively.
 It folded 29 branch terminators, six outside the trigger in four functions.
-Those six remain missed. The trace did not classify bounds guards separately.
+All 29 proved unsigned less-than true and discarded an `Unreachable`
+successor, the shape of a lowered bounds guard. The six remaining misses
+were in `Parser_parse_class` (2), `arm64_sched_window` (2), `opt_simplify_cfg`
+(1) and `opt_forward_loop_adj_store` (1). None was a general branch fold
+with two returning paths.
 
 After fresh comparison folds, `RefreshBranches` runs SCCP to filter stale
 phi inputs and prune unreachable blocks before SSA destruction. Otherwise
