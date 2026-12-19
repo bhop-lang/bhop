@@ -215,6 +215,7 @@ int32_t bhop_posix_read(int32_t fd, uint8_t *buf, int32_t cap, int32_t timeout_m
             return -(10 + errno);
         }
         if (pr == 0) return -1;
+        if (pfd.revents & POLLNVAL) return -(10 + EBADF);
         if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
             ssize_t n = read((int)fd, buf, (size_t)cap);
             if (n < 0) {
