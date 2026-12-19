@@ -17,9 +17,12 @@ import argparse
 import json
 from pathlib import Path
 import random
+import resource
 import subprocess
 import sys
 import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
 
 SEEDS = [
     'import "std/io";\nstruct Pair { a: i64; b: str; }\npub fn main() { let p = Pair{ a = 1, b = "ok" }; io.print("{}\\n", p.a); }\n',
@@ -102,12 +105,74 @@ def mutate_seed(rng, text):
     return "".join(lines)
 
 
-def check_source_safe(compiler, path, timeout_s):
+def make_mem_limit_preexec(max_mem_mb):
+    if not max_mem_mb or max_mem_mb <= 0:
+        return None
+    limit_bytes = int(max_mem_mb) * 1024 * 1024
+
+    def _apply():
+        # On Linux RLIMIT_AS bounds total virtual memory; on macOS dyld reserves
+        # large virtual regions so fall back to RLIMIT_DATA.
+        res_kind = resource.RLIMIT_AS if sys.platform.startswith("linux") else getattr(resource, "RLIMIT_DATA", None)
+        if res_kind is None:
+            return
+        try:
+            soft, hard = resource.getrlimit(res_kind)
+            new_soft = limit_bytes if hard == resource.RLIM_INFINITY else min(limit_bytes, hard)
+            resource.setrlimit(res_kind, (new_soft, hard))
+        except (ValueError, OSError):
+            pass
+
+    return _apply
+
+
+def validate_json_diag_range(obj, source_text):
+    lines = source_text.splitlines()
+    max_line = max(1, len(lines) + 1)
+    if "line" in obj and "col" in obj:
+        line = obj["line"]
+        col = obj["col"]
+        assert isinstance(line, int) and isinstance(col, int), obj
+        assert 1 <= line <= max_line, (obj, max_line)
+        line_len = len(lines[line - 1].encode("utf-8")) if line <= len(lines) else 0
+        assert 1 <= col <= line_len + 2, (obj, line_len)
+        if "end_line" in obj and "end_col" in obj:
+            el, ec = obj["end_line"], obj["end_col"]
+            assert isinstance(el, int) and isinstance(ec, int), obj
+            assert 1 <= el <= max_line, (obj, max_line)
+            assert (el, ec) >= (line, col), ("unordered diagnostic range", obj)
+
+
+def validate_lsp_diag_ranges(diags, source_text):
+    lines = source_text.splitlines()
+    max_line = max(1, len(lines) + 1)
+    for diag in diags:
+        rng = diag.get("range")
+        assert isinstance(rng, dict), diag
+        st, en = rng.get("start"), rng.get("end")
+        assert isinstance(st, dict) and isinstance(en, dict), diag
+        sl, sc = st.get("line"), st.get("character")
+        el, ec = en.get("line"), en.get("character")
+        assert all(isinstance(v, int) and v >= 0 for v in (sl, sc, el, ec)), diag
+        assert sl <= max_line and el <= max_line, (diag, max_line)
+        assert (el, ec) >= (sl, sc), ("unordered LSP range", diag)
+
+
+def save_robustness_failure(artifact_dir, name, seed, source_text, error_msg):
+    out = Path(artifact_dir) / name
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "input.bhop").write_text(source_text, encoding="utf-8")
+    (out / "error.txt").write_text(f"case={name}\nseed={seed}\n{error_msg}\n", encoding="utf-8")
+    return out
+
+
+def check_source_safe(compiler, path, source_text, timeout_s, preexec):
     r = subprocess.run(
         [str(compiler), "check", "--diagnostics=json", str(path)],
         capture_output=True,
         text=True,
         timeout=timeout_s,
+        preexec_fn=preexec,
     )
     if r.returncode not in (0, 1):
         raise AssertionError(f"internal compiler failure rc={r.returncode} stderr={r.stderr!r}")
@@ -118,11 +183,10 @@ def check_source_safe(compiler, path, timeout_s):
             continue
         obj = json.loads(line)
         assert "severity" in obj and "slug" in obj, obj
-        if "line" in obj and "col" in obj:
-            assert obj["line"] >= 1 and obj["col"] >= 1, obj
+        validate_json_diag_range(obj, source_text)
 
 
-def test_malformed_check_corpus(compiler, seed, mut_count, timeout_s):
+def test_malformed_check_corpus(compiler, seed, mut_count, timeout_s, preexec, artifact_dir):
     rng = random.Random(seed)
     cases = list(STATIC_MALFORMED)
     for i in range(mut_count):
@@ -135,21 +199,29 @@ def test_malformed_check_corpus(compiler, seed, mut_count, timeout_s):
             p = d / f"{name}.bhop"
             p.write_text(text, encoding="utf-8")
             try:
-                check_source_safe(compiler, p, timeout_s)
+                check_source_safe(compiler, p, text, timeout_s, preexec)
             except Exception as exc:
-                raise AssertionError(f"robustness failure on case={name} seed={seed}:\n--- source ---\n{text}\n--- error ---\n{exc}") from exc
+                saved = save_robustness_failure(artifact_dir, name, seed, text, str(exc))
+                raise AssertionError(f"robustness failure on case={name} seed={seed} (repro: {saved}):\n{exc}") from exc
 
         for name, mtext in MALFORMED_MANIFESTS:
             md = d / f"manifest_{name}"
             md.mkdir()
             (md / "bhop.manifest").write_text(mtext, encoding="utf-8")
-            r = subprocess.run([str(compiler), "check"], cwd=str(md), capture_output=True, text=True, timeout=timeout_s)
+            r = subprocess.run(
+                [str(compiler), "check"],
+                cwd=str(md),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                preexec_fn=preexec,
+            )
             assert r.returncode in (1, 2) and "panic[" not in r.stderr, (name, r.returncode, r.stderr)
 
     return len(cases) + len(MALFORMED_MANIFESTS)
 
 
-def test_lsp_editor_recovery(compiler, seed, mut_count, timeout_s):
+def test_lsp_editor_recovery(compiler, seed, mut_count, timeout_s, preexec):
     rng = random.Random(seed + 1000)
     valid_text = 'fn helper(x: i64) i64 { return x + 1; }\npub fn main() { let _ = helper(41); }\n'
     with tempfile.TemporaryDirectory() as td:
@@ -158,6 +230,8 @@ def test_lsp_editor_recovery(compiler, seed, mut_count, timeout_s):
         p.write_text(valid_text, encoding="utf-8")
         uri = p.as_uri()
 
+        edit_texts = [valid_text]
+        must_error_indices = []
         frames = [
             frame_msg({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
             frame_msg({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
@@ -165,19 +239,25 @@ def test_lsp_editor_recovery(compiler, seed, mut_count, timeout_s):
             }}),
         ]
         ver = 2
-        for _, bad in STATIC_MALFORMED[:6]:
+        for name, bad in STATIC_MALFORMED[:6]:
+            if name in ("unterminated-block-comment", "unterminated-string", "unmatched-delimiters", "cyclic-alias"):
+                must_error_indices.append((len(edit_texts), name))
+            edit_texts.append(bad)
             frames.append(frame_msg({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
                 "textDocument": {"uri": uri, "version": ver},
                 "contentChanges": [{"text": bad}],
             }}))
             ver += 1
         for _ in range(min(mut_count, 10)):
+            mut_text = mutate_seed(rng, valid_text)
+            edit_texts.append(mut_text)
             frames.append(frame_msg({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
                 "textDocument": {"uri": uri, "version": ver},
-                "contentChanges": [{"text": mutate_seed(rng, valid_text)}],
+                "contentChanges": [{"text": mut_text}],
             }}))
             ver += 1
         # Final recovery edit back to valid source must produce empty diagnostics!
+        edit_texts.append(valid_text)
         frames.append(frame_msg({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
             "textDocument": {"uri": uri, "version": ver},
             "contentChanges": [{"text": valid_text}],
@@ -185,12 +265,23 @@ def test_lsp_editor_recovery(compiler, seed, mut_count, timeout_s):
         frames.append(frame_msg({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": None}))
         frames.append(frame_msg({"jsonrpc": "2.0", "method": "exit", "params": None}))
 
-        proc = subprocess.run([str(compiler), "lsp"], input=b"".join(frames), cwd=str(d), capture_output=True, timeout=timeout_s * 3)
+        proc = subprocess.run(
+            [str(compiler), "lsp"],
+            input=b"".join(frames),
+            cwd=str(d),
+            capture_output=True,
+            timeout=timeout_s * 3,
+            preexec_fn=preexec,
+        )
         assert proc.returncode == 0, (proc.returncode, proc.stderr.decode("utf-8", errors="replace"))
         msgs = parse_lsp_messages(proc.stdout)
         pub = [m["params"]["diagnostics"] for m in msgs if m.get("method") == "textDocument/publishDiagnostics" and m["params"]["uri"] == uri]
-        assert len(pub) >= 2, pub
+        assert len(pub) == len(edit_texts), ("expected one publishDiagnostics per edit", len(pub), len(edit_texts))
         assert pub[0] == [], ("initial valid doc should have 0 diags", pub[0])
+        for idx, name in must_error_indices:
+            assert len(pub[idx]) > 0, (f"malformed intermediate edit '{name}' must produce diagnostics", pub[idx])
+        for diags, text in zip(pub, edit_texts):
+            validate_lsp_diag_ranges(diags, text)
         assert pub[-1] == [], ("LSP must recover to 0 diags after valid edit", pub[-1])
         return len(pub)
 
@@ -201,10 +292,14 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--mutations", type=int, default=20)
     ap.add_argument("--timeout", type=float, default=10.0)
+    ap.add_argument("--max-mem-mb", type=int, default=1024)
+    ap.add_argument("--artifact-dir", default=None)
     args = ap.parse_args()
     compiler = Path(args.compiler).resolve()
-    n_check = test_malformed_check_corpus(compiler, args.seed, args.mutations, args.timeout)
-    n_lsp = test_lsp_editor_recovery(compiler, args.seed, args.mutations, args.timeout)
+    preexec = make_mem_limit_preexec(args.max_mem_mb)
+    artifact_dir = Path(args.artifact_dir).resolve() if args.artifact_dir else (ROOT / "build" / "robustness-failures")
+    n_check = test_malformed_check_corpus(compiler, args.seed, args.mutations, args.timeout, preexec, artifact_dir)
+    n_lsp = test_lsp_editor_recovery(compiler, args.seed, args.mutations, args.timeout, preexec)
     print(f"robustness-corpus: all passed (seed={args.seed}, check_cases={n_check}, lsp_steps={n_lsp})")
 
 
