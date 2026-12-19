@@ -219,7 +219,9 @@ literals (5.11).
    is a `u8` and `"x"` converts to `?str`. An expected array or slice type
    gives each element of an array literal written without its element type
    that type's element type in the same way (see
-   [5.8](05-expressions.md#58-literals-of-composite-types)).
+   [5.8](05-expressions.md#58-literals-of-composite-types)). An expected
+   integer type also flows into an untyped integer left operand of `<<` or
+   `>>` when the right operand is not an untyped constant (5.3).
 3. An expected `?T` or `T ! E` passes `T` on in the same way, looking
    through both layers, and the value then converts (3.10): in a function
    returning `?(Tok, usize)`, `return (.LParen, 1);` is valid.

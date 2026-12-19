@@ -114,7 +114,12 @@ type, or of an integer vector type, is an error (`invalid-operand-type`). A nega
 amount, or one at least the bit width of the left operand, traps. Within
 range, `<<` shifts bits out without trapping, including into and out of the
 sign bit of a signed type: shifts are bit operations, not arithmetic. `>>` on
-a signed type is an arithmetic shift.
+a signed type is an arithmetic shift. When the left operand of `<<` or `>>` is
+an untyped integer constant and the right operand is not, the left operand
+takes the enclosing expected integer type (see [8.2](08-generics.md#type-arguments-and-expected-types)),
+or `i64` if there is none, and the shift has that type; when both operands are
+untyped constants, the shift evaluates as an untyped constant expression (see
+[2.7](02-lexical.md#untyped-constants)).
 
 Unary `-` is not defined for unsigned types. The untyped constant `-1`
 given an unsigned type does not fit it (see
