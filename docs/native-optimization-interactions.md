@@ -1,0 +1,154 @@
+# Native optimization interactions
+
+Snapshot at `e07bb11`, native `--opt=3`. The useful unit of comparison is a
+chain: expose a fact, prove where it holds, eliminate work, and check what the
+next consumer actually sees. Pass names and total instruction counts alone
+are poor indicators of what to port.
+
+## A worked example: four accesses, one parent frame
+
+`pkg/json/decoder.bhop`, `Decoder.close` inlines `mark`. After popping the
+current frame, `mark` guards `n > 0` and reads four fields of `frames[n-1]`.
+Both compilers emit one large copy loop for the pop. The difference below is
+**after** that loop, on the nonempty parent path. Counts are static ARM64
+instructions, not samples. They exclude the pop, depth and position updates.
+
+| Pipeline | Underflow branches | Bounds branches | Address MADDs |
+|---|---:|---:|---:|
+| Bootstrap | 0 | 0 | 1 |
+| Without `lir_opt_prove` | 0 | 4 | 1 |
+| Without `lir_opt_prove` and `lir_ssa_range_and_gvn` | 4 | 4 | 4 |
+| Without local CSE and `lir_ssa_range_and_gvn` | 0 | 0 | 4 |
+| Self-hosted | 4 | 4 | 4 |
+
+These are **function-scoped** removals in bootstrap. All eight combinations
+of the three switches passed the typed and dynamic record checksums. The
+control disassembled identically to the reference. A separate global removal
+of local CSE crashed the diagnostic executable; it is not evidence about the
+normal compiler and is excluded here.
+
+The last bootstrap variant demonstrates the distinction between proving the
+index safe and actually sharing the address. Conversely, removing only the
+first proof pass makes bounds checks return but leaves one address. This is
+not a case for adding an ARM64 peephole that guesses two loads are equal.
+
+## Where facts are created and consumed
+
+### KIR: ownership, destinations and inlining
+
+* Bootstrap `bootstrap/src/kir_opt.c` runs last-use conversion, forward drop
+  state analysis, local retain/drop elimination and destination propagation.
+  A proven move can make a drop flag false; removing the drop can make the
+  flag stores dead. `kir_dest_prop_body` rebuilds def/use, escape and predecessor
+  facts for up to 16 rounds. After bottom-up inlining it revisits ownership,
+  destinations and tagged unwraps, with CFG cleanup and another destination
+  pass. Concurrency constrains flag removal and CFG simplification.
+* Self-hosted `pkg/compiler/kir_lower.bhop` calls `kir_mark_last_use_moves`
+  before `backend.bhop` elaborates flow. `kir_opt.bhop` simplifies before
+  computing summaries, specializes and devirtualizes while inlining, then
+  folds tagged unwraps, redirects adjacent and single-predecessor call results,
+  simplifies the CFG and updates summaries. Interprocedural constant
+  propagation can simplify more branches. This is not a second ownership
+  analysis. Re-elaborating drops on an already elaborated body is not an
+  equivalent transformation. Preserve sibling views, aliases and cleanup on
+  exceptional exits when changing ownership.
+
+### LIR: two opportunities to collect dead work
+
+* Bootstrap `bootstrap/src/lir_opt.c` threads branches, eliminates unread
+  reachable slot stores, merges blocks and redirects return buffers. Scalar
+  replacement exposes tags, so it threads again and recomputes reachable
+  reads. Scalar SSA, proofs and local CSE precede the late `lir_opt_mem.c`
+  merge and subrange forwarding. A second SSA region handles ranges and GVN
+  before phi destruction. Mark-and-sweep starts at effects, traps and
+  terminators; boolean threading can then kill more stores. Merging diamonds
+  triggers another access scan and CSE. A new CFG can invalidate predecessor,
+  dominance and use information even if no value was rewritten directly.
+* Self-hosted `pkg/compiler/lir_pipeline.bhop` advanced mode does early
+  forwarding and scalar replacement, then shares SSA across SCCP, GVN,
+  ranges, SCCP and GVN. `lir_ssa_region.bhop` rebuilds graph facts after
+  SCCP and runs `cleanup_ssa` after the first or a changed transform. This
+  already collects dead cycles from roots. After SSA destruction it coalesces
+  copies, simplifies CFG, hoists invariants, does local CSE (including
+  write-only slot elimination), propagates and runs late rewrites. The late
+  entry-payload proof simplifies the CFG before forwarding. Final mutable
+  DCE uses recomputed use counts for up to 16 rounds, then layout. This is
+  different from SSA cleanup: it can peel dead leaves but not a self-sustaining
+  cycle. Neither an unconditional second SSA region nor another whole-pipeline
+  iteration follows from that difference.
+
+### Native code: consume proofs before losing them
+
+* Bootstrap `lir_liveness.c`, `arm64_regalloc.c` and `arm64_emit.c` use
+  liveness, coalescing, use counts and lookahead to avoid moves and fuse
+  producers. Late LIR sinks a single-use comparison to its select so flags
+  can replace a materialized boolean. The x86 emitter also uses dying-source
+  hints to satisfy two-address constraints.
+* Self-hosted `regalloc.bhop` computes backward liveness and call crossings
+  and prefers dying sources. `aot.bhop` tracks slot origins, colors stack
+  storage and uses local def/use information to skip producers consumed by
+  fused ARM64 addresses, shifts and multiply-adds. Scheduling runs on emitted
+  regions. Both native `Select` implementations already carry comparison
+  operands and emit CMP with CSEL or CMOV. Do not copy the bootstrap sinking
+  pass for that representation. Check AOT, not the separate JIT emitters.
+
+## Removal experiment: competing ways to avoid a copy
+
+Same `tools/bench/json_codec` source, 4,000 records, Darwin ARM64. Switches
+were applied to private compiler copies, not timed programs. K disables
+bootstrap `kir_dest_prop_body` or self-hosted `kir_dest_prop_and_move_body`;
+E disables bootstrap `lir_opt_mem_sret_sroa` or self-hosted `opt_early_mem`
+(not SROA); L disables bootstrap `lir_opt_mem_post_cse_memcpy` or self-hosted
+entry-payload threading and the two immediately following forwarders. The
+switches group related work, **not equivalent implementations**.
+
+Median paired percent change in decode time versus each compiler's own
+control; positive is slower. Two warmups, 16 measured rounds, shuffled order
+then its reverse, 24 typed or 15 dynamic decodes per process. Compared
+`otool -tv` control output against the corresponding reference, checked
+emitted JSON against input and bytes against control, then verified checksums
+and zero output bytes each run. Separate matrices; do not subtract columns
+to predict a port's benefit.
+
+| Disabled | Bootstrap typed | Bootstrap dynamic | Self typed | Self dynamic |
+|---|---:|---:|---:|---:|
+| K | 3.05 | 3.77 | 3.29 | 5.69 |
+| E | 6.72 | 0.18 | -0.52 | 0.59 |
+| L | 2.33 | 2.55 | 5.34 | 4.90 |
+| K + E | 13.14 | 5.04 | 2.57 | 5.74 |
+| K + L | 5.93 | 11.37 | 7.94 | 10.80 |
+| E + L | 12.18 | 8.30 | 5.14 | 6.33 |
+| K + E + L | 25.11 | 23.38 | 7.32 | 12.31 |
+
+For bootstrap `close`, K removal increases input LIR copies from 5 to 9.
+With E and L both enabled either input ends with one 136-byte copy. Without
+K **and** E, L still takes four copies down to one. Without all three, four
+copy loops reach ARM64. Self-hosted `close` goes from three copies to one
+in the late group alone. Repeating self-hosted destination propagation after
+CFG cleanup did not change `close` or `read_model` copy counts or improve
+timings (+0.47% typed, +0.31% dynamic). Do not retain that replay.
+
+In `read_model[Value]`, self-hosted emits 19 paired-load copy loops versus
+24 in bootstrap (count LDP/STP loops with a backedge to the load). They have
+different strides and execution frequencies. Inlining also changes the set
+of functions. Static copy counts do not explain the whole timing gap.
+
+## Next experiment
+
+Target the guarded index, not the JSON source. Separate the proofs:
+
+1. On the dominating unsigned `n > 0` edge, prove `n - 1` cannot underflow
+   across the full `usize` domain. Preserve traps outside the edge.
+2. Establish that each bounds operand is still the guarded length. Track
+   base, byte range and reaching write; invalidate on overlap, unknown calls,
+   aliases, unsafe joins or changes to the list. Never equate arbitrary loads
+   merely because their offsets match.
+3. Feed the proven subtraction and eliminated edges to existing GVN and
+   cleanup. Check if a single address survives into native code. Measure the
+   contribution of each proof separately, including live-range and spill cost.
+
+Test zero, one, high-bit lengths, intervening writes and calls, shared joins,
+trapping exits and unrelated-field stores. Require differential results,
+paired workload timings, compiler and conformance tests on the fixed-point
+compiler, and identical stage 2/3 before adopting a production change.
+The measurements above are not native x86-64 execution results.

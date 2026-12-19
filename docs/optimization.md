@@ -1,8 +1,9 @@
 # Optimization and code generation
 
-This document describes how the self-hosted compiler generates and optimizes
-code. The bootstrap compiler generates C and leaves optimization to the C
-compiler (see [bootstrap-plan.md](bootstrap-plan.md)).
+This document describes the self-hosted compiler's optimization goals and
+design. The C11 bootstrap compiler also optimizes KIR and LIR and emits
+native code. See [Native optimization interactions](native-optimization-interactions.md)
+for a comparison of the two pipelines and measured examples.
 
 ## 1. Goals
 
