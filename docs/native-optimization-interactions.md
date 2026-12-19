@@ -171,3 +171,60 @@ Both proofs together recover bootstrap's address shape, but unsigned alone
 was faster on typed records in this run. A separate baseline-vs-both run
 measured −1.12% typed and −0.77% dynamic. These are small whole-workload
 changes, not additive speedups or native x86-64 measurements.
+
+## Reusing successful operations and stored values
+
+Starting from `bb130c1`, a scratch compiler varied five switches: checked
+arithmetic GVN, shift GVN, forwarding full-width stores, preserving disjoint
+loads over bulk writes, and repeating Ranges → SCCP → GVN. The 32 combinations
+produced 16 distinct JSON binaries. Bulk-write handling made no difference
+there. Shifts and unconditional replay did not provide a consistent additional
+decode win. Replay did improve one regex capture screen; it remains a candidate
+for selective reanalysis rather than a blanket extra round.
+
+Two changes survived the screen:
+
+- **C:** The first checked add, subtract, multiply or negate still traps at
+  its original site. Reaching an identical dominated expression proves that
+  check succeeded. GVN keys include mode and operand order; this is not
+  permission to speculate the operation or delete an unused first check.
+- **F:** A full-width store supplies the exact bits for a matching load.
+  Record it after killing overlaps. Unlike a readonly parameter load, this
+  value cannot survive a call, fence or multi-predecessor join. Narrow stores
+  invalidate overlaps but do not supply a result because they truncate.
+
+Median paired time changes on ARM64, 30 measured pairs per comparison with
+two warmups, byte-checked emit output and per-sample checksums. The last row
+is a separate two-way confirmation against the same starting compiler.
+
+| Change | Typed numbers encode | Typed records decode | Dynamic records decode |
+| --- | ---: | ---: | ---: |
+| C | −11.17% | −0.44% | +0.35% |
+| F | −0.25% | −0.84% | −1.06% |
+| C + F | −11.26% | −1.46% | −0.95% |
+| C + F + selective placement | −11.20% | −1.30% | −1.09% |
+
+### Why placement matters even when the loop is unchanged
+
+Shrinking earlier functions moved two algorithms by 176 bytes. A controlled
+sweep displaced code in 16-byte steps through eight placements in each build.
+The normalized ARM64 bodies, including relative branch destinations, matched.
+Both builds slowed at the same function entry offsets modulo 64: 16 for
+Levenshtein, 48 for Smith–Waterman. Neither slowed at 0 or 32 on this host.
+This is a layout effect, not evidence that GVN improved either loop body.
+
+Compared 32- and 64-byte entry alignment for all leaf functions with loops
+and for just those with multiple distinct loop headers. The latter at 32
+bytes restored Smith–Waterman with 80 extra text bytes in the algorithms
+binary and 96 in JSON versus C + F. Set the section alignment as well as
+padding each affected entry. Internal loop-header padding is unchanged.
+
+| ARM64 median ms, 11 runs | Starting compiler | C + F | With placement |
+| --- | ---: | ---: | ---: |
+| Levenshtein | 0.849 | 0.678 | 0.671 |
+| Smith–Waterman | 0.740 | 0.909 | 0.740 |
+| Held–Karp | 2.401 | 2.427 | 2.219 |
+
+All ten algorithm results matched. The eight numerical kernels and physics
+also matched their starting checksums; their final 15-run medians were within
+1% of the starting compiler. Placement sensitivity may differ on other CPUs.
