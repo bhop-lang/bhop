@@ -87,7 +87,7 @@ the current task scope. Addresses, sockets and connection policy belong in
 | Module | Contents |
 |---|---|
 | prelude | `str`, `Chars`, `CharIndices`, `CString`, `List`, `Map`, `Set`, `Deque`, `Box`, `StringBuilder`, `Error`, `Panic`, `Ordering`, `Formatter`, `Task`, `Scope`, `SpawnError`, `ParseError`, `Utf8Error`, `parse_int`, `parse_float` (3) |
-| `std/fmt` | `fmt.str(fmt, args)`; `fmt.seq`, `fmt.map` and their `write_` forms, which print collections (5.1); `fmt.Spec` and `fmt.Align`, a parsed format specification (5.3) |
+| `std/fmt` | `fmt.str(fmt, args)`; `fmt.seq`, `fmt.map` and their `write_` forms, which print collections (5.1); `fmt.Spec` and `fmt.Align`, a parsed format specification (5.3); freestanding zero-allocation `FormatSink`, `FixedBuf[N]`, `RawBufWriter`, `write_fmt`, and `write_buf` |
 | `std/io` | `Reader`, `Writer`, `StringWriter`, `Read`, `Write`, `Source`, `Sink`, `IoError`, `copy`, `stdin`/`stdout`/`stderr`, `print`, `eprint`, `flush`, readiness operations for `select` (spec 11.5) |
 | `std/seq` | generic functions over slices that need more of the element type than the collection requires: `from`, `get`, `extend`, `zip`, `zip_mut`, `contains`, `index_of`, `eq`, `cmp`, `hash` (3) |
 | `std/maps` | the same for `Map` and `Set`: `get`, `eq`, `clone`, `clone_set`, `set_eq` (3) |
