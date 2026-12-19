@@ -179,8 +179,8 @@ arithmetic GVN, shift GVN, forwarding full-width stores, preserving disjoint
 loads over bulk writes, and repeating Ranges → SCCP → GVN. The 32 combinations
 produced 16 distinct JSON binaries. Bulk-write handling made no difference
 there. Shifts and unconditional replay did not provide a consistent additional
-decode win. Replay did improve one regex capture screen; it remains a candidate
-for selective reanalysis rather than a blanket extra round.
+decode win. The regex capture result motivated the selective load refresh
+below rather than a blanket extra round.
 
 Two changes survived the screen:
 
@@ -203,6 +203,41 @@ is a separate two-way confirmation against the same starting compiler.
 | F | −0.25% | −0.84% | −1.06% |
 | C + F | −11.26% | −1.46% | −0.95% |
 | C + F + selective placement | −11.20% | −1.30% | −1.09% |
+
+### Selective load refresh after late GVN
+
+In `backtrack_captures`, late GVN gave seven tag loads the same address.
+The first range pass had already run. Repeating just that pass removed six
+`ldrb` instructions from the dispatch chain; neither another SCCP nor
+another GVN changed this function.
+
+The advanced LIR schedule remembers the last load base changed by GVN.
+Seeing the same representative again requests one `RefreshLoads` step.
+This constant-space hint can miss interleaved candidates or match sibling
+blocks. It never authorizes reuse: `prove_ranges` rechecks dominance, load
+shape and memory barriers on the repacked SSA body. A skipped refresh
+needs no new def/use index. No refresh rebuilds the dominator tree.
+
+On ARM64, 20 checksum-checked samples per build gave median capture times
+of 0.555 ms at `73bdafe`, 0.521 ms selective and 0.520 ms with unconditional
+Ranges → SCCP → GVN replay. Replaying only `backtrack_captures` at eight
+matched entry offsets (0–112 modulo 128, step 16, 12 samples each) reduced
+time by 5.7–7.7% at every offset. Other regex, graph and JSON timings
+changed by less than 1%. Algorithm, call, physics and numerical kernel
+executables were byte-identical to the baseline.
+
+A separate trace counted functions reaching the first range pass, those
+refreshed and those changed by the refresh. End-to-end `--opt=3` build
+costs are median paired differences versus the original schedule, using
+uninstrumented compilers built by the same stage, 12 samples after two
+warmups. These are workload-specific measurements, not self-build timings.
+
+| Target | First pass | Refreshed | Changed | Selective cost | Full replay cost |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Regex | 80 | 3 | 3 | −0.03% | +1.53% |
+| JSON | 198 | 35 | 18 | +0.87% | +1.63% |
+| Graph | 15 | 2 | 2 | — | — |
+| Compiler | 1,295 | 53 | 41 | — | — |
 
 ### Why placement matters even when the loop is unchanged
 
