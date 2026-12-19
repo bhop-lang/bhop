@@ -211,8 +211,8 @@ The first range pass had already run. Repeating just that pass removed six
 `ldrb` instructions from the dispatch chain; neither another SCCP nor
 another GVN changed this function.
 
-The advanced LIR schedule remembers the last load base changed by GVN.
-Seeing the same representative again requests one `RefreshLoads` step.
+At `7c1e5a5` the advanced LIR schedule remembered the last load base
+changed by GVN. Seeing it again requested one `RefreshLoads` step.
 This constant-space hint can miss interleaved candidates or match sibling
 blocks. It never authorizes reuse: `prove_ranges` rechecks dominance, load
 shape and memory barriers on the repacked SSA body. A skipped refresh
@@ -238,6 +238,31 @@ warmups. These are workload-specific measurements, not self-build timings.
 | JSON | 198 | 35 | 18 | +0.87% | +1.63% |
 | Graph | 15 | 2 | 2 | — | — |
 | Compiler | 1,295 | 53 | 41 | — | — |
+
+### Filtering field walks and cleaning up folded edges
+
+Late GVN now also requires evidence of a repeated address or a repeated
+field offset among merged loads. Two 64-bit masks approximate these sets.
+The two signals can arrive in either order. Requiring an exact base and
+offset pair instead lost two productive JSON refreshes. The masks cut JSON
+refreshes from 35 to 24, retaining the same 18 productive functions. The
+other three rows retained the same refresh and productive counts.
+
+Across the seven replay targets (including the compiler), unconditional
+replay removed three checked operations, all already reached selectively.
+It folded 29 branch terminators, six outside the trigger in four functions.
+Those six remain missed. The trace did not classify bounds guards separately.
+
+After fresh comparison folds, `RefreshBranches` runs SCCP to filter stale
+phi inputs and prune unreachable blocks before SSA destruction. Otherwise
+an obsolete predecessor can still receive phi copies. This changed SSA in
+both selected JSON functions and all 11 selected compiler functions. An
+unchanged SCCP can reuse dominance unless range comparisons changed.
+
+All seven benchmark binaries matched `7c1e5a5` byte for byte on ARM64.
+Paired build times versus that commit were +0.27% regex and +0.43% JSON
+(16 pairs after two warmups, same compiler stage). This reduced unnecessary
+analysis, not demonstrably elapsed time.
 
 ### Why placement matters even when the loop is unchanged
 
