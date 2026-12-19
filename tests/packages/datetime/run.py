@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build and run package contracts from an isolated application root."""
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -23,7 +24,10 @@ def main():
             command = [str(args.compiler.resolve()), "build", "main.bhop", "--opt=" + level, "-o", str(work / "checks")]
             if args.sanitize:
                 command.append("--sanitize")
-            subprocess.run(command, cwd=work, check=True, timeout=180)
+            # A source-tree compiler has no embedded bundle in the temporary cwd.
+            env = os.environ.copy()
+            env.setdefault('BHOPC_STD', str(ROOT / 'lib/std'))
+            subprocess.run(command, cwd=work, env=env, check=True, timeout=180)
             subprocess.run([str(work / "checks")], cwd=work, check=True, timeout=30)
             print("PASS datetime contracts opt=" + level, flush=True)
 

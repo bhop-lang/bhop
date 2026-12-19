@@ -350,6 +350,24 @@ def test_issue_77_backend_selection(compiler):
             assert "unsupported backend" in r.stderr, (cmd, r.stderr)
 
 
+def test_native_package_root(compiler):
+    # The C shim and the package intentionally define the same local API.
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / 'bhop.manifest').write_text(
+            'package demo 0.1.0\ntarget lib .\nmacos: src shim.c\nlinux: src shim.c\n'
+            'windows: src missing.c\n', encoding='utf-8')
+        (d / 'shim.c').write_text(
+            'int answer(void) { return 42; }\nint call_c(void) { return answer(); }\n',
+            encoding='utf-8')
+        (d / 'demo_test.bhop').write_text(
+            'extern fn call_c() i32;\npub fn answer() i32 { return 7; }\n'
+            'pub fn test_shim() { let n = unsafe { call_c() }; '
+            'if (n != 42 || answer() != 7) { panic("symbol collision"); } }\n', encoding='utf-8')
+        r = subprocess.run([compiler, 'test', d], capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0 and '1 passed, 0 failed' in r.stdout, (r.stdout, r.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", required=True)
@@ -357,6 +375,7 @@ def main():
     compiler = Path(args.compiler).resolve()
     test_issue_66_multibin_options(compiler)
     test_issue_67_test_discovery(compiler)
+    test_native_package_root(compiler)
     test_issue_69_lsp_module_context(compiler)
     test_issue_70_lsp_positions(compiler)
     test_issue_77_backend_selection(compiler)
