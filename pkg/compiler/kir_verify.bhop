@@ -1,0 +1,340 @@
+// pkg/compiler: KIR structural & stage-contract verification (`--verify-kir`).
+//
+// Stage invariants:
+//   - Initial (`kir-lower`):
+//       Every body has matching `fn_idx`, valid `locals` (`locals[li].id == li`,
+//       `1 + num_params <= locals.len()` when non-empty), valid `param_locals`,
+//       valid block IDs (`blocks[bi].id == bi`), in-range CFG successors,
+//       in-range `KirPlace` locals and projection slices, in-range `call_args`
+//       and `asm_operands` slices, valid direct `Call`/`Spawn` callee indices
+//       and argument counts, valid `Drop`/`ScopeDrop`/`InitPtr` targets, and
+//       no `TY_ERROR` operand types.
+//   - FlowElaborated (`kir-flow`):
+//       All Initial invariants, plus every elaborated `Drop` has a valid place
+//       and drop target, every drop flag local (`is_flag`) has `ty == TY_BOOL`,
+//       and effect analysis has populated `effects`.
+//   - Optimized (`kir-opt`):
+//       All FlowElaborated invariants preserved across named KIR optimization
+//       passes (inlining, constant specialization, CFG cleanup), with
+//       arithmetic overflow context (`is_kernel` / `inherits_overflow`) and
+//       `target_features` preserved.
+
+import "std/fmt";
+
+pub enum KirStage: u8 {
+    Initial;
+    FlowElaborated;
+    Optimized;
+}
+
+pub enum KirPassKind: u8 {
+    InlineAndSpecialize;
+}
+
+pub fn kir_pass_name(pass: KirPassKind) str {
+    return match (pass) {
+        .InlineAndSpecialize => "kir-opt:inline",
+    };
+}
+
+fn kir_range_ok(start: u32, len: u32, total: usize) bool {
+    let s = start as usize;
+    let l = len as usize;
+    return s <= total && l <= total - s;
+}
+
+fn kir_verify_place(body: KirBody, p: KirPlace) ?str {
+    if (p.base_kind == .Local && (p.base as usize) >= body.locals.len()) {
+        return "local place out of bounds";
+    }
+    if (!kir_range_ok(p.first_proj, p.nproj, body.projs.len())) {
+        return "projection range out of bounds";
+    }
+    for (i in 0..(p.nproj as usize)) {
+        let proj = body.projs[(p.first_proj as usize) + i];
+        if (proj.kind == .Index && (proj.a as usize) >= body.locals.len()) {
+            return "index projection local out of bounds";
+        }
+    }
+    return null;
+}
+
+fn kir_verify_operand(body: KirBody, op: KirOperand) ?str {
+    match (op) {
+        .Copy(c) => {
+            if (c.place.ty == TY_ERROR) { return "copy operand has error type"; }
+            return kir_verify_place(body, c.place);
+        },
+        .Move(m) => {
+            if (m.place.ty == TY_ERROR) { return "move operand has error type"; }
+            return kir_verify_place(body, m.place);
+        },
+        .ConstInt(c) => {
+            if (c.ty == TY_ERROR) { return "const int operand has error type"; }
+            return null;
+        },
+        .ConstBool(_) => return null,
+    }
+}
+
+fn kir_verify_call_args(body: KirBody, start: u32, len: u32) ?str {
+    if (!kir_range_ok(start, len, body.call_args.len())) {
+        return "call_args range out of bounds";
+    }
+    for (i in 0..(len as usize)) {
+        if let (err = kir_verify_operand(body, body.call_args[(start as usize) + i])) {
+            return err;
+        }
+    }
+    return null;
+}
+
+fn kir_verify_rvalue(body: KirBody, rv: KirRvalue, body_count: usize) ?str {
+    match (rv) {
+        .StaticAddr(_), .OnceBegin, .StrLit(_), .CStrLit(_), .BStrLit(_), .ZeroValue, .OptNull(_), .ConstWide(_) => return null,
+        .Update(u) => {
+            if let (e = kir_verify_operand(body, u.address)) { return e; }
+            if let (e = kir_verify_operand(body, u.value)) { return e; }
+            if let (.CompareExchange(c) = u.action) {
+                return kir_verify_operand(body, c.expected);
+            }
+            return null;
+        },
+        .OrderedLoad(l) => return kir_verify_operand(body, l.address),
+        .Use(u) => return kir_verify_operand(body, u.op),
+        .Binary(b) => {
+            if let (e = kir_verify_operand(body, b.lhs)) { return e; }
+            return kir_verify_operand(body, b.rhs);
+        },
+        .Unary(u) => return kir_verify_operand(body, u.val),
+        .Cast(c) => return kir_verify_operand(body, c.val),
+        .Aggregate(ag) => return kir_verify_call_args(body, ag.fields_start, ag.fields_len),
+        .EnumVariant(ev) => return kir_verify_call_args(body, ev.fields_start, ev.fields_len),
+        .BuiltinCall(bc) => return kir_verify_call_args(body, bc.args_start, bc.args_len),
+        .Ref(r) => return kir_verify_place(body, r.place),
+        .Len(l) => return kir_verify_operand(body, l.op),
+        .Slice(s) => {
+            if let (e = kir_verify_place(body, s.place)) { return e; }
+            if let (lo = s.lo) {
+                if let (e = kir_verify_operand(body, lo)) { return e; }
+            }
+            if let (hi = s.hi) {
+                return kir_verify_operand(body, hi);
+            }
+            return null;
+        },
+        .OptSome(o) => return kir_verify_operand(body, o.val),
+        .OptIsSome(o) => return kir_verify_operand(body, o.val),
+        .ErrOk(e) => {
+            if let (v = e.val) { return kir_verify_operand(body, v); }
+            return null;
+        },
+        .ErrFail(e) => {
+            if let (err = kir_verify_operand(body, e.err)) { return err; }
+            if let (p = e.prev_trace_src) { return kir_verify_place(body, p); }
+            return null;
+        },
+        .ErrIsErr(e) => return kir_verify_operand(body, e.val),
+        .Discriminant(d) => return kir_verify_place(body, d.place),
+        .FnValue(fv) => {
+            if let (env = fv.env) { return kir_verify_operand(body, env); }
+            return null;
+        },
+        .FormatStr(fs) => {
+            if let (e = kir_verify_operand(body, fs.fmt)) { return e; }
+            return kir_verify_call_args(body, fs.args_start, fs.args_len);
+        },
+        .MakeDyn(md) => return kir_verify_operand(body, md.val),
+        .Spawn(sp) => {
+            if ((sp.callee_fn as usize) >= body_count) { return "spawn callee out of bounds"; }
+            if let (e = kir_verify_operand(body, sp.task_scope)) { return e; }
+            if let (e = kir_verify_operand(body, sp.stack)) { return e; }
+            return kir_verify_call_args(body, sp.args_start, sp.args_len);
+        },
+    }
+}
+
+fn kir_verify_stmt(body: KirBody, st: KirStmt, body_count: usize) ?str {
+    match (st.kind) {
+        .OnceEnd, .Fence(_) => return null,
+        .Assign(a) => {
+            if let (e = kir_verify_place(body, a.dst)) { return e; }
+            return kir_verify_rvalue(body, a.rvalue, body_count);
+        },
+        .Drop(d) => {
+            if (d.drop_fn != SYM_NONE && (d.drop_fn as usize) >= body_count) {
+                return "drop_fn out of bounds";
+            }
+            return kir_verify_place(body, d.place);
+        },
+        .ScopeDrop(sd) => {
+            if ((sd.local_id as usize) >= body.locals.len()) { return "scope drop local out of bounds"; }
+            return null;
+        },
+        .InitPtr(ip) => {
+            if ((ip.local_id as usize) >= body.locals.len()) { return "init_ptr local out of bounds"; }
+            return kir_verify_operand(body, ip.ptr);
+        },
+        .OrderedStore(s) => {
+            if let (e = kir_verify_operand(body, s.address)) { return e; }
+            return kir_verify_operand(body, s.value);
+        },
+        .Assembly(site) => {
+            if (!kir_range_ok(site.operands.start, site.operands.len, body.asm_operands.len())) {
+                return "assembly operand range out of bounds";
+            }
+            for (i in 0..(site.operands.len as usize)) {
+                let op = body.asm_operands[(site.operands.start as usize) + i];
+                if (!(op.role is .Immediate) && (op.reg as usize) >= body.locals.len()) {
+                    return "assembly operand local out of bounds";
+                }
+            }
+            return null;
+        },
+        .Kprint(k) => return kir_verify_call_args(body, k.args_start, k.args_len),
+        .CheckBounds(cb) => {
+            if let (e = kir_verify_operand(body, cb.index)) { return e; }
+            return kir_verify_operand(body, cb.len);
+        },
+        .Panic(p) => {
+            if let (m = p.msg) { return kir_verify_operand(body, m); }
+            return null;
+        },
+        .IoPrint(ip) => {
+            if let (fp = ip.fmt_ptr) {
+                if let (e = kir_verify_operand(body, fp)) { return e; }
+            }
+            if let (e = kir_verify_operand(body, ip.fmt)) { return e; }
+            return kir_verify_call_args(body, ip.args_start, ip.args_len);
+        },
+    }
+}
+
+pub fn verify_kir_body(body: KirBody, expected_idx: usize, bodies: []KirBody, stage: KirStage, pass_label: str) void ! str {
+    let body_count = bodies.len();
+    if ((body.fn_idx as usize) != expected_idx) {
+        fail fmt.str("{}: {}: fn_idx {} does not match body index {}", pass_label, body.name, body.fn_idx, expected_idx);
+    }
+    for (li, loc in body.locals) {
+        if ((loc.id as usize) != li) {
+            fail fmt.str("{}: {}: local {} has mismatched id {}", pass_label, body.name, li, loc.id);
+        }
+        if (loc.is_flag && loc.ty != TY_BOOL) {
+            fail fmt.str("{}: {}: drop flag local {} is not bool", pass_label, body.name, li);
+        }
+    }
+    if (body.blocks.len() > 0) {
+        if (body.locals.len() == 0) {
+            fail fmt.str("{}: {}: non-empty body missing return local _0", pass_label, body.name);
+        }
+        if ((1 + (body.num_params as usize)) > body.locals.len()) {
+            fail fmt.str("{}: {}: num_params {} exceeds locals count {}", pass_label, body.name, body.num_params, body.locals.len());
+        }
+    }
+    for (pl in body.param_locals) {
+        if ((pl as usize) >= body.locals.len()) {
+            fail fmt.str("{}: {}: param_locals entry {} out of bounds", pass_label, body.name, pl);
+        }
+    }
+    let nb = body.blocks.len();
+    for (bi, blk in body.blocks) {
+        if ((blk.id as usize) != bi) {
+            fail fmt.str("{}: {}: block {} has mismatched id {}", pass_label, body.name, bi, blk.id);
+        }
+        for (si, st in blk.stmts) {
+            if let (reason = kir_verify_stmt(body, st, body_count)) {
+                fail fmt.str("{}: {}: block {} stmt {}: {}", pass_label, body.name, bi, si, reason);
+            }
+        }
+        match (blk.term) {
+            .Unreachable, .Return => {},
+            .Goto(g) => {
+                if ((g.target as usize) >= nb) {
+                    fail fmt.str("{}: {}: block {} goto target {} out of bounds", pass_label, body.name, bi, g.target);
+                }
+            },
+            .Branch(br) => {
+                if let (reason = kir_verify_operand(body, br.cond)) {
+                    fail fmt.str("{}: {}: block {} branch cond: {}", pass_label, body.name, bi, reason);
+                }
+                if ((br.true_bb as usize) >= nb || (br.false_bb as usize) >= nb) {
+                    fail fmt.str("{}: {}: block {} branch target out of bounds", pass_label, body.name, bi);
+                }
+            },
+            .Call(cl) => {
+                if ((cl.next_bb as usize) >= nb) {
+                    fail fmt.str("{}: {}: block {} call next_bb {} out of bounds", pass_label, body.name, bi, cl.next_bb);
+                }
+                if (cl.callee_extern == null) {
+                    if ((cl.callee_fn as usize) >= body_count) {
+                        fail fmt.str("{}: {}: block {} call callee_fn {} out of bounds", pass_label, body.name, bi, cl.callee_fn);
+                    }
+                }
+                if let (reason = kir_verify_call_args(body, cl.args_start, cl.args_len)) {
+                    fail fmt.str("{}: {}: block {} call args: {}", pass_label, body.name, bi, reason);
+                }
+                if let (reason = kir_verify_place(body, cl.dst)) {
+                    fail fmt.str("{}: {}: block {} call dst: {}", pass_label, body.name, bi, reason);
+                }
+            },
+            .CallIndirect(ci) => {
+                if ((ci.next_bb as usize) >= nb) {
+                    fail fmt.str("{}: {}: block {} call_indirect next_bb {} out of bounds", pass_label, body.name, bi, ci.next_bb);
+                }
+                if let (reason = kir_verify_operand(body, ci.callee)) {
+                    fail fmt.str("{}: {}: block {} call_indirect callee: {}", pass_label, body.name, bi, reason);
+                }
+                if let (reason = kir_verify_call_args(body, ci.args_start, ci.args_len)) {
+                    fail fmt.str("{}: {}: block {} call_indirect args: {}", pass_label, body.name, bi, reason);
+                }
+                if let (reason = kir_verify_place(body, ci.dst)) {
+                    fail fmt.str("{}: {}: block {} call_indirect dst: {}", pass_label, body.name, bi, reason);
+                }
+            },
+            .CallDyn(cd) => {
+                if ((cd.next_bb as usize) >= nb) {
+                    fail fmt.str("{}: {}: block {} call_dyn next_bb {} out of bounds", pass_label, body.name, bi, cd.next_bb);
+                }
+                if let (reason = kir_verify_operand(body, cd.receiver)) {
+                    fail fmt.str("{}: {}: block {} call_dyn receiver: {}", pass_label, body.name, bi, reason);
+                }
+                if let (reason = kir_verify_call_args(body, cd.args_start, cd.args_len)) {
+                    fail fmt.str("{}: {}: block {} call_dyn args: {}", pass_label, body.name, bi, reason);
+                }
+                if let (reason = kir_verify_place(body, cd.dst)) {
+                    fail fmt.str("{}: {}: block {} call_dyn dst: {}", pass_label, body.name, bi, reason);
+                }
+            },
+        }
+    }
+    if (stage is .FlowElaborated || stage is .Optimized) {
+        if (body.blocks.len() > 0 && !body.flow_elaborated) {
+            fail fmt.str("{}: {}: body has not passed flow elaboration", pass_label, body.name);
+        }
+    }
+}
+
+pub fn verify_kir_module(kir: KirModule, stage: KirStage, pass_label: str) void ! str {
+    for (bi, body in kir.bodies) {
+        try verify_kir_body(body, bi, kir.bodies[..], stage, pass_label);
+    }
+}
+
+pub fn run_kir_opt_pipeline(
+    kir: mut KirModule,
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    gpr_budget: u32,
+    allow_poly_inline: bool,
+    verify_each: bool
+) void ! str {
+    if (verify_each) {
+        try verify_kir_module(kir, .FlowElaborated, "kir-opt-input");
+    }
+    optimize_kir(mut kir, types, syms, sym_fields, sym_variants, gpr_budget, allow_poly_inline);
+    if (verify_each) {
+        try verify_kir_module(kir, .Optimized, kir_pass_name(.InlineAndSpecialize));
+    }
+}

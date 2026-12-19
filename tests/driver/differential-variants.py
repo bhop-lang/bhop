@@ -247,7 +247,7 @@ def main():
     configs = [
         ("self-debug", compiler, ["--opt=debug"], "native"),
         ("self-default", compiler, [], "native"),
-        ("self-opt3-verify", compiler, ["--opt=3", "--verify-lir"], "native"),
+        ("self-opt3-verify", compiler, ["--opt=3", "--verify-kir", "--verify-lir"], "native"),
     ]
     skipped = []
     if bootstrap and bootstrap.is_file():
