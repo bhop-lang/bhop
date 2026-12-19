@@ -100,15 +100,19 @@ fn write_jit_bytes(mem: *c_void, bytes: []u8, size: usize) {
 // Offset 24: max_depth: u64
 // Offset 32: trap_line: u64
 // Offset 40: trap_fn: u64
-// Offset 48: list_meta_ptr: *JitListMeta  (each entry = 16 bytes: ptr, len)
+// Offset 48: list_meta_ptr: *JitListMeta  (each entry = 32 bytes: ptr, len, cap, _pad)
 // Offset 56: helper_fn: extern fn(*c_void, u32, u32, *u64) i64
 // Offset 64: rt_ptr: *c_void              (pointer to JitRuntimeState on BunnyHopper stack)
 // Offset 72: stack_limit: *u64            (end of pre-allocated flat u64 register stack)
 // Offset 80: str_meta_ptr: *JitStrMeta    (each entry = 16 bytes: ptr, len)
 // Offset 88: struct_meta_ptr: **u64       (each entry = 8 bytes: fields ptr; field idx statically verified)
+// Offset 96: mem_left: u64                (remaining memory budget in bytes for inline fast paths)
+// Offset 104: list_grow_fn: extern fn(*c_void, u64, u64) i64
 struct JitListMeta {
     ptr: ?*u64;
     len: usize;
+    cap: usize;
+    _pad: usize;
 }
 
 struct JitStrMeta {
@@ -129,6 +133,8 @@ struct JitCtx {
     stack_limit: ?*u64;
     str_meta_ptr: ?*JitStrMeta;
     struct_meta_ptr: ?*?*u64;
+    mem_left: u64;
+    list_grow_fn: ?extern fn(*c_void, u64, u64) i64;
 }
 
 // Runtime state referenced through `ctx.rt_ptr` by `bhopvm_jit_helper`.
@@ -177,15 +183,35 @@ fn sync_str_meta(rt: mut JitRuntimeState, ctx: *JitCtx) {
 
 fn sync_list_meta(rt: mut JitRuntimeState, ctx: *JitCtx, lh: usize) {
     while (rt.list_meta.len() <= lh) {
-        rt.list_meta.push(JitListMeta{ ptr = null, len = 0 });
+        rt.list_meta.push(JitListMeta{ ptr = null, len = 0, cap = 0, _pad = 0 });
     }
     let ln = rt.heap.lists[lh].len();
     var p: ?*u64 = null;
     if (ln > 0) {
         p = unsafe { ptr_of(mut rt.heap.lists[lh][0]) };
     }
-    rt.list_meta[lh] = JitListMeta{ ptr = p, len = ln };
+    rt.list_meta[lh] = JitListMeta{ ptr = p, len = ln, cap = ln, _pad = 0 };
     if (rt.list_meta.len() > 0) {
+        unsafe { (*ctx).list_meta_ptr = ptr_of(mut rt.list_meta[0]); }
+    }
+}
+
+fn trim_lists_to_meta(rt: mut JitRuntimeState, ctx: *JitCtx) {
+    let n = rt.list_meta.len();
+    for (lh in 0..n) {
+        let logical = rt.list_meta[lh].len;
+        if (rt.heap.lists[lh].len() > logical) {
+            while (rt.heap.lists[lh].len() > logical) {
+                _ = rt.heap.lists[lh].pop();
+            }
+            var p: ?*u64 = null;
+            if (logical > 0) {
+                p = unsafe { ptr_of(mut rt.heap.lists[lh][0]) };
+            }
+            rt.list_meta[lh] = JitListMeta{ ptr = p, len = logical, cap = logical, _pad = 0 };
+        }
+    }
+    if (n > 0) {
         unsafe { (*ctx).list_meta_ptr = ptr_of(mut rt.list_meta[0]); }
     }
 }
@@ -199,14 +225,49 @@ const JTRAP_STACK: i64 = 4;
 const JTRAP_OOB: i64 = 5;
 const JTRAP_NULL: i64 = 6;
 const JTRAP_HELPER: i64 = 7;
+const JTRAP_OOM: i64 = 8;
+
+// Slow-path list growth callback for inline Tier-1 `ListPush`.
+@export("bhopvm_jit_list_grow")
+fn jit_list_grow_trampoline(ctx_raw: *c_void, lh_u64: u64, val: u64) i64 {
+    let ctx = unsafe { bitcast[*JitCtx](ctx_raw) };
+    let rt_raw = unsafe { (*ctx).rt_ptr! };
+    let rt = unsafe { bitcast[*JitRuntimeState](rt_raw) };
+    unsafe {
+        if ((*ctx).mem_left < 8) {
+            (*rt).trap_kind = .OutOfMemory;
+            return JTRAP_HELPER;
+        }
+        (*ctx).mem_left -= 8;
+        (*rt).mem_used = (*rt).mem_limit - ((*ctx).mem_left as usize);
+        let lh = lh_u64 as usize;
+        let cur_len = (*rt).list_meta[lh].len;
+        let new_cap = if (cur_len == 0) 16 as usize else cur_len * 2;
+        while ((*rt).heap.lists[lh].len() < new_cap) {
+            (*rt).heap.lists[lh].push(0);
+        }
+        (*rt).heap.lists[lh][cur_len] = val;
+        let p = ptr_of(mut (*rt).heap.lists[lh][0]);
+        (*rt).list_meta[lh] = JitListMeta{ ptr = p, len = cur_len + 1, cap = new_cap, _pad = 0 };
+        (*ctx).list_meta_ptr = ptr_of(mut (*rt).list_meta[0]);
+    }
+    return JTRAP_OK;
+}
 
 // Helper called from JITted code for heap/string/map/struct/enum/host ops.
 @export("bhopvm_jit_helper")
 fn jit_helper_trampoline(ctx_raw: *c_void, fn_idx: u32, pc: u32, regs: *u64) i64 {
-    let rc = jit_helper_impl(ctx_raw, fn_idx, pc, regs);
     let ctx = unsafe { bitcast[*JitCtx](ctx_raw) };
     let rt_raw = unsafe { (*ctx).rt_ptr! };
     let rt = unsafe { bitcast[*JitRuntimeState](rt_raw) };
+    unsafe { (*rt).mem_used = (*rt).mem_limit - ((*ctx).mem_left as usize); }
+    let rc = jit_helper_impl(ctx_raw, fn_idx, pc, regs);
+    unsafe {
+        (*ctx).mem_left = if ((*rt).mem_used <= (*rt).mem_limit) ((*rt).mem_limit - (*rt).mem_used) as u64 else 0;
+        while ((*rt).list_meta.len() < (*rt).heap.lists.len()) {
+            sync_list_meta(mut *rt, ctx, (*rt).list_meta.len());
+        }
+    }
     if (unsafe { (*rt).str_meta.len() < (*rt).heap.strings.len() }) {
         unsafe { sync_str_meta(mut *rt, ctx); }
     }
@@ -243,6 +304,7 @@ fn jit_helper_impl(ctx_raw: *c_void, fn_idx: u32, pc: u32, regs: *u64) i64 {
             return JTRAP_OK;
         },
         .ToStr => {
+            unsafe { trim_lists_to_meta(mut *rt, ctx); }
             let w = unsafe { *(regs + a) };
             let v = unsafe { box_word((*rt).heap, *prog, w, (*prog).fns[fn_idx as usize].reg_types[a]) };
             let s = fmt.str("{}", v);
@@ -456,16 +518,30 @@ fn jit_helper_impl(ctx_raw: *c_void, fn_idx: u32, pc: u32, regs: *u64) i64 {
             unsafe {
                 (*rt).mem_used += 8;
                 let lh = *(regs + a) as usize;
-                (*rt).heap.lists[lh].push(*(regs + b));
-                sync_list_meta(mut *rt, ctx, lh);
+                let cur_len = (*rt).list_meta[lh].len;
+                if (cur_len < (*rt).list_meta[lh].cap) {
+                    (*rt).heap.lists[lh][cur_len] = *(regs + b);
+                    (*rt).list_meta[lh].len = cur_len + 1;
+                } else {
+                    let new_cap = if (cur_len == 0) 16 as usize else cur_len * 2;
+                    while ((*rt).heap.lists[lh].len() < new_cap) {
+                        (*rt).heap.lists[lh].push(0);
+                    }
+                    (*rt).heap.lists[lh][cur_len] = *(regs + b);
+                    let p = ptr_of(mut (*rt).heap.lists[lh][0]);
+                    (*rt).list_meta[lh] = JitListMeta{ ptr = p, len = cur_len + 1, cap = new_cap, _pad = 0 };
+                    (*ctx).list_meta_ptr = ptr_of(mut (*rt).list_meta[0]);
+                }
             }
             return JTRAP_OK;
         },
         .ListPop => {
             unsafe {
                 let lh = *(regs + a) as usize;
-                if let (w = (*rt).heap.lists[lh].pop()) {
-                    sync_list_meta(mut *rt, ctx, lh);
+                let cur_len = (*rt).list_meta[lh].len;
+                if (cur_len > 0) {
+                    let w = (*rt).heap.lists[lh][cur_len - 1];
+                    (*rt).list_meta[lh].len = cur_len - 1;
                     (*rt).heap.opts.push(w);
                     *(regs + dst) = (*rt).heap.opts.len() as u64;
                 } else {
@@ -637,6 +713,7 @@ fn jit_helper_impl(ctx_raw: *c_void, fn_idx: u32, pc: u32, regs: *u64) i64 {
             return JTRAP_OK;
         },
         .CallHost => {
+            unsafe { trim_lists_to_meta(mut *rt, ctx); }
             let hi = unsafe { (*rt).host_map[inst.imm as usize] };
             var hargs = List[Value].new();
             for (ai in 0..b) {
@@ -679,7 +756,7 @@ fn jit_helper_impl(ctx_raw: *c_void, fn_idx: u32, pc: u32, regs: *u64) i64 {
                 base_start = parent.start;
                 base_len = parent.len;
             } else {
-                base_len = unsafe { (*rt).heap.lists[src_h].len() };
+                base_len = unsafe { (*rt).list_meta[src_h].len };
             }
             if (lo < 0 || hi < lo || (hi as usize) > base_len) { return JTRAP_OOB; }
             let sh = unsafe { (*rt).heap.slices.len() } as u64;
@@ -1215,12 +1292,15 @@ pub fn Vm.exec_jit(self, prog: Program, jmod: JitModule) RunResult ! VmError {
         stack_limit = unsafe { ptr_of(mut stack[0]) + stack_words },
         str_meta_ptr = null,
         struct_meta_ptr = null,
+        mem_left = self.config.mem_limit as u64,
+        list_grow_fn = jit_list_grow_trampoline,
     };
     sync_str_meta(mut rt, unsafe { ptr_of(mut ctx) });
 
     let entry_addr = unsafe { bitcast[*u8](jmod.code_ptr) + jmod.entry_offset };
     let entry_fn = unsafe { bitcast[extern fn(*c_void, *u64) i64](entry_addr) };
     let trap_code = unsafe { entry_fn(bitcast[*c_void](ptr_of(mut ctx)), ptr_of(mut stack[0])) };
+    rt.mem_used = if ((ctx.mem_left as usize) <= rt.mem_limit) rt.mem_limit - (ctx.mem_left as usize) else rt.mem_limit;
 
     let fuel_used = if (ctx.fuel_left <= self.config.fuel_limit) self.config.fuel_limit - ctx.fuel_left else self.config.fuel_limit;
     if (trap_code != JTRAP_OK) {
@@ -1232,12 +1312,14 @@ pub fn Vm.exec_jit(self, prog: Program, jmod: JitModule) RunResult ! VmError {
         if (trap_code == JTRAP_STACK) { fail make_trap(.StackOverflow, fn_name, line); }
         if (trap_code == JTRAP_OOB) { fail make_trap(.IndexOutOfBounds, fn_name, line); }
         if (trap_code == JTRAP_NULL) { fail make_trap(.NullUnwrap, fn_name, line); }
+        if (trap_code == JTRAP_OOM) { fail make_trap(.OutOfMemory, fn_name, line); }
         if let (tk = move rt.trap_kind) {
             fail make_trap(move tk, fn_name, line);
         }
         fail make_trap(.ExplicitTrap("JIT trap"), fn_name, line);
     }
 
+    trim_lists_to_meta(mut rt, unsafe { ptr_of(mut ctx) });
     let boxed = box_word(rt.heap, prog, ctx.ret_word, prog.fns[prog.entry as usize].ret_type);
     return RunResult{
         value = move boxed,
