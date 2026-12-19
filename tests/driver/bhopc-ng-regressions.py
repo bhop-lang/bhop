@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Driver regressions for self-hosted bhopc (#66, #67, #69, #70).
+
+Covers:
+  - #66: multi-bin manifest builds validate and honor build options identically
+    to single-bin builds, without creating artifacts on invalid requests.
+  - #67: `bhopc test` propagates missing/unreadable directories, depth limit
+    overflow, and lexical/syntax errors instead of exiting 0 with 0 passed.
+  - #69: `bhopc lsp` checks open documents in their module context with unsaved
+    sibling buffer overlays and re-publishes on sibling edits/closes.
+  - #70: `bhopc lsp` translates UTF-8 byte spans to/from negotiated position
+    encodings (UTF-16 default, UTF-8 when negotiated), including emoji,
+    surrogate-pair JSON escapes, accented/CJK/combining marks, and CRLF.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+def frame_msg(obj):
+    body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+
+
+def frame_raw_json(raw_json_str):
+    body = raw_json_str.encode("utf-8")
+    return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+
+
+def parse_lsp_messages(data):
+    msgs = []
+    i = 0
+    n = len(data)
+    while i < n:
+        sep = data.find(b"\r\n\r\n", i)
+        if sep == -1:
+            break
+        header = data[i:sep].decode("ascii", errors="replace")
+        length = None
+        for line in header.split("\r\n"):
+            if line.lower().startswith("content-length:"):
+                length = int(line.split(":", 1)[1].strip())
+        if length is None:
+            break
+        start = sep + 4
+        end = start + length
+        msgs.append(json.loads(data[start:end].decode("utf-8")))
+        i = end
+    return msgs
+
+
+def run_lsp_session(compiler, payload_bytes, cwd):
+    proc = subprocess.run(
+        [str(compiler), "lsp"],
+        input=payload_bytes,
+        cwd=str(cwd),
+        capture_output=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, (proc.returncode, proc.stderr.decode("utf-8", errors="replace"))
+    return parse_lsp_messages(proc.stdout)
+
+
+def test_issue_66_multibin_options(compiler):
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "bhop.manifest").write_text(
+            'name = "demo"\ntarget bin one one.bhop\ntarget bin two two.bhop\n',
+            encoding="utf-8",
+        )
+        (d / "one.bhop").write_text('pub fn main() {}\n', encoding="utf-8")
+        (d / "two.bhop").write_text('pub fn main() {}\n', encoding="utf-8")
+
+        # 1. Invalid target in multi-bin build must fail with exit 2 and write no artifacts.
+        r1 = subprocess.run([str(compiler), "build", "--target=invalid"], cwd=str(d), capture_output=True, text=True)
+        assert r1.returncode == 2, (r1.returncode, r1.stdout, r1.stderr)
+        assert not (d / "build").exists(), "build/ must not be created on invalid target"
+
+        # 2. Same for single-bin selection.
+        r2 = subprocess.run([str(compiler), "build", "--bin", "one", "--target=invalid"], cwd=str(d), capture_output=True, text=True)
+        assert r2.returncode == 2, (r2.returncode, r2.stdout, r2.stderr)
+        assert not (d / "build").exists(), "build/ must not be created on invalid single-bin target"
+
+        # 3. Incompatible non-host freestanding executable request must fail without writing artifacts.
+        r3 = subprocess.run([str(compiler), "build", "--target=x86_64-none"], cwd=str(d), capture_output=True, text=True)
+        assert r3.returncode == 2, (r3.returncode, r3.stdout, r3.stderr)
+        assert not (d / "build").exists(), "build/ must not be created on incompatible target"
+
+        # 4. Valid multi-bin build succeeds and produces working binaries.
+        r4 = subprocess.run([str(compiler), "build"], cwd=str(d), capture_output=True, text=True)
+        assert r4.returncode == 0, (r4.returncode, r4.stdout, r4.stderr)
+        assert (d / "build" / "one").is_file()
+        assert (d / "build" / "two").is_file()
+        assert subprocess.run([str(d / "build" / "one")]).returncode == 0
+        assert subprocess.run([str(d / "build" / "two")]).returncode == 0
+
+
+def test_issue_67_test_discovery(compiler):
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+
+        # 1. Missing directory must fail nonzero.
+        r_missing = subprocess.run([str(compiler), "test", str(d / "missing-directory")], capture_output=True, text=True)
+        assert r_missing.returncode != 0, (r_missing.returncode, r_missing.stdout, r_missing.stderr)
+
+        # 2. Malformed-only test file must fail nonzero with diagnostic.
+        broken = d / "broken"
+        broken.mkdir()
+        (broken / "bad_test.bhop").write_text("/*\npub fn test_broken() {}\n", encoding="utf-8")
+        r_broken = subprocess.run([str(compiler), "test", str(broken)], capture_output=True, text=True)
+        assert r_broken.returncode != 0, (r_broken.returncode, r_broken.stdout, r_broken.stderr)
+        assert "unterminated-comment" in r_broken.stderr, r_broken.stderr
+
+        # 3. Mixed valid + invalid tree must fail nonzero.
+        mixed = d / "mixed"
+        (mixed / "good").mkdir(parents=True)
+        (mixed / "bad").mkdir(parents=True)
+        (mixed / "good" / "ok_test.bhop").write_text("pub fn test_ok() {}\n", encoding="utf-8")
+        (mixed / "bad" / "bad_test.bhop").write_text("/*\npub fn test_bad() {}\n", encoding="utf-8")
+        r_mixed = subprocess.run([str(compiler), "test", str(mixed)], capture_output=True, text=True)
+        assert r_mixed.returncode != 0, (r_mixed.returncode, r_mixed.stdout, r_mixed.stderr)
+
+        # 4. Valid empty directory exits 0 with 0 passed, 0 failed.
+        empty = d / "empty"
+        empty.mkdir()
+        r_empty = subprocess.run([str(compiler), "test", str(empty)], capture_output=True, text=True)
+        assert r_empty.returncode == 0, (r_empty.returncode, r_empty.stdout, r_empty.stderr)
+        assert "0 passed, 0 failed" in r_empty.stdout, r_empty.stdout
+
+        # 5. Unmatched filter on valid tree exits 0 with 0 passed, 0 failed.
+        r_filt = subprocess.run([str(compiler), "test", str(mixed / "good"), "--filter", "nonexistent"], capture_output=True, text=True)
+        assert r_filt.returncode == 0, (r_filt.returncode, r_filt.stdout, r_filt.stderr)
+        assert "0 passed, 0 failed" in r_filt.stdout, r_filt.stdout
+
+        # 6. Directory nested past depth limit 12 must fail nonzero.
+        deep = d / "deep"
+        cur = deep
+        for i in range(14):
+            cur = cur / f"d{i}"
+        cur.mkdir(parents=True)
+        r_deep = subprocess.run([str(compiler), "test", str(deep)], capture_output=True, text=True)
+        assert r_deep.returncode != 0, (r_deep.returncode, r_deep.stdout, r_deep.stderr)
+        assert "depth limit" in r_deep.stderr, r_deep.stderr
+
+
+def test_issue_69_lsp_module_context(compiler):
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td).resolve()
+        helper_p = d / "helper.bhop"
+        main_p = d / "main.bhop"
+        helper_p.write_text("fn helper() {}\n", encoding="utf-8")
+        main_p.write_text("pub fn main() { helper(); }\n", encoding="utf-8")
+        helper_uri = helper_p.as_uri()
+        main_uri = main_p.as_uri()
+
+        payload = b"".join([
+            frame_msg({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            # 1. Open main.bhop: sibling helper.bhop on disk satisfies helper() -> 0 diags.
+            frame_msg({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                "textDocument": {"uri": main_uri, "languageId": "bhop", "version": 1, "text": "pub fn main() { helper(); }\n"}
+            }}),
+            # 2. Open helper.bhop and remove helper() in unsaved buffer -> main.bhop gets undefined-name.
+            frame_msg({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                "textDocument": {"uri": helper_uri, "languageId": "bhop", "version": 1, "text": "fn other() {}\n"}
+            }}),
+            # 3. Close helper.bhop (reverts to disk) -> main.bhop diagnostics clear again.
+            frame_msg({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {
+                "textDocument": {"uri": helper_uri}
+            }}),
+            # 4. Introduce genuine missing symbol in main.bhop -> undefined-name.
+            frame_msg({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
+                "textDocument": {"uri": main_uri, "version": 2},
+                "contentChanges": [{"text": "pub fn main() { helper(); really_missing(); }\n"}]
+            }}),
+            frame_msg({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": None}),
+            frame_msg({"jsonrpc": "2.0", "method": "exit", "params": None}),
+        ])
+        msgs = run_lsp_session(compiler, payload, d)
+        main_diags = [
+            m["params"]["diagnostics"]
+            for m in msgs
+            if m.get("method") == "textDocument/publishDiagnostics" and m["params"]["uri"] == main_uri
+        ]
+        assert len(main_diags) == 4, main_diags
+        assert main_diags[0] == [], ("saved sibling should satisfy helper()", main_diags[0])
+        assert any(diag["code"] == "undefined-name" for diag in main_diags[1]), ("unsaved sibling removal should break main", main_diags[1])
+        assert main_diags[2] == [], ("closing sibling should revert to disk and clear error", main_diags[2])
+        assert any(diag["code"] == "undefined-name" for diag in main_diags[3]), ("genuine missing name should report error", main_diags[3])
+
+
+def test_issue_70_lsp_positions(compiler):
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td).resolve()
+        f1 = d / "emoji.bhop"
+        f1_uri = f1.as_uri()
+        line_emoji = 'pub fn main() { let x = "😄"; missing(); }\n'
+        f1.write_text(line_emoji, encoding="utf-8")
+
+        # 1. Default UTF-16 encoding: literal emoji, surrogate-pair escape, accented/CJK/combining/CRLF,
+        #    and hover/definition/documentSymbol/completion after multibyte text.
+        f2 = d / "multi.bhop"
+        f2_uri = f2.as_uri()
+        multi_text = (
+            'fn greet() {}\r\n'
+            'pub fn main() { let a = "é中e\u0301😄"; greet(); missing(); }\r\n'
+        )
+        # On line 1: 'pub fn main() { let a = "' (25) + 'é'(1) + '中'(1) + 'e'(1) + '\u0301'(1) + '😄'(2) + '"; '(3) = 34
+        # 'greet' starts at UTF-16 col 34..39; 'missing' starts at UTF-16 col 43..50.
+        payload_utf16 = b"".join([
+            frame_msg({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            frame_msg({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                "textDocument": {"uri": f1_uri, "languageId": "bhop", "version": 1, "text": line_emoji}
+            }}),
+            # Same line sent with JSON surrogate-pair escape \uD83D\uDE04
+            frame_raw_json(
+                '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"'
+                + f1_uri
+                + '","version":2},"contentChanges":[{"text":"pub fn main() { let x = \\"\\uD83D\\uDE04\\"; missing(); }\\n"}]}}'
+            ),
+            frame_msg({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                "textDocument": {"uri": f2_uri, "languageId": "bhop", "version": 1, "text": multi_text}
+            }}),
+            frame_msg({"jsonrpc": "2.0", "id": 2, "method": "textDocument/definition", "params": {
+                "textDocument": {"uri": f2_uri}, "position": {"line": 1, "character": 35}
+            }}),
+            frame_msg({"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover", "params": {
+                "textDocument": {"uri": f2_uri}, "position": {"line": 1, "character": 35}
+            }}),
+            frame_msg({"jsonrpc": "2.0", "id": 4, "method": "textDocument/completion", "params": {
+                "textDocument": {"uri": f2_uri}, "position": {"line": 1, "character": 37}
+            }}),
+            frame_msg({"jsonrpc": "2.0", "id": 5, "method": "textDocument/documentSymbol", "params": {
+                "textDocument": {"uri": f2_uri}
+            }}),
+            frame_msg({"jsonrpc": "2.0", "id": 6, "method": "shutdown", "params": None}),
+            frame_msg({"jsonrpc": "2.0", "method": "exit", "params": None}),
+        ])
+        msgs = run_lsp_session(compiler, payload_utf16, d)
+        init_res = [m for m in msgs if m.get("id") == 1][0]["result"]
+        assert init_res["capabilities"]["positionEncoding"] == "utf-16", init_res
+
+        f1_diags = [
+            m["params"]["diagnostics"]
+            for m in msgs
+            if m.get("method") == "textDocument/publishDiagnostics" and m["params"]["uri"] == f1_uri
+        ]
+        assert len(f1_diags) >= 2, f1_diags
+        for diags in (f1_diags[0], f1_diags[1]):
+            ud = [x for x in diags if x["code"] == "undefined-name"][0]
+            assert ud["range"]["start"] == {"line": 0, "character": 30}, ud
+            assert ud["range"]["end"] == {"line": 0, "character": 37}, ud
+
+        f2_diags = [
+            m["params"]["diagnostics"]
+            for m in msgs
+            if m.get("method") == "textDocument/publishDiagnostics" and m["params"]["uri"] == f2_uri
+        ][0]
+        ud2 = [x for x in f2_diags if x["code"] == "undefined-name"][0]
+        assert ud2["range"]["start"] == {"line": 1, "character": 43}, ud2
+        assert ud2["range"]["end"] == {"line": 1, "character": 50}, ud2
+
+        def_res = [m for m in msgs if m.get("id") == 2][0]["result"]
+        assert def_res is not None and def_res["range"]["start"] == {"line": 0, "character": 3}, def_res
+        hover_res = [m for m in msgs if m.get("id") == 3][0]["result"]
+        assert hover_res is not None and "greet" in hover_res["contents"]["value"], hover_res
+        comp_res = [m for m in msgs if m.get("id") == 4][0]["result"]
+        assert any(item["label"] == "greet" for item in comp_res), comp_res
+        sym_res = [m for m in msgs if m.get("id") == 5][0]["result"]
+        assert any(s["name"] == "greet" and s["range"]["start"] == {"line": 0, "character": 3} for s in sym_res), sym_res
+
+        # 2. Negotiated UTF-8 encoding reports UTF-8 byte offsets (32..39 for emoji line).
+        payload_utf8 = b"".join([
+            frame_msg({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "capabilities": {"general": {"positionEncodings": ["utf-8", "utf-16"]}}
+            }}),
+            frame_msg({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                "textDocument": {"uri": f1_uri, "languageId": "bhop", "version": 1, "text": line_emoji}
+            }}),
+            frame_msg({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": None}),
+            frame_msg({"jsonrpc": "2.0", "method": "exit", "params": None}),
+        ])
+        msgs_u8 = run_lsp_session(compiler, payload_utf8, d)
+        init_u8 = [m for m in msgs_u8 if m.get("id") == 1][0]["result"]
+        assert init_u8["capabilities"]["positionEncoding"] == "utf-8", init_u8
+        u8_diags = [
+            m["params"]["diagnostics"]
+            for m in msgs_u8
+            if m.get("method") == "textDocument/publishDiagnostics" and m["params"]["uri"] == f1_uri
+        ][0]
+        ud_u8 = [x for x in u8_diags if x["code"] == "undefined-name"][0]
+        assert ud_u8["range"]["start"] == {"line": 0, "character": 32}, ud_u8
+        assert ud_u8["range"]["end"] == {"line": 0, "character": 39}, ud_u8
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--compiler", required=True)
+    args = parser.parse_args()
+    compiler = Path(args.compiler).resolve()
+    test_issue_66_multibin_options(compiler)
+    test_issue_67_test_discovery(compiler)
+    test_issue_69_lsp_module_context(compiler)
+    test_issue_70_lsp_positions(compiler)
+    print("bhopc-ng-regressions: all passed")
+
+
+if __name__ == "__main__":
+    main()
