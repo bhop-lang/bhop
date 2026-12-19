@@ -7,6 +7,9 @@ import subprocess
 import sys
 
 
+DEVICE_PACKAGES = {'ane', 'metal', 'ptx', 'd3d12'}
+
+
 def changed_packages(base, head):
     # Include both sides of moves, even when the destination isn't a package.
     paths = subprocess.check_output([
@@ -30,7 +33,7 @@ def suites(name, compiler):
     if not fixtures.is_dir():
         return
     # These integration suites open real devices, not CPU kernel implementations.
-    if name in {'ane', 'metal', 'ptx', 'd3d12'}:
+    if name in DEVICE_PACKAGES:
         print(f'{name}: skipping device-only integration fixtures', flush=True)
         return
     if name == 'datetime':
@@ -43,15 +46,20 @@ def suites(name, compiler):
 
 
 def run(names, compiler):
-    failed = False
+    commands = []
+    if set(names) & (DEVICE_PACKAGES | {'compute'}):
+        commands.append([sys.executable, 'tests/run.py', '--compiler', compiler,
+                         'tests/conformance/12-kernels'])
     for name in names:
-        commands = list(suites(name, compiler))
-        if not commands:
-            print(f'pkg/{name}: no CPU tests discovered', flush=True)
-        for command in commands:
-            print('+', *command, flush=True)
-            if subprocess.run(command).returncode:
-                failed = True
+        package_commands = list(suites(name, compiler))
+        if not package_commands:
+            print(f'pkg/{name}: no package-specific CPU tests discovered', flush=True)
+        commands.extend(package_commands)
+    failed = False
+    for command in commands:
+        print('+', *command, flush=True)
+        if subprocess.run(command).returncode:
+            failed = True
     return int(failed)
 
 
