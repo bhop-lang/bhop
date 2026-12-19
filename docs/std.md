@@ -94,6 +94,7 @@ the current task scope. Addresses, sockets and connection policy belong in
 | `std/math` | `sqrt`, `fma`, rounding, `abs`, `min` and `max`, checked arithmetic (`checked_add` and so on, returning `?T`), `truncate[T]` and `try_as[T]` (spec 5.6), the subset of section 13; later the other elementary functions, saturating arithmetic, `transpose`, `inverse`, `determinant`, `hadamard` (spec 3.3); every function is `kernel? fn` and `pure` |
 | `pkg/collections` | `SortedMap`, `SortedSet`, `PriorityQueue`, `SlotPool`, `Slab` and `Graph` (3) |
 | `std/sync` | bounded wait-free SPSC ring buffer (`spsc`, `Sender[T]`, `Receiver[T]`, `TrySend[T]`, `SendError[T]`, `TryRecv[T]`) and the `Op[T]` select carrier (spec 11.5) |
+| `std/atomic` | freestanding-safe explicit memory ordering (`Ordering`), `Atomic[T: Integer]`, `AtomicBool`, `AtomicPtr`, `fence`, and `compiler_fence` (load, store, swap, compare_exchange, fetch_add/sub/and/or/xor) |
 | `std/hash` | `Hasher`, the default hash function, whose `write` and `write_u64` are `hermetic`, and hashing helpers for `Hash` (spec 8.5) |
 | `std/fs` | `File`, open options, whole-file helpers, directories, metadata, `Path` functions |
 | `std/os` | arguments, environment, exit, process spawning, signals, `OwnedFd`, `FdInterest` |
