@@ -176,3 +176,45 @@ about the time it takes to parse it.
 - Signatures are shown as written, with parameter modes, constraints and
   contracts, followed by the type's methods grouped by the interfaces they
   satisfy.
+
+## Freestanding builds
+
+For OS kernels, bootloaders, and bare-metal targets, emit a relocatable ELF64
+object without linking the hosted runtime:
+
+```sh
+bhopc build --target=x86_64-none --code-model=kernel --emit-obj os.o os.bhop
+bhopc build --target=aarch64-none --emit-obj os.o os.bhop
+```
+
+Freestanding targets (`--target=x86_64-none`, `--target=aarch64-none`, or
+`--freestanding` on any supported target) enforce the following guarantees:
+
+- **Object-only output**: `--emit-obj <file.o>` is required; no hosted `libc`,
+  `libm`, or runtime startup/teardown is linked.
+- **No red zone (`--no-red-zone`)**: Enabled by default; x86-64 code allocates
+  its stack frame explicitly and never accesses below `%rsp`.
+- **No implicit FP/SIMD (`--no-simd`)**: Enabled by default; struct zeroing and
+  copying use integer instructions (`rep movsq`/`rep stosq` on x86-64,
+  `ldp`/`stp` on AArch64), and explicit FP/SIMD operations fail closed with
+  `freestanding-no-simd` unless `--allow-simd` is passed.
+- **No hosted `@export` hooks or stack probes**: `@export("sym")` emits a plain
+  C-ABI symbol without `bhop_export_enter`/`bhop_export_leave`, and dead
+  functions unreachable from `@export`/`@used` roots are pruned at all
+  optimization levels.
+- **Code model (`--code-model=small|kernel`)**: RIP-relative `R_X86_64_PC32`
+  addressing and `use_got_for_ext = false` support both small and higher-half
+  (`-2 GiB`) kernel link layouts without GOT indirection.
+- **Conditional compilation**: `std/target.OS` is `.None` on `*-none` targets,
+  selecting `@when(target.OS == .None)` blocks and `*_none.bhop` platform files.
+
+### Freestanding runtime hook contract
+
+A freestanding program links no BunnyHopper runtime archive. If code links
+against external C/assembly support or panic/memory primitives, the expected
+C-ABI symbols are:
+
+- `void bhop_panic(const char *kind, const char *msg, const char *file, uint32_t line, uint32_t col)` (`_Noreturn`)
+- Standard freestanding memory routines when referenced: `memcpy`, `memmove`, `memset`, `memcmp`
+- Optional allocator hooks if custom heap integration is provided: `bhop_alloc`, `bhop_realloc`, `bhop_free`
+
