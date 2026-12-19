@@ -267,3 +267,27 @@ functions to 64 or 128 bytes added 1,872 or 4,560 JSON text bytes without a
 consistent call win. Keep the selective multi-loop policy. The chosen call
 changes instead saved 312 JSON text bytes; 30 paired JSON changes ranged
 from −0.16% to +0.29% versus `6df978c`.
+
+### Multiply-accumulate after SSA destruction
+
+The hand-written and inlined loops in `tools/bench/cpu_calls.bhop` reuse
+one virtual register for the old accumulator, product and sum. Counting
+uses across definitions hid the single product read. An adjacent add or
+subtract that reads the product once and overwrites it proves the product
+is dead. Keep the existing arithmetic and operand-order restrictions.
+
+ARM64 medians, ns/iteration (20 samples, matching checksums):
+
+| build | hand | auto | forced | direct | forwarded |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bootstrap | 0.944 | 0.931 | 0.931 | 1.746 | 2.579 |
+| `14b4180` | 1.180 | 1.175 | 1.174 | 1.028 | 1.176 |
+| adjacent fusion | 0.947 | 0.950 | 0.943 | 1.017 | 1.176 |
+
+These time the whole recurrence, not isolated call latency. A separate
+factorial experiment measured auto at 1.157 ns unchanged, 1.158 with
+multiword constants pinned, 0.921 with fusion, 0.926 with both. Keep only
+fusion. JSON `scan_i64` also gained MADD, but typed numbers decode did
+not improve (+0.42% median paired time, 30 samples). The four JSON cases
+ranged from −0.85% to +0.42%. Algorithm, numerical kernel, physics, graph
+and regex benchmark executables were byte-identical to `14b4180`.
