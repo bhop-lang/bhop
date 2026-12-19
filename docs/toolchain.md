@@ -215,6 +215,9 @@ against external C/assembly support or panic/memory primitives, the expected
 C-ABI symbols are:
 
 - `void bhop_panic(const char *kind, const char *msg, const char *file, uint32_t line, uint32_t col)` (`_Noreturn`)
+- `void bhop_panic_str(const char *kind, bhop_str msg, const char *file, uint32_t line, uint32_t col)` (`_Noreturn`, for `panic(msg)`)
+- `void bhop_panic_index(uint64_t index, uint64_t len, const char *file, uint32_t line, uint32_t col)` (`_Noreturn`, for out-of-bounds indexing)
+- `void bhop_panic_slice(uint64_t start, uint64_t end, uint64_t len, const char *file, uint32_t line, uint32_t col)` (`_Noreturn`, for out-of-bounds slicing)
 - Standard freestanding memory routines when referenced: `memcpy`, `memmove`, `memset`, `memcmp`
 - Optional allocator hooks if custom heap integration is provided: `bhop_alloc`, `bhop_realloc`, `bhop_free`
 
