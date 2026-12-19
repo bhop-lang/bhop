@@ -368,6 +368,7 @@ language, so they cite no spec section.
 | `not-implemented` | the program uses a construct this compiler does not implement yet; reported at the construct's line, once per construct |
 | `c-compiler-failed` | the C compiler or the linker failed; `message` holds its output |
 | `freestanding-runtime` | a freestanding build references a hosted runtime helper or unavailable symbol |
+| `freestanding-import` | a freestanding (`--freestanding` or `*-none`) build imports a hosted-only `std/*` module |
 | `freestanding-no-simd` | a floating-point or SIMD instruction is used when `--no-simd` (or freestanding default) is active |
 | `internal-error` | the compiler failed in a way it should not, such as the build cache restarting too often |
 
