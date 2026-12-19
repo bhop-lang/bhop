@@ -126,26 +126,52 @@ def make_mem_limit_preexec(max_mem_mb):
     return _apply
 
 
+def _check_1based_pos(line, col, lines, ends_with_nl, ctx):
+    assert isinstance(line, int) and isinstance(col, int), ctx
+    if not lines:
+        assert line == 1 and col == 1, ("empty-file diagnostic out of bounds", ctx)
+        return
+    if line == len(lines) + 1:
+        assert ends_with_nl and col == 1, ("EOF diagnostic out of bounds", ctx, len(lines))
+        return
+    assert 1 <= line <= len(lines), ("diagnostic line out of bounds", ctx, len(lines))
+    line_bytes = len(lines[line - 1].encode("utf-8"))
+    assert 1 <= col <= line_bytes + 1, ("diagnostic col out of bounds", ctx, line_bytes)
+
+
 def validate_json_diag_range(obj, source_text):
     lines = source_text.splitlines()
-    max_line = max(1, len(lines) + 1)
+    ends_with_nl = source_text.endswith("\n") or source_text.endswith("\r")
     if "line" in obj and "col" in obj:
-        line = obj["line"]
-        col = obj["col"]
-        assert isinstance(line, int) and isinstance(col, int), obj
-        assert 1 <= line <= max_line, (obj, max_line)
-        line_len = len(lines[line - 1].encode("utf-8")) if line <= len(lines) else 0
-        assert 1 <= col <= line_len + 2, (obj, line_len)
+        line, col = obj["line"], obj["col"]
+        _check_1based_pos(line, col, lines, ends_with_nl, obj)
         if "end_line" in obj and "end_col" in obj:
             el, ec = obj["end_line"], obj["end_col"]
-            assert isinstance(el, int) and isinstance(ec, int), obj
-            assert 1 <= el <= max_line, (obj, max_line)
+            _check_1based_pos(el, ec, lines, ends_with_nl, obj)
             assert (el, ec) >= (line, col), ("unordered diagnostic range", obj)
+
+
+def _utf16_len(s):
+    return len(s.encode("utf-16-le")) // 2
+
+
+def _check_0based_lsp_pos(line, ch, lines, ends_with_nl, diag):
+    assert isinstance(line, int) and isinstance(ch, int), diag
+    assert line >= 0 and ch >= 0, diag
+    if not lines:
+        assert line == 0 and ch == 0, ("empty-file LSP pos out of bounds", diag)
+        return
+    if line == len(lines):
+        assert ends_with_nl and ch == 0, ("EOF LSP pos out of bounds", diag, len(lines))
+        return
+    assert line < len(lines), ("LSP line out of bounds", diag, len(lines))
+    max_ch = _utf16_len(lines[line])
+    assert ch <= max_ch, ("LSP character out of bounds", diag, max_ch)
 
 
 def validate_lsp_diag_ranges(diags, source_text):
     lines = source_text.splitlines()
-    max_line = max(1, len(lines) + 1)
+    ends_with_nl = source_text.endswith("\n") or source_text.endswith("\r")
     for diag in diags:
         rng = diag.get("range")
         assert isinstance(rng, dict), diag
@@ -153,8 +179,8 @@ def validate_lsp_diag_ranges(diags, source_text):
         assert isinstance(st, dict) and isinstance(en, dict), diag
         sl, sc = st.get("line"), st.get("character")
         el, ec = en.get("line"), en.get("character")
-        assert all(isinstance(v, int) and v >= 0 for v in (sl, sc, el, ec)), diag
-        assert sl <= max_line and el <= max_line, (diag, max_line)
+        _check_0based_lsp_pos(sl, sc, lines, ends_with_nl, diag)
+        _check_0based_lsp_pos(el, ec, lines, ends_with_nl, diag)
         assert (el, ec) >= (sl, sc), ("unordered LSP range", diag)
 
 
@@ -178,12 +204,16 @@ def check_source_safe(compiler, path, source_text, timeout_s, preexec):
         raise AssertionError(f"internal compiler failure rc={r.returncode} stderr={r.stderr!r}")
     if "panic[" in r.stderr:
         raise AssertionError(f"compiler panicked: {r.stderr!r}")
+    diag_count = 0
     for line in r.stderr.splitlines():
         if not line.strip():
             continue
         obj = json.loads(line)
         assert "severity" in obj and "slug" in obj, obj
         validate_json_diag_range(obj, source_text)
+        diag_count += 1
+    if r.returncode == 1 and diag_count == 0:
+        raise AssertionError(f"compiler exited 1 without emitting any diagnostics: stderr={r.stderr!r}")
 
 
 def test_malformed_check_corpus(compiler, seed, mut_count, timeout_s, preexec, artifact_dir):

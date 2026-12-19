@@ -30,26 +30,28 @@ source + checked body order
      optional run_kir_opt_pipeline -> optional verify_kir (Optimized)
        -> lower_kir_with_sources -> CPU LirModule -> optional dead-fn prune
        -> optional LIR pipeline (default or advanced SSA/SCCP/GVN/Ranges/LICM, --verify-lir)
-       + validated TargetSpec + device artifacts + cached validated AOTObject (freestanding) = BackendUnit
-       -> emit_object (host code and relocations -> Mach-O or ELF bytes; freestanding reuses validated object)
+       + validated TargetSpec + device artifacts = BackendUnit
+       -> finalize (single-pass emission + freestanding validation -> immutable ValidatedNativeObject)
+       -> emit_bytes (Mach-O or ELF bytes)
        -> driver installs object or links with hosted runtime & pkg/* native shims
 ```
 
 A source error returns null with `DiagBag` populated. Target or emitter failure
 returns an error, never a partial unit. The driver owns paths, link arguments,
 runtime discovery and installing the executable. It does **not** request devices
-or embed artifacts yet. `emit_object` serializes only the CPU product. For freestanding builds, `runtime_allowed` validates the emitted `AOTObject` once
-and caches it so `emit_object` serializes that validated object without re-emitting
-in the standard CLI flow. (Library callers that mutate `unit.lir` directly after
-validation should not rely on the current structural fingerprint for full
-invalidation — separating mutable LIR from an immutable finalized object is
-tracked in #78.) The device callback in `backend_test.bhop` tests the boundary,
-not a shader compiler.
+or embed artifacts yet. For single-pass compilation and serialization (used by
+the CLI via `BackendPlan.compile_host_object`), `BackendUnit.finalize(mut diags)`
+validates SIMD/freestanding constraints and returns an immutable
+`ValidatedNativeObject` (`emit_bytes()`, `requirements()`) that owns its
+`AOTObject` privately and cannot drift from mutated LIR. Library callers that
+mutate `BackendUnit.lir` directly get fresh emission from `unit.emit_object()`
+and re-validation from `unit.finalize(mut diags)`. The device callback in
+`backend_test.bhop` tests the boundary, not a shader compiler.
 
-`verify_kir` (`--verify-kir`) currently enforces structural and stage-boundary
-invariants (`Initial`, `FlowElaborated`, `Optimized`); richer semantic pass
-contracts (call arity/mode, arithmetic-policy, and target-feature preservation)
-are tracked in #73.
+`verify_kir` (`--verify-kir`) enforces structural, stage-boundary (`Initial`,
+`FlowElaborated`, `Optimized`), direct-call/`Spawn` arity and `mut` parameter
+mode checks, return-local type consistency, and optimization preservation of
+`is_kernel`, `inherits_overflow`, and `target_features`.
 
 The host runs the LIR pipeline in `lir_pipeline.bhop` / `lir_opt.bhop`:
 default (`--opt=1`) runs `Propagate`, `SimplifyCfg`, `Licm`, `LocalCse`,
