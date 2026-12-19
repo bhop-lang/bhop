@@ -65,20 +65,28 @@ fn lir_access_bytes(w: AccessWidth) usize {
     };
 }
 
-fn lir_eval_load(mem: []u8, addr: i64, width: AccessWidth) ?i64 {
+fn lir_eval_load(mem: []u8, addr: i64, width: AccessWidth, signed_load: bool) ?i64 {
     let n = lir_access_bytes(width);
-    if (addr < 0 || (addr as usize) + n > mem.len()) { return null; }
+    // Addresses below the 16-byte null-guard region are invalid.
+    if (addr < 16 || (addr as usize) + n > mem.len()) { return null; }
     let base = addr as usize;
     var u: u64 = 0;
     for (i in 0..n) {
         u = u | ((mem[base + i] as u64) << ((i * 8) as u64));
     }
-    return unsafe { bitcast[i64](u) };
+    let raw = unsafe { bitcast[i64](u) };
+    if (!signed_load) { return raw; }
+    return match (width) {
+        .Byte => (raw << 56) >> 56,
+        .Half => (raw << 48) >> 48,
+        .Word => (raw << 32) >> 32,
+        .Double => raw,
+    };
 }
 
 fn lir_eval_store(mem: []mut u8, addr: i64, val: i64, width: AccessWidth) bool {
     let n = lir_access_bytes(width);
-    if (addr < 0 || (addr as usize) + n > mem.len()) { return false; }
+    if (addr < 16 || (addr as usize) + n > mem.len()) { return false; }
     let base = addr as usize;
     let u = unsafe { bitcast[u64](val) };
     for (i in 0..n) {
@@ -87,10 +95,38 @@ fn lir_eval_store(mem: []mut u8, addr: i64, val: i64, width: AccessWidth) bool {
     return true;
 }
 
+/// Validates that `inst.imm` arithmetic mode bits are faithfully modeled by the
+/// 64-bit scalar oracle (see `scalar_arithmetic_mode` in `aot.bhop`).
+/// Returns null when supported, or an explicit reason string for `.Unsupported`.
+fn lir_check_i64_arith_mode(op: LirOp, imm: i64) ?str {
+    if (op == .Add || op == .Sub || op == .Mul || op == .BitAnd || op == .BitOr || op == .BitXor) {
+        if (imm == 0 || (imm & 255) == 64) { return null; }
+        return "narrow integer arithmetic mode";
+    }
+    if (op == .AddOvf || op == .SubOvf || op == .MulOvf || op == .NegOvf) {
+        if (imm == 0 || imm == 64) { return null; }
+        return "non-i64 signed overflow mode";
+    }
+    if (op == .SDiv || op == .SRem) {
+        if (imm == 0 || imm == 64) { return null; }
+        return "non-i64 signed div/rem mode";
+    }
+    if (op == .ShiftLeft || op == .ShiftRight) {
+        if (imm == 0 || (imm & 255) == 64) { return null; }
+        return "narrow shift mode";
+    }
+    return null;
+}
+
+fn lir_pop_frame(mem: mut List[u8], saved_len: usize) {
+    while (mem.len() > saved_len) { _ = mem.pop(); }
+}
+
 fn lir_eval_fn(
     m: LirModule,
     fn_idx: usize,
     args: []i64,
+    mem: mut List[u8],
     steps_left: mut i64,
     depth_left: i64
 ) LirEvalResult {
@@ -104,26 +140,40 @@ fn lir_eval_fn(
     // Native LIR calling convention places arguments at vreg 1..num_params (vreg 0 is return slot).
     for (pi in 0..(m.fns[fn_idx].num_params as usize)) { regs[pi + 1] = args[pi]; }
 
-    // Allocate bounded frame slots in a flat byte array.
+    // Allocate bounded frame slots in the shared call stack so caller/callee
+    // pointers stay distinct and valid across `CallDirect`.
+    let saved_mem_len = mem.len();
     var slot_offsets = List[i64].with_capacity(m.fns[fn_idx].slots.len());
-    var total_mem: usize = 0;
+    var total_mem: usize = saved_mem_len;
     for (sl in m.fns[fn_idx].slots) {
         let al = if (sl.align > 1) (sl.align as usize) else 1;
         total_mem = ((total_mem + al - 1) / al) * al;
         slot_offsets.push(total_mem as i64);
         total_mem += sl.size as usize;
-        if (total_mem > 65536) { return .BudgetExceeded; }
+        if (total_mem > 65536) {
+            lir_pop_frame(mut mem, saved_mem_len);
+            return .BudgetExceeded;
+        }
     }
-    var mem = List[u8].with_capacity(total_mem);
-    for (_ in 0..total_mem) { mem.push(0); }
+    while (mem.len() < total_mem) { mem.push(0); }
 
     var cur_bb: usize = 0;
     while (true) {
-        if (cur_bb >= m.fns[fn_idx].blocks.len()) { return .Unsupported("invalid block target"); }
+        if (cur_bb >= m.fns[fn_idx].blocks.len()) {
+            lir_pop_frame(mut mem, saved_mem_len);
+            return .Unsupported("invalid block target");
+        }
         for (inst in m.fns[fn_idx].blocks[cur_bb].insts) {
             steps_left -= 1;
-            if (steps_left <= 0) { return .BudgetExceeded; }
+            if (steps_left <= 0) {
+                lir_pop_frame(mut mem, saved_mem_len);
+                return .BudgetExceeded;
+            }
             let op = inst.op;
+            if let (bad_mode = lir_check_i64_arith_mode(op, inst.imm)) {
+                lir_pop_frame(mut mem, saved_mem_len);
+                return .Unsupported(bad_mode);
+            }
             if (op == .ConstI64) {
                 regs[inst.dst as usize] = inst.imm;
             } else if (op == .Copy) {
@@ -138,19 +188,20 @@ fn lir_eval_fn(
                 let a = regs[inst.a as usize];
                 let b = regs[inst.b as usize];
                 let r = a +% b;
-                if (((a ^ r) & (b ^ r)) < 0) { return .Trap("integer-overflow"); }
+                if (((a ^ r) & (b ^ r)) < 0) { lir_pop_frame(mut mem, saved_mem_len); return .Trap("integer-overflow"); }
                 regs[inst.dst as usize] = r;
             } else if (op == .SubOvf) {
                 let a = regs[inst.a as usize];
                 let b = regs[inst.b as usize];
                 let r = a -% b;
-                if (((a ^ b) & (a ^ r)) < 0) { return .Trap("integer-overflow"); }
+                if (((a ^ b) & (a ^ r)) < 0) { lir_pop_frame(mut mem, saved_mem_len); return .Trap("integer-overflow"); }
                 regs[inst.dst as usize] = r;
             } else if (op == .MulOvf) {
                 let a = regs[inst.a as usize];
                 let b = regs[inst.b as usize];
                 let r = a *% b;
                 if (a != 0 && ((a == -1 && b == i64.MIN) || (b == -1 && a == i64.MIN) || (r / a) != b)) {
+                    lir_pop_frame(mut mem, saved_mem_len);
                     return .Trap("integer-overflow");
                 }
                 regs[inst.dst as usize] = r;
@@ -158,29 +209,29 @@ fn lir_eval_fn(
                 let a = regs[inst.a as usize];
                 let b = inst.imm;
                 let r = a +% b;
-                if (((a ^ r) & (b ^ r)) < 0) { return .Trap("integer-overflow"); }
+                if (((a ^ r) & (b ^ r)) < 0) { lir_pop_frame(mut mem, saved_mem_len); return .Trap("integer-overflow"); }
                 regs[inst.dst as usize] = r;
             } else if (op == .SubImmOvf) {
                 let a = regs[inst.a as usize];
                 let b = inst.imm;
                 let r = a -% b;
-                if (((a ^ b) & (a ^ r)) < 0) { return .Trap("integer-overflow"); }
+                if (((a ^ b) & (a ^ r)) < 0) { lir_pop_frame(mut mem, saved_mem_len); return .Trap("integer-overflow"); }
                 regs[inst.dst as usize] = r;
             } else if (op == .NegOvf) {
                 let a = regs[inst.a as usize];
-                if (a == i64.MIN) { return .Trap("integer-overflow"); }
+                if (a == i64.MIN) { lir_pop_frame(mut mem, saved_mem_len); return .Trap("integer-overflow"); }
                 regs[inst.dst as usize] = -a;
             } else if (op == .SDiv) {
                 let a = regs[inst.a as usize];
                 let b = regs[inst.b as usize];
-                if (b == 0) { return .Trap("division-by-zero"); }
-                if (a == i64.MIN && b == -1) { return .Trap("integer-overflow"); }
+                if (b == 0) { lir_pop_frame(mut mem, saved_mem_len); return .Trap("division-by-zero"); }
+                if (a == i64.MIN && b == -1) { lir_pop_frame(mut mem, saved_mem_len); return .Trap("integer-overflow"); }
                 regs[inst.dst as usize] = a / b;
             } else if (op == .SRem) {
                 let a = regs[inst.a as usize];
                 let b = regs[inst.b as usize];
-                if (b == 0) { return .Trap("division-by-zero"); }
-                if (a == i64.MIN && b == -1) { return .Trap("integer-overflow"); }
+                if (b == 0) { lir_pop_frame(mut mem, saved_mem_len); return .Trap("division-by-zero"); }
+                if (a == i64.MIN && b == -1) { lir_pop_frame(mut mem, saved_mem_len); return .Trap("integer-overflow"); }
                 regs[inst.dst as usize] = a % b;
             } else if (op == .BitAnd) {
                 regs[inst.dst as usize] = regs[inst.a as usize] & regs[inst.b as usize];
@@ -190,23 +241,37 @@ fn lir_eval_fn(
                 regs[inst.dst as usize] = regs[inst.a as usize] ^ regs[inst.b as usize];
             } else if (op == .ShlImm) {
                 let sh = inst.imm;
-                if (sh < 0 || sh >= 64) { return .Trap("shift-out-of-range"); }
+                if (sh < 0 || sh >= 64) { lir_pop_frame(mut mem, saved_mem_len); return .Trap("shift-out-of-range"); }
                 let ua = unsafe { bitcast[u64](regs[inst.a as usize]) };
                 regs[inst.dst as usize] = unsafe { bitcast[i64](ua << (sh as u64)) };
             } else if (op == .ShiftLeft) {
-                let sh = regs[inst.b as usize];
-                if (sh < 0 || sh >= 64) { return .Trap("shift-out-of-range"); }
+                let raw_sh = regs[inst.b as usize];
+                let wrapping = inst.imm == 0 || (inst.imm & 512) != 0;
+                var sh: u64 = 0;
+                if (wrapping) {
+                    sh = (unsafe { bitcast[u64](raw_sh) }) & 63;
+                } else {
+                    if (raw_sh < 0 || raw_sh >= 64) { lir_pop_frame(mut mem, saved_mem_len); return .Trap("shift-out-of-range"); }
+                    sh = raw_sh as u64;
+                }
                 let ua = unsafe { bitcast[u64](regs[inst.a as usize]) };
-                regs[inst.dst as usize] = unsafe { bitcast[i64](ua << (sh as u64)) };
+                regs[inst.dst as usize] = unsafe { bitcast[i64](ua << sh) };
             } else if (op == .ShiftRight) {
-                let sh = regs[inst.b as usize];
-                if (sh < 0 || sh >= 64) { return .Trap("shift-out-of-range"); }
+                let raw_sh = regs[inst.b as usize];
+                let wrapping = inst.imm == 0 || (inst.imm & 512) != 0;
+                var sh: u64 = 0;
+                if (wrapping) {
+                    sh = (unsafe { bitcast[u64](raw_sh) }) & 63;
+                } else {
+                    if (raw_sh < 0 || raw_sh >= 64) { lir_pop_frame(mut mem, saved_mem_len); return .Trap("shift-out-of-range"); }
+                    sh = raw_sh as u64;
+                }
                 let is_unsigned = (inst.imm & 256) != 0;
                 if (is_unsigned) {
                     let ua = unsafe { bitcast[u64](regs[inst.a as usize]) };
-                    regs[inst.dst as usize] = unsafe { bitcast[i64](ua >> (sh as u64)) };
+                    regs[inst.dst as usize] = unsafe { bitcast[i64](ua >> sh) };
                 } else {
-                    regs[inst.dst as usize] = regs[inst.a as usize] >> (sh as u64);
+                    regs[inst.dst as usize] = regs[inst.a as usize] >> sh;
                 }
             } else if (op == .ICmp) {
                 regs[inst.dst as usize] = if (lir_eval_cond(inst.cond, regs[inst.a as usize], regs[inst.b as usize])) 1 else 0;
@@ -217,24 +282,27 @@ fn lir_eval_fn(
                 regs[inst.dst as usize] = if (take_t) regs[inst.extra_a as usize] else regs[inst.extra_b as usize];
             } else if (op == .SlotAddr) {
                 let si = inst.extra_a as usize;
-                if (si >= slot_offsets.len()) { return .Unsupported("invalid slot index"); }
+                if (si >= slot_offsets.len()) { lir_pop_frame(mut mem, saved_mem_len); return .Unsupported("invalid slot index"); }
                 regs[inst.dst as usize] = slot_offsets[si] +% inst.imm;
             } else if (op == .Load) {
                 let addr = regs[inst.a as usize] +% inst.imm;
-                if let (v = lir_eval_load(mem[..], addr, inst.width)) {
+                if let (v = lir_eval_load(mem[..], addr, inst.width, inst.signed_load)) {
                     regs[inst.dst as usize] = v;
                 } else {
+                    lir_pop_frame(mut mem, saved_mem_len);
                     return .Unsupported("out-of-bounds load");
                 }
             } else if (op == .Store) {
                 let addr = regs[inst.a as usize] +% inst.imm;
                 if (!lir_eval_store(mut mem[..], addr, regs[inst.b as usize], inst.width)) {
+                    lir_pop_frame(mut mem, saved_mem_len);
                     return .Unsupported("out-of-bounds store");
                 }
             } else if (op == .Memzero) {
                 let addr = regs[inst.a as usize];
                 let len = inst.imm;
-                if (addr < 0 || len < 0 || (addr as usize) + (len as usize) > mem.len()) {
+                if (addr < 16 || len < 0 || (addr as usize) + (len as usize) > mem.len()) {
+                    lir_pop_frame(mut mem, saved_mem_len);
                     return .Unsupported("out-of-bounds memzero");
                 }
                 for (i in 0..(len as usize)) { mem[(addr as usize) + i] = 0; }
@@ -242,9 +310,10 @@ fn lir_eval_fn(
                 let dst_a = regs[inst.a as usize];
                 let src_a = regs[inst.b as usize];
                 let len = inst.imm;
-                if (dst_a < 0 || src_a < 0 || len < 0 ||
+                if (dst_a < 16 || src_a < 16 || len < 0 ||
                     (dst_a as usize) + (len as usize) > mem.len() ||
                     (src_a as usize) + (len as usize) > mem.len()) {
+                    lir_pop_frame(mut mem, saved_mem_len);
                     return .Unsupported("out-of-bounds memcpy");
                 }
                 var tmp = List[u8].with_capacity(len as usize);
@@ -255,19 +324,20 @@ fn lir_eval_fn(
                 let acnt = inst.extra_b as usize;
                 var cargs = List[i64].with_capacity(acnt);
                 for (ai in 0..acnt) { cargs.push(regs[m.fns[fn_idx].call_args[astart + ai] as usize]); }
-                let cres = lir_eval_fn(m, inst.imm as usize, cargs[..], mut steps_left, depth_left - 1);
+                let cres = lir_eval_fn(m, inst.imm as usize, cargs[..], mut mem, mut steps_left, depth_left - 1);
                 match (cres) {
                     .Ok(v) => { if (inst.dst != VREG_NONE) { regs[inst.dst as usize] = v; } },
-                    _ => return cres,
+                    _ => { lir_pop_frame(mut mem, saved_mem_len); return cres; },
                 }
             } else if (op == .CompilerFence || op == .HardwareFence) {
                 // no-op in sequential scalar evaluator
             } else {
+                lir_pop_frame(mut mem, saved_mem_len);
                 return .Unsupported(fmt.str("unsupported LirOp {}", op as u8));
             }
         }
         steps_left -= 1;
-        if (steps_left <= 0) { return .BudgetExceeded; }
+        if (steps_left <= 0) { lir_pop_frame(mut mem, saved_mem_len); return .BudgetExceeded; }
         match (m.fns[fn_idx].blocks[cur_bb].term) {
             .Br(b) => { cur_bb = b.target as usize; },
             .BrZero(bz) => { cur_bb = if (regs[bz.a as usize] == 0) (bz.zero_bb as usize) else (bz.nonzero_bb as usize); },
@@ -277,10 +347,11 @@ fn lir_eval_fn(
             },
             .Ret(r) => {
                 let v: i64 = if (r.val == VREG_NONE) 0 else regs[r.val as usize];
+                lir_pop_frame(mut mem, saved_mem_len);
                 return .Ok(v);
             },
-            .RetPair(_) => return .Unsupported("RetPair"),
-            .Unreachable => return .Trap("unreachable"),
+            .RetPair(_) => { lir_pop_frame(mut mem, saved_mem_len); return .Unsupported("RetPair"); },
+            .Unreachable => { lir_pop_frame(mut mem, saved_mem_len); return .Trap("unreachable"); },
         }
     }
 }
@@ -293,25 +364,58 @@ fn lir_eval_entry(m: LirModule, args: []i64, budget: i64) LirEvalResult {
             break;
         }
     }
+    var mem = List[u8].with_capacity(64);
+    // Reserve 16-byte null-guard region so address 0 is never a valid frame slot.
+    for (_ in 0..16) { mem.push(0); }
     var steps = budget;
-    return lir_eval_fn(m, entry_idx, args, mut steps, 64);
+    return lir_eval_fn(m, entry_idx, args, mut mem, mut steps, 64);
 }
 
-fn check_pass_by_pass_equivalence(m: mut LirModule, args: []i64, passes: []LirPass) ?str {
+enum LirOracleStep {
+    Pass(LirPass);
+    InjectAddToSub(str);
+}
+
+fn check_steps_equivalence(m: mut LirModule, args: []i64, steps: []LirOracleStep) ?str {
     let baseline = lir_eval_entry(m, args, 20000);
     if (baseline is .BudgetExceeded || baseline is .Unsupported) {
         return "baseline evaluation unsupported or budget-exceeded";
     }
     let opts = LirPipelineOptions{ verify_each = true, jobs = 1 };
-    for (p in passes) {
-        let single = [_]LirPass{ p };
-        _ = run_lir_pipeline(mut m, single[..], opts) catch (e) return fmt.str("pass {} failed: {}", p.contract().name, e);
+    for (st in steps) {
+        var step_name: str = "";
+        match (st) {
+            .Pass(p) => {
+                step_name = p.contract().name;
+                let single = [_]LirPass{ p };
+                _ = run_lir_pipeline(mut m, single[..], opts) catch (e) return fmt.str("pass {} failed: {}", step_name, e);
+            },
+            .InjectAddToSub(name) => {
+                step_name = name;
+                for (fi in 0..m.fns.len()) {
+                    for (bi in 0..m.fns[fi].blocks.len()) {
+                        for (ii in 0..m.fns[fi].blocks[bi].insts.len()) {
+                            let op = m.fns[fi].blocks[bi].insts[ii].op;
+                            if (op == .Add || op == .AddOvf) {
+                                m.fns[fi].blocks[bi].insts[ii].op = .Sub;
+                            }
+                        }
+                    }
+                }
+            },
+        }
         let after = lir_eval_entry(m, args, 20000);
         if (!lir_eval_results_eq(baseline, after)) {
-            return fmt.str("first diverging pass: {}", p.contract().name);
+            return fmt.str("first diverging pass: {}", step_name);
         }
     }
     return null;
+}
+
+fn check_pass_by_pass_equivalence(m: mut LirModule, args: []i64, passes: []LirPass) ?str {
+    var steps = List[LirOracleStep].with_capacity(passes.len());
+    for (p in passes) { steps.push(.Pass(p)); }
+    return check_steps_equivalence(mut m, args, steps[..]);
 }
 
 fn lower_scalar_source_to_lir(code: str) LirModule {
@@ -356,33 +460,103 @@ pub fn test_lir_oracle_pass_equivalence_and_native_crosscheck() {
     testing.expect(div == null, div ?? "");
 }
 
-pub fn test_lir_oracle_detects_bad_rewrite_and_rejects_budget_or_unsupported() {
-    // 1. Deliberately incorrect rewrite is detected and localized.
-    let code = "pub fn main() i64 { let a: i64 = 10; let b: i64 = 32; return a + b; }\n";
-    var lir = lower_scalar_source_to_lir(code);
+pub fn test_lir_oracle_signed_loads_and_overflow_crosscheck() {
+    // 1. Direct LIR signed vs unsigned loads (byte, half, word).
+    let widths = [_]AccessWidth{ .Byte, .Half, .Word };
+    let unsigned_expected = [_]i64{ 255, 65535, 4294967295 };
     let empty_args = [_]i64{};
-    let before = lir_eval_entry(lir, empty_args[..], 20000);
-    // Inject a deliberately buggy rewrite: change AddOvf/Add -> Sub
-    for (bi in 0..lir.fns[lir.entry as usize].blocks.len()) {
-        for (ii in 0..lir.fns[lir.entry as usize].blocks[bi].insts.len()) {
-            let op = lir.fns[lir.entry as usize].blocks[bi].insts[ii].op;
-            if (op == .Add || op == .AddOvf) {
-                lir.fns[lir.entry as usize].blocks[bi].insts[ii].op = .Sub;
+    for (wi in 0..(3 as usize)) {
+        let w = widths[wi];
+        for (is_signed in [_]bool{ true, false }) {
+            var m = LirModule.new(0);
+            var f = LirFunc.new("main", 0, 4, 0, 4);
+            let slot = f.add_slot(8, 8, true);
+            var b0 = LirBlock.new(0);
+            var sa = LirInst.make(.SlotAddr, 1, VREG_NONE, VREG_NONE, 0);
+            sa.extra_a = slot;
+            b0.insts.push(sa);
+            b0.insts.push(LirInst.make(.ConstI64, 2, VREG_NONE, VREG_NONE, -1));
+            var st = LirInst.make(.Store, VREG_NONE, 1, 2, 0);
+            st.width = w;
+            b0.insts.push(st);
+            var ld = LirInst.make(.Load, 3, 1, VREG_NONE, 0);
+            ld.width = w;
+            ld.signed_load = is_signed;
+            b0.insts.push(ld);
+            b0.term = .Ret{ val = 3 };
+            f.blocks.push(move b0);
+            m.fns.push(move f);
+
+            let res = lir_eval_entry(m, empty_args[..], 1000);
+            let want: i64 = if (is_signed) -1 else unsigned_expected[wi];
+            if let (.Ok(got) = res) {
+                testing.expect_eq(got, want);
+            } else {
+                testing.expect(false, "expected Ok from direct load/store test");
             }
         }
     }
-    let after = lir_eval_entry(lir, empty_args[..], 20000);
-    testing.expect(!lir_eval_results_eq(before, after), "oracle detects deliberately incorrect arithmetic rewrite");
 
-    // 2. Infinite loop triggers BudgetExceeded (never counts as a pass).
+    // 2. Cross-frame memory: mut parameter writes back into caller's stack slot.
+    let mut_src = "fn bump(x: mut i64, d: i64) {\n    x = x + d;\n}\n";
+    let mut_oracle = fmt.str("{}pub fn main() i64 {{\n    var v: i64 = 19;\n    bump(mut v, 23);\n    return v;\n}}\n", mut_src);
+    var mut_lir = lower_scalar_source_to_lir(mut_oracle);
+    if let (.Ok(v) = lir_eval_entry(mut_lir, empty_args[..], 5000)) {
+        testing.expect_eq(v, 42);
+        let native_mut = fmt.str("import \"std/io\";\n{}pub fn main() {{\n    var v: i64 = 19;\n    bump(mut v, 23);\n    io.print(\"{{}}\", v);\n}}\n", mut_src);
+        let r = run_production_source("oracle_mut_xcheck", native_mut, BackendPlan{ target = TargetSpec.host(), output = .Executable, optimize = true, advanced_lir = true, verify_lir = true });
+        testing.expect_eq(r.exit_code, 0);
+        testing.expect_eq(r.stdout, "42");
+    } else {
+        testing.expect(false, "expected Ok for cross-frame mut parameter");
+    }
+
+    // 3. Signed i64 overflow boundary cross-check: oracle traps integer-overflow, native panics.
+    let ovf_oracle = "fn add1(x: i64) i64 { return x + 1; }\npub fn main() i64 { return add1(9223372036854775807); }\n";
+    var ovf_lir = lower_scalar_source_to_lir(ovf_oracle);
+    let ovf_res = lir_eval_entry(ovf_lir, empty_args[..], 5000);
+    if let (.Trap(t) = ovf_res) {
+        testing.expect_eq(t, "integer-overflow");
+    } else {
+        testing.expect(false, "expected integer-overflow trap in oracle");
+    }
+    let ovf_native = "fn add1(x: i64) i64 { return x + 1; }\npub fn main() { _ = add1(9223372036854775807); }\n";
+    let ovf_r = run_production_source("oracle_ovf_xcheck", ovf_native, BackendPlan{ target = TargetSpec.host(), output = .Executable, optimize = true, advanced_lir = true, verify_lir = true });
+    testing.expect(ovf_r.exit_code != 0, "native execution traps on i64 overflow");
+}
+
+pub fn test_lir_oracle_detects_bad_rewrite_and_rejects_budget_or_unsupported() {
+    let empty_args = [_]i64{};
+
+    // 1. Deliberately incorrect rewrite injected INSIDE the pass sequence is
+    //    localized to the exact first diverging step.
+    let code = "fn add_pair(a: i64, b: i64) i64 { return a + b; }\npub fn main() i64 { return add_pair(10, 32); }\n";
+    var lir = lower_scalar_source_to_lir(code);
+    let steps = [_]LirOracleStep{
+        .Pass(.SimplifyCfg),
+        .InjectAddToSub("buggy-arith-pass"),
+        .Pass(.Dce),
+    };
+    let localized = check_steps_equivalence(mut lir, empty_args[..], steps[..]);
+    testing.expect_eq(localized ?? "", "first diverging pass: buggy-arith-pass");
+
+    // 2. Unmodeled arithmetic modes (narrow i32 / unsigned u64 overflow) are
+    //    rejected explicitly as Unsupported rather than silently guessed.
+    let u64_code = "fn add_u(a: u64, b: u64) u64 { return a + b; }\npub fn main() u64 { return add_u(1, 2); }\n";
+    var u64_lir = lower_scalar_source_to_lir(u64_code);
+    let u64_res = lir_eval_entry(u64_lir, empty_args[..], 2000);
+    testing.expect(u64_res is .Unsupported, "unsigned u64 overflow mode rejected explicitly");
+    let passes = [_]LirPass{ .Propagate };
+    testing.expect(check_pass_by_pass_equivalence(mut u64_lir, empty_args[..], passes[..]) != null, "unsupported arithmetic mode cannot count as pass");
+
+    // 3. Infinite loop triggers BudgetExceeded (never counts as a pass).
     let loop_code = "pub fn main() i64 { var x: i64 = 0; while (true) { x = x +% 1; } return x; }\n";
     var loop_lir = lower_scalar_source_to_lir(loop_code);
     let lres = lir_eval_entry(loop_lir, empty_args[..], 500);
     testing.expect(lres is .BudgetExceeded, "infinite loop hits step budget");
-    let passes = [_]LirPass{ .Propagate };
     testing.expect(check_pass_by_pass_equivalence(mut loop_lir, empty_args[..], passes[..]) != null, "budget exhaustion cannot count as pass");
 
-    // 3. Unsupported op (float) returns Unsupported (never counts as a pass).
+    // 4. Unsupported op (float) returns Unsupported (never counts as a pass).
     let fp_code = "pub fn main() i64 { let x: f64 = 1.5; let y: f64 = x + 2.5; return y as i64; }\n";
     var fp_lir = lower_scalar_source_to_lir(fp_code);
     let fpres = lir_eval_entry(fp_lir, empty_args[..], 2000);

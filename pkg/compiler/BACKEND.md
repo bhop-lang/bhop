@@ -38,12 +38,18 @@ source + checked body order
 A source error returns null with `DiagBag` populated. Target or emitter failure
 returns an error, never a partial unit. The driver owns paths, link arguments,
 runtime discovery and installing the executable. It does **not** request devices
-or embed artifacts yet. `emit_object` serializes only the CPU product. For
-freestanding builds, `runtime_allowed` validates the emitted `AOTObject` once
-and caches it alongside a structural LIR fingerprint so `emit_object` serializes
-that exact validated object without re-emitting (invalidating automatically if a
-caller mutates `unit.lir`). The device callback in `backend_test.bhop` tests the
-boundary, not a shader compiler.
+or embed artifacts yet. `emit_object` serializes only the CPU product. For freestanding builds, `runtime_allowed` validates the emitted `AOTObject` once
+and caches it so `emit_object` serializes that validated object without re-emitting
+in the standard CLI flow. (Library callers that mutate `unit.lir` directly after
+validation should not rely on the current structural fingerprint for full
+invalidation — separating mutable LIR from an immutable finalized object is
+tracked in #78.) The device callback in `backend_test.bhop` tests the boundary,
+not a shader compiler.
+
+`verify_kir` (`--verify-kir`) currently enforces structural and stage-boundary
+invariants (`Initial`, `FlowElaborated`, `Optimized`); richer semantic pass
+contracts (call arity/mode, arithmetic-policy, and target-feature preservation)
+are tracked in #73.
 
 The host runs the LIR pipeline in `lir_pipeline.bhop` / `lir_opt.bhop`:
 default (`--opt=1`) runs `Propagate`, `SimplifyCfg`, `Licm`, `LocalCse`,

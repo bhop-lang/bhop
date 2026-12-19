@@ -14,7 +14,7 @@
   - Default (`--opt=1`, no `--opt` flag): KIR inlining/specialization + standard LIR pipeline (`Propagate`, `SimplifyCfg`, `Licm`, `LocalCse`, `LateOpt`, `Dce`, `Layout`).
   - `--opt=2` / `--opt=3`: KIR inlining/specialization + advanced SSA LIR pipeline (`EarlyMem`, `Sroa`, `Sccp`, `Gvn`, `Ranges`, `Licm`, `LocalCse`, `LateOpt`, `Dce`, `Layout`).
 - **IR verification flags**:
-  - `--verify-kir`: verifies KIR structural and stage invariants at `kir-lower` (`Initial`), `kir-flow` (`FlowElaborated`), and `kir-opt` (`Optimized`).
+  - `--verify-kir`: verifies KIR structural and stage-boundary invariants at `kir-lower` (`Initial`), `kir-flow` (`FlowElaborated`), and `kir-opt` (`Optimized`). (Richer semantic pass contracts such as call-arity/mode and arithmetic-policy preservation are tracked in `#73`.)
   - `--verify-lir`: verifies LIR structural and analysis-preservation invariants around every LIR optimization pass.
 
 ## Compilation pipeline and phase contracts
@@ -73,4 +73,4 @@ For fast per-iteration rebuilds of `pkg/compiler` during development, see the ut
 ## Historical milestones
 
 - **Front-end Bring-up (`acf3181` → `34878e9`)**: Early check-only measurements progressed from 1,592/2,761 to 1,856/2,762 front-end passes before full KIR/LIR lowering and native Mach-O/ELF codegen were completed.
-- **Self-Hosting Fixed Point & Review Hardening (`5abdba1` → `main`)**: Reached bit-exact Stage 2 == Stage 3 self-hosting across macOS ARM64, Linux x86-64, and Linux ARM64, passing the full conformance suite under default (`--opt=1`), debug, and `--opt=3`, plus differential, parallel determinism, C ABI, KIR verification, LIR execution oracle, and malformed-input/LSP recovery suites.
+- **Self-Hosting Fixed Point & Review Hardening (`5abdba1` → `main`)**: Reached bit-exact Stage 2 == Stage 3 self-hosting across macOS ARM64, Linux x86-64, and Linux ARM64, with CI gating full conformance under default (`--opt=1`) and `--opt=3`, plus the debug kernel conformance subset, differential, parallel determinism, C ABI, KIR structural verification, LIR execution oracle, and malformed-input/LSP recovery suites.
