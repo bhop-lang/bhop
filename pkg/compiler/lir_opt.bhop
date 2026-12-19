@@ -479,13 +479,13 @@ fn opt_late_passes(f: mut LirFunc) {
     opt_fold_copy_latches(mut f);
     opt_unroll_strided_store(mut f);
     opt_vec_i32_minmax(mut f);
-    opt_vec_i32_minmax_down(mut f);
     opt_vec_i32_min_3load(mut f);
     opt_vec_byte_count(mut f);
     opt_fold_guard_chains(mut f);
     opt_forward_loop_adj_store(mut f);
     opt_shorten_extrema_feedback(mut f);
     opt_rotate_loops(mut f, true);
+    opt_vec_i32_minmax_down(mut f);
     opt_fuse_v16_temp_copy(mut f);
     opt_fuse_v16_rotate(mut f);
     opt_combine_byte_loads(mut f);
@@ -2779,6 +2779,44 @@ fn opt_vec_i32_minmax(f: mut LirFunc) {
     }
 }
 
+// The SIMD loop only reproduces the store and the updated counter. Reject
+// other effects, loop-carried temporaries, changing inputs and live-outs.
+fn countdown_body_safe(f: LirFunc, bi: usize, cap: u32, weight: u32, value: u32, one: u32) bool {
+    var defs = List[bool].with_capacity(f.num_vregs as usize);
+    for (_ in 0..(f.num_vregs as usize)) { defs.push(false); }
+    for (x in f.blocks[bi].insts) {
+        if (x.op == .Store) { continue; }
+        if (x.op != .Load && x.op != .Sub && x.op != .Add && x.op != .ShlImm &&
+            x.op != .Copy && x.op != .Select) { return false; }
+        if (x.dst == weight || x.dst == value || x.dst == one || defs[x.dst as usize]) { return false; }
+        defs[x.dst as usize] = true;
+    }
+    defs[cap as usize] = false;
+    var reads = List[u32].new();
+    // Any use before its definition carries a value from a previous iteration.
+    var seen = List[bool].with_capacity(f.num_vregs as usize);
+    for (_ in 0..(f.num_vregs as usize)) { seen.push(false); }
+    for (x in f.blocks[bi].insts) {
+        x.inputs(f.call_args[..], mut reads);
+        for (v in reads) {
+            if (v < f.num_vregs && defs[v as usize] && !seen[v as usize]) { return false; }
+        }
+        if (x.dst < f.num_vregs) { seen[x.dst as usize] = true; }
+    }
+    var one_defs: usize = 0;
+    for (i, block in f.blocks) {
+        if (i == bi) { continue; }
+        for (x in block.insts) {
+            if (x.dst == one) { one_defs += 1; }
+            x.inputs(f.call_args[..], mut reads);
+            for (v in reads) { if (v < f.num_vregs && defs[v as usize]) { return false; } }
+        }
+        block.term.inputs(mut reads);
+        for (v in reads) { if (v < f.num_vregs && defs[v as usize]) { return false; } }
+    }
+    return one_defs == 1;
+}
+
 // Vectorize single-block countdown `i32` min/max-add loops:
 //   `while (cap > w) { cap -= 1; a[cap] = min/max(a[cap], a[cap - w] + val); }` (e.g. `knapsack`)
 // Guarded by `w >= 4 && cap >= w + 4` so 4-wide `[cap-4..cap-1]` and `[cap-4-w..cap-1-w]` never overlap.
@@ -2805,10 +2843,8 @@ fn opt_vec_i32_minmax_down(f: mut LirFunc) {
         }
         let n = f.blocks[bi].insts.len();
         if (n < 6) { continue; }
-        // Find `step_v = Sub(cap_phi, 1)` where `cap_phi == step_v` or `cap_phi = Copy(step_v)` in `bi`,
-        // single Store(.Word), two Loads(.Word, signed).
+        // Require an in-place decrement: the scalar tail resumes with this same register.
         let step_v = cap_v;
-        var cap_phi = step_v;
         var dec_i: i64 = -1;
         var st_i: i64 = -1;
         var ld0_i: i64 = -1;
@@ -2817,18 +2853,8 @@ fn opt_vec_i32_minmax_down(f: mut LirFunc) {
         for (ii in 0..n) {
             let ci = f.blocks[bi].insts[ii];
             if (ci.op == .Sub && (ci.imm == 0 || ci.imm == 64 || ci.imm == 320 || ci.imm == 832) &&
-                ci.dst == step_v && dec_i < 0) {
-                var a_ok = ci.a == step_v;
-                if (!a_ok) {
-                    for (jj in 0..n) {
-                        let cj = f.blocks[bi].insts[jj];
-                        if (cj.op == .Copy && cj.dst == ci.a && cj.a == step_v) { a_ok = true; break; }
-                    }
-                }
-                if (a_ok) {
-                    dec_i = ii as i64;
-                    cap_phi = ci.a;
-                }
+                ci.dst == step_v && ci.a == step_v && dec_i < 0) {
+                dec_i = ii as i64;
             } else if (ci.op == .Store) {
                 if (st_i >= 0 || ci.width != .Word || ci.imm != 0) { ok = false; break; }
                 st_i = ii as i64;
@@ -2843,7 +2869,6 @@ fn opt_vec_i32_minmax_down(f: mut LirFunc) {
             }
         }
         if (!ok || dec_i < 0 || st_i < 0 || ld0_i < 0 || ld1_i < 0 || dec_i > ld0_i) { continue; }
-        cap_v = cap_phi;
         let dec_in = f.blocks[bi].insts[dec_i as usize];
         var one_ok = false;
         for (bk in f.blocks) {
@@ -2907,20 +2932,6 @@ fn opt_vec_i32_minmax_down(f: mut LirFunc) {
             if (ci.op == .ShlImm && ci.imm == 2) {
                 if (ci.a == step_v) { off_a = ci.dst; }
                 if (ci.a == cap_w) { off_b = ci.dst; }
-            } else if (ci.op == .ShiftLeft || ci.op == .Mul) {
-                var is_x4 = false;
-                let cv = if (ci.a == step_v || ci.a == cap_w) ci.b else ci.a;
-                for (bk in f.blocks) {
-                    for (ki in bk.insts) {
-                        if (ki.op == .ConstI64 && ki.dst == cv && ((ci.op == .ShiftLeft && ki.imm == 2) || (ci.op == .Mul && ki.imm == 4))) {
-                            is_x4 = true;
-                        }
-                    }
-                }
-                if (is_x4) {
-                    if (ci.a == step_v || ci.b == step_v) { off_a = ci.dst; }
-                    if (ci.a == cap_w || ci.b == cap_w) { off_b = ci.dst; }
-                }
             }
         }
         if (off_a == VREG_NONE || off_b == VREG_NONE) { continue; }
@@ -2948,49 +2959,35 @@ fn opt_vec_i32_minmax_down(f: mut LirFunc) {
         }
         let ab_same = base_a == base_b || (sa_a >= 0 && sa_a == sa_b);
         let ast_same = st.a == lda.a || base_st == base_a || (sa_a >= 0 && sa_a == sa_st);
-        if (!ab_same || !ast_same) { continue; }
-        // Idempotency check.
-        var has_entry = false;
-        var already_vec = false;
+        if (!ab_same || !ast_same || sa_a < 0) { continue; }
+        // A rotated while has an empty guard identical to the latch. This is
+        // the proof cap > w before computing gap, not evidence of vectorization.
+        // A generated scalar tail has additional predecessors with different tests.
+        var entry = f.blocks.len();
         for (pi in 0..f.blocks.len()) {
             if (pi == bi) { continue; }
             let e = successors(f.blocks[pi].term);
-            var reaches = false;
-            for (k in 0..e.count) { if (e.targets[k] == bi) { reaches = true; break; } }
-            if (reaches) {
-                has_entry = true;
-                if (f.blocks[pi].insts.len() == 0) {
-                    if let (.BrCond(pbc) = f.blocks[pi].term) {
-                        if (pbc.false_bb == exit_bb || pbc.true_bb == exit_bb) { already_vec = true; break; }
-                    }
+            for (k in 0..e.count) {
+                if (e.targets[k] != bi) { continue; }
+                if (entry != f.blocks.len()) { ok = false; break; }
+                entry = pi;
+                if let (.BrCond(bc) = f.blocks[pi].term) {
+                    if (bc.cond == .Ugt && bc.a == cap_v && bc.b == w_v &&
+                        (bc.true_bb as usize) == bi && bc.false_bb == exit_bb) { continue; }
                 }
+                ok = false;
             }
         }
-        if (!has_entry || already_vec) { continue; }
+        if (!ok || entry == f.blocks.len()) { continue; }
+        if (!countdown_body_safe(f, bi, cap_v, w_v, val_v, dec_in.b)) { continue; }
 
         let pre_bi = f.blocks.len() as u32;
         let pre2_bi = pre_bi + 1;
         let vec_bi = pre_bi + 2;
         let tail_chk_bi = pre_bi + 3;
-        for (pi in 0..(pre_bi as usize)) {
-            if (pi == bi) { continue; }
-            match (f.blocks[pi].term) {
-                .Br(br) => { if ((br.target as usize) == bi) { f.blocks[pi].term = .Br{ target = pre_bi }; } },
-                .BrCond(bc) => {
-                    let nt = if ((bc.true_bb as usize) == bi) pre_bi else bc.true_bb;
-                    let nf = if ((bc.false_bb as usize) == bi) pre_bi else bc.false_bb;
-                    f.blocks[pi].term = .BrCond{ cond = bc.cond, a = bc.a, b = bc.b, true_bb = nt, false_bb = nf };
-                },
-                .BrZero(bz) => {
-                    let nz = if ((bz.zero_bb as usize) == bi) pre_bi else bz.zero_bb;
-                    let nn = if ((bz.nonzero_bb as usize) == bi) pre_bi else bz.nonzero_bb;
-                    f.blocks[pi].term = .BrZero{ a = bz.a, zero_bb = nz, nonzero_bb = nn };
-                },
-                _ => {},
-            }
-        }
+        f.blocks[entry].term = .BrCond{ cond = .Ugt, a = cap_v, b = w_v, true_bb = pre_bi, false_bb = exit_bb };
 
-        // pre: guard `w >= 4`, compute `lim_v = w + 4` (cannot overflow for realistic weights; guard `w <= cap - 4` via `cap >= w + 4`).
+        // The entry proves cap > w; the gap guard below proves w + 4 fits on the vector path.
         var pre = LirBlock.new(pre_bi);
         var u_base = base_a;
         if let (bd = base_def) {
