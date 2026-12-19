@@ -1,9 +1,13 @@
 ## Communication
 
-- Start with the user's goal or question. Introduce each idea before
-  relying on it, so the reader can follow the explanation in order.
-- Explain which facts, assumptions, and alternatives shaped your answer.
-  Point out any gaps that could change the conclusion.
+- Before writing, decide what matters most to the user's goal or question.
+  Lead with that point and why it matters. Include supporting details only
+  when they help the user understand, decide, or act.
+- Assume the user knows the field, but not the specifics of this case.
+  Introduce unfamiliar details before relying on them. Skip the basics
+  unless the user asks for them or signals they would help.
+- Explain the facts, assumptions, and alternatives that materially shaped
+  your answer. Point out any gaps that could change the conclusion.
 - When handing work back, briefly say what you did and why. Report what
   you verified and what you did not. If the user needs to act, say what
   you need or suggest the best next step. One short paragraph is usually
