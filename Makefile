@@ -109,10 +109,21 @@ test-build: bootstrap
 ifeq ($(OS),Windows_NT)
 conformance: compiler
 	$(PYTHON) tests/run.py --jobs $(JOBS) --pattern "$(PATTERN)" $(TEST_ARGS)
+conformance-default: compiler
+	$(PYTHON) tests/run.py --jobs $(JOBS) --pattern "$(PATTERN)" $(TEST_ARGS)
+conformance-debug: compiler
+	$(PYTHON) tests/run.py --opt debug --jobs $(JOBS) --pattern "$(PATTERN)" $(TEST_ARGS)
 else
 conformance: compiler
 	$(PYTHON) tests/run.py --compiler ./build/bhopc$(EXE) --opt 3 --jobs $(JOBS) --pattern "$(PATTERN)" $(TEST_ARGS)
+conformance-default: compiler
+	$(PYTHON) tests/run.py --compiler ./build/bhopc$(EXE) --jobs $(JOBS) --pattern "$(PATTERN)" $(TEST_ARGS)
+conformance-debug: compiler
+	$(PYTHON) tests/run.py --compiler ./build/bhopc$(EXE) --opt debug --jobs $(JOBS) --pattern "$(PATTERN)" $(TEST_ARGS)
 endif
+
+test-ng-regressions: compiler
+	$(PYTHON) tests/driver/bhopc-ng-regressions.py --compiler ./build/bhopc$(EXE)
 
 lean:
 	cd formal/lean && $(LAKE) build

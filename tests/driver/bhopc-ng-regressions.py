@@ -295,6 +295,47 @@ def test_issue_70_lsp_positions(compiler):
         assert ud_u8["range"]["end"] == {"line": 0, "character": 39}, ud_u8
 
 
+def test_issue_77_backend_selection(compiler):
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td).resolve()
+        src = d / "ok.bhop"
+        src.write_text('pub fn main() {}\n', encoding="utf-8")
+        exe = d / "ok"
+
+        # 1. Omitted backend succeeds and --verbose reports backend=native.
+        r_def = subprocess.run([str(compiler), "build", "--verbose", str(src), "-o", str(exe)], capture_output=True, text=True)
+        assert r_def.returncode == 0, (r_def.returncode, r_def.stderr)
+        assert "backend=native" in r_def.stderr, r_def.stderr
+
+        # 2. Explicit --backend=native succeeds on build, run, and test.
+        r_nat = subprocess.run([str(compiler), "build", "--backend=native", str(src), "-o", str(exe)], capture_output=True, text=True)
+        assert r_nat.returncode == 0, (r_nat.returncode, r_nat.stderr)
+        r_run = subprocess.run([str(compiler), "run", "--backend=native", str(src)], capture_output=True, text=True)
+        assert r_run.returncode == 0, (r_run.returncode, r_run.stderr)
+        r_test = subprocess.run([str(compiler), "test", "--backend=native", str(d)], capture_output=True, text=True)
+        assert r_test.returncode == 0, (r_test.returncode, r_test.stderr)
+
+        # 3. --backend=c must be rejected explicitly (exit 2) on build, run, and test.
+        for cmd in (
+            [str(compiler), "build", "--backend=c", str(src), "-o", str(exe)],
+            [str(compiler), "run", "--backend=c", str(src)],
+            [str(compiler), "test", "--backend=c", str(d)],
+        ):
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            assert r.returncode == 2, (cmd, r.returncode, r.stdout, r.stderr)
+            assert "bootstrap/build/bhopc" in r.stderr, (cmd, r.stderr)
+
+        # 4. Invalid backend name must be rejected (exit 2) on build, run, and test.
+        for cmd in (
+            [str(compiler), "build", "--backend=bogus", str(src), "-o", str(exe)],
+            [str(compiler), "run", "--backend=bogus", str(src)],
+            [str(compiler), "test", "--backend=bogus", str(d)],
+        ):
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            assert r.returncode == 2, (cmd, r.returncode, r.stdout, r.stderr)
+            assert "unsupported backend" in r.stderr, (cmd, r.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", required=True)
@@ -304,6 +345,7 @@ def main():
     test_issue_67_test_discovery(compiler)
     test_issue_69_lsp_module_context(compiler)
     test_issue_70_lsp_positions(compiler)
+    test_issue_77_backend_selection(compiler)
     print("bhopc-ng-regressions: all passed")
 
 
