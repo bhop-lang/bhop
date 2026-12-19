@@ -68,6 +68,7 @@ positions shown, and are ordinary identifiers elsewhere:
 |---|---|
 | `task_local` | before `var` at module level |
 | `once` | before `let` at module level, or before `fn` in a function type |
+| `static_assert` | at module level as a compile-time assertion |
 | `rank` | after `[` before an integer literal in a view type (3.6) |
 | `scoped` | before a generic type parameter name (`[scoped W: I]`, 8.2) |
 | `cancelled` | as an arm of `select` |
