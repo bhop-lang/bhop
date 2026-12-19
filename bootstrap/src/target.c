@@ -264,7 +264,7 @@ static bool has_suffix(const char *s, size_t n, const char *suffix)
 /* ---- Platform suffixes (10.7) ------------------------------------------------ */
 
 static const char *const os_names[] = { "linux", "macos", "windows", "freebsd", "openbsd",
-                                        "netbsd", "unix", NULL };
+                                        "netbsd", "unix", "none", NULL };
 static const char *const arch_names[] = { "x86_64", "aarch64", "riscv64", "arm", "x86",
                                           "wasm32", NULL };
 
