@@ -228,3 +228,42 @@ padding each affected entry. Internal loop-header padding is unchanged.
 All ten algorithm results matched. The eight numerical kernels and physics
 also matched their starting checksums; their final 15-run medians were within
 1% of the starting compiler. Placement sensitivity may differ on other CPUs.
+
+## ARM64 call overhead and entry alignment
+
+Build `tools/bench/cpu_calls.bhop` at `--opt=3`. Each row prints a checksum
+and elapsed ns for four million dependent iterations. Inspect the helper and
+caller together: these are loop timings, not an isolated branch latency.
+On an M2 Pro, 20 measured runs per compiler after two warmups, alternating
+order within randomized pairs, gave these median ns/iteration:
+
+| Multiply-add recurrence | `6df978c` | ABI hint + register-only leaves |
+| --- | ---: | ---: |
+| Hand-written | 1.156 | 1.157 |
+| Automatic inline | 1.155 | 1.158 |
+| Forced inline | 1.152 | 1.162 |
+| Direct noinline | 1.228 | 1.005 |
+| Via noinline forwarding wrapper | 1.431 | 1.153 |
+
+Ordinary and forced inline both remove the call. Like the hand-written loop,
+they still emit MUL then ADD, whereas the separate helper fuses MADD. That
+explains why this is not evidence to disable inlining. Bootstrap also fuses
+MADD in the loop. A separate XOR screen showed no direct-call timing win
+(0.888 vs 0.889 ns), despite reducing the helper to EOR and RET. Forwarding
+went from 1.239 to 1.191 ns. All variants returned matching checksums.
+
+Prefer the incoming x0..x7 only when available in the caller pool, free,
+and not live through a call, for single-block returns. Extending hints to
+loops regressed Levenshtein and Held–Karp. Keep the standard frame unless a
+non-debug, stackless leaf has only register arguments and explicitly allowed
+nontrapping operations. Hinting without frame removal slowed forwarding;
+even a single-branch wrapper did not consistently fix that regression.
+
+Bootstrap ARM64 aligns functions to 16 bytes and loop headers to 8. Runtime
+SPSC head/tail separation (`runtime/rt_spsc.c`) addresses data sharing, not
+instruction placement. The host reports 128 bytes via `hw.cachelinesize`;
+that is not a prescription for function alignment. Aligning one-block
+functions to 64 or 128 bytes added 1,872 or 4,560 JSON text bytes without a
+consistent call win. Keep the selective multi-loop policy. The chosen call
+changes instead saved 312 JSON text bytes; 30 paired JSON changes ranged
+from −0.16% to +0.29% versus `6df978c`.
