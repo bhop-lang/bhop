@@ -32,21 +32,21 @@ static void *box_alloc(uint64_t size, uint64_t align)
     return q;
 }
 
-void *bhop_box_new(const void *v, uint64_t size, uint64_t align)
+BHOP_RT_WEAK void *bhop_box_new(const void *v, uint64_t size, uint64_t align)
 {
     void *q = box_alloc(size, align);
     memcpy(q, v, (size_t)size);
     return q;
 }
 
-void *bhop_box_ensure(void **slot, uint64_t size, uint64_t align)
+BHOP_RT_WEAK void *bhop_box_ensure(void **slot, uint64_t size, uint64_t align)
 {
     if (!*slot)
         *slot = box_alloc(size, align);
     return *slot;
 }
 
-void bhop_box_free(void **slot)
+BHOP_RT_WEAK void bhop_box_free(void **slot)
 {
 #ifndef _WIN32
     if (__builtin_expect(bhop_reaping, 0)) {
@@ -112,7 +112,7 @@ typedef struct error_header {
 /* The identity of a context layer (bhop_error_context). */
 #define BHOP_TID_CONTEXT 1
 
-bhop_error bhop_karg_dyn(const void *value, size_t size, size_t align, bhop_fmt_fn fn, void (*drop)(void *),
+BHOP_RT_WEAK bhop_error bhop_karg_dyn(const void *value, size_t size, size_t align, bhop_fmt_fn fn, void (*drop)(void *),
                        void (*freev)(void *))
 {
     return bhop_error_new(value, size, align, fn, drop, freev, 0);
@@ -146,7 +146,7 @@ static void *error_block(const void *value, size_t size, size_t align, void (*dr
     return copy;
 }
 
-bhop_error bhop_error_new(const void *value, size_t size, size_t align, bhop_fmt_fn fn, void (*drop)(void *),
+BHOP_RT_WEAK bhop_error bhop_error_new(const void *value, size_t size, size_t align, bhop_fmt_fn fn, void (*drop)(void *),
                         void (*freev)(void *), uint64_t tid)
 {
     bhop_error e = { .kind = BHOP_KA_DYN };
@@ -167,19 +167,19 @@ static error_header *errbox_hdr(void *p)
     return (error_header *)((unsigned char *)p - sizeof(error_header));
 }
 
-void *bhop_errbox_new(const void *value, size_t size, size_t align, void (*drop)(void *), void (*freev)(void *),
+BHOP_RT_WEAK void *bhop_errbox_new(const void *value, size_t size, size_t align, void (*drop)(void *), void (*freev)(void *),
                      void (*retain)(void *), uint64_t tid)
 {
     return error_block(value, size, align, drop, freev, retain, tid);
 }
 
-void bhop_errbox_retain(void *p)
+BHOP_RT_WEAK void bhop_errbox_retain(void *p)
 {
     if (p)
         __atomic_add_fetch(&errbox_hdr(p)->refs, 1, __ATOMIC_RELAXED);
 }
 
-void bhop_errbox_drop(void **slot)
+BHOP_RT_WEAK void bhop_errbox_drop(void **slot)
 {
     bhop_error e = { .kind = BHOP_KA_DYN };
     e.v.dyn.data = *slot;
@@ -187,7 +187,7 @@ void bhop_errbox_drop(void **slot)
     bhop_error_drop(&e);
 }
 
-void bhop_error_drop(bhop_error *e)
+BHOP_RT_WEAK void bhop_error_drop(bhop_error *e)
 {
     if (e->kind == BHOP_KA_STR) {
         bhop_str_release(&e->v.s);
@@ -207,7 +207,7 @@ void bhop_error_drop(bhop_error *e)
     rt_object_free(block);
 }
 
-void bhop_errbox_clone(void **slot)
+BHOP_RT_WEAK void bhop_errbox_clone(void **slot)
 {
     void *p = *slot;
     if (!p)
@@ -219,7 +219,7 @@ void bhop_errbox_clone(void **slot)
     *slot = q;
 }
 
-void bhop_errbox_reap(void **slot)
+BHOP_RT_WEAK void bhop_errbox_reap(void **slot)
 {
     bhop_error e = { .kind = BHOP_KA_DYN };
     e.v.dyn.data = *slot;
@@ -228,7 +228,7 @@ void bhop_errbox_reap(void **slot)
     bhop_error_reap(&e);
 }
 
-void bhop_errbox_take(void **slot)
+BHOP_RT_WEAK void bhop_errbox_take(void **slot)
 {
     void *p = *slot;
     if (!p)
@@ -246,7 +246,7 @@ void bhop_errbox_take(void **slot)
     bhop_error_drop(&e);
 }
 
-void *bhop_errbox_unique(void **slot)
+BHOP_RT_WEAK void *bhop_errbox_unique(void **slot)
 {
     void *p = *slot;
     error_header *h = errbox_hdr(p);
@@ -261,7 +261,7 @@ void *bhop_errbox_unique(void **slot)
     return q;
 }
 
-void bhop_errbox_free(void **slot)
+BHOP_RT_WEAK void bhop_errbox_free(void **slot)
 {
 #ifndef _WIN32
     if (bhop_reaping) {
@@ -283,7 +283,7 @@ void bhop_errbox_free(void **slot)
     rt_object_free((unsigned char *)p - h->pad);
 }
 
-bhop_error bhop_errbox_error(void *p, bhop_fmt_fn fn)
+BHOP_RT_WEAK bhop_error bhop_errbox_error(void *p, bhop_fmt_fn fn)
 {
     bhop_error e = { .kind = BHOP_KA_DYN };
     e.v.dyn.data = p;
@@ -293,7 +293,7 @@ bhop_error bhop_errbox_error(void *p, bhop_fmt_fn fn)
 
 /* bhop_error_drop without the value's `drop`s (DESIGN.md 7.6). Outside a
  * reclamation it is bhop_error_drop. */
-void bhop_error_reap(bhop_error *e)
+BHOP_RT_WEAK void bhop_error_reap(bhop_error *e)
 {
 #ifdef _WIN32
     bhop_error_drop(e);
