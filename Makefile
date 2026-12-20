@@ -31,7 +31,7 @@ BENCH_BACKEND ?= auto
 
 export PATTERN BENCH BENCH_DIR
 
-.PHONY: help bootstrap compiler bhopc-ng test test-host-bundle test-host-cache test-host-path test-host-process test-host-target test-driver test-build conformance lean bench-build bench
+.PHONY: help bootstrap compiler bhopc-ng test test-host-bundle test-host-cache test-host-path test-host-process test-host-target test-driver test-build conformance lean bench-build bench bench-report
 
 define HELP
 make compiler                Build verified Stage-3 self-hosted build/bhopc (default)
@@ -44,6 +44,7 @@ make conformance PATTERN=... Run conformance tests against build/bhopc
 make lean                    Build the Lean proofs and oracle
 make bench-build BENCH=...   Build benchmark binaries into BENCH_DIR
 make bench BENCH=...         Build and run benchmark comparisons
+make bench-report            Run all benchmark suites and print the summary report
 
 PATTERN and BENCH accept shell globs. Quote globs on the command line.
 Benchmark families are algorithms, bfs, digest, graph, json, regex and kv.
@@ -142,3 +143,6 @@ bench-build: compiler
 
 bench: compiler
 	$(PYTHON) tools/bench/suite.py "$(BENCH)" --backend=$(BENCH_BACKEND) $(BENCH_ARGS)
+
+bench-report: compiler
+	$(PYTHON) tools/bench/report.py --compiler ./build/bhopc$(EXE) $(BENCH_ARGS)

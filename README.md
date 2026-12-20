@@ -13,36 +13,40 @@ programs, while parts of the language and tooling are still evolving.
 
 ## At a glance
 
-Measured on Apple Silicon (macOS ARM64), comparing BunnyHopper's default native
-backend (`--opt=3`) against Rust 1.100 (`-C opt-level=3` /
-`cargo build --release`) across all 5 benchmark suites (40 workloads; see
+Measured on Apple Silicon (macOS ARM64), comparing BunnyHopper's self-hosted
+native compiler (`build/bhopc`, `--opt=3 --backend=native`) against Rust 1.100
+(`-C opt-level=3` / `cargo build --release`) across all 7 benchmark suites
+(50 workloads; reproduce with `make bench-report` or see
 [the benchmark guide](tools/bench/README.md)):
 
 | Suite | Workloads | Runtime speed (BunnyHopper vs. Rust)* | Clean build (BunnyHopper / Rust) | Artifacts on disk (BunnyHopper** / Rust) |
 |---|---:|---:|---:|---:|
-| Algorithms | 10 | 1.42x | 0.10 s / 0.27 s | 0.6 MiB / 0.5 MiB |
-| Graph mutation | 2 | 1.34x | 0.11 s / 0.20 s | 0.7 MiB / 0.5 MiB |
-| JSON (`pkg/json` vs. `serde_json`) | 16 | 1.17x | 0.34 s / 3.04 s | 2.5 MiB / 35.9 MiB |
-| Regex (`pkg/re` vs. `regex`) | 6 | 1.18x | 0.22 s / 3.13 s | 1.4 MiB / 24.6 MiB |
-| KV server (RESP2) | 6 | 0.99x | 0.39 s / 0.42 s | 2.1 MiB / 2.0 MiB |
-| **Overall** | **40** | **1.21x faster** | **1.17 s / 7.07 s (6.0x faster)** | **7.2 MiB / 63.5 MiB (8.8x smaller)** |
+| Algorithms | 11 | 1.30x | 0.13 s / 0.31 s | 0.2 MiB / 0.5 MiB |
+| BFS maze | 1 | 0.94x | 0.07 s / 0.21 s | 0.2 MiB / 0.5 MiB |
+| Digest (`pkg/digest` vs. RustCrypto/blake3) | 8 | 1.58x | 0.16 s / 2.01 s | 0.3 MiB / 28.7 MiB |
+| Graph mutation | 2 | 1.18x | 0.09 s / 0.20 s | 0.2 MiB / 0.5 MiB |
+| JSON (`pkg/json` vs. `serde_json`) | 16 | 1.08x | 0.20 s / 3.23 s | 0.5 MiB / 35.9 MiB |
+| Regex (`pkg/re` vs. `regex`) | 6 | 0.87x | 0.20 s / 3.14 s | 0.4 MiB / 24.6 MiB |
+| KV server (RESP2) | 6 | 0.98x | 0.31 s / 0.43 s | 0.5 MiB / 2.0 MiB |
+| **Overall** | **50** | **1.15x faster** | **1.15 s / 9.55 s (8.3x faster)** | **2.4 MiB / 92.6 MiB (38.3x smaller)** |
 
 *\*Geometric mean of relative runtime speed (`>1.0x` means BunnyHopper is faster).
-\*\*Includes the executable, `.dSYM` debug bundle, and build cache (vs. Rust's
+\*\*Standalone native executable produced by `build/bhopc` (vs. Rust's
 executable and Cargo `target/` directory).*
 
-Results vary substantially across individual workloads (from **0.68x** to
-**4.13x**): this is not a uniform advantage, and depends heavily on data
-structures, library algorithms, bounds/safety checks, and loop vectorization
-(for example, Rust leads on literal regex search and `graph ring`, while BunnyHopper
-leads on DP/graph kernels like `knapsack`, `floyd-warshall`, `graph hub`, and
-long-string JSON). Similarly, for self-contained programs with no external
-dependencies (`algorithms`, `graph`, `kv`), total artifact sizes are broadly
-comparable. Cargo's footprint balloons on `json` and `regex` because of
-per-crate `.rlib`/`.rmeta` archives and transitive dependency trees—such as the
-`serde_derive`/`syn`/`quote` proc-macro stack and `regex-automata`—whereas BunnyHopper
-compiles its first-party packages directly from source into a single compact
-cache.
+Results vary substantially across individual workloads (from **0.61x** on
+`graph/ring` to **6.82x** on `digest/sha256`): this is not a uniform advantage,
+and depends heavily on data structures, library algorithms, bounds/safety
+checks, hardware instructions (e.g., ARMv8 SHA2 in `pkg/digest`), and loop
+vectorization (Rust leads on `graph/ring`, literal regex search, `blake3`, and
+record-heavy JSON decode, while BunnyHopper leads on DP/graph kernels like
+`knapsack`, `floyd-warshall`, `graph/hub`, long-string JSON, and SHA-256/512).
+For self-contained single-file programs (`algorithms`, `bfs`, `graph`),
+artifact sizes are comparable; Cargo's footprint grows sharply on `digest`,
+`json`, and `regex` because of per-crate `.rlib`/`.rmeta` archives and
+transitive dependency trees—such as the `serde_derive`/`syn`/`quote` proc-macro
+stack and `regex-automata`—whereas BunnyHopper compiles its first-party
+packages directly from source into a single native binary.
 
 ## Build and run
 
