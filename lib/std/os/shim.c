@@ -39,7 +39,7 @@ BHOP_SHIM_WEAK const char *bhop_std_os_environ_at(size_t i) { return environ[i];
 
 /* Close once: retrying could close a descriptor another thread has reused.
  * Return negative errno, like the runtime's descriptor operations. */
-int bhop_std_os_close_fd(int fd)
+BHOP_SHIM_WEAK int bhop_std_os_close_fd(int fd)
 {
     return close(fd) == 0 ? 0 : -errno;
 }
@@ -115,7 +115,7 @@ static int same_name(const char *e, const char *c)
  * the child's pid and, for each MODE_PIPE stream, this process's end of
  * the pipe in `mine` (-1 for the others), made non-blocking: the runtime
  * waits for it to be ready. 0, or an errno value. */
-int bhop_std_os_spawn(const char *prog, const uint8_t *args, size_t args_len,
+BHOP_SHIM_WEAK int bhop_std_os_spawn(const char *prog, const uint8_t *args, size_t args_len,
                      const uint8_t *env, size_t env_len, const char *dir,
                      const int32_t *modes, const int32_t *fds,
                      intptr_t *pid, int32_t *mine)
