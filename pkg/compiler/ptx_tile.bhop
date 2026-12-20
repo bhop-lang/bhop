@@ -1,0 +1,889 @@
+import "std/fmt";
+
+// CUDA PTX emitter for `tile[T, M, N]` operations: register-resident Tensor Core
+// tiles (`PTX_TREG_ACC`/`A`/`B` with `mma.sync.aligned.m16n8k16/k32/k8`), shared-memory
+// warp-cooperative tile slots, and overflow-safe `mul.hi.u64` rectangle bounds checks.
+// Ported from `bootstrap/src/ptx_emit.c` (`ptx_tile_op`).
+
+fn ptx_slice_op_local(types: TypeStore, b: KirBody, op: KirOperand) ?u32 {
+    let pl = match (op) { .Copy(c) => c.place, .Move(mv) => mv.place, _ => return null };
+    if (pl.base_kind != .Local || pl.nproj != 0 || !ptx_slice_local(types, b, pl.base)) { return null; }
+    return pl.base;
+}
+
+fn ptx_emit_tile_rect_bounds(p: mut PtxCtx, slice_l: u32, mr: u32, mc: u32, bounded: bool) {
+    ptx_puts(mut p.out, fmt.str(
+        "    {{ .reg .u64 ar, ac, rlast, clast, rspan, rhi, loff, lidx;\n      .reg .pred empty, ov1, ov2, ov3, oob;\n      mov.u64 ar, {}; mov.u64 ac, {};\n", mr, mc));
+    if (bounded) {
+        ptx_puts(mut p.out, "      min.u64 ar, ar, vvr; min.u64 ac, ac, vvc;\n");
+    }
+    ptx_puts(mut p.out, fmt.str(
+        "      setp.eq.u64 empty, ar, 0; @empty bra $tbok;\n      setp.eq.u64 empty, ac, 0; @empty bra $tbok;\n      sub.u64 rlast, ar, 1; sub.u64 clast, ac, 1;\n      mul.hi.u64 rhi, rlast, vstr; setp.ne.u64 ov1, rhi, 0;\n      mul.lo.u64 rspan, rlast, vstr;\n      add.u64 loff, rspan, clast; setp.lt.u64 ov2, loff, rspan;\n      add.u64 lidx, voff, loff; setp.lt.u64 ov3, lidx, voff;\n      setp.ge.u64 oob, lidx, len{};\n      or.pred oob, oob, ov1; or.pred oob, oob, ov2; or.pred oob, oob, ov3;\n      @oob bra bounds_error;\n$tbok: }}\n", slice_l));
+}
+
+fn ptx_emit_tile_zero_fill(
+    p: mut PtxCtx,
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    b: KirBody,
+    dst_place: KirPlace,
+    op: KirGpuOp,
+    rv_ty: TypeId,
+    args_start: u32
+) bool {
+    let dst_l = ptx_bare_tile_place(types, b, dst_place) ?? return false;
+    let tmp0 = b.locals.len() as u32;
+    let tt = types.items[types.underlying(rv_ty) as usize];
+    let et = types.underlying(tt.a);
+    let cnt = tt.b * (tt.n as u32);
+    let esz: u32 = if (et == TY_I8) 1 else if (et == TY_F16) 2 else 4;
+    let rk = ptx_tile_reg_kind(p, dst_l);
+    if (rk != PTX_TREG_NONE) {
+        let nregs = ptx_tile_nregs(p, types, b, dst_l);
+        if (op == .TileZero) {
+            for (k in 0..nregs) { ptx_puts(mut p.out, fmt.str("  mov.b32 tr{}_{}, 0;\n", dst_l, k)); }
+            return true;
+        }
+        if (rk == PTX_TREG_ACC) {
+            if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[args_start as usize], tmp0)) { return false; }
+            for (k in 0..nregs) { ptx_puts(mut p.out, fmt.str("  mov.b32 tr{}_{}, r{};\n", dst_l, k, tmp0)); }
+            return true;
+        }
+    }
+    let slot = ptx_tile_slot(p, dst_l);
+    if (op == .TileZero) {
+        let words = (cnt * esz) / 4;
+        ptx_puts(mut p.out, fmt.str(
+            "  {{ .reg .u32 lane, wid, idx; .reg .u64 base, off, a; .reg .pred lp;\n    mov.u32 lane, %laneid; shr.u32 wid, linear_tid, 5;\n    mov.u64 base, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 base, base, off;\n    mov.u32 idx, lane;\n$tzl: setp.ge.u32 lp, idx, {}; @lp bra $tzd;\n    mul.wide.u32 off, idx, 4; add.u64 a, base, off; st.shared.b32 [a], 0;\n    add.u32 idx, idx, 32; bra $tzl;\n$tzd: bar.warp.sync 0xffffffff; }}\n",
+            p.site, slot, cnt * esz, words));
+        return true;
+    }
+    if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[args_start as usize], tmp0)) { return false; }
+    ptx_puts(mut p.out, fmt.str(
+        "  {{ .reg .u32 lane, wid, idx; .reg .u64 base, off, a; .reg .pred lp;\n    mov.u32 lane, %laneid; shr.u32 wid, linear_tid, 5;\n    mov.u64 base, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 base, base, off;\n    mov.u32 idx, lane;\n$tzl: setp.ge.u32 lp, idx, {}; @lp bra $tzd;\n    mul.wide.u32 off, idx, {}; add.u64 a, base, off;\n",
+        p.site, slot, cnt * esz, cnt, esz));
+    if (esz == 1) { ptx_puts(mut p.out, fmt.str("    st.shared.s8 [a], r{};\n", tmp0)); }
+    else if (esz == 2) { ptx_puts(mut p.out, fmt.str("    {{ .reg .b16 hv; cvt.u16.u32 hv, r{}; st.shared.b16 [a], hv; }}\n", tmp0)); }
+    else { ptx_puts(mut p.out, fmt.str("    st.shared.b32 [a], r{};\n", tmp0)); }
+    ptx_puts(mut p.out, "    add.u32 idx, idx, 32; bra $tzl;\n$tzd: bar.warp.sync 0xffffffff; }\n");
+    return true;
+}
+
+fn ptx_emit_tile_load(
+    p: mut PtxCtx,
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    b: KirBody,
+    dst_place: KirPlace,
+    op: KirGpuOp,
+    rv_ty: TypeId,
+    args_start: u32
+) bool {
+    let dst_l = ptx_bare_tile_place(types, b, dst_place) ?? return false;
+    let a0 = args_start as usize;
+    let tmp0 = b.locals.len() as u32;
+    let tmp1 = tmp0 + 1;
+    let tt_id = types.underlying(rv_ty);
+    let tt = types.items[tt_id as usize];
+    let et = types.underlying(tt.a);
+    let rows = tt.b;
+    let cols = tt.n as u32;
+    let cnt = rows * cols;
+    let esz: u32 = if (et == TY_I8) 1 else if (et == TY_F16) 2 else 4;
+    let bounded = op == .TileLoadOr || op == .TileLoadTOr;
+    let trans = op == .TileLoadT || op == .TileLoadTOr || op == .TileLoadTPacked;
+    let packed = op == .TileLoadPacked || op == .TileLoadTPacked;
+    let src_l = ptx_slice_op_local(types, b, b.call_args[a0]) ?? return false;
+    let sp = ptx_place_space(p, types, b, src_l);
+    if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 1], tmp0) ||
+        !ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 2], tmp1)) { return false; }
+    ptx_puts(mut p.out, fmt.str(
+        "  {{ .reg .u32 lane, wid, idx, tr, tc; .reg .u64 base, off, a, goff, ga, voff, vstr;\n    .reg .pred lp;\n    mov.b64 voff, d{}; mov.b64 vstr, d{};\n", tmp0, tmp1));
+    if (bounded) {
+        ptx_puts(mut p.out, "    .reg .u64 vvr, vvc; .reg .b32 vpad; .reg .pred ib1, ib2;\n");
+        if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 3], tmp0) ||
+            !ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 4], tmp1)) { return false; }
+        ptx_puts(mut p.out, fmt.str("    mov.b64 vvr, d{}; mov.b64 vvc, d{};\n", tmp0, tmp1));
+        if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 5], tmp0)) { return false; }
+        ptx_puts(mut p.out, fmt.str("    mov.b32 vpad, r{};\n", tmp0));
+    }
+    let mr = if (trans) cols else rows;
+    let mc = (if (trans) rows else cols) / (if (packed) 4 else 1);
+    ptx_emit_tile_rect_bounds(mut p, src_l, mr, mc, bounded);
+
+    let rk = ptx_tile_reg_kind(p, dst_l);
+    if (ptx_reg_tile(p, types, tt_id)) {
+        let nregs: u32 = if (cols == 8) 4 else 8;
+        ptx_puts(mut p.out,
+            "    { .reg .u32 lane, gid, tid4, r0, r1, c0, c1;\n      mov.u32 lane, %laneid; shr.u32 gid, lane, 2; and.b32 tid4, lane, 3;\n      add.u32 r0, gid, 0; add.u32 r1, gid, 8;\n");
+        if (sp == "shared") { ptx_puts(mut p.out, "      bar.warp.sync 0xffffffff;\n"); }
+        let rs = [4]str{ "r0", "r0", "r1", "r1" };
+        let cs = [4]str{ "c0", "c1", "c0", "c1" };
+        var pi: u32 = 0;
+        while (pi < nregs) {
+            let nj = (pi / 4) * 8;
+            ptx_puts(mut p.out, fmt.str("      shl.b32 c0, tid4, 1; add.u32 c0, c0, {}; add.u32 c1, c0, 1;\n", nj));
+            for (e in 0..4 as u32) {
+                let rr = if (trans) cs[e as usize] else rs[e as usize];
+                let cc = if (trans) rs[e as usize] else cs[e as usize];
+                if (bounded) {
+                    ptx_puts(mut p.out, fmt.str(
+                        "      {{ .reg .u64 r64, c64; cvt.u64.u32 r64, {}; cvt.u64.u32 c64, {};\n        setp.lt.u64 ib1, r64, vvr; setp.lt.u64 ib2, c64, vvc; and.pred ib1, ib1, ib2;\n        @!ib1 mov.b32 tr{}_{}, vpad; @!ib1 bra $rl{}_{};\n        mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n        mul.lo.u64 goff, goff, 4; add.u64 ga, d{}, goff; ld.{}.b32 tr{}_{}, [ga];\n      $rl{}_{}: }}\n",
+                        rr, cc, dst_l, pi + e, pi, e, src_l, sp, dst_l, pi + e, pi, e));
+                } else {
+                    ptx_puts(mut p.out, fmt.str(
+                        "      {{ .reg .u64 r64, c64; cvt.u64.u32 r64, {}; cvt.u64.u32 c64, {};\n        mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n        mul.lo.u64 goff, goff, 4; add.u64 ga, d{}, goff; ld.{}.b32 tr{}_{}, [ga]; }}\n",
+                        rr, cc, src_l, sp, dst_l, pi + e));
+                }
+            }
+            pi += 4;
+        }
+        ptx_puts(mut p.out, "    } }\n");
+        return true;
+    }
+
+    if (rk == PTX_TREG_A) {
+        ptx_puts(mut p.out,
+            "    { .reg .u32 gid, tid4, r0, r1;\n      mov.u32 lane, %laneid; shr.u32 gid, lane, 2; and.b32 tid4, lane, 3;\n      add.u32 r0, gid, 0; add.u32 r1, gid, 8;\n");
+        if (packed && !trans) {
+            let nregs: u32 = if (cols == 16) 2 else 4;
+            for (ri in 0..nregs) {
+                let rr = if ((ri & 1) != 0) "r1" else "r0";
+                let woff: u32 = if (ri >= 2) 4 else 0;
+                ptx_puts(mut p.out, fmt.str(
+                    "      {{ .reg .u32 w0; .reg .u64 r64, c64; add.u32 w0, tid4, {};\n        cvt.u64.u32 r64, {}; cvt.u64.u32 c64, w0;\n        mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n        shl.b64 goff, goff, 2; add.u64 ga, d{}, goff; ld.{}.b32 tr{}_{}, [ga]; }}\n",
+                    woff, rr, src_l, sp, dst_l, ri));
+            }
+            ptx_puts(mut p.out, "    } }\n");
+            return true;
+        }
+        if (et == TY_I8) {
+            let nregs: u32 = if (cols == 16) 2 else 4;
+            for (ri in 0..nregs) {
+                let rr = if ((ri & 1) != 0) "r1" else "r0";
+                let coff: u32 = if (ri >= 2) 16 else 0;
+                ptx_puts(mut p.out, fmt.str("      {{ .reg .u32 c0, acc; .reg .b32 bv; mov.u32 acc, 0; shl.b32 c0, tid4, 2; add.u32 c0, c0, {};\n", coff));
+                for (bi in 0..4 as u32) {
+                    ptx_puts(mut p.out, fmt.str("        {{ .reg .u32 cb; .reg .u64 r64, c64; add.u32 cb, c0, {}; cvt.u64.u32 r64, {}; cvt.u64.u32 c64, {};\n",
+                        bi, if (trans) "cb" else rr, if (trans) rr else "cb"));
+                    if (bounded) {
+                        ptx_puts(mut p.out, fmt.str(
+                            "          setp.lt.u64 ib1, r64, vvr; setp.lt.u64 ib2, c64, vvc; and.pred ib1, ib1, ib2;\n          @!ib1 and.b32 bv, vpad, 0xff; @!ib1 bra $ab{}_{};\n          mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n          add.u64 ga, d{}, goff; ld.{}.u8 bv, [ga];\n$ab{}_{}:\n",
+                            ri, bi, src_l, sp, ri, bi));
+                    } else {
+                        ptx_puts(mut p.out, fmt.str(
+                            "          mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n          add.u64 ga, d{}, goff; ld.{}.u8 bv, [ga];\n", src_l, sp));
+                    }
+                    if (bi > 0) { ptx_puts(mut p.out, fmt.str("          shl.b32 bv, bv, {};\n", bi * 8)); }
+                    ptx_puts(mut p.out, "          or.b32 acc, acc, bv; }\n");
+                }
+                ptx_puts(mut p.out, fmt.str("        mov.b32 tr{}_{}, acc; }}\n", dst_l, ri));
+            }
+        } else {
+            // f16 16x16 register A
+            if (!trans) {
+                ptx_puts(mut p.out,
+                    "      { .reg .u64 aln; .reg .pred bad;\n        or.b64 aln, voff, vstr; and.b64 aln, aln, 1; setp.ne.u64 bad, aln, 0;\n");
+                if (bounded) {
+                    ptx_puts(mut p.out,
+                        "        { .reg .pred br, bc; setp.lt.u64 br, vvr, 16; setp.lt.u64 bc, vvc, 16;\n          or.pred bad, bad, br; or.pred bad, bad, bc; }\n");
+                }
+                ptx_puts(mut p.out, "        @bad bra $tla_s; }\n");
+                for (ri in 0..4 as u32) {
+                    let rr = if ((ri & 1) != 0) "r1" else "r0";
+                    let coff: u32 = if (ri >= 2) 8 else 0;
+                    ptx_puts(mut p.out, fmt.str(
+                        "      {{ .reg .u32 c0; .reg .u64 r64, c64; shl.b32 c0, tid4, 1; add.u32 c0, c0, {};\n        cvt.u64.u32 r64, {}; cvt.u64.u32 c64, c0;\n        mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n        shl.b64 goff, goff, 1; add.u64 ga, d{}, goff; ld.{}.b32 tr{}_{}, [ga]; }}\n",
+                        coff, rr, src_l, sp, dst_l, ri));
+                }
+                ptx_puts(mut p.out, "      bra $tla_d;\n$tla_s:\n");
+            }
+            for (ri in 0..4 as u32) {
+                let rr = if ((ri & 1) != 0) "r1" else "r0";
+                let coff: u32 = if (ri >= 2) 8 else 0;
+                ptx_puts(mut p.out, fmt.str("      {{ .reg .u32 c0; .reg .b16 h0, h1; shl.b32 c0, tid4, 1; add.u32 c0, c0, {};\n", coff));
+                for (bi in 0..2 as u32) {
+                    ptx_puts(mut p.out, fmt.str("        {{ .reg .u32 cb; .reg .u64 r64, c64; add.u32 cb, c0, {}; cvt.u64.u32 r64, {}; cvt.u64.u32 c64, {};\n",
+                        bi, if (trans) "cb" else rr, if (trans) rr else "cb"));
+                    if (bounded) {
+                        ptx_puts(mut p.out, fmt.str(
+                            "          setp.lt.u64 ib1, r64, vvr; setp.lt.u64 ib2, c64, vvc; and.pred ib1, ib1, ib2;\n          @!ib1 cvt.u16.u32 h{}, vpad; @!ib1 bra $ah{}_{};\n          mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n          shl.b64 goff, goff, 1; add.u64 ga, d{}, goff; ld.{}.b16 h{}, [ga];\n$ah{}_{}: }}\n",
+                            bi, ri, bi, src_l, sp, bi, ri, bi));
+                    } else {
+                        ptx_puts(mut p.out, fmt.str(
+                            "          mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n          shl.b64 goff, goff, 1; add.u64 ga, d{}, goff; ld.{}.b16 h{}, [ga]; }}\n", src_l, sp, bi));
+                    }
+                }
+                ptx_puts(mut p.out, fmt.str("        mov.b32 tr{}_{}, {{h0, h1}}; }}\n", dst_l, ri));
+            }
+            if (!trans) { ptx_puts(mut p.out, "$tla_d:\n"); }
+        }
+        ptx_puts(mut p.out, "    } }\n");
+        return true;
+    }
+
+    if (rk == PTX_TREG_B) {
+        ptx_puts(mut p.out,
+            "    { .reg .u32 gid, tid4;\n      mov.u32 lane, %laneid; shr.u32 gid, lane, 2; and.b32 tid4, lane, 3;\n");
+        let npan: u32 = if (cols == 16) 2 else 1;
+        if (packed && trans) {
+            let nk: u32 = if (rows == 32) 2 else 1;
+            for (pi in 0..npan) {
+                for (ki in 0..nk) {
+                    let ri = pi * nk + ki;
+                    ptx_puts(mut p.out, fmt.str(
+                        "      {{ .reg .u32 cn, kw; .reg .u64 r64, c64; add.u32 cn, gid, {}; add.u32 kw, tid4, {};\n        cvt.u64.u32 r64, cn; cvt.u64.u32 c64, kw;\n        mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n        shl.b64 goff, goff, 2; add.u64 ga, d{}, goff; ld.{}.b32 tr{}_{}, [ga]; }}\n",
+                        pi * 8, ki * 4, src_l, sp, dst_l, ri));
+                }
+            }
+            ptx_puts(mut p.out, "    } }\n");
+            return true;
+        }
+        if (et == TY_I8) {
+            let nk: u32 = if (rows == 32) 2 else 1;
+            for (pi in 0..npan) {
+                for (ki in 0..nk) {
+                    let ri = pi * nk + ki;
+                    ptx_puts(mut p.out, fmt.str("      {{ .reg .u32 cn, k0, acc; .reg .b32 bv; mov.u32 acc, 0; add.u32 cn, gid, {}; shl.b32 k0, tid4, 2; add.u32 k0, k0, {};\n", pi * 8, ki * 16));
+                    for (bi in 0..4 as u32) {
+                        ptx_puts(mut p.out, fmt.str("        {{ .reg .u32 kb; .reg .u64 r64, c64; add.u32 kb, k0, {}; cvt.u64.u32 r64, {}; cvt.u64.u32 c64, {};\n",
+                            bi, if (trans) "cn" else "kb", if (trans) "kb" else "cn"));
+                        if (bounded) {
+                            ptx_puts(mut p.out, fmt.str(
+                                "          setp.lt.u64 ib1, r64, vvr; setp.lt.u64 ib2, c64, vvc; and.pred ib1, ib1, ib2;\n          @!ib1 and.b32 bv, vpad, 0xff; @!ib1 bra $bb{}_{};\n          mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n          add.u64 ga, d{}, goff; ld.{}.u8 bv, [ga];\n$bb{}_{}:\n",
+                                ri, bi, src_l, sp, ri, bi));
+                        } else {
+                            ptx_puts(mut p.out, fmt.str(
+                                "          mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n          add.u64 ga, d{}, goff; ld.{}.u8 bv, [ga];\n", src_l, sp));
+                        }
+                        if (bi > 0) { ptx_puts(mut p.out, fmt.str("          shl.b32 bv, bv, {};\n", bi * 8)); }
+                        ptx_puts(mut p.out, "          or.b32 acc, acc, bv; }\n");
+                    }
+                    ptx_puts(mut p.out, fmt.str("        mov.b32 tr{}_{}, acc; }}\n", dst_l, ri));
+                }
+            }
+        } else {
+            // f16 16x8 or 16x16 register B
+            if (trans) {
+                ptx_puts(mut p.out,
+                    "      { .reg .u64 aln; .reg .pred bad;\n        or.b64 aln, voff, vstr; and.b64 aln, aln, 1; setp.ne.u64 bad, aln, 0;\n");
+                if (bounded) {
+                    ptx_puts(mut p.out, fmt.str(
+                        "        {{ .reg .pred br, bc; setp.lt.u64 br, vvr, {}; setp.lt.u64 bc, vvc, 16;\n          or.pred bad, bad, br; or.pred bad, bad, bc; }}\n", cols));
+                }
+                ptx_puts(mut p.out, "        @bad bra $tlb_s; }\n");
+                for (pi in 0..npan) {
+                    for (ki in 0..2 as u32) {
+                        let ri = pi * 2 + ki;
+                        ptx_puts(mut p.out, fmt.str(
+                            "      {{ .reg .u32 cn, k0; .reg .u64 r64, c64; add.u32 cn, gid, {}; shl.b32 k0, tid4, 1; add.u32 k0, k0, {};\n        cvt.u64.u32 r64, cn; cvt.u64.u32 c64, k0;\n        mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n        shl.b64 goff, goff, 1; add.u64 ga, d{}, goff; ld.{}.b32 tr{}_{}, [ga]; }}\n",
+                            pi * 8, ki * 8, src_l, sp, dst_l, ri));
+                    }
+                }
+                ptx_puts(mut p.out, "      bra $tlb_d;\n$tlb_s:\n");
+            }
+            for (pi in 0..npan) {
+                for (ki in 0..2 as u32) {
+                    let ri = pi * 2 + ki;
+                    ptx_puts(mut p.out, fmt.str("      {{ .reg .u32 cn, k0; .reg .b16 h0, h1; add.u32 cn, gid, {}; shl.b32 k0, tid4, 1; add.u32 k0, k0, {};\n", pi * 8, ki * 8));
+                    for (bi in 0..2 as u32) {
+                        ptx_puts(mut p.out, fmt.str("        {{ .reg .u32 kb; .reg .u64 r64, c64; add.u32 kb, k0, {}; cvt.u64.u32 r64, {}; cvt.u64.u32 c64, {};\n",
+                            bi, if (trans) "cn" else "kb", if (trans) "kb" else "cn"));
+                        if (bounded) {
+                            ptx_puts(mut p.out, fmt.str(
+                                "          setp.lt.u64 ib1, r64, vvr; setp.lt.u64 ib2, c64, vvc; and.pred ib1, ib1, ib2;\n          @!ib1 cvt.u16.u32 h{}, vpad; @!ib1 bra $bh{}_{};\n          mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n          shl.b64 goff, goff, 1; add.u64 ga, d{}, goff; ld.{}.b16 h{}, [ga];\n$bh{}_{}: }}\n",
+                                bi, ri, bi, src_l, sp, bi, ri, bi));
+                        } else {
+                            ptx_puts(mut p.out, fmt.str(
+                                "          mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n          shl.b64 goff, goff, 1; add.u64 ga, d{}, goff; ld.{}.b16 h{}, [ga]; }}\n", src_l, sp, bi));
+                        }
+                    }
+                    ptx_puts(mut p.out, fmt.str("        mov.b32 tr{}_{}, {{h0, h1}}; }}\n", dst_l, ri));
+                }
+            }
+            if (trans) { ptx_puts(mut p.out, "$tlb_d:\n"); }
+        }
+        ptx_puts(mut p.out, "    } }\n");
+        return true;
+    }
+
+    // Shared-memory tile load
+    let slot = ptx_tile_slot(p, dst_l);
+    ptx_puts(mut p.out, fmt.str(
+        "    mov.u32 lane, %laneid; shr.u32 wid, linear_tid, 5;\n    mov.u64 base, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 base, base, off;\n",
+        p.site, slot, cnt * esz));
+    if (sp == "shared") { ptx_puts(mut p.out, "    bar.warp.sync 0xffffffff;\n"); }
+    ptx_puts(mut p.out, fmt.str(
+        "    mov.u32 idx, lane;\n$tll: setp.ge.u32 lp, idx, {}; @lp bra $tld;\n    shr.u32 tr, idx, {}; and.b32 tc, idx, {};\n    mul.wide.u32 off, idx, {}; add.u64 a, base, off;\n",
+        cnt, ptx_log2_pow2(cols), cols - 1, esz));
+    if (bounded) {
+        ptx_puts(mut p.out, fmt.str(
+            "    {{ .reg .u64 r64, c64; cvt.u64.u32 r64, {}; cvt.u64.u32 c64, {};\n      setp.lt.u64 ib1, r64, vvr; setp.lt.u64 ib2, c64, vvc; and.pred ib1, ib1, ib2;\n      @!ib1 bra $tlpad;\n      mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n      mul.lo.u64 goff, goff, {}; add.u64 ga, d{}, goff;\n",
+            if (trans) "tc" else "tr", if (trans) "tr" else "tc", esz, src_l));
+        if (esz == 1) { ptx_puts(mut p.out, fmt.str("      {{ .reg .b32 bv; ld.{}.s8 bv, [ga]; st.shared.s8 [a], bv; }}\n", sp)); }
+        else if (esz == 2) { ptx_puts(mut p.out, fmt.str("      {{ .reg .b16 hv; ld.{}.b16 hv, [ga]; st.shared.b16 [a], hv; }}\n", sp)); }
+        else { ptx_puts(mut p.out, fmt.str("      {{ .reg .b32 fv; ld.{}.b32 fv, [ga]; st.shared.b32 [a], fv; }}\n", sp)); }
+        ptx_puts(mut p.out, "      bra $tlnx;\n$tlpad:\n");
+        if (esz == 1) { ptx_puts(mut p.out, "      st.shared.s8 [a], vpad;\n"); }
+        else if (esz == 2) { ptx_puts(mut p.out, "      { .reg .b16 hv; cvt.u16.u32 hv, vpad; st.shared.b16 [a], hv; }\n"); }
+        else { ptx_puts(mut p.out, "      st.shared.b32 [a], vpad;\n"); }
+        ptx_puts(mut p.out, "$tlnx: }\n");
+    } else if (packed) {
+        let cr = if (trans) "tr" else "tc";
+        let rr = if (trans) "tc" else "tr";
+        ptx_puts(mut p.out, fmt.str(
+            "    {{ .reg .u32 sw, sb; .reg .u64 r64, c64; .reg .b32 wv;\n      shr.u32 sw, {}, 2; and.b32 sb, {}, 3; shl.b32 sb, sb, 3;\n      cvt.u64.u32 r64, {}; cvt.u64.u32 c64, sw;\n      mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n      shl.b64 goff, goff, 2; add.u64 ga, d{}, goff;\n      ld.{}.b32 wv, [ga]; shr.u32 wv, wv, sb; st.shared.s8 [a], wv; }}\n",
+            cr, cr, rr, src_l, sp));
+    } else {
+        ptx_puts(mut p.out, fmt.str(
+            "    {{ .reg .u64 r64, c64; cvt.u64.u32 r64, {}; cvt.u64.u32 c64, {};\n      mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n      mul.lo.u64 goff, goff, {}; add.u64 ga, d{}, goff;\n",
+            if (trans) "tc" else "tr", if (trans) "tr" else "tc", esz, src_l));
+        if (esz == 1) { ptx_puts(mut p.out, fmt.str("      {{ .reg .b32 bv; ld.{}.s8 bv, [ga]; st.shared.s8 [a], bv; }} }}\n", sp)); }
+        else if (esz == 2) { ptx_puts(mut p.out, fmt.str("      {{ .reg .b16 hv; ld.{}.b16 hv, [ga]; st.shared.b16 [a], hv; }} }}\n", sp)); }
+        else { ptx_puts(mut p.out, fmt.str("      {{ .reg .b32 fv; ld.{}.b32 fv, [ga]; st.shared.b32 [a], fv; }} }}\n", sp)); }
+    }
+    ptx_puts(mut p.out, "    add.u32 idx, idx, 32; bra $tll;\n$tld: bar.warp.sync 0xffffffff; }\n");
+    return true;
+}
+
+fn ptx_emit_tile_store(
+    p: mut PtxCtx,
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    b: KirBody,
+    op: KirGpuOp,
+    args_start: u32
+) bool {
+    let a0 = args_start as usize;
+    let tmp0 = b.locals.len() as u32;
+    let tmp1 = tmp0 + 1;
+    let tv_l = ptx_bare_tile_op(types, b, b.call_args[a0]) ?? return false;
+    let dp_l = ptx_slice_op_local(types, b, b.call_args[a0 + 1]) ?? return false;
+    let tt_id = types.underlying(b.call_args[a0].value_type());
+    let tt = types.items[tt_id as usize];
+    let et = types.underlying(tt.a);
+    let rows = tt.b;
+    let cols = tt.n as u32;
+    let cnt = rows * cols;
+    let esz: u32 = if (et == TY_I8) 1 else if (et == TY_F16) 2 else 4;
+    let bounded = op == .TileStoreBounds;
+    let sp = ptx_place_space(p, types, b, dp_l);
+    if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 2], tmp0) ||
+        !ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 3], tmp1)) { return false; }
+    ptx_puts(mut p.out, fmt.str(
+        "  {{ .reg .u32 lane, wid, idx, tr, tc; .reg .u64 base, off, a, goff, ga, voff, vstr;\n    .reg .pred lp;\n    mov.b64 voff, d{}; mov.b64 vstr, d{};\n", tmp0, tmp1));
+    if (bounded) {
+        ptx_puts(mut p.out, "    .reg .u64 vvr, vvc; .reg .pred ib1, ib2;\n");
+        if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 4], tmp0) ||
+            !ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 5], tmp1)) { return false; }
+        ptx_puts(mut p.out, fmt.str("    mov.b64 vvr, d{}; mov.b64 vvc, d{};\n", tmp0, tmp1));
+    }
+    ptx_emit_tile_rect_bounds(mut p, dp_l, rows, cols, bounded);
+
+    if (ptx_reg_tile(p, types, tt_id)) {
+        let nregs: u32 = if (cols == 8) 4 else 8;
+        ptx_puts(mut p.out,
+            "    { .reg .u32 lane, gid, tid4, r0, r1, c0, c1;\n      mov.u32 lane, %laneid; shr.u32 gid, lane, 2; and.b32 tid4, lane, 3;\n      add.u32 r0, gid, 0; add.u32 r1, gid, 8;\n");
+        let rs = [4]str{ "r0", "r0", "r1", "r1" };
+        let cs = [4]str{ "c0", "c1", "c0", "c1" };
+        var pi: u32 = 0;
+        while (pi < nregs) {
+            let nj = (pi / 4) * 8;
+            ptx_puts(mut p.out, fmt.str("      shl.b32 c0, tid4, 1; add.u32 c0, c0, {}; add.u32 c1, c0, 1;\n", nj));
+            for (e in 0..4 as u32) {
+                if (bounded) {
+                    ptx_puts(mut p.out, fmt.str(
+                        "      {{ .reg .u64 r64, c64; cvt.u64.u32 r64, {}; cvt.u64.u32 c64, {};\n        setp.lt.u64 ib1, r64, vvr; setp.lt.u64 ib2, c64, vvc; and.pred ib1, ib1, ib2;\n        @!ib1 bra $rs{}_{};\n        mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n        mul.lo.u64 goff, goff, 4; add.u64 ga, d{}, goff; st.{}.b32 [ga], tr{}_{};\n      $rs{}_{}: }}\n",
+                        rs[e as usize], cs[e as usize], pi, e, dp_l, sp, tv_l, pi + e, pi, e));
+                } else {
+                    ptx_puts(mut p.out, fmt.str(
+                        "      {{ .reg .u64 r64, c64; cvt.u64.u32 r64, {}; cvt.u64.u32 c64, {};\n        mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n        mul.lo.u64 goff, goff, 4; add.u64 ga, d{}, goff; st.{}.b32 [ga], tr{}_{}; }}\n",
+                        rs[e as usize], cs[e as usize], dp_l, sp, tv_l, pi + e));
+                }
+            }
+            pi += 4;
+        }
+        if (sp == "shared") { ptx_puts(mut p.out, "      bar.warp.sync 0xffffffff;\n"); }
+        ptx_puts(mut p.out, "    } }\n");
+        return true;
+    }
+
+    let slot = ptx_tile_slot(p, tv_l);
+    ptx_puts(mut p.out, fmt.str(
+        "    mov.u32 lane, %laneid; shr.u32 wid, linear_tid, 5;\n    mov.u64 base, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 base, base, off;\n    mov.u32 idx, lane;\n$tsl: setp.ge.u32 lp, idx, {}; @lp bra $tsd;\n    shr.u32 tr, idx, {}; and.b32 tc, idx, {};\n    mul.wide.u32 off, idx, {}; add.u64 a, base, off;\n    {{ .reg .u64 r64, c64; cvt.u64.u32 r64, tr; cvt.u64.u32 c64, tc;\n",
+        p.site, slot, cnt * esz, cnt, ptx_log2_pow2(cols), cols - 1, esz));
+    if (bounded) {
+        ptx_puts(mut p.out,
+            "      setp.lt.u64 ib1, r64, vvr; setp.lt.u64 ib2, c64, vvc; and.pred ib1, ib1, ib2;\n      @!ib1 bra $tsnx;\n");
+    }
+    ptx_puts(mut p.out, fmt.str(
+        "      mad.lo.u64 goff, r64, vstr, c64; add.u64 goff, goff, voff;\n      mul.lo.u64 goff, goff, {}; add.u64 ga, d{}, goff;\n", esz, dp_l));
+    if (esz == 1) { ptx_puts(mut p.out, fmt.str("      {{ .reg .b32 bv; ld.shared.s8 bv, [a]; st.{}.s8 [ga], bv; }}\n", sp)); }
+    else if (esz == 2) { ptx_puts(mut p.out, fmt.str("      {{ .reg .b16 hv; ld.shared.b16 hv, [a]; st.{}.b16 [ga], hv; }}\n", sp)); }
+    else { ptx_puts(mut p.out, fmt.str("      {{ .reg .b32 fv; ld.shared.b32 fv, [a]; st.{}.b32 [ga], fv; }}\n", sp)); }
+    ptx_puts(mut p.out, "$tsnx: }\n    add.u32 idx, idx, 32; bra $tsl;\n$tsd: bar.warp.sync 0xffffffff; }\n");
+    return true;
+}
+
+fn ptx_emit_tile_mma(p: mut PtxCtx, types: TypeStore, b: KirBody, dst_place: KirPlace, rv_ty: TypeId, args_start: u32) bool {
+    let dst_l = ptx_bare_tile_place(types, b, dst_place) ?? return false;
+    let a0 = args_start as usize;
+    let la = ptx_bare_tile_op(types, b, b.call_args[a0]) ?? return false;
+    let lb = ptx_bare_tile_op(types, b, b.call_args[a0 + 1]) ?? return false;
+    let lc = ptx_bare_tile_op(types, b, b.call_args[a0 + 2]) ?? return false;
+    let ta = types.items[types.underlying(b.call_args[a0].value_type()) as usize];
+    let tc_id = types.underlying(rv_ty);
+    let tc = types.items[tc_id as usize];
+    let ea = types.underlying(ta.a);
+    let m = tc.b;
+    let n = tc.n as u32;
+    let k = ta.n as u32;
+    let a_reg = ptx_tile_reg_kind(p, la) == PTX_TREG_A;
+    let b_reg = ptx_tile_reg_kind(p, lb) == PTX_TREG_B;
+
+    if (ea == TY_I8 && m == 16 && (k == 16 || k == 32) && ptx_reg_tile(p, types, tc_id)) {
+        let nk: u32 = if (k == 32) 2 else 1;
+        if (a_reg && b_reg) {
+            var nj: u32 = 0; var pi: u32 = 0; var pan: u32 = 0;
+            while (nj < n) {
+                if (k == 32) {
+                    ptx_puts(mut p.out, fmt.str(
+                        "  mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{tr{}_{}, tr{}_{}, tr{}_{}, tr{}_{}}}, {{tr{}_0, tr{}_1, tr{}_2, tr{}_3}}, {{tr{}_{}, tr{}_{}}}, {{tr{}_{}, tr{}_{}, tr{}_{}, tr{}_{}}};\n",
+                        dst_l, pi, dst_l, pi + 1, dst_l, pi + 2, dst_l, pi + 3,
+                        la, la, la, la, lb, pan * nk, lb, pan * nk + 1,
+                        lc, pi, lc, pi + 1, lc, pi + 2, lc, pi + 3));
+                } else {
+                    ptx_puts(mut p.out, fmt.str(
+                        "  mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {{tr{}_{}, tr{}_{}, tr{}_{}, tr{}_{}}}, {{tr{}_0, tr{}_1}}, {{tr{}_{}}}, {{tr{}_{}, tr{}_{}, tr{}_{}, tr{}_{}}};\n",
+                        dst_l, pi, dst_l, pi + 1, dst_l, pi + 2, dst_l, pi + 3,
+                        la, la, lb, pan, lc, pi, lc, pi + 1, lc, pi + 2, lc, pi + 3));
+                }
+                nj += 8; pi += 4; pan += 1;
+            }
+            return true;
+        }
+        ptx_puts(mut p.out,
+            "  { .reg .u32 lane, wid, gid, tid4, r0, r1;\n    .reg .u64 ba, bb, off, pa, pb;\n    .reg .b32 a0, a1, a2, a3, b0, b1;\n    mov.u32 lane, %laneid; shr.u32 wid, linear_tid, 5;\n    shr.u32 gid, lane, 2; and.b32 tid4, lane, 3;\n    add.u32 r0, gid, 0; add.u32 r1, gid, 8;\n");
+        if (a_reg) {
+            ptx_puts(mut p.out, fmt.str("    mov.b32 a0, tr{}_0; mov.b32 a1, tr{}_1;\n", la, la));
+            if (k == 32) { ptx_puts(mut p.out, fmt.str("    mov.b32 a2, tr{}_2; mov.b32 a3, tr{}_3;\n", la, la)); }
+        } else {
+            ptx_puts(mut p.out, fmt.str(
+                "    mov.u64 ba, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 ba, ba, off;\n    {{ .reg .u32 kc; shl.b32 kc, tid4, 2;\n      mul.wide.u32 off, r0, {}; add.u64 pa, ba, off; cvt.u64.u32 off, kc; add.u64 pa, pa, off; ld.shared.b32 a0, [pa];\n      mul.wide.u32 off, r1, {}; add.u64 pa, ba, off; cvt.u64.u32 off, kc; add.u64 pa, pa, off; ld.shared.b32 a1, [pa];\n",
+                p.site, ptx_tile_slot(p, la), m * k, k, k));
+            if (k == 32) {
+                ptx_puts(mut p.out,
+                    "      mul.wide.u32 off, r0, 32; add.u64 pa, ba, off; cvt.u64.u32 off, kc; add.u64 pa, pa, off; ld.shared.b32 a2, [pa+16];\n      mul.wide.u32 off, r1, 32; add.u64 pa, ba, off; cvt.u64.u32 off, kc; add.u64 pa, pa, off; ld.shared.b32 a3, [pa+16];\n");
+            }
+            ptx_puts(mut p.out, "    }\n");
+        }
+        if (!b_reg) {
+            ptx_puts(mut p.out, fmt.str("    mov.u64 bb, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 bb, bb, off;\n", p.site, ptx_tile_slot(p, lb), k * n));
+        }
+        var nj: u32 = 0; var pi: u32 = 0; var pan: u32 = 0;
+        while (nj < n) {
+            if (b_reg) {
+                ptx_puts(mut p.out, fmt.str("    mov.b32 b0, tr{}_{};\n", lb, pan * nk));
+                if (k == 32) { ptx_puts(mut p.out, fmt.str("    mov.b32 b1, tr{}_{};\n", lb, pan * nk + 1)); }
+            } else {
+                ptx_puts(mut p.out, fmt.str(
+                    "    {{ .reg .u32 kc, bn, t0, t1, t2, t3; shl.b32 kc, tid4, 2; add.u32 bn, gid, {};\n      mul.wide.u32 off, kc, {}; add.u64 pb, bb, off; cvt.u64.u32 off, bn; add.u64 pb, pb, off;\n      ld.shared.u8 t0, [pb+0]; ld.shared.u8 t1, [pb+{}]; ld.shared.u8 t2, [pb+{}]; ld.shared.u8 t3, [pb+{}];\n      shl.b32 t1, t1, 8; shl.b32 t2, t2, 16; shl.b32 t3, t3, 24; or.b32 b0, t0, t1; or.b32 t2, t2, t3; or.b32 b0, b0, t2;\n",
+                    nj, n, n, 2 * n, 3 * n));
+                if (k == 32) {
+                    ptx_puts(mut p.out, fmt.str(
+                        "      add.u64 pb, pb, {};\n      ld.shared.u8 t0, [pb+0]; ld.shared.u8 t1, [pb+{}]; ld.shared.u8 t2, [pb+{}]; ld.shared.u8 t3, [pb+{}];\n      shl.b32 t1, t1, 8; shl.b32 t2, t2, 16; shl.b32 t3, t3, 24; or.b32 b1, t0, t1; or.b32 t2, t2, t3; or.b32 b1, b1, t2;\n",
+                        16 * n, n, 2 * n, 3 * n));
+                }
+                ptx_puts(mut p.out, "    }\n");
+            }
+            if (k == 32) {
+                ptx_puts(mut p.out, fmt.str(
+                    "    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{tr{}_{}, tr{}_{}, tr{}_{}, tr{}_{}}}, {{a0, a1, a2, a3}}, {{b0, b1}}, {{tr{}_{}, tr{}_{}, tr{}_{}, tr{}_{}}};\n",
+                    dst_l, pi, dst_l, pi + 1, dst_l, pi + 2, dst_l, pi + 3, lc, pi, lc, pi + 1, lc, pi + 2, lc, pi + 3));
+            } else {
+                ptx_puts(mut p.out, fmt.str(
+                    "    mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {{tr{}_{}, tr{}_{}, tr{}_{}, tr{}_{}}}, {{a0, a1}}, {{b0}}, {{tr{}_{}, tr{}_{}, tr{}_{}, tr{}_{}}};\n",
+                    dst_l, pi, dst_l, pi + 1, dst_l, pi + 2, dst_l, pi + 3, lc, pi, lc, pi + 1, lc, pi + 2, lc, pi + 3));
+            }
+            nj += 8; pi += 4; pan += 1;
+        }
+        ptx_puts(mut p.out, "  }\n");
+        return true;
+    }
+
+    if (ea == TY_F16 && m == 16 && k == 16 && ptx_reg_tile(p, types, tc_id)) {
+        if (a_reg && b_reg) {
+            var nj: u32 = 0; var pi: u32 = 0; var pan: u32 = 0;
+            while (nj < n) {
+                ptx_puts(mut p.out, fmt.str(
+                    "  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{tr{}_{}, tr{}_{}, tr{}_{}, tr{}_{}}}, {{tr{}_0, tr{}_1, tr{}_2, tr{}_3}}, {{tr{}_{}, tr{}_{}}}, {{tr{}_{}, tr{}_{}, tr{}_{}, tr{}_{}}};\n",
+                    dst_l, pi, dst_l, pi + 1, dst_l, pi + 2, dst_l, pi + 3,
+                    la, la, la, la, lb, pan * 2, lb, pan * 2 + 1,
+                    lc, pi, lc, pi + 1, lc, pi + 2, lc, pi + 3));
+                nj += 8; pi += 4; pan += 1;
+            }
+            return true;
+        }
+        ptx_puts(mut p.out,
+            "  { .reg .u32 lane, wid, gid, tid4, r0, r1;\n    .reg .u64 ba, bb, off, pa, pb;\n    .reg .b32 a0, a1, a2, a3, b0, b1; .reg .b16 h0, h1;\n    mov.u32 lane, %laneid; shr.u32 wid, linear_tid, 5;\n    shr.u32 gid, lane, 2; and.b32 tid4, lane, 3;\n    add.u32 r0, gid, 0; add.u32 r1, gid, 8;\n");
+        if (a_reg) {
+            ptx_puts(mut p.out, fmt.str("    mov.b32 a0, tr{}_0; mov.b32 a1, tr{}_1; mov.b32 a2, tr{}_2; mov.b32 a3, tr{}_3;\n", la, la, la, la));
+        } else {
+            ptx_puts(mut p.out, fmt.str(
+                "    mov.u64 ba, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 ba, ba, off;\n    {{ .reg .u32 kc; shl.b32 kc, tid4, 2;\n      mul.wide.u32 off, r0, 32; add.u64 pa, ba, off; cvt.u64.u32 off, kc; add.u64 pa, pa, off; ld.shared.b32 a0, [pa]; ld.shared.b32 a2, [pa+16];\n      mul.wide.u32 off, r1, 32; add.u64 pa, ba, off; cvt.u64.u32 off, kc; add.u64 pa, pa, off; ld.shared.b32 a1, [pa]; ld.shared.b32 a3, [pa+16]; }}\n",
+                p.site, ptx_tile_slot(p, la), m * k * 2));
+        }
+        if (!b_reg) {
+            ptx_puts(mut p.out, fmt.str("    mov.u64 bb, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 bb, bb, off;\n", p.site, ptx_tile_slot(p, lb), k * n * 2));
+        }
+        var nj: u32 = 0; var pi: u32 = 0; var pan: u32 = 0;
+        while (nj < n) {
+            if (b_reg) {
+                ptx_puts(mut p.out, fmt.str("    mov.b32 b0, tr{}_{}; mov.b32 b1, tr{}_{};\n", lb, pan * 2, lb, pan * 2 + 1));
+            } else {
+                ptx_puts(mut p.out, fmt.str(
+                    "    {{ .reg .u32 kc0, bn; shl.b32 kc0, tid4, 1; add.u32 bn, gid, {};\n      mul.wide.u32 off, kc0, {}; add.u64 pb, bb, off; mul.wide.u32 off, bn, 2; add.u64 pb, pb, off;\n      ld.shared.b16 h0, [pb+0]; ld.shared.b16 h1, [pb+{}]; mov.b32 b0, {{h0, h1}};\n      add.u64 pb, pb, {}; ld.shared.b16 h0, [pb+0]; ld.shared.b16 h1, [pb+{}]; mov.b32 b1, {{h0, h1}}; }}\n",
+                    nj, n * 2, n * 2, 16 * n, n * 2));
+            }
+            ptx_puts(mut p.out, fmt.str(
+                "    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{tr{}_{}, tr{}_{}, tr{}_{}, tr{}_{}}}, {{a0, a1, a2, a3}}, {{b0, b1}}, {{tr{}_{}, tr{}_{}, tr{}_{}, tr{}_{}}};\n",
+                dst_l, pi, dst_l, pi + 1, dst_l, pi + 2, dst_l, pi + 3, lc, pi, lc, pi + 1, lc, pi + 2, lc, pi + 3));
+            nj += 8; pi += 4; pan += 1;
+        }
+        ptx_puts(mut p.out, "  }\n");
+        return true;
+    }
+
+    if (ea == TY_F16 && m == 16 && k == 16) {
+        // Shared-memory FP16 Tensor Core m16n8k16
+        ptx_puts(mut p.out, fmt.str(
+            "  {{ .reg .u32 lane, wid, gid, tid4, r0, r1, c0, c1;\n    .reg .u64 ba, bb, bc, bd, off, pa, pb, pc, pd;\n    .reg .b32 a0, a1, a2, a3, b0, b1; .reg .f32 f0, f1, f2, f3; .reg .b16 h0, h1;\n    mov.u32 lane, %laneid; shr.u32 wid, linear_tid, 5;\n    shr.u32 gid, lane, 2; and.b32 tid4, lane, 3;\n    mov.u64 ba, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 ba, ba, off;\n    mov.u64 bb, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 bb, bb, off;\n    mov.u64 bc, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 bc, bc, off;\n    mov.u64 bd, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 bd, bd, off;\n    add.u32 r0, gid, 0; add.u32 r1, gid, 8;\n    {{ .reg .u32 kc; shl.b32 kc, tid4, 2;\n      mul.wide.u32 off, r0, 32; add.u64 pa, ba, off; cvt.u64.u32 off, kc; add.u64 pa, pa, off; ld.shared.b32 a0, [pa]; ld.shared.b32 a2, [pa+16];\n      mul.wide.u32 off, r1, 32; add.u64 pa, ba, off; cvt.u64.u32 off, kc; add.u64 pa, pa, off; ld.shared.b32 a1, [pa]; ld.shared.b32 a3, [pa+16]; }}\n",
+            p.site, ptx_tile_slot(p, la), m * k * 2, p.site, ptx_tile_slot(p, lb), k * n * 2,
+            p.site, ptx_tile_slot(p, lc), m * n * 4, p.site, ptx_tile_slot(p, dst_l), m * n * 4));
+        var nj: u32 = 0;
+        while (nj < n) {
+            ptx_puts(mut p.out, fmt.str(
+                "    shl.b32 c0, tid4, 1; add.u32 c0, c0, {}; add.u32 c1, c0, 1;\n    mul.wide.u32 off, r0, {}; add.u64 pc, bc, off; mul.wide.u32 off, c0, 4; add.u64 pc, pc, off; ld.shared.f32 f0, [pc];\n    mul.wide.u32 off, r0, {}; add.u64 pc, bc, off; mul.wide.u32 off, c1, 4; add.u64 pc, pc, off; ld.shared.f32 f1, [pc];\n    mul.wide.u32 off, r1, {}; add.u64 pc, bc, off; mul.wide.u32 off, c0, 4; add.u64 pc, pc, off; ld.shared.f32 f2, [pc];\n    mul.wide.u32 off, r1, {}; add.u64 pc, bc, off; mul.wide.u32 off, c1, 4; add.u64 pc, pc, off; ld.shared.f32 f3, [pc];\n    {{ .reg .u32 kc0, bn; shl.b32 kc0, tid4, 1; add.u32 bn, gid, {};\n      mul.wide.u32 off, kc0, {}; add.u64 pb, bb, off; mul.wide.u32 off, bn, 2; add.u64 pb, pb, off;\n      ld.shared.b16 h0, [pb+0]; ld.shared.b16 h1, [pb+{}]; mov.b32 b0, {{h0, h1}};\n      add.u64 pb, pb, {}; ld.shared.b16 h0, [pb+0]; ld.shared.b16 h1, [pb+{}]; mov.b32 b1, {{h0, h1}};\n      mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{f0, f1, f2, f3}}, {{a0, a1, a2, a3}}, {{b0, b1}}, {{f0, f1, f2, f3}}; }}\n    mul.wide.u32 off, r0, {}; add.u64 pd, bd, off; mul.wide.u32 off, c0, 4; add.u64 pd, pd, off; st.shared.f32 [pd], f0;\n    mul.wide.u32 off, r0, {}; add.u64 pd, bd, off; mul.wide.u32 off, c1, 4; add.u64 pd, pd, off; st.shared.f32 [pd], f1;\n    mul.wide.u32 off, r1, {}; add.u64 pd, bd, off; mul.wide.u32 off, c0, 4; add.u64 pd, pd, off; st.shared.f32 [pd], f2;\n    mul.wide.u32 off, r1, {}; add.u64 pd, bd, off; mul.wide.u32 off, c1, 4; add.u64 pd, pd, off; st.shared.f32 [pd], f3;\n",
+                nj, n * 4, n * 4, n * 4, n * 4, nj, n * 2, n * 2, 16 * n, n * 2, n * 4, n * 4, n * 4, n * 4));
+            nj += 8;
+        }
+        ptx_puts(mut p.out, "    bar.warp.sync 0xffffffff; }\n");
+        return true;
+    }
+
+    if (ea == TY_I8) {
+        ptx_puts(mut p.out, fmt.str(
+            "  {{ .reg .u32 lane, wid, idx, tr, tc, tk; .reg .u64 ba, bb, bc, bd, off, pa, pb, pc, pd;\n    .reg .s32 acc, va, vb; .reg .pred lp, kp;\n    mov.u32 lane, %laneid; shr.u32 wid, linear_tid, 5;\n    mov.u64 ba, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 ba, ba, off;\n    mov.u64 bb, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 bb, bb, off;\n    mov.u64 bc, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 bc, bc, off;\n    mov.u64 bd, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 bd, bd, off;\n    mov.u32 idx, lane;\n$tml: setp.ge.u32 lp, idx, {}; @lp bra $tmd;\n    div.u32 tr, idx, {}; rem.u32 tc, idx, {};\n    mul.wide.u32 off, idx, 4; add.u64 pc, bc, off; ld.shared.s32 acc, [pc];\n    mov.u32 tk, 0;\n$tmk: setp.ge.u32 kp, tk, {}; @kp bra $tmw;\n    {{ .reg .u32 ia, ib; mad.lo.u32 ia, tr, {}, tk; mad.lo.u32 ib, tk, {}, tc;\n      cvt.u64.u32 off, ia; add.u64 pa, ba, off; ld.shared.s8 va, [pa];\n      cvt.u64.u32 off, ib; add.u64 pb, bb, off; ld.shared.s8 vb, [pb];\n      mad.lo.s32 acc, va, vb, acc; }}\n    add.u32 tk, tk, 1; bra $tmk;\n$tmw: mul.wide.u32 off, idx, 4; add.u64 pd, bd, off; st.shared.s32 [pd], acc;\n    add.u32 idx, idx, 32; bra $tml;\n$tmd: bar.warp.sync 0xffffffff; }}\n",
+            p.site, ptx_tile_slot(p, la), m * k, p.site, ptx_tile_slot(p, lb), k * n,
+            p.site, ptx_tile_slot(p, lc), m * n * 4, p.site, ptx_tile_slot(p, dst_l), m * n * 4,
+            m * n, n, n, k, k, n));
+        return true;
+    }
+
+    // Generic warp-cooperative FMA loop for f32*f32->f32 or non-16 f16
+    let esz: u32 = if (ea == TY_F16) 2 else 4;
+    ptx_puts(mut p.out, fmt.str(
+        "  {{ .reg .u32 lane, wid, idx, tr, tc, tk; .reg .u64 ba, bb, bc, bd, off, pa, pb, pc, pd;\n    .reg .f32 acc, va, vb; .reg .pred lp, kp;\n    mov.u32 lane, %laneid; shr.u32 wid, linear_tid, 5;\n    mov.u64 ba, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 ba, ba, off;\n    mov.u64 bb, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 bb, bb, off;\n    mov.u64 bc, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 bc, bc, off;\n    mov.u64 bd, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 bd, bd, off;\n    mov.u32 idx, lane;\n$tml: setp.ge.u32 lp, idx, {}; @lp bra $tmd;\n    div.u32 tr, idx, {}; rem.u32 tc, idx, {};\n    mul.wide.u32 off, idx, 4; add.u64 pc, bc, off; ld.shared.f32 acc, [pc];\n    mov.u32 tk, 0;\n$tmk: setp.ge.u32 kp, tk, {}; @kp bra $tmw;\n    {{ .reg .u32 ia, ib; mad.lo.u32 ia, tr, {}, tk; mad.lo.u32 ib, tk, {}, tc;\n      mul.wide.u32 off, ia, {}; add.u64 pa, ba, off;\n      mul.wide.u32 off, ib, {}; add.u64 pb, bb, off;\n",
+        p.site, ptx_tile_slot(p, la), m * k * esz, p.site, ptx_tile_slot(p, lb), k * n * esz,
+        p.site, ptx_tile_slot(p, lc), m * n * 4, p.site, ptx_tile_slot(p, dst_l), m * n * 4,
+        m * n, n, n, k, k, n, esz, esz));
+    if (ea == TY_F16) {
+        ptx_puts(mut p.out, "      { .reg .b16 ha, hb; ld.shared.b16 ha, [pa]; ld.shared.b16 hb, [pb]; cvt.f32.f16 va, ha; cvt.f32.f16 vb, hb; }\n");
+    } else {
+        ptx_puts(mut p.out, "      ld.shared.f32 va, [pa]; ld.shared.f32 vb, [pb];\n");
+    }
+    ptx_puts(mut p.out,
+        "      fma.rn.f32 acc, va, vb, acc; }\n    add.u32 tk, tk, 1; bra $tmk;\n$tmw: mul.wide.u32 off, idx, 4; add.u64 pd, bd, off; st.shared.f32 [pd], acc;\n    add.u32 idx, idx, 32; bra $tml;\n$tmd: bar.warp.sync 0xffffffff; }\n");
+    return true;
+}
+
+fn ptx_emit_tile_row_reduce(p: mut PtxCtx, types: TypeStore, b: KirBody, dst_place: KirPlace, op: KirGpuOp, args_start: u32) bool {
+    let dst_l = ptx_bare_loc_array_place(types, b, dst_place) ?? return false;
+    let tv_l = ptx_bare_tile_op(types, b, b.call_args[args_start as usize]) ?? return false;
+    let tt_id = types.underlying(b.call_args[args_start as usize].value_type());
+    let tt = types.items[tt_id as usize];
+    let rows = tt.b;
+    let cols = tt.n as u32;
+    if (ptx_reg_tile(p, types, tt_id)) {
+        let ins = if (op == .TileRowMax) "max.f32" else "add.rn.f32";
+        ptx_puts(mut p.out, fmt.str(
+            "  {{ .reg .f32 vt, vb, peer, r0v, r8v; .reg .u64 lb;\n    {} vt, tr{}_0, tr{}_1; {} vb, tr{}_2, tr{}_3;\n",
+            ins, tv_l, tv_l, ins, tv_l, tv_l));
+        if (cols == 16) {
+            ptx_puts(mut p.out, fmt.str(
+                "    {} peer, tr{}_4, tr{}_5; {} vt, vt, peer;\n    {} peer, tr{}_6, tr{}_7; {} vb, vb, peer;\n",
+                ins, tv_l, tv_l, ins, ins, tv_l, tv_l, ins));
+        }
+        ptx_puts(mut p.out, fmt.str(
+            "    shfl.sync.bfly.b32 peer, vt, 2, 31, 0xffffffff; {} vt, vt, peer;\n    shfl.sync.bfly.b32 peer, vt, 1, 31, 0xffffffff; {} vt, vt, peer;\n    shfl.sync.bfly.b32 peer, vb, 2, 31, 0xffffffff; {} vb, vb, peer;\n    shfl.sync.bfly.b32 peer, vb, 1, 31, 0xffffffff; {} vb, vb, peer;\n    mov.u64 lb, loc{}_{};\n", ins, ins, ins, ins, p.site, dst_l));
+        for (r in 0..8 as u32) {
+            ptx_puts(mut p.out, fmt.str(
+                "    shfl.sync.idx.b32 r0v, vt, {}, 31, 0xffffffff; st.local.f32 [lb+{}], r0v;\n    shfl.sync.idx.b32 r8v, vb, {}, 31, 0xffffffff; st.local.f32 [lb+{}], r8v;\n",
+                r * 4, r * 4, r * 4, (r + 8) * 4));
+        }
+        ptx_puts(mut p.out, "  }\n");
+        return true;
+    }
+    ptx_puts(mut p.out, fmt.str(
+        "  {{ .reg .u32 wid, tr, tc, i0; .reg .u64 base, lb, off, pa, pl; .reg .f32 acc, val; .reg .pred rp, cp;\n    shr.u32 wid, linear_tid, 5;\n    mov.u64 base, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 base, base, off;\n    mov.u64 lb, loc{}_{}; mov.u32 tr, 0;\n$trl: setp.ge.u32 rp, tr, {}; @rp bra $trd;\n",
+        p.site, ptx_tile_slot(p, tv_l), rows * cols * 4, p.site, dst_l, rows));
+    if (op == .TileRowMax) {
+        ptx_puts(mut p.out, fmt.str(
+            "    mul.lo.u32 i0, tr, {}; mul.wide.u32 off, i0, 4; add.u64 pa, base, off; ld.shared.f32 acc, [pa];\n    mov.u32 tc, 1;\n$tcl: setp.ge.u32 cp, tc, {}; @cp bra $tcw;\n    add.u32 i0, i0, 1; mul.wide.u32 off, i0, 4; add.u64 pa, base, off; ld.shared.f32 val, [pa];\n    max.f32 acc, acc, val; add.u32 tc, tc, 1; bra $tcl;\n", cols, cols));
+    } else {
+        ptx_puts(mut p.out, fmt.str(
+            "    mov.f32 acc, 0f00000000; mov.u32 tc, 0;\n$tcl: setp.ge.u32 cp, tc, {}; @cp bra $tcw;\n    mad.lo.u32 i0, tr, {}, tc; mul.wide.u32 off, i0, 4; add.u64 pa, base, off; ld.shared.f32 val, [pa];\n    add.rn.f32 acc, acc, val; add.u32 tc, tc, 1; bra $tcl;\n", cols, cols));
+    }
+    ptx_puts(mut p.out, "$tcw: mul.wide.u32 off, tr, 4; add.u64 pl, lb, off; st.local.f32 [pl], acc;\n    add.u32 tr, tr, 1; bra $trl;\n$trd: }\n");
+    return true;
+}
+
+fn ptx_emit_tile_elemwise(
+    p: mut PtxCtx,
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    b: KirBody,
+    dst_place: KirPlace,
+    op: KirGpuOp,
+    args_start: u32
+) bool {
+    let dst_l = ptx_bare_tile_place(types, b, dst_place) ?? return false;
+    let a0 = args_start as usize;
+    let tmp0 = b.locals.len() as u32;
+    let tmp1 = tmp0 + 1;
+    let tv_l = ptx_bare_tile_op(types, b, b.call_args[a0]) ?? return false;
+    let tt_id = types.underlying(b.call_args[a0].value_type());
+    let tt = types.items[tt_id as usize];
+    let rows = tt.b;
+    let cols = tt.n as u32;
+    let cnt = rows * cols;
+    var v_l: u32 = 0;
+    if (op == .TileSubRows || op == .TileMulRows || op == .TileMulCols) {
+        v_l = ptx_bare_loc_array_op(types, b, b.call_args[a0 + 1]) ?? return false;
+    } else if (op == .TileMulRowsSlice || op == .TileMulColsSlice) {
+        v_l = ptx_slice_op_local(types, b, b.call_args[a0 + 1]) ?? return false;
+    } else if (op == .TileAdd) {
+        v_l = ptx_bare_tile_op(types, b, b.call_args[a0 + 1]) ?? return false;
+    }
+
+    if (ptx_reg_tile(p, types, tt_id)) {
+        let nregs: u32 = if (cols == 8) 4 else 8;
+        if (op == .TileCastF32) {
+            for (k in 0..nregs) { ptx_puts(mut p.out, fmt.str("  cvt.rn.f32.s32 tr{}_{}, tr{}_{};\n", dst_l, k, tv_l, k)); }
+            return true;
+        }
+        if (op == .TileAdd) {
+            for (k in 0..nregs) { ptx_puts(mut p.out, fmt.str("  add.rn.f32 tr{}_{}, tr{}_{}, tr{}_{};\n", dst_l, k, tv_l, k, v_l, k)); }
+            return true;
+        }
+        if (op == .TileScale) {
+            if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 1], tmp0)) { return false; }
+            for (k in 0..nregs) { ptx_puts(mut p.out, fmt.str("  mul.rn.f32 tr{}_{}, tr{}_{}, r{};\n", dst_l, k, tv_l, k, tmp0)); }
+            return true;
+        }
+        if (op == .TileExp) {
+            for (k in 0..nregs) {
+                ptx_puts(mut p.out, fmt.str("  mul.rn.f32 tr{}_{}, tr{}_{}, 0f3fb8aa3b; ex2.approx.f32 tr{}_{}, tr{}_{};\n",
+                    dst_l, k, tv_l, k, dst_l, k, dst_l, k));
+            }
+            return true;
+        }
+        if (op == .TileSubRows || op == .TileMulRows) {
+            let ins = if (op == .TileSubRows) "sub.rn.f32" else "mul.rn.f32";
+            ptx_puts(mut p.out, fmt.str(
+                "  {{ .reg .u32 lane, gid; .reg .u64 pl, off; .reg .f32 r0v, r1v;\n    mov.u32 lane, %laneid; shr.u32 gid, lane, 2;\n    mov.u64 pl, loc{}_{}; mul.wide.u32 off, gid, 4; add.u64 pl, pl, off;\n    ld.local.f32 r0v, [pl+0]; ld.local.f32 r1v, [pl+32];\n    {} tr{}_0, tr{}_0, r0v; {} tr{}_1, tr{}_1, r0v;\n    {} tr{}_2, tr{}_2, r1v; {} tr{}_3, tr{}_3, r1v;\n",
+                p.site, v_l, ins, dst_l, tv_l, ins, dst_l, tv_l, ins, dst_l, tv_l, ins, dst_l, tv_l));
+            if (nregs == 8) {
+                ptx_puts(mut p.out, fmt.str(
+                    "    {} tr{}_4, tr{}_4, r0v; {} tr{}_5, tr{}_5, r0v;\n    {} tr{}_6, tr{}_6, r1v; {} tr{}_7, tr{}_7, r1v;\n",
+                    ins, dst_l, tv_l, ins, dst_l, tv_l, ins, dst_l, tv_l, ins, dst_l, tv_l));
+            }
+            ptx_puts(mut p.out, "  }\n");
+            return true;
+        }
+        if (op == .TileMulCols) {
+            ptx_puts(mut p.out, fmt.str(
+                "  {{ .reg .u32 lane, tid4, c0; .reg .u64 pl, off; .reg .f32 c0v, c1v;\n    mov.u32 lane, %laneid; and.b32 tid4, lane, 3; shl.b32 c0, tid4, 1;\n    mov.u64 pl, loc{}_{}; mul.wide.u32 off, c0, 4; add.u64 pl, pl, off;\n    ld.local.f32 c0v, [pl+0]; ld.local.f32 c1v, [pl+4];\n    mul.rn.f32 tr{}_0, tr{}_0, c0v; mul.rn.f32 tr{}_2, tr{}_2, c0v;\n    mul.rn.f32 tr{}_1, tr{}_1, c1v; mul.rn.f32 tr{}_3, tr{}_3, c1v;\n",
+                p.site, v_l, dst_l, tv_l, dst_l, tv_l, dst_l, tv_l, dst_l, tv_l));
+            if (nregs == 8) {
+                ptx_puts(mut p.out, fmt.str(
+                    "    ld.local.f32 c0v, [pl+32]; ld.local.f32 c1v, [pl+36];\n    mul.rn.f32 tr{}_4, tr{}_4, c0v; mul.rn.f32 tr{}_6, tr{}_6, c0v;\n    mul.rn.f32 tr{}_5, tr{}_5, c1v; mul.rn.f32 tr{}_7, tr{}_7, c1v;\n",
+                    dst_l, tv_l, dst_l, tv_l, dst_l, tv_l, dst_l, tv_l));
+            }
+            ptx_puts(mut p.out, "  }\n");
+            return true;
+        }
+        if (op == .TileMulRowsSlice || op == .TileMulColsSlice) {
+            let by_row = op == .TileMulRowsSlice;
+            let need = if (by_row) rows else cols;
+            let sp = ptx_place_space(p, types, b, v_l);
+            if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 2], tmp0)) { return false; }
+            ptx_puts(mut p.out, fmt.str(
+                "  {{ .reg .u64 voff, end_i, pa, off; .reg .pred oob;\n    mov.b64 voff, d{}; add.u64 end_i, voff, {};\n    setp.lt.u64 oob, end_i, voff; @oob bra bounds_error;\n    setp.gt.u64 oob, end_i, len{}; @oob bra bounds_error;\n", tmp0, need, v_l));
+            if (by_row) {
+                ptx_puts(mut p.out, fmt.str(
+                    "    .reg .u32 lane, gid; .reg .f32 r0v, r1v;\n    mov.u32 lane, %laneid; shr.u32 gid, lane, 2;\n    cvt.u64.u32 off, gid; add.u64 off, voff, off; mul.lo.u64 off, off, 4; add.u64 pa, d{}, off;\n    ld.{}.f32 r0v, [pa+0]; ld.{}.f32 r1v, [pa+32];\n    mul.rn.f32 tr{}_0, tr{}_0, r0v; mul.rn.f32 tr{}_1, tr{}_1, r0v;\n    mul.rn.f32 tr{}_2, tr{}_2, r1v; mul.rn.f32 tr{}_3, tr{}_3, r1v;\n",
+                    v_l, sp, sp, dst_l, tv_l, dst_l, tv_l, dst_l, tv_l, dst_l, tv_l));
+                if (nregs == 8) {
+                    ptx_puts(mut p.out, fmt.str(
+                        "    mul.rn.f32 tr{}_4, tr{}_4, r0v; mul.rn.f32 tr{}_5, tr{}_5, r0v;\n    mul.rn.f32 tr{}_6, tr{}_6, r1v; mul.rn.f32 tr{}_7, tr{}_7, r1v;\n",
+                        dst_l, tv_l, dst_l, tv_l, dst_l, tv_l, dst_l, tv_l));
+                }
+            } else {
+                ptx_puts(mut p.out, fmt.str(
+                    "    .reg .u32 lane, tid4, c0; .reg .f32 c0v, c1v;\n    mov.u32 lane, %laneid; and.b32 tid4, lane, 3; shl.b32 c0, tid4, 1;\n    cvt.u64.u32 off, c0; add.u64 off, voff, off; mul.lo.u64 off, off, 4; add.u64 pa, d{}, off;\n    ld.{}.f32 c0v, [pa+0]; ld.{}.f32 c1v, [pa+4];\n    mul.rn.f32 tr{}_0, tr{}_0, c0v; mul.rn.f32 tr{}_2, tr{}_2, c0v;\n    mul.rn.f32 tr{}_1, tr{}_1, c1v; mul.rn.f32 tr{}_3, tr{}_3, c1v;\n",
+                    v_l, sp, sp, dst_l, tv_l, dst_l, tv_l, dst_l, tv_l, dst_l, tv_l));
+                if (nregs == 8) {
+                    ptx_puts(mut p.out, fmt.str(
+                        "    ld.{}.f32 c0v, [pa+32]; ld.{}.f32 c1v, [pa+36];\n    mul.rn.f32 tr{}_4, tr{}_4, c0v; mul.rn.f32 tr{}_6, tr{}_6, c0v;\n    mul.rn.f32 tr{}_5, tr{}_5, c1v; mul.rn.f32 tr{}_7, tr{}_7, c1v;\n",
+                        sp, sp, dst_l, tv_l, dst_l, tv_l, dst_l, tv_l, dst_l, tv_l));
+                }
+            }
+            ptx_puts(mut p.out, "  }\n");
+            return true;
+        }
+        if (op == .TileMaskCausal) {
+            ptx_puts(mut p.out, "  { .reg .u32 lane, gid, tid4, r0, r1, c0, c1; .reg .u64 vqr, vkc, vvc, qr, kc, tc64; .reg .f32 rv; .reg .pred mp1, mp2;\n");
+            if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 1], tmp0) ||
+                !ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 2], tmp1)) { return false; }
+            ptx_puts(mut p.out, fmt.str("    mov.b64 vqr, d{}; mov.b64 vkc, d{};\n", tmp0, tmp1));
+            if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 3], tmp0) ||
+                !ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 4], tmp1)) { return false; }
+            ptx_puts(mut p.out, fmt.str(
+                "    mov.b64 vvc, d{}; mov.b32 rv, r{};\n    mov.u32 lane, %laneid; shr.u32 gid, lane, 2; and.b32 tid4, lane, 3;\n    add.u32 r0, gid, 0; add.u32 r1, gid, 8;\n", tmp0, tmp1));
+            let rs = [4]str{ "r0", "r0", "r1", "r1" };
+            let cs = [4]str{ "c0", "c1", "c0", "c1" };
+            var pi: u32 = 0;
+            while (pi < nregs) {
+                let nj = (pi / 4) * 8;
+                ptx_puts(mut p.out, fmt.str("    shl.b32 c0, tid4, 1; add.u32 c0, c0, {}; add.u32 c1, c0, 1;\n", nj));
+                for (e in 0..4 as u32) {
+                    ptx_puts(mut p.out, fmt.str(
+                        "    cvt.u64.u32 qr, {}; add.u64 qr, qr, vqr;\n    cvt.u64.u32 tc64, {}; add.u64 kc, tc64, vkc;\n    setp.gt.u64 mp1, kc, qr; setp.ge.u64 mp2, tc64, vvc; or.pred mp1, mp1, mp2;\n    selp.f32 tr{}_{}, rv, tr{}_{}, mp1;\n",
+                        rs[e as usize], cs[e as usize], dst_l, pi + e, tv_l, pi + e));
+                }
+                pi += 4;
+            }
+            ptx_puts(mut p.out, "  }\n");
+            return true;
+        }
+        if (op == .TileCastF16) {
+            ptx_puts(mut p.out, fmt.str(
+                "  {{ .reg .u32 lane, wid, gid, tid4, r0, r1, c0, c1; .reg .u64 bd, off, pd; .reg .b16 hv;\n    mov.u32 lane, %laneid; shr.u32 wid, linear_tid, 5;\n    shr.u32 gid, lane, 2; and.b32 tid4, lane, 3; add.u32 r0, gid, 0; add.u32 r1, gid, 8;\n    mov.u64 bd, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 bd, bd, off;\n",
+                p.site, ptx_tile_slot(p, dst_l), cnt * 2));
+            let rs = [4]str{ "r0", "r0", "r1", "r1" };
+            let cs = [4]str{ "c0", "c1", "c0", "c1" };
+            var pi: u32 = 0;
+            while (pi < nregs) {
+                let nj = (pi / 4) * 8;
+                ptx_puts(mut p.out, fmt.str("    shl.b32 c0, tid4, 1; add.u32 c0, c0, {}; add.u32 c1, c0, 1;\n", nj));
+                for (e in 0..4 as u32) {
+                    ptx_puts(mut p.out, fmt.str(
+                        "    mul.wide.u32 off, {}, {}; add.u64 pd, bd, off; mul.wide.u32 off, {}, 2; add.u64 pd, pd, off;\n    cvt.rn.f16.f32 hv, tr{}_{}; st.shared.b16 [pd], hv;\n",
+                        rs[e as usize], cols * 2, cs[e as usize], tv_l, pi + e));
+                }
+                pi += 4;
+            }
+            ptx_puts(mut p.out, "    bar.warp.sync 0xffffffff; }\n");
+            return true;
+        }
+        return false;
+    }
+
+    // Shared-memory elementwise path
+    let d_esz: u32 = if (op == .TileCastF16) 2 else 4;
+    ptx_puts(mut p.out, "  { .reg .u32 lane, wid, idx, tr, tc; .reg .u64 bs, bd, off, ps, pd; .reg .f32 val, rv; .reg .pred lp;\n");
+    if (op == .TileMulRowsSlice || op == .TileMulColsSlice) {
+        if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 2], tmp0)) { return false; }
+        let need = if (op == .TileMulRowsSlice) rows else cols;
+        ptx_puts(mut p.out, fmt.str(
+            "    .reg .u64 voff, end_i; .reg .pred oob;\n    mov.b64 voff, d{}; add.u64 end_i, voff, {};\n    setp.lt.u64 oob, end_i, voff; @oob bra bounds_error;\n    setp.gt.u64 oob, end_i, len{}; @oob bra bounds_error;\n", tmp0, need, v_l));
+    }
+    if (op == .TileAdd) { ptx_puts(mut p.out, "    .reg .u64 bs2, ps2;\n"); }
+    if (op == .TileScale) {
+        if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 1], tmp0)) { return false; }
+        ptx_puts(mut p.out, fmt.str("    mov.b32 rv, r{};\n", tmp0));
+    } else if (op == .TileMaskCausal) {
+        ptx_puts(mut p.out, "    .reg .u64 vqr, vkc, vvc; .reg .pred mp1, mp2;\n");
+        if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 1], tmp0) ||
+            !ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 2], tmp1)) { return false; }
+        ptx_puts(mut p.out, fmt.str("    mov.b64 vqr, d{}; mov.b64 vkc, d{};\n", tmp0, tmp1));
+        if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 3], tmp0) ||
+            !ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 4], tmp1)) { return false; }
+        ptx_puts(mut p.out, fmt.str("    mov.b64 vvc, d{}; mov.b32 rv, r{};\n", tmp0, tmp1));
+    }
+    ptx_puts(mut p.out, fmt.str(
+        "    mov.u32 lane, %laneid; shr.u32 wid, linear_tid, 5;\n    mov.u64 bs, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 bs, bs, off;\n    mov.u64 bd, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 bd, bd, off;\n",
+        p.site, ptx_tile_slot(p, tv_l), cnt * 4, p.site, ptx_tile_slot(p, dst_l), cnt * d_esz));
+    if (op == .TileAdd) {
+        ptx_puts(mut p.out, fmt.str("    mov.u64 bs2, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 bs2, bs2, off;\n", p.site, ptx_tile_slot(p, v_l), cnt * 4));
+    }
+    ptx_puts(mut p.out, fmt.str(
+        "    mov.u32 idx, lane;\n$tel: setp.ge.u32 lp, idx, {}; @lp bra $ted;\n    shr.u32 tr, idx, {}; and.b32 tc, idx, {};\n    mul.wide.u32 off, idx, 4; add.u64 ps, bs, off;\n", cnt, ptx_log2_pow2(cols), cols - 1));
+    if (op == .TileCastF32) {
+        ptx_puts(mut p.out, "    { .reg .s32 iv; ld.shared.s32 iv, [ps]; cvt.rn.f32.s32 val, iv; }\n");
+    } else {
+        ptx_puts(mut p.out, "    ld.shared.f32 val, [ps];\n");
+    }
+    if (op == .TileScale) {
+        ptx_puts(mut p.out, "    mul.rn.f32 val, val, rv;\n");
+    } else if (op == .TileSubRows || op == .TileMulRows) {
+        let ins = if (op == .TileSubRows) "sub.rn.f32" else "mul.rn.f32";
+        ptx_puts(mut p.out, fmt.str("    {{ .reg .u64 pl; mov.u64 pl, loc{}_{}; mul.wide.u32 off, tr, 4; add.u64 pl, pl, off; ld.local.f32 rv, [pl]; }}\n    {} val, val, rv;\n", p.site, v_l, ins));
+    } else if (op == .TileMulCols) {
+        ptx_puts(mut p.out, fmt.str("    {{ .reg .u64 pl; mov.u64 pl, loc{}_{}; mul.wide.u32 off, tc, 4; add.u64 pl, pl, off; ld.local.f32 rv, [pl]; }}\n    mul.rn.f32 val, val, rv;\n", p.site, v_l));
+    } else if (op == .TileMulRowsSlice || op == .TileMulColsSlice) {
+        let sp = ptx_place_space(p, types, b, v_l);
+        ptx_puts(mut p.out, fmt.str("    {{ .reg .u64 pa; cvt.u64.u32 pa, {}; add.u64 pa, voff, pa; mul.lo.u64 pa, pa, 4; add.u64 pa, d{}, pa; ld.{}.f32 rv, [pa]; }}\n    mul.rn.f32 val, val, rv;\n",
+            if (op == .TileMulRowsSlice) "tr" else "tc", v_l, sp));
+    } else if (op == .TileAdd) {
+        ptx_puts(mut p.out, "    add.u64 ps2, bs2, off; ld.shared.f32 rv, [ps2]; add.rn.f32 val, val, rv;\n");
+    } else if (op == .TileExp) {
+        ptx_puts(mut p.out, "    mul.rn.f32 val, val, 0f3fb8aa3b; ex2.approx.f32 val, val;\n");
+    } else if (op == .TileMaskCausal) {
+        ptx_puts(mut p.out,
+            "    { .reg .u64 qr, kc, tc64; cvt.u64.u32 qr, tr; add.u64 qr, qr, vqr;\n      cvt.u64.u32 tc64, tc; add.u64 kc, tc64, vkc;\n      setp.gt.u64 mp1, kc, qr; setp.ge.u64 mp2, tc64, vvc; or.pred mp1, mp1, mp2;\n      selp.f32 val, rv, val, mp1; }\n");
+    }
+    if (op == .TileCastF16) {
+        ptx_puts(mut p.out, "    mul.wide.u32 off, idx, 2; add.u64 pd, bd, off;\n    { .reg .b16 hv; cvt.rn.f16.f32 hv, val; st.shared.b16 [pd], hv; }\n");
+    } else {
+        ptx_puts(mut p.out, "    mul.wide.u32 off, idx, 4; add.u64 pd, bd, off; st.shared.f32 [pd], val;\n");
+    }
+    ptx_puts(mut p.out, "    add.u32 idx, idx, 32; bra $tel;\n$ted: bar.warp.sync 0xffffffff; }\n");
+    return true;
+}
+
+fn ptx_tile_op(
+    p: mut PtxCtx,
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    b: KirBody,
+    dst_place: KirPlace,
+    op: KirGpuOp,
+    rv_ty: TypeId,
+    args_start: u32
+) bool {
+    match (op) {
+        .TileZero, .TileFill => return ptx_emit_tile_zero_fill(mut p, types, syms, sym_fields, sym_variants, b, dst_place, op, rv_ty, args_start),
+        .TileLoad, .TileLoadT, .TileLoadOr, .TileLoadTOr, .TileLoadPacked, .TileLoadTPacked =>
+            return ptx_emit_tile_load(mut p, types, syms, sym_fields, sym_variants, b, dst_place, op, rv_ty, args_start),
+        .TileStore, .TileStoreBounds => return ptx_emit_tile_store(mut p, types, syms, sym_fields, sym_variants, b, op, args_start),
+        .TileMma => return ptx_emit_tile_mma(mut p, types, b, dst_place, rv_ty, args_start),
+        .TileRowMax, .TileRowSum => return ptx_emit_tile_row_reduce(mut p, types, b, dst_place, op, args_start),
+        .TileScale, .TileSubRows, .TileMulRows, .TileMulCols,
+        .TileMulRowsSlice, .TileMulColsSlice, .TileAdd, .TileExp,
+        .TileMaskCausal, .TileCastF32, .TileCastF16 =>
+            return ptx_emit_tile_elemwise(mut p, types, syms, sym_fields, sym_variants, b, dst_place, op, args_start),
+        _ => return false,
+    }
+}

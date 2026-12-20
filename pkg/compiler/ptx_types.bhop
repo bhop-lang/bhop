@@ -1,0 +1,711 @@
+import "std/fmt";
+import "std/math";
+
+// CUDA PTX emitter: core context, type/register/layout helpers, address/indexing,
+// operand/binary/convert/fragment emission, std/math & std/target mapping, and
+// compile-time target reachability specialization.
+// Ported from `bootstrap/src/ptx_emit.c`.
+
+const PTX_TREG_NONE: u8 = 0;
+const PTX_TREG_ACC: u8  = 1;
+const PTX_TREG_A: u8    = 2;
+const PTX_TREG_B: u8    = 3;
+
+struct PtxCheckedBound {
+    idx: u32 = 0;
+    bound: u32 = 0;
+    bound_k: u64 = 0;
+    bound_kind: u8 = 0; // 0 = local, 1 = const, 2 = slice_len
+}
+
+struct PtxCtx {
+    out: List[u8];
+    helper: bool = false;
+    site: u32 = 0;
+    next_site: u32 = 1;
+    uses_tile_storage: bool = false;
+    in_sg_uniform: bool = true;
+    target_sm: u32 = 80;
+
+    tile_slot: List[u32];
+    tile_reg: List[u8];
+    shared_slice: List[bool];
+    min_u64: List[u64];
+    max_u64: List[u64];
+    copy_of: List[u32];
+    len_of: List[u32];
+    shared_len: List[u64];
+    ssa_writes: List[u32];
+    cur_min: List[u64];
+    cur_max: List[u64];
+    is_wg_tid: List[bool];
+    is_sg_idx: List[bool];
+    is_sg_cnt: List[bool];
+    cur_sg_max: u64 = 31;
+    cur_tid_max: u64 = 1023;
+    init_checks: List[PtxCheckedBound];
+    blk_checks: List[PtxCheckedBound];
+}
+
+fn PtxCtx.new(helper: bool, target_sm: u32, init_sg_max: u64, init_tid_max: u64) PtxCtx {
+    return PtxCtx{
+        out = List[u8].new(),
+        helper = helper,
+        in_sg_uniform = !helper,
+        target_sm = target_sm,
+        tile_slot = List[u32].new(),
+        tile_reg = List[u8].new(),
+        shared_slice = List[bool].new(),
+        min_u64 = List[u64].new(),
+        max_u64 = List[u64].new(),
+        copy_of = List[u32].new(),
+        len_of = List[u32].new(),
+        shared_len = List[u64].new(),
+        ssa_writes = List[u32].new(),
+        cur_min = List[u64].new(),
+        cur_max = List[u64].new(),
+        is_wg_tid = List[bool].new(),
+        is_sg_idx = List[bool].new(),
+        is_sg_cnt = List[bool].new(),
+        cur_sg_max = init_sg_max,
+        cur_tid_max = init_tid_max,
+        init_checks = List[PtxCheckedBound].new(),
+        blk_checks = List[PtxCheckedBound].new(),
+    };
+}
+
+fn ptx_puts(out: mut List[u8], s: str) {
+    for (b in s.bytes()) { out.push(b); }
+}
+
+fn ptx_put_bytes(out: mut List[u8], bs: []u8) {
+    for (b in bs) { out.push(b); }
+}
+
+fn ptx_isa_version_for_sm(sm: u32) str {
+    if (sm >= 120) { return "8.7"; }
+    if (sm >= 100) { return "8.6"; }
+    if (sm >= 89)  { return "8.1"; }
+    if (sm >= 80)  { return "7.1"; }
+    return "7.0";
+}
+
+fn ptx_narrow_storage(types: TypeStore, t: TypeId) bool {
+    let u = types.underlying(t);
+    return u == TY_I8 || u == TY_U16 || u == TY_F16 || u == TY_BF16;
+}
+
+fn ptx_scalar(types: TypeStore, t: TypeId) ?str {
+    let u = types.underlying(t);
+    if (u == TY_F16 || u == TY_BF16 || u == TY_U8 || u == TY_U16 || u == TY_BOOL || u == TY_U32) { return "u32"; }
+    if (u == TY_I8 || u == TY_I32) { return "s32"; }
+    if (u == TY_F32) { return "f32"; }
+    if (u == TY_U64 || u == TY_USIZE) { return "u64"; }
+    if (u == TY_I64 || u == TY_ISIZE) { return "s64"; }
+    if (u == TY_F64) { return "f64"; }
+    return null;
+}
+
+fn ptx_width(types: TypeStore, t: TypeId) u32 {
+    let u = types.underlying(t);
+    if (u == TY_I64 || u == TY_U64 || u == TY_ISIZE || u == TY_USIZE || u == TY_F64) { return 64; }
+    return 32;
+}
+
+fn ptx_half_pair(types: TypeStore, t: TypeId) bool {
+    let ty = types.items[types.underlying(t) as usize];
+    return ty.kind == .Vector && types.underlying(ty.a) == TY_F16 && ty.n == 2;
+}
+
+fn ptx_fragment_type(types: TypeStore, t: TypeId) bool {
+    let ty = types.items[types.underlying(t) as usize];
+    let el = types.underlying(ty.a);
+    return ty.kind == .Vector && (el == TY_F32 || el == TY_I32) && ty.n == 4;
+}
+
+fn ptx_memory_type(types: TypeStore, t: TypeId) str {
+    let u = types.underlying(t);
+    if (u == TY_I8) { return "s8"; }
+    if (u == TY_U16) { return "u16"; }
+    if (u == TY_F16 || u == TY_BF16) { return "b16"; }
+    if (u == TY_U8) { return "u8"; }
+    return if (ptx_width(types, u) == 32) "b32" else "b64";
+}
+
+fn ptx_bank(types: TypeStore, t: TypeId) str {
+    return if (ptx_width(types, t) == 64) "d" else "r";
+}
+
+fn ptx_grid_dims(types: TypeStore, t: TypeId) u32 {
+    let u = types.underlying(t);
+    if (u == TY_USIZE || u == TY_U32) { return 1; }
+    let ty = types.items[u as usize];
+    if (ty.kind != .Tuple) { return 0; }
+    if (ty.list_len != 2 && ty.list_len != 3) { return 0; }
+    for (i in 0..(ty.list_len as usize)) {
+        let f = types.underlying(types.list_pool[(ty.list_start as usize) + i]);
+        if (f != TY_USIZE && f != TY_U32) { return 0; }
+    }
+    return ty.list_len;
+}
+
+fn ptx_element_layout(types: TypeStore, syms: []Symbol, sym_fields: []SymField, sym_variants: []SymVariant, t: TypeId) ?u64 {
+    let u = types.underlying(t);
+    let ty = types.items[u as usize];
+    if (ty.kind == .Array) {
+        _ = ptx_element_layout(types, syms, sym_fields, sym_variants, ty.a) ?? return null;
+    } else if (ty.kind == .Struct && (ty.a as usize) < syms.len()) {
+        let s = syms[ty.a as usize];
+        if (s.is_packed) { return null; }
+        for (fi in 0..(s.field_len as usize)) {
+            let fty = kir_struct_field_ty(types, u, sym_fields[(s.field_start as usize) + fi].ty);
+            _ = ptx_element_layout(types, syms, sym_fields, sym_variants, fty) ?? return null;
+        }
+    } else if ((ptx_scalar(types, u) == null && !ptx_half_pair(types, u) && !ptx_fragment_type(types, u)) || u == TY_BOOL) {
+        return null;
+    }
+    let lay = kir_type_layout_v(types, syms, sym_fields, sym_variants, u);
+    if (lay.size == 0) { return null; }
+    return lay.size;
+}
+
+fn ptx_slice_local(types: TypeStore, b: KirBody, id: u32) bool {
+    if (id == 0 || (id as usize) >= b.locals.len()) { return false; }
+    return types.items[types.underlying(b.locals[id as usize].ty) as usize].kind == .Slice;
+}
+
+fn ptx_local_array(types: TypeStore, b: KirBody, id: u32) bool {
+    if ((id as usize) >= b.locals.len()) { return false; }
+    let l = b.locals[id as usize];
+    return !l.is_workgroup && types.items[types.underlying(l.ty) as usize].kind == .Array;
+}
+
+fn ptx_tile_local(types: TypeStore, b: KirBody, id: u32) bool {
+    if ((id as usize) >= b.locals.len()) { return false; }
+    return types.items[types.underlying(b.locals[id as usize].ty) as usize].kind == .Tile;
+}
+
+fn ptx_tile_reg_kind(p: PtxCtx, id: u32) u8 {
+    return if ((id as usize) < p.tile_reg.len()) p.tile_reg[id as usize] else PTX_TREG_NONE;
+}
+
+fn ptx_tile_nregs(p: PtxCtx, types: TypeStore, b: KirBody, id: u32) u32 {
+    let rk = ptx_tile_reg_kind(p, id);
+    let ty = types.items[types.underlying(b.locals[id as usize].ty) as usize];
+    let el = types.underlying(ty.a);
+    let m = ty.b;
+    let n = ty.n as u32;
+    if (rk == PTX_TREG_ACC) { return if (n == 8) 4 else 8; }
+    if (rk == PTX_TREG_A) { return if (el == TY_I8) (if (n == 16) 2 else 4) else 4; }
+    if (rk == PTX_TREG_B) {
+        if (el == TY_I8) { return (if (m == 32) (2 as u32) else (1 as u32)) * (if (n == 16) (2 as u32) else (1 as u32)); }
+        return if (n == 16) 4 else 2;
+    }
+    return 0;
+}
+
+fn ptx_tile_slot(p: PtxCtx, id: u32) u32 {
+    return if ((id as usize) < p.tile_slot.len()) p.tile_slot[id as usize] else id;
+}
+
+fn ptx_place_space(p: PtxCtx, types: TypeStore, b: KirBody, base: u32) str {
+    if ((base as usize) < b.locals.len() && b.locals[base as usize].is_workgroup) { return "shared"; }
+    if ((base as usize) < p.shared_slice.len() && p.shared_slice[base as usize]) { return "shared"; }
+    if (ptx_local_array(types, b, base)) { return "local"; }
+    return "global";
+}
+
+fn ptx_addr_reg(p: PtxCtx, types: TypeStore, b: KirBody, base: u32) str {
+    return if (ptx_place_space(p, types, b, base) == "shared") "saddr" else "addr";
+}
+
+fn ptx_struct_field_offset(types: TypeStore, syms: []Symbol, sym_fields: []SymField, sym_variants: []SymVariant, sty: TypeId, field_idx: u32) (bool, u64, TypeId) {
+    let u = types.underlying(sty);
+    let ti = types.items[u as usize];
+    if (ti.kind != .Struct || (ti.a as usize) >= syms.len()) { return (false, 0, TY_NONE); }
+    let s = syms[ti.a as usize];
+    if (field_idx >= s.field_len) { return (false, 0, TY_NONE); }
+    var off: u64 = 0;
+    for (fi in 0..(s.field_len as usize)) {
+        let fty = kir_struct_field_ty(types, u, sym_fields[(s.field_start as usize) + fi].ty);
+        let lay = kir_type_layout_v(types, syms, sym_fields, sym_variants, fty);
+        let al: u64 = if (lay.align > 0) lay.align else 1;
+        off = (off + al - 1) & ~(al - 1);
+        if ((fi as u32) == field_idx) { return (true, off, fty); }
+        off += lay.size;
+    }
+    return (false, 0, TY_NONE);
+}
+
+fn ptx_indexed(p: mut PtxCtx, types: TypeStore, syms: []Symbol, sym_fields: []SymField, sym_variants: []SymVariant, b: KirBody, place: KirPlace) bool {
+    if (place.base_kind != .Local || place.nproj == 0 || (place.base as usize) >= b.locals.len()) { return false; }
+    let is_wg = b.locals[place.base as usize].is_workgroup;
+    let is_loc = ptx_local_array(types, b, place.base);
+    let is_sh = ptx_place_space(p, types, b, place.base) == "shared";
+    if (!ptx_slice_local(types, b, place.base) && !is_wg && !is_loc) { return false; }
+    var cur_ty = types.underlying(b.locals[place.base as usize].ty);
+    for (i in 0..(place.nproj as usize)) {
+        let container = types.items[cur_ty as usize];
+        let proj = b.projs[(place.first_proj as usize) + i];
+        if (container.kind == .Struct && proj.kind == .Field) {
+            let (ok_f, off, fty) = ptx_struct_field_offset(types, syms, sym_fields, sym_variants, cur_ty, proj.a);
+            if (!ok_f) { return false; }
+            cur_ty = types.underlying(fty);
+            if (is_sh) {
+                if (i == 0 && is_wg) { ptx_puts(mut p.out, fmt.str("  mov.u32 saddr, wg{}_{};\n", p.site, place.base)); }
+                if (off != 0) { ptx_puts(mut p.out, fmt.str("  add.u32 saddr, saddr, {};\n", off)); }
+            } else {
+                if (i == 0 && is_wg) { ptx_puts(mut p.out, fmt.str("  mov.u64 addr, wg{}_{};\n", p.site, place.base)); }
+                if (off != 0) { ptx_puts(mut p.out, fmt.str("  add.u64 addr, addr, {};\n", off)); }
+            }
+            continue;
+        }
+        let expect_arr = i > 0 || is_wg || is_loc;
+        if (expect_arr && container.kind != .Array) { return false; }
+        if (!expect_arr && container.kind != .Slice) { return false; }
+        if (proj.kind != .Index || types.underlying(b.locals[proj.a as usize].ty) != TY_USIZE) { return false; }
+        cur_ty = types.underlying(container.a);
+        let stride = ptx_element_layout(types, syms, sym_fields, sym_variants, cur_ty) ?? return false;
+        if (is_sh) {
+            if (i == 0) {
+                if (is_wg) {
+                    ptx_puts(mut p.out, fmt.str("  {{ .reg .u32 si; cvt.u32.u64 si, d{}; mov.u32 saddr, wg{}_{}; mad.lo.u32 saddr, si, {}, saddr; }}\n", proj.a, p.site, place.base, stride));
+                } else {
+                    ptx_puts(mut p.out, fmt.str("  {{ .reg .u32 si; cvt.u32.u64 si, d{}; cvt.u32.u64 saddr, d{}; mad.lo.u32 saddr, si, {}, saddr; }}\n", proj.a, place.base, stride));
+                }
+            } else {
+                ptx_puts(mut p.out, fmt.str("  {{ .reg .u32 si; cvt.u32.u64 si, d{}; mad.lo.u32 saddr, si, {}, saddr; }}\n", proj.a, stride));
+            }
+        } else if (i == 0) {
+            if (is_loc) {
+                ptx_puts(mut p.out, fmt.str("  mul.lo.u64 addr, d{}, {};\n  {{ .reg .u64 lb; mov.u64 lb, loc{}_{}; add.u64 addr, addr, lb; }}\n", proj.a, stride, p.site, place.base));
+            } else {
+                ptx_puts(mut p.out, fmt.str("  mul.lo.u64 addr, d{}, {};\n  add.u64 addr, addr, d{};\n", proj.a, stride, place.base));
+            }
+        } else {
+            ptx_puts(mut p.out, fmt.str("  mad.lo.u64 addr, d{}, {}, addr;\n", proj.a, stride));
+        }
+    }
+    return cur_ty == types.underlying(place.ty);
+}
+
+fn ptx_hex_u64(v: u64) str {
+    if (v == 0) { return "0x0"; }
+    let hex = "0123456789abcdef";
+    var rev = List[u8].new();
+    var x = v;
+    while (x > 0) {
+        rev.push(hex.bytes()[(x & 15) as usize]);
+        x >>= 4;
+    }
+    var out = List[u8].with_capacity(rev.len() + 2);
+    out.push(b'0');
+    out.push(b'x');
+    var i = rev.len();
+    while (i > 0) {
+        i -= 1;
+        out.push(rev[i]);
+    }
+    return str.from_utf8(out[..]) catch "0x0";
+}
+
+fn ptx_operand(p: mut PtxCtx, types: TypeStore, syms: []Symbol, sym_fields: []SymField, sym_variants: []SymVariant, b: KirBody, op: KirOperand, reg: u32) bool {
+    let oty = types.underlying(op.value_type());
+    if (ptx_half_pair(types, oty)) {
+        let q = match (op) { .Copy(c) => c.place, .Move(mv) => mv.place, _ => return false };
+        if (q.base_kind != .Local) { return false; }
+        if (q.nproj == 0) {
+            if (b.locals[q.base as usize].is_workgroup) {
+                ptx_puts(mut p.out, fmt.str("  ld.shared.b32 r{}, [wg{}_{}];\n", reg, p.site, q.base));
+            } else {
+                ptx_puts(mut p.out, fmt.str("  mov.b32 r{}, r{};\n", reg, q.base));
+            }
+        } else if (ptx_indexed(mut p, types, syms, sym_fields, sym_variants, b, q)) {
+            ptx_puts(mut p.out, fmt.str("  ld.{}.b32 r{}, [{}];\n", ptx_place_space(p, types, b, q.base), reg, ptx_addr_reg(p, types, b, q.base)));
+        } else {
+            return false;
+        }
+        return true;
+    }
+    let sc = ptx_scalar(types, oty) ?? return false;
+    let w = ptx_width(types, oty);
+    let r = ptx_bank(types, oty);
+    match (op) {
+        .ConstInt(ci) => {
+            if (oty == TY_BF16) { return false; }
+            if (oty == TY_F16) {
+                let h = i64_bits(ci.val) & 0xFFFF;
+                ptx_puts(mut p.out, fmt.str("  mov.b32 r{}, {};\n", reg, ptx_hex_u64(h)));
+                return true;
+            }
+            if (oty == TY_F32) {
+                let f64v = unsafe { bitcast[f64](i64_bits(ci.val)) };
+                let bits = (unsafe { bitcast[u32](f64v as f32) }) as u64;
+                ptx_puts(mut p.out, fmt.str("  mov.b32 r{}, {};\n", reg, ptx_hex_u64(bits)));
+                return true;
+            }
+            if (oty == TY_F64) {
+                ptx_puts(mut p.out, fmt.str("  mov.b64 d{}, {};\n", reg, ptx_hex_u64(i64_bits(ci.val))));
+                return true;
+            }
+            let raw = i64_bits(ci.val);
+            let bits: u64 = if (w == 32) (raw & 0xFFFFFFFF) else raw;
+            ptx_puts(mut p.out, fmt.str("  mov.b{} {}{}, {};\n", w, r, reg, ptx_hex_u64(bits)));
+            return true;
+        },
+        .ConstBool(cb) => {
+            ptx_puts(mut p.out, fmt.str("  mov.b32 r{}, {};\n", reg, if (cb.val) "0x1" else "0x0"));
+            return true;
+        },
+        .Copy(_), .Move(_) => {},
+    }
+    let q = match (op) { .Copy(c) => c.place, .Move(mv) => mv.place, _ => return false };
+    if (q.base_kind != .Local) { return false; }
+    if (q.nproj == 0) {
+        if (b.locals[q.base as usize].is_workgroup) {
+            ptx_puts(mut p.out, fmt.str("  ld.shared.{} {}{}, [wg{}_{}];\n", ptx_memory_type(types, oty), r, reg, p.site, q.base));
+        } else {
+            ptx_puts(mut p.out, fmt.str("  mov.b{} {}{}, {}{};\n", w, r, reg, r, q.base));
+        }
+    } else if (q.nproj == 1 && ptx_fragment_type(types, b.locals[q.base as usize].ty) &&
+               b.projs[q.first_proj as usize].kind == .Field && b.projs[q.first_proj as usize].a < 4) {
+        ptx_puts(mut p.out, fmt.str("  mov.b32 r{}, v{}_{};\n", reg, q.base, b.projs[q.first_proj as usize].a));
+    } else if (q.nproj == 1 && ptx_half_pair(types, b.locals[q.base as usize].ty) &&
+               b.projs[q.first_proj as usize].kind == .Field && b.projs[q.first_proj as usize].a < 2) {
+        if (b.projs[q.first_proj as usize].a == 0) {
+            ptx_puts(mut p.out, fmt.str("  and.b32 r{}, r{}, 0xffff;\n", reg, q.base));
+        } else {
+            ptx_puts(mut p.out, fmt.str("  shr.u32 r{}, r{}, 16;\n", reg, q.base));
+        }
+    } else if (!p.helper && p.site == 0 && q.base == b.num_params && q.nproj == 1 &&
+               b.projs[q.first_proj as usize].kind == .Tuple) {
+        let axis = b.projs[q.first_proj as usize].a;
+        ptx_puts(mut p.out, fmt.str("  cvt.{}.u32 {}{}, coord{};\n", sc, r, reg, axis));
+    } else if (ptx_indexed(mut p, types, syms, sym_fields, sym_variants, b, q)) {
+        ptx_puts(mut p.out, fmt.str("  ld.{}.{} {}{}, [{}];\n", ptx_place_space(p, types, b, q.base), ptx_memory_type(types, oty), r, reg, ptx_addr_reg(p, types, b, q.base)));
+    } else {
+        return false;
+    }
+    return true;
+}
+
+fn ptx_binary(p: mut PtxCtx, types: TypeStore, tok: TokKind, t: TypeId, a: u32, bv: u32) bool {
+    let ty = ptx_scalar(types, t) ?? return false;
+    let fp = ty.bytes()[0] == b'f';
+    let r = ptx_bank(types, t);
+    let w = ptx_width(types, t);
+    if (tok == .Slash) {
+        if (!fp) {
+            ptx_puts(mut p.out, fmt.str("  setp.eq.{} pred, {}{}, 0;\n  @pred bra bounds_error;\n", ty, r, bv));
+            if (ty.bytes()[0] == b's') {
+                let min_lit = if (w == 32) "-2147483648" else "-9223372036854775808";
+                ptx_puts(mut p.out, fmt.str("  setp.eq.{} pred, {}{}, {};\n  setp.eq.and.{} pred, {}{}, -1, pred;\n  @pred bra bounds_error;\n", ty, r, a, min_lit, ty, r, bv));
+            }
+            ptx_puts(mut p.out, fmt.str("  div.{} {}{}, {}{}, {}{};\n", ty, r, a, r, a, r, bv));
+            return true;
+        }
+        ptx_puts(mut p.out, fmt.str("  div.rn.{} {}{}, {}{}, {}{};\n", ty, r, a, r, a, r, bv));
+        return true;
+    }
+    if (tok == .Percent) {
+        if (fp) { return false; }
+        ptx_puts(mut p.out, fmt.str("  setp.eq.{} pred, {}{}, 0;\n  @pred bra bounds_error;\n", ty, r, bv));
+        if (ty.bytes()[0] == b's') {
+            let min_lit = if (w == 32) "-2147483648" else "-9223372036854775808";
+            ptx_puts(mut p.out, fmt.str("  setp.eq.{} pred, {}{}, {};\n  setp.eq.and.{} pred, {}{}, -1, pred;\n  @pred bra bounds_error;\n", ty, r, a, min_lit, ty, r, bv));
+        }
+        ptx_puts(mut p.out, fmt.str("  rem.{} {}{}, {}{}, {}{};\n", ty, r, a, r, a, r, bv));
+        return true;
+    }
+    if (tok == .Shl || tok == .Shr) {
+        if (fp) { return false; }
+        if (w == 64) {
+            ptx_puts(mut p.out, fmt.str("  setp.ge.u64 pred, d{}, 64;\n  @pred bra bounds_error;\n", bv));
+            if (tok == .Shl) {
+                ptx_puts(mut p.out, fmt.str("  {{ .reg .u32 sh; cvt.u32.u64 sh, d{}; shl.b64 d{}, d{}, sh; }}\n", bv, a, a));
+            } else {
+                let sfx = if (ty.bytes()[0] == b's') "s64" else "u64";
+                ptx_puts(mut p.out, fmt.str("  {{ .reg .u32 sh; cvt.u32.u64 sh, d{}; shr.{} d{}, d{}, sh; }}\n", bv, sfx, a, a));
+            }
+        } else {
+            ptx_puts(mut p.out, fmt.str("  setp.ge.u32 pred, r{}, 32;\n  @pred bra bounds_error;\n", bv));
+            if (tok == .Shl) {
+                ptx_puts(mut p.out, fmt.str("  shl.b32 r{}, r{}, r{};\n", a, a, bv));
+            } else {
+                let sfx = if (ty.bytes()[0] == b's') "s32" else "u32";
+                ptx_puts(mut p.out, fmt.str("  shr.{} r{}, r{}, r{};\n", sfx, a, a, bv));
+            }
+        }
+        return true;
+    }
+    var op_s = "";
+    var cmp = false;
+    var bits = false;
+    match (tok) {
+        .Plus, .PlusPct => { op_s = if (fp) "add.rn" else "add"; },
+        .Minus, .MinusPct => { op_s = if (fp) "sub.rn" else "sub"; },
+        .Star, .StarPct => { op_s = if (fp) "mul.rn" else "mul.lo"; },
+        .Amp, .AmpAmp => { op_s = "and"; bits = true; },
+        .Pipe, .PipePipe => { op_s = "or"; bits = true; },
+        .Caret => { op_s = "xor"; bits = true; },
+        .EqEq => { op_s = "eq"; cmp = true; },
+        .BangEq => { op_s = if (fp) "neu" else "ne"; cmp = true; },
+        .Lt => { op_s = "lt"; cmp = true; },
+        .LtEq => { op_s = "le"; cmp = true; },
+        .Gt => { op_s = "gt"; cmp = true; },
+        .GtEq => { op_s = "ge"; cmp = true; },
+        _ => return false,
+    }
+    if (cmp) {
+        ptx_puts(mut p.out, fmt.str("  setp.{}.{} pred, {}{}, {}{};\n  selp.u32 r{}, 1, 0, pred;\n", op_s, ty, r, a, r, bv, a));
+    } else {
+        let eff_ty = if (bits) (if (w == 32) "b32" else "b64") else ty;
+        ptx_puts(mut p.out, fmt.str("  {}.{} {}{}, {}{}, {}{};\n", op_s, eff_ty, r, a, r, a, r, bv));
+    }
+    return true;
+}
+
+fn ptx_convert(p: mut PtxCtx, types: TypeStore, from_raw: TypeId, to_raw: TypeId, is_bits: bool, reg: u32) bool {
+    let from = types.underlying(from_raw);
+    let to = types.underlying(to_raw);
+    let src = ptx_scalar(types, from) ?? return false;
+    let dst = ptx_scalar(types, to) ?? return false;
+    if (ptx_narrow_storage(types, to) || ptx_narrow_storage(types, from)) {
+        if (from == to) { return true; }
+        if (from == TY_F32 && to == TY_F16 && !is_bits) {
+            ptx_puts(mut p.out, fmt.str("  {{ .reg .b16 h; cvt.rn.f16.f32 h, r{}; cvt.u32.u16 r{}, h; }}\n", reg, reg));
+            return true;
+        }
+        if (from == TY_F64 && to == TY_F16 && !is_bits) {
+            ptx_puts(mut p.out, fmt.str("  {{ .reg .b16 h; cvt.rn.f16.f64 h, d{}; cvt.u32.u16 r{}, h; }}\n", reg, reg));
+            return true;
+        }
+        if (to == TY_I8 && (from == TY_U32 || from == TY_I32 || from == TY_U8)) {
+            ptx_puts(mut p.out, fmt.str("  cvt.s32.s8 r{}, r{};\n", reg, reg));
+            return true;
+        }
+        if (from == TY_U16 && to == TY_U32 && !is_bits) { return true; }
+        if (to != TY_F32 || is_bits) { return false; }
+        if (from == TY_F16) {
+            ptx_puts(mut p.out, fmt.str("  {{ .reg .b16 h; cvt.u16.u32 h, r{}; cvt.f32.f16 r{}, h; }}\n", reg, reg));
+        } else if (from == TY_BF16) {
+            ptx_puts(mut p.out, fmt.str("  shl.b32 r{}, r{}, 16;\n", reg, reg));
+        } else {
+            ptx_puts(mut p.out, fmt.str("  cvt.rn.f32.s32 r{}, r{};\n", reg, reg));
+        }
+        return true;
+    }
+    if (to == TY_U8 || (from == TY_U8 && is_bits)) { return from == to; }
+    if (is_bits) { return ptx_width(types, from) == ptx_width(types, to); }
+    if (from == to) { return true; }
+    var round = "";
+    if (dst.bytes()[0] == b'f') {
+        if (src.bytes()[0] != b'f' || ptx_width(types, to) < ptx_width(types, from)) { round = ".rn"; }
+    } else if (src.bytes()[0] == b'f') {
+        round = ".rzi";
+    } else if (ptx_width(types, from) == ptx_width(types, to)) {
+        return true;
+    }
+    ptx_puts(mut p.out, fmt.str("  cvt{}.{}.{} {}{}, {}{};\n", round, dst, src, ptx_bank(types, to), reg, ptx_bank(types, from), reg));
+    return true;
+}
+
+fn ptx_fragment_lane(p: mut PtxCtx, types: TypeStore, syms: []Symbol, sym_fields: []SymField, sym_variants: []SymVariant, b: KirBody, op: KirOperand, lane: u32, reg: u32) bool {
+    if (!ptx_fragment_type(types, op.value_type())) { return false; }
+    let q = match (op) { .Copy(c) => c.place, .Move(mv) => mv.place, _ => return false };
+    if (q.base_kind != .Local) { return false; }
+    if (q.nproj == 0) {
+        ptx_puts(mut p.out, fmt.str("  mov.b32 r{}, v{}_{};\n", reg, q.base, lane));
+    } else if (ptx_indexed(mut p, types, syms, sym_fields, sym_variants, b, q)) {
+        ptx_puts(mut p.out, fmt.str("  ld.{}.b32 r{}, [{}+{}];\n", ptx_place_space(p, types, b, q.base), reg, ptx_addr_reg(p, types, b, q.base), lane * 4));
+    } else {
+        return false;
+    }
+    return true;
+}
+
+fn ptx_callee_mod_name(kir: KirModule, checked: CheckedProgram, prog: Program, callee_fn: u32) (bool, str, str) {
+    if ((callee_fn as usize) >= kir.bodies.len()) { return (false, "", ""); }
+    let sid = kir.bodies[callee_fn as usize].sym_id;
+    if (sid == SYM_NONE || (sid as usize) >= checked.syms.len()) { return (false, "", ""); }
+    let sym = checked.syms[sid as usize];
+    if ((sym.mod_id as usize) >= prog.modules.len()) { return (false, "", ""); }
+    return (true, prog.modules[sym.mod_id as usize].import_path, sym.name);
+}
+
+fn ptx_is_std_math_fn(kir: KirModule, checked: CheckedProgram, prog: Program, callee_fn: u32, want: str) bool {
+    let (ok, mp, nm) = ptx_callee_mod_name(kir, checked, prog, callee_fn);
+    return ok && mp == "std/math" && nm == want;
+}
+
+fn ptx_is_std_target_fn(kir: KirModule, checked: CheckedProgram, prog: Program, callee_fn: u32, want: str) bool {
+    let (ok, mp, nm) = ptx_callee_mod_name(kir, checked, prog, callee_fn);
+    return ok && mp == "std/target" && nm == want;
+}
+
+fn ptx_math_name_to_inst(name: str, args_len: u32) ?str {
+    if (args_len == 1) {
+        if (name == "sqrt")  { return "sqrt.rn.f32"; }
+        if (name == "rsqrt") { return "rsqrt.approx.f32"; }
+        if (name == "sin")   { return "sin.approx.f32"; }
+        if (name == "cos")   { return "cos.approx.f32"; }
+        if (name == "abs")   { return "abs.f32"; }
+        if (name == "floor") { return "cvt.rmi.f32.f32"; }
+        if (name == "ceil")  { return "cvt.rpi.f32.f32"; }
+        if (name == "trunc") { return "cvt.rzi.f32.f32"; }
+        if (name == "round") { return "cvt.rni.f32.f32"; }
+        if (name == "log2")  { return "lg2.approx.f32"; }
+        if (name == "log")   { return "log"; }
+        if (name == "exp")   { return "exp"; }
+        if (name == "exp2")  { return "ex2.approx.f32"; }
+    } else if (args_len == 2) {
+        if (name == "min")      { return "min.f32"; }
+        if (name == "max")      { return "max.f32"; }
+        if (name == "copysign") { return "copysign"; }
+        if (name == "pow")      { return "pow"; }
+    } else if (args_len == 3) {
+        if (name == "fma") { return "fma.rn.f32"; }
+    }
+    return null;
+}
+
+fn ptx_math_instruction(kir: KirModule, checked: CheckedProgram, prog: Program, callee_fn: u32, args_len: u32, ret_ty: TypeId) ?str {
+    if (kir.types.underlying(ret_ty) != TY_F32) { return null; }
+    let (ok, mp, name) = ptx_callee_mod_name(kir, checked, prog, callee_fn);
+    if (!ok || mp != "std/math") { return null; }
+    return ptx_math_name_to_inst(name, args_len);
+}
+
+fn ptx_eval_const_op(known: []bool, val: []u64, op: KirOperand) ?u64 {
+    match (op) {
+        .ConstBool(cb) => return if (cb.val) 1 else 0,
+        .ConstInt(ci) => { if (ci.val >= 0) { return ci.val as u64; } return null; },
+        .Copy(c) => {
+            if (c.place.base_kind == .Local && c.place.nproj == 0 && (c.place.base as usize) < known.len() && known[c.place.base as usize]) {
+                return val[c.place.base as usize];
+            }
+            return null;
+        },
+        .Move(mv) => {
+            if (mv.place.base_kind == .Local && mv.place.nproj == 0 && (mv.place.base as usize) < known.len() && known[mv.place.base as usize]) {
+                return val[mv.place.base as usize];
+            }
+            return null;
+        },
+        _ => return null,
+    }
+}
+
+// Compute blocks reachable from block 0 after folding compile-time branches on
+// `std/target.ptx_sm()` and `std/target.metal_version()`.
+// `const_cond[bb]`: 0 = dynamic, 1 = always true, 2 = always false.
+fn ptx_compute_reachable(kir: KirModule, checked: CheckedProgram, prog: Program, b: KirBody, target_sm: u32) (List[bool], List[u8]) {
+    let nb = b.blocks.len();
+    let nl = b.locals.len();
+    var reach = List[bool].with_capacity(nb);
+    var const_cond = List[u8].with_capacity(nb);
+    for (_ in 0..nb) { reach.push(false); const_cond.push(0); }
+    if (nb == 0) { return (move reach, move const_cond); }
+
+    var writes = List[u32].with_capacity(nl);
+    var known = List[bool].with_capacity(nl);
+    var val = List[u64].with_capacity(nl);
+    for (_ in 0..nl) { writes.push(0); known.push(false); val.push(0); }
+    for (blk in b.blocks) {
+        for (st in blk.stmts) {
+            if let (.Assign(a) = st.kind) {
+                if (a.dst.base_kind == .Local && a.dst.nproj == 0 && (a.dst.base as usize) < nl) {
+                    writes[a.dst.base as usize] += 1;
+                }
+            }
+        }
+        if let (.Call(cl) = blk.term) {
+            if (cl.dst.base_kind == .Local && cl.dst.nproj == 0 && (cl.dst.base as usize) < nl) {
+                writes[cl.dst.base as usize] += 1;
+            }
+        }
+    }
+
+    var queue = List[usize].new();
+    reach[0] = true;
+    queue.push(0);
+    var qh: usize = 0;
+    while (qh < queue.len()) {
+        let bi = queue[qh];
+        qh += 1;
+        for (st in b.blocks[bi].stmts) {
+            if let (.Assign(a) = st.kind) {
+                if (a.dst.base_kind != .Local || a.dst.nproj != 0 || (a.dst.base as usize) >= nl) { continue; }
+                let dst = a.dst.base as usize;
+                if (writes[dst] != 1) { continue; }
+                match (a.rvalue) {
+                    .Use(u) => {
+                        if let (v = ptx_eval_const_op(known[..], val[..], u.op)) { known[dst] = true; val[dst] = v; }
+                    },
+                    .Cast(c) => {
+                        if let (v = ptx_eval_const_op(known[..], val[..], c.val)) { known[dst] = true; val[dst] = v; }
+                    },
+                    .Unary(u) => {
+                        if (u.op == .Bang) {
+                            if let (v = ptx_eval_const_op(known[..], val[..], u.val)) { known[dst] = true; val[dst] = if (v != 0) 0 else 1; }
+                        }
+                    },
+                    .Binary(bin) => {
+                        if let (av = ptx_eval_const_op(known[..], val[..], bin.lhs)) {
+                            if let (bv = ptx_eval_const_op(known[..], val[..], bin.rhs)) {
+                                var ok = true;
+                                var r: u64 = 0;
+                                match (bin.op) {
+                                    .EqEq => { r = if (av == bv) 1 else 0; },
+                                    .BangEq => { r = if (av != bv) 1 else 0; },
+                                    .Lt => { r = if (av < bv) 1 else 0; },
+                                    .LtEq => { r = if (av <= bv) 1 else 0; },
+                                    .Gt => { r = if (av > bv) 1 else 0; },
+                                    .GtEq => { r = if (av >= bv) 1 else 0; },
+                                    .Amp => { r = av & bv; },
+                                    .Pipe => { r = av | bv; },
+                                    _ => { ok = false; },
+                                }
+                                if (ok) { known[dst] = true; val[dst] = r; }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        match (b.blocks[bi].term) {
+            .Goto(g) => {
+                let t = g.target as usize;
+                if (t < nb && !reach[t]) { reach[t] = true; queue.push(t); }
+            },
+            .Call(cl) => {
+                if (cl.callee_extern == null && cl.dst.base_kind == .Local && cl.dst.nproj == 0 && (cl.dst.base as usize) < nl && writes[cl.dst.base as usize] == 1) {
+                    if (ptx_is_std_target_fn(kir, checked, prog, cl.callee_fn, "ptx_sm")) {
+                        known[cl.dst.base as usize] = true;
+                        val[cl.dst.base as usize] = target_sm as u64;
+                    } else if (ptx_is_std_target_fn(kir, checked, prog, cl.callee_fn, "metal_version")) {
+                        known[cl.dst.base as usize] = true;
+                        val[cl.dst.base as usize] = 0;
+                    }
+                }
+                let t = cl.next_bb as usize;
+                if (t < nb && !reach[t]) { reach[t] = true; queue.push(t); }
+            },
+            .Branch(br) => {
+                if let (cv = ptx_eval_const_op(known[..], val[..], br.cond)) {
+                    const_cond[bi] = if (cv != 0) 1 else 2;
+                    let nxt = (if (cv != 0) br.true_bb else br.false_bb) as usize;
+                    if (nxt < nb && !reach[nxt]) { reach[nxt] = true; queue.push(nxt); }
+                } else {
+                    let t1 = br.true_bb as usize;
+                    let t2 = br.false_bb as usize;
+                    if (t1 < nb && !reach[t1]) { reach[t1] = true; queue.push(t1); }
+                    if (t2 < nb && !reach[t2]) { reach[t2] = true; queue.push(t2); }
+                }
+            },
+            _ => {},
+        }
+    }
+    return (move reach, move const_cond);
+}
