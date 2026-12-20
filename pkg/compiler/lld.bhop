@@ -292,13 +292,171 @@ fn elf32_phdr(out: mut List[u8], p_type: u32, p_offset: u32, p_vaddr: u32, p_pad
     elf_u32(mut out, p_align);
 }
 
-/// Link one or more ARM EABI ELF32 `.o` objects into a bootable `ET_EXEC` ELF32 (or raw `.bin`).
+fn map_has_bool(m: Map[str, bool], k: str) bool {
+    if let (v = m.get_ref(k)) { return *v; }
+    return false;
+}
+
+fn is_ar_archive(b: []u8) bool {
+    if (b.len() < 8) { return false; }
+    return b[0] == 33 && b[1] == 60 && b[2] == 97 && b[3] == 114 &&
+        b[4] == 99 && b[5] == 104 && b[6] == 62 && b[7] == 10; // "!<arch>\n"
+}
+
+fn parse_ar_decimal(b: []u8, start: usize, len: usize) ?usize {
+    var acc: usize = 0;
+    var saw = false;
+    for (i in start..(start + len)) {
+        if (i >= b.len()) { break; }
+        let c = b[i];
+        if (c == 32) { continue; } // space padding
+        if (c < 48 || c > 57) { return null; }
+        acc = acc * 10 + ((c - 48) as usize);
+        saw = true;
+    }
+    if (!saw) { return null; }
+    return acc;
+}
+
+fn extract_ar_members(inp: LldInput) List[LldInput] ! LldError {
+    var out = List[LldInput].new();
+    var pos: usize = 8;
+    let total = inp.bytes.len();
+    var ext_names = List[u8].new();
+    while (pos + 60 <= total) {
+        if (inp.bytes[pos + 58] != 96 || inp.bytes[pos + 59] != 10) {
+            fail LldError{ message = fmt.str("{}: malformed ar member header at offset {}", inp.name, pos) };
+        }
+        let msize = parse_ar_decimal(inp.bytes[..], pos + 48, 10) ?? fail LldError{
+            message = fmt.str("{}: invalid ar member size at offset {}", inp.name, pos),
+        };
+        let data_start = pos + 60;
+        let data_end = data_start + msize;
+        if (data_end > total) {
+            fail LldError{ message = fmt.str("{}: truncated ar member at offset {}", inp.name, pos) };
+        }
+        // Member name field [pos .. pos + 16)
+        let c0 = inp.bytes[pos];
+        let c1 = inp.bytes[pos + 1];
+        if (c0 == 47 && c1 == 32) {
+            // "/" GNU symbol index: skip
+        } else if (c0 == 47 && c1 == 47) {
+            // "//" GNU extended filename table
+            ext_names = List[u8].with_capacity(msize);
+            for (k in data_start..data_end) { ext_names.push(inp.bytes[k]); }
+        } else if (msize >= 52 && inp.bytes[data_start] == 0x7F && inp.bytes[data_start + 1] == 69 &&
+            inp.bytes[data_start + 2] == 76 && inp.bytes[data_start + 3] == 70) {
+            var mname = inp.name;
+            if (c0 == 47 && c1 >= 48 && c1 <= 57) {
+                if let (noff = parse_ar_decimal(inp.bytes[..], pos + 1, 15)) {
+                    if (noff < ext_names.len()) {
+                        var nend = noff;
+                        while (nend < ext_names.len() && ext_names[nend] != 47 && ext_names[nend] != 10 && ext_names[nend] != 0) {
+                            nend += 1;
+                        }
+                        let sub = str.from_utf8(ext_names[noff..nend]) catch "";
+                        mname = fmt.str("{}({})", inp.name, sub);
+                    }
+                }
+            } else {
+                var nend = pos;
+                while (nend < pos + 16 && inp.bytes[nend] != 47 && inp.bytes[nend] != 32) { nend += 1; }
+                let sub = str.from_utf8(inp.bytes[pos..nend]) catch "";
+                mname = fmt.str("{}({})", inp.name, sub);
+            }
+            var mbytes = List[u8].with_capacity(msize);
+            for (k in data_start..data_end) { mbytes.push(inp.bytes[k]); }
+            out.push(LldInput{ name = mname, bytes = move mbytes });
+        }
+        pos = data_end;
+        if ((pos & 1) != 0) { pos += 1; } // 2-byte alignment between ar members
+    }
+    return move out;
+}
+
+fn record_obj_symbols(obj: ParsedObj, defined: mut Map[str, bool], needed: mut List[str]) {
+    for (sym in obj.syms) {
+        if (sym.name.byte_len() == 0) { continue; }
+        let bind = sym.st_info >> 4;
+        if (sym.st_shndx == 0) {
+            if (bind == 1 || bind == 2) { needed.push(sym.name); }
+        } else if (sym.st_shndx < 0xFF00) {
+            if (bind == 1 || bind == 2) { _ = defined.insert(sym.name, true); }
+        }
+    }
+}
+
+/// Link one or more ARM EABI ELF32 `.o` objects (and `.a` static archives) into
+/// a bootable `ET_EXEC` ELF32 (or raw `.bin`).
 pub fn link_elf32(cfg: LldConfig) List[u8] ! LldError {
     if (cfg.inputs.len() == 0) { fail LldError{ message = "no input object files" }; }
 
-    var objs = List[ParsedObj].with_capacity(cfg.inputs.len());
+    var objs = List[ParsedObj].new();
+    var obj_bytes = List[List[u8]].new();
+    var ar_objs = List[ParsedObj].new();
+    var ar_bytes = List[List[u8]].new();
+    var ar_used = List[bool].new();
+    var defined = Map[str, bool].new();
+    var needed = List[str].new();
+    needed.push(cfg.entry);
+
+    // Synthesized linker symbols count as already defined.
+    for (sn in [_]str{ "_sdata", "_edata", "_sidata", "_sbss", "_ebss", "_estack", "__stack_top" }) {
+        _ = defined.insert(sn, true);
+    }
+
     for (inp in cfg.inputs) {
-        objs.push(try parse_elf32_obj(inp));
+        if (is_ar_archive(inp.bytes[..])) {
+            let members = try extract_ar_members(inp);
+            for (m in members) {
+                let parsed = try parse_elf32_obj(m);
+                ar_objs.push(move parsed);
+                var cp = List[u8].with_capacity(m.bytes.len());
+                for (bt in m.bytes) { cp.push(bt); }
+                ar_bytes.push(move cp);
+                ar_used.push(false);
+            }
+        } else {
+            let parsed = try parse_elf32_obj(inp);
+            record_obj_symbols(parsed, mut defined, mut needed);
+            objs.push(move parsed);
+            var cp = List[u8].with_capacity(inp.bytes.len());
+            for (bt in inp.bytes) { cp.push(bt); }
+            obj_bytes.push(move cp);
+        }
+    }
+
+    // Demand-driven fixed-point extraction from `.a` archives.
+    var progress = ar_objs.len() > 0;
+    while (progress) {
+        progress = false;
+        for (ai in 0..ar_objs.len()) {
+            if (ar_used[ai]) { continue; }
+            var want = false;
+            for (sym in ar_objs[ai].syms) {
+                if (sym.st_shndx == 0 || sym.st_shndx >= 0xFF00 || sym.name.byte_len() == 0) { continue; }
+                let bind = sym.st_info >> 4;
+                if (bind != 1 && bind != 2) { continue; }
+                if (map_has_bool(defined, sym.name)) { continue; }
+                for (n in needed) {
+                    if (n == sym.name) { want = true; break; }
+                }
+                if (want) { break; }
+            }
+            if (want) {
+                ar_used[ai] = true;
+                progress = true;
+                record_obj_symbols(ar_objs[ai], mut defined, mut needed);
+                // Re-parse or copy bytes to append to `objs`
+                var mbytes = List[u8].with_capacity(ar_bytes[ai].len());
+                for (bt in ar_bytes[ai]) { mbytes.push(bt); }
+                let mparsed = try parse_elf32_obj(LldInput{ name = ar_objs[ai].name, bytes = move mbytes });
+                objs.push(move mparsed);
+                var cp = List[u8].with_capacity(ar_bytes[ai].len());
+                for (bt in ar_bytes[ai]) { cp.push(bt); }
+                obj_bytes.push(move cp);
+            }
+        }
     }
 
     // 1. Assign Flash and RAM addresses.
@@ -390,10 +548,10 @@ pub fn link_elf32(cfg: LldConfig) List[u8] ! LldError {
             let dst_off = (s.lma - cfg.flash_origin) as usize;
             let src_off = s.sh_offset as usize;
             let sz = s.sh_size as usize;
-            if (src_off + sz > cfg.inputs[oi].bytes.len()) {
+            if (src_off + sz > obj_bytes[oi].len()) {
                 fail LldError{ message = fmt.str("{}: section {} truncated", objs[oi].name, s.name) };
             }
-            for (k in 0..sz) { flash_img[dst_off + k] = cfg.inputs[oi].bytes[src_off + k]; }
+            for (k in 0..sz) { flash_img[dst_off + k] = obj_bytes[oi][src_off + k]; }
         }
     }
 
