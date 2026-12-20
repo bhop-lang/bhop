@@ -1,5 +1,5 @@
 /* Shared fallback for arithmetic sites without a source location. */
-_Noreturn void bhop_aot_integer_overflow(void)
+BHOP_RT_WEAK _Noreturn void bhop_aot_integer_overflow(void)
 {
     bhop_panic("integer-overflow", "arithmetic overflow", "<aot>", 0, 0);
 }
@@ -74,7 +74,7 @@ overflow:
 
 /* Scalar register conversions. Bits 0..7 carry width, bit 8 marks unsigned
    values, and bit 9 restricts the destination to Unicode scalar values. */
-uint64_t bhop_aot_integer_cast(uint64_t bits, uint32_t src, uint32_t dst,
+BHOP_RT_WEAK uint64_t bhop_aot_integer_cast(uint64_t bits, uint32_t src, uint32_t dst,
                               const char *file, uint32_t line, uint32_t col)
 {
     unsigned sw = src & 255, dw = dst & 255;
@@ -89,7 +89,7 @@ uint64_t bhop_aot_integer_cast(uint64_t bits, uint32_t src, uint32_t dst,
     return (uint64_t)value;
 }
 
-uint64_t bhop_aot_enum_cast(uint64_t value, const uint8_t *tags, size_t count,
+BHOP_RT_WEAK uint64_t bhop_aot_enum_cast(uint64_t value, const uint8_t *tags, size_t count,
                            const char *file, uint32_t line, uint32_t col)
 {
     for (size_t i = 0; i < count; i++) {
@@ -101,7 +101,7 @@ uint64_t bhop_aot_enum_cast(uint64_t value, const uint8_t *tags, size_t count,
     bhop_panic("conversion-out-of-range", "no variant has this value", file, line, col);
 }
 
-void bhop_native_slice_swap(void *data, size_t i, size_t j, size_t elem_size)
+BHOP_RT_WEAK void bhop_native_slice_swap(void *data, size_t i, size_t j, size_t elem_size)
 {
     if (i == j || elem_size == 0)
         return;
@@ -120,7 +120,7 @@ void bhop_native_slice_swap(void *data, size_t i, size_t j, size_t elem_size)
 
 /* ---- Cooperative matrix tile CPU reference helpers (spec 12.5) ------------- */
 
-void bhop_native_tile_fill(void *dst, uint32_t cnt, uint32_t esz, uint32_t bits)
+BHOP_RT_WEAK void bhop_native_tile_fill(void *dst, uint32_t cnt, uint32_t esz, uint32_t bits)
 {
     if (esz == 1u) {
         memset(dst, (int)(bits & 0xffu), cnt);
@@ -318,12 +318,12 @@ void bhop_native_tile_scale_mask(void *dst, const void *src, uint64_t qr0, uint6
     }
 }
 
-uint8_t bhop_checked_mul_i64(int64_t a, int64_t b, int64_t *out)
+BHOP_RT_WEAK uint8_t bhop_checked_mul_i64(int64_t a, int64_t b, int64_t *out)
 {
     return __builtin_mul_overflow(a, b, out) ? 1u : 0u;
 }
 
-uint8_t bhop_checked_mul_u64(uint64_t a, uint64_t b, uint64_t *out)
+BHOP_RT_WEAK uint8_t bhop_checked_mul_u64(uint64_t a, uint64_t b, uint64_t *out)
 {
     return __builtin_mul_overflow(a, b, out) ? 1u : 0u;
 }
