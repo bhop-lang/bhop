@@ -284,6 +284,7 @@ int main(int argc, char **argv)
 
     hasher_init(&hash, 0);
     collect("../lib/std", "std");
+    collect("../lib/runtime", "lib_runtime");
     collect("../runtime", "runtime");
     add_blob("runtime/libbhop_rt.a", argv[3]);
     collect("../pkg", "pkg");

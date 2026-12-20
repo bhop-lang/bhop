@@ -7,18 +7,20 @@
 #define _GNU_SOURCE                 /* pipe2, posix_spawn_file_actions_addchdir_np */
 #include <stddef.h>
 
-/* The command line, which the runtime's `main` keeps. */
-extern int bhop_argc;
-extern char **bhop_argv;
-
 #ifdef _WIN32
 #define BHOP_SHIM_WEAK
 #else
 #define BHOP_SHIM_WEAK __attribute__((weak))
 #endif
 
+#ifndef BHOP_SELF_HOSTED_RT
+/* The command line, which the C seed runtime's `main` keeps. */
+extern int bhop_argc;
+extern char **bhop_argv;
+
 BHOP_SHIM_WEAK int bhop_std_os_argc(void) { return bhop_argc; }
 BHOP_SHIM_WEAK const char *bhop_std_os_arg(int i) { return i >= 0 && i < bhop_argc ? bhop_argv[i] : NULL; }
+#endif
 
 #ifndef _WIN32
 #include <errno.h>
