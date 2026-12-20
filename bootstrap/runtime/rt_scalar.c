@@ -78,7 +78,7 @@ void bhop_case_map(uint32_t c, bool upper, uint64_t *out)
  * Relaxed ordering suffices: uniqueness publishes no accompanying payload. */
 static _Atomic uint64_t next_unique_id = 1;
 
-uint64_t bhop_unique_id(void)
+BHOP_RT_WEAK uint64_t bhop_unique_id(void)
 {
     uint64_t id = atomic_load_explicit(&next_unique_id, memory_order_relaxed);
     for (;;) {

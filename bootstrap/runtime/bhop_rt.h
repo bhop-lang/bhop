@@ -26,6 +26,11 @@
  * (DESIGN.md 7.6): a call of it needs no landing pad, so the values of
  * the caller's frame cleanups may stay in registers across it. */
 #define BHOP_NOTHROW __attribute__((nothrow))
+#ifdef _WIN32
+#define BHOP_RT_WEAK
+#else
+#define BHOP_RT_WEAK __attribute__((weak))
+#endif
 
 typedef __int128 bhop_i128;
 typedef unsigned __int128 bhop_u128;

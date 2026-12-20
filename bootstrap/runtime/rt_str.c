@@ -92,7 +92,7 @@ void bhop_io_eprint(bhop_str fmt, const bhop_dyn *args, uint64_t nargs)
 
 /* ---- Buffers and strings for std's containers -------------------------------------- */
 
-void bhop_buf_overflow(void)
+BHOP_RT_WEAK void bhop_buf_overflow(void)
 {
     bhop_panic("invalid-argument", "capacity overflow: more than 2^47 bytes", "<runtime>", 0, 0);
 }

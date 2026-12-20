@@ -55,7 +55,7 @@ bhop_str bhop_str_take_bytes(uint8_t **bytes, uint64_t *len, uint64_t *cap)
     return result;
 }
 
-void bhop_str_retain_buf(bhop_strbuf *b)
+BHOP_RT_WEAK void bhop_str_retain_buf(bhop_strbuf *b)
 {
     atomic_fetch_add_explicit(&b->count, 1, memory_order_relaxed);
 }
@@ -88,14 +88,14 @@ bhop_str bhop_str_part(bhop_str s, const uint8_t *p, uint64_t n, const char *fil
     return r;
 }
 
-void bhop_buf_move(void *p, uint64_t from, uint64_t to, uint64_t n, uint64_t size)
+BHOP_RT_WEAK void bhop_buf_move(void *p, uint64_t from, uint64_t to, uint64_t n, uint64_t size)
 {
     if (n && size)
         memmove((char *)p + to * size, (char *)p + from * size, (size_t)(n * size));
 }
 
 #undef bhop_buf_copy
-void bhop_buf_copy(void *p, uint64_t at, const void *src, uint64_t n, uint64_t size)
+BHOP_RT_WEAK void bhop_buf_copy(void *p, uint64_t at, const void *src, uint64_t n, uint64_t size)
 {
     if (n && size)
         memcpy((char *)p + at * size, src, (size_t)(n * size));

@@ -70,7 +70,7 @@ float bhop_native_wide_to_f32(const void *src, bool is_signed)
     return is_signed ? (float)(bhop_i128)a : (float)a;
 }
 
-uint8_t bhop_checked_add_i128(const void *a, const void *b, void *out)
+BHOP_RT_WEAK uint8_t bhop_checked_add_i128(const void *a, const void *b, void *out)
 {
     bhop_i128 va, vb, vr;
     memcpy(&va, a, sizeof va);
@@ -80,7 +80,7 @@ uint8_t bhop_checked_add_i128(const void *a, const void *b, void *out)
     return ovf;
 }
 
-uint8_t bhop_checked_add_u128(const void *a, const void *b, void *out)
+BHOP_RT_WEAK uint8_t bhop_checked_add_u128(const void *a, const void *b, void *out)
 {
     bhop_u128 va, vb, vr;
     memcpy(&va, a, sizeof va);
@@ -90,7 +90,7 @@ uint8_t bhop_checked_add_u128(const void *a, const void *b, void *out)
     return ovf;
 }
 
-uint8_t bhop_checked_sub_i128(const void *a, const void *b, void *out)
+BHOP_RT_WEAK uint8_t bhop_checked_sub_i128(const void *a, const void *b, void *out)
 {
     bhop_i128 va, vb, vr;
     memcpy(&va, a, sizeof va);
@@ -100,7 +100,7 @@ uint8_t bhop_checked_sub_i128(const void *a, const void *b, void *out)
     return ovf;
 }
 
-uint8_t bhop_checked_sub_u128(const void *a, const void *b, void *out)
+BHOP_RT_WEAK uint8_t bhop_checked_sub_u128(const void *a, const void *b, void *out)
 {
     bhop_u128 va, vb, vr;
     memcpy(&va, a, sizeof va);
@@ -110,7 +110,7 @@ uint8_t bhop_checked_sub_u128(const void *a, const void *b, void *out)
     return ovf;
 }
 
-uint8_t bhop_checked_mul_i128(const void *a, const void *b, void *out)
+BHOP_RT_WEAK uint8_t bhop_checked_mul_i128(const void *a, const void *b, void *out)
 {
     bhop_i128 va, vb, vr;
     memcpy(&va, a, sizeof va);
@@ -120,7 +120,7 @@ uint8_t bhop_checked_mul_i128(const void *a, const void *b, void *out)
     return ovf;
 }
 
-uint8_t bhop_checked_mul_u128(const void *a, const void *b, void *out)
+BHOP_RT_WEAK uint8_t bhop_checked_mul_u128(const void *a, const void *b, void *out)
 {
     bhop_u128 va, vb, vr;
     memcpy(&va, a, sizeof va);
