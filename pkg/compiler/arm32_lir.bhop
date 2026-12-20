@@ -1,0 +1,844 @@
+// pkg/compiler: ARMv7E-M (Thumb-2) AAPCS32 AOT LIR emitter.
+//
+// Lowers `LirModule` into an `AOTObject` containing Thumb-2 machine code,
+// static data, symbols, and ELF32 relocations (`R_ARM_THM_CALL`,
+// `R_ARM_THM_MOVW_ABS_NC`, `R_ARM_THM_MOVT_ABS`, `R_ARM_ABS32`).
+//
+// Each virtual register occupies an 8-byte `(lo32, hi32)` stack slot so both
+// 32-bit pointers/`usize`/`i32`/`u32` and 64-bit `i64`/`u64` values execute
+// natively without requiring external helper libraries for basic ALU/shifts.
+
+import "std/fmt";
+
+pure fn a32_cond_from_lir(c: LirCond) u32 {
+    return match (c) {
+        .Eq => A32_EQ,
+        .Ne => A32_NE,
+        .Slt => A32_LT,
+        .Sle => A32_LE,
+        .Sgt => A32_GT,
+        .Sge => A32_GE,
+        .Ult => A32_LO,
+        .Ule => A32_LS,
+        .Ugt => A32_HI,
+        .Uge => A32_HS,
+    };
+}
+
+// Frame layout (SP-relative, 8-byte aligned):
+//   [sp + 0 .. out_args)          outgoing call stack arguments (beyond r0..r3)
+//   [sp + slot_base .. vreg_base) LirFunc.slots + scratch area
+//   [sp + vreg_base .. frame_sz)  num_vregs * 8 bytes (lo32 at +0, hi32 at +4)
+//   [sp + frame_sz .. +32)        saved {r4, r5, r6, r7, r8, r9, r10, lr}
+//   [sp + frame_sz + 32 ..)       incoming stack args (param 4, 5, ...)
+struct A32Frame {
+    out_args: u32;
+    slot_offs: List[u32];
+    scratch_off: u32;
+    vreg_base: u32;
+    ret1_off: u32;
+    frame_size: u32;
+}
+
+fn a32_layout_frame(f: LirFunc) A32Frame {
+    var max_stack_args: u32 = 0;
+    for (bb in f.blocks) {
+        for (inst in bb.insts) {
+            if (inst.op == .CallDirect || inst.op == .CallExternal || inst.op == .CallIndirect) {
+                if (inst.extra_b != VREG_NONE && inst.extra_b > 4) {
+                    let extra = inst.extra_b - 4;
+                    if (extra > max_stack_args) { max_stack_args = extra; }
+                }
+            }
+        }
+    }
+    var cur: u32 = align_u32(max_stack_args * 4, 8);
+    let out_args = cur;
+
+    var slot_offs = List[u32].with_capacity(f.slots.len());
+    for (s in f.slots) {
+        let al = if (s.align < 4) (4 as u32) else s.align;
+        cur = align_u32(cur, al);
+        slot_offs.push(cur);
+        cur += s.size;
+    }
+    cur = align_u32(cur, 8);
+    let scratch_off = cur;
+    cur += f.scratch_bytes;
+    cur = align_u32(cur, 8);
+    let ret1_off = cur;
+    cur += 8;
+    let vreg_base = cur;
+    cur += f.num_vregs * 8;
+    let frame_size = align_u32(cur, 8);
+    return A32Frame{
+        out_args = out_args,
+        slot_offs = move slot_offs,
+        scratch_off = scratch_off,
+        vreg_base = vreg_base,
+        ret1_off = ret1_off,
+        frame_size = frame_size,
+    };
+}
+
+fn a32_vreg_off(fr: A32Frame, vr: u32) i32 {
+    return (fr.vreg_base + vr * 8) as i32;
+}
+
+fn Arm32Asm.load_vreg64(mut self, rlo: u32, rhi: u32, fr: A32Frame, vr: u32) {
+    let off = a32_vreg_off(fr, vr);
+    self.ldr_s(rlo, A32_SP, off);
+    self.ldr_s(rhi, A32_SP, off + 4);
+}
+
+fn Arm32Asm.load_vreg32(mut self, rlo: u32, fr: A32Frame, vr: u32) {
+    self.ldr_s(rlo, A32_SP, a32_vreg_off(fr, vr));
+}
+
+fn Arm32Asm.store_vreg64(mut self, rlo: u32, rhi: u32, fr: A32Frame, vr: u32) {
+    if (vr == VREG_NONE) { return; }
+    let off = a32_vreg_off(fr, vr);
+    self.str_s(rlo, A32_SP, off);
+    self.str_s(rhi, A32_SP, off + 4);
+}
+
+fn Arm32Asm.store_vreg32_zext(mut self, rlo: u32, fr: A32Frame, vr: u32) {
+    if (vr == VREG_NONE) { return; }
+    let off = a32_vreg_off(fr, vr);
+    self.str_s(rlo, A32_SP, off);
+    let z = if (rlo == 1) (2 as u32) else (1 as u32);
+    self.movw(z, 0);
+    self.str_s(z, A32_SP, off + 4);
+}
+
+fn Arm32Asm.add_sp_off(mut self, rd: u32, off: u32) {
+    if (off <= 4095) {
+        self.add_imm12(rd, A32_SP, off);
+    } else {
+        self.mov_imm32(rd, off);
+        self.add_reg(rd, A32_SP, rd);
+    }
+}
+
+fn Arm32Asm.sub_sp(mut self, bytes: u32) {
+    var rem = bytes;
+    while (rem > 4095) {
+        self.sub_imm12(A32_SP, A32_SP, 4088);
+        rem -= 4088;
+    }
+    if (rem > 0) {
+        self.sub_imm12(A32_SP, A32_SP, rem);
+    }
+}
+
+/// Compare 64-bit `(r0, r1)` against `(r2, r3)` and branch to `true_lbl` if `cond` holds.
+/// Clobbers flags (and leaves r0..r3 intact).
+fn Arm32Asm.emit_cmp64_branch(mut self, cond: LirCond, true_lbl: Label) {
+    let l_false = self.new_label();
+    if (cond is .Eq) {
+        self.cmp_reg(1, 3);
+        self.b_cond(A32_NE, l_false);
+        self.cmp_reg(0, 2);
+        self.b_cond(A32_EQ, true_lbl);
+        self.bind(l_false);
+        return;
+    }
+    if (cond is .Ne) {
+        self.cmp_reg(1, 3);
+        self.b_cond(A32_NE, true_lbl);
+        self.cmp_reg(0, 2);
+        self.b_cond(A32_NE, true_lbl);
+        return;
+    }
+    // Ordered 64-bit comparison: compare high words first; if equal, compare low words unsigned!
+    let hi_strict: u32 = match (cond) {
+        .Slt, .Sle => A32_LT,
+        .Sgt, .Sge => A32_GT,
+        .Ult, .Ule => A32_LO,
+        .Ugt, .Uge => A32_HI,
+        _ => A32_EQ,
+    };
+    let lo_cond: u32 = match (cond) {
+        .Slt, .Ult => A32_LO,
+        .Sle, .Ule => A32_LS,
+        .Sgt, .Ugt => A32_HI,
+        .Sge, .Uge => A32_HS,
+        _ => A32_EQ,
+    };
+    self.cmp_reg(1, 3);
+    self.b_cond(hi_strict, true_lbl);
+    self.b_cond(A32_NE, l_false);
+    self.cmp_reg(0, 2);
+    self.b_cond(lo_cond, true_lbl);
+    self.bind(l_false);
+}
+
+/// Emit 64-bit shift left: `(r0, r1) = (r0, r1) << (r2 & 63)`. Clobbers r2, r3, r4.
+fn Arm32Asm.emit_shl64(mut self) {
+    let l_ge32 = self.new_label();
+    let l_zero = self.new_label();
+    let l_done = self.new_label();
+    self.movw(3, 63);
+    self.and_reg(2, 2, 3);
+    self.cmp_imm8(2, 0);
+    self.b_cond(A32_EQ, l_zero);
+    self.cmp_imm8(2, 32);
+    self.b_cond(A32_HS, l_ge32);
+    // 1 <= cnt < 32: hi = (hi << cnt) | (lo >> (32 - cnt)); lo = lo << cnt
+    self.lsl_reg(1, 1, 2);
+    self.movw(4, 32);
+    self.sub_reg(4, 4, 2);
+    self.lsr_reg(3, 0, 4);
+    self.orr_reg(1, 1, 3);
+    self.lsl_reg(0, 0, 2);
+    self.b(l_done);
+    self.bind(l_ge32);
+    // 32 <= cnt < 64: hi = lo << (cnt - 32); lo = 0
+    self.sub_imm12(2, 2, 32);
+    self.lsl_reg(1, 0, 2);
+    self.movw(0, 0);
+    self.bind(l_zero);
+    self.bind(l_done);
+}
+
+/// Emit 64-bit shift right (logical or arithmetic): `(r0, r1) = (r0, r1) >> (r2 & 63)`.
+fn Arm32Asm.emit_shr64(mut self, arith: bool) {
+    let l_ge32 = self.new_label();
+    let l_zero = self.new_label();
+    let l_done = self.new_label();
+    self.movw(3, 63);
+    self.and_reg(2, 2, 3);
+    self.cmp_imm8(2, 0);
+    self.b_cond(A32_EQ, l_zero);
+    self.cmp_imm8(2, 32);
+    self.b_cond(A32_HS, l_ge32);
+    // 1 <= cnt < 32: lo = (lo >> cnt) | (hi << (32 - cnt)); hi = hi >> cnt
+    self.lsr_reg(0, 0, 2);
+    self.movw(4, 32);
+    self.sub_reg(4, 4, 2);
+    self.lsl_reg(3, 1, 4);
+    self.orr_reg(0, 0, 3);
+    if (arith) { self.asr_reg(1, 1, 2); } else { self.lsr_reg(1, 1, 2); }
+    self.b(l_done);
+    self.bind(l_ge32);
+    // 32 <= cnt < 64: lo = hi >> (cnt - 32); hi = arith ? (hi >> 31) : 0
+    self.sub_imm12(2, 2, 32);
+    if (arith) {
+        self.asr_reg(0, 1, 2);
+        self.asr_imm(1, 1, 31);
+    } else {
+        self.lsr_reg(0, 1, 2);
+        self.movw(1, 0);
+    }
+    self.bind(l_zero);
+    self.bind(l_done);
+}
+
+fn Arm32Asm.emit_load_width(mut self, width: AccessWidth, signed: bool, base: u32, off: i64) {
+    // Compute effective address in `base` if `off` is out of imm12 range or negative.
+    var addr_reg = base;
+    var disp: u32 = 0;
+    if (off >= 0 && off <= 4092) {
+        disp = off as u32;
+    } else {
+        self.mov_imm32(A32_IP, (off & 0xFFFFFFFF) as u32);
+        self.add_reg(A32_IP, base, A32_IP);
+        addr_reg = A32_IP;
+        disp = 0;
+    }
+    match (width) {
+        .Byte => {
+            if (signed) {
+                self.ldrsb_imm(0, addr_reg, disp);
+                self.asr_imm(1, 0, 31);
+            } else {
+                self.ldrb_imm(0, addr_reg, disp);
+                self.movw(1, 0);
+            }
+        }
+        .Half => {
+            if (signed) {
+                self.ldrsh_imm(0, addr_reg, disp);
+                self.asr_imm(1, 0, 31);
+            } else {
+                self.ldrh_imm(0, addr_reg, disp);
+                self.movw(1, 0);
+            }
+        }
+        .Word => {
+            self.ldr_imm(0, addr_reg, disp);
+            if (signed) { self.asr_imm(1, 0, 31); } else { self.movw(1, 0); }
+        }
+        .Double => {
+            self.ldr_imm(0, addr_reg, disp);
+            self.ldr_imm(1, addr_reg, disp + 4);
+        }
+    }
+}
+
+fn Arm32Asm.emit_store_width(mut self, width: AccessWidth, base: u32, off: i64) {
+    // Value to store is in (r0, r1); address is in `base` (r2).
+    var addr_reg = base;
+    var disp: u32 = 0;
+    if (off >= 0 && off <= 4092) {
+        disp = off as u32;
+    } else {
+        self.mov_imm32(A32_IP, (off & 0xFFFFFFFF) as u32);
+        self.add_reg(A32_IP, base, A32_IP);
+        addr_reg = A32_IP;
+        disp = 0;
+    }
+    match (width) {
+        .Byte => self.strb_imm(0, addr_reg, disp),
+        .Half => self.strh_imm(0, addr_reg, disp),
+        .Word => self.str_imm(0, addr_reg, disp),
+        .Double => {
+            self.str_imm(0, addr_reg, disp);
+            self.str_imm(1, addr_reg, disp + 4);
+        }
+    }
+}
+
+fn Arm32Asm.emit_call_args_a32(mut self, f: LirFunc, fr: A32Frame, arg_start: u32, arg_count: u32) {
+    if (arg_count == VREG_NONE || arg_count == 0) { return; }
+    // Push stack arguments (index >= 4) first so r0..r3 are free as scratch.
+    if (arg_count > 4) {
+        for (ai in (4 as u32)..arg_count) {
+            let vr = f.call_args[(arg_start + ai) as usize];
+            self.load_vreg32(0, fr, vr);
+            self.str_s(0, A32_SP, ((ai - 4) * 4) as i32);
+        }
+    }
+    let reg_cnt = if (arg_count < 4) arg_count else (4 as u32);
+    for (ai in (0 as u32)..reg_cnt) {
+        let vr = f.call_args[(arg_start + ai) as usize];
+        self.load_vreg32(ai, fr, vr);
+    }
+}
+
+fn Arm32Asm.emit_inline_asm_a32(mut self, target: TargetSpec, f: LirFunc, fr: A32Frame, site_idx: usize) {
+    let site = f.asm_sites[site_idx];
+    let start_op = site.operands.start as usize;
+    let count = site.operands.len as usize;
+    // Pool: r0, r1, r2, r3, r4, r5, r6, r8, r9, r10 (avoid r7=fp, r12=ip, r13=sp, r14=lr, r15=pc)
+    var int_pool: u64 = 0x077F;
+    var flt_pool: u64 = 0xFFFF;
+    for (oi in 0..count) {
+        let op = f.asm_operands[start_op + oi];
+        if let (r = op.fixed) {
+            let bit = (1 as u64) << (r as u64);
+            if (op.bank is .Integer) { int_pool |= bit; } else { flt_pool |= bit; }
+        }
+    }
+    let regs = site.plan_registers(f.asm_operands[..], target.arch, int_pool, flt_pool) catch (e) panic(e);
+
+    for (oi in 0..count) {
+        let op = f.asm_operands[start_op + oi];
+        if (!(op.role is .Input)) { continue; }
+        let r = regs[oi] as u32;
+        if (op.bank is .Integer) {
+            self.load_vreg32(r, fr, op.reg);
+        } else {
+            self.load_vreg32(A32_IP, fr, op.reg);
+            self.vmov_s_r(r, A32_IP);
+        }
+    }
+
+    let encoded = assemble_inline_snippet(target, f.target_features, site, f.asm_operands[start_op..start_op + count], regs[..]) catch (e) panic(e);
+    for (b in encoded) { self.bytes.push(b); }
+
+    for (oi in 0..count) {
+        let op = f.asm_operands[start_op + oi];
+        if (!(op.role is .Output)) { continue; }
+        let r = regs[oi] as u32;
+        if (op.bank is .Integer) {
+            self.store_vreg32_zext(r, fr, op.reg);
+        } else {
+            self.vmov_r_s(A32_IP, r);
+            self.store_vreg32_zext(A32_IP, fr, op.reg);
+        }
+    }
+}
+
+fn emit_arm32_func(m: LirModule, f: LirFunc, fn_idx: usize, target: TargetSpec, asmb: mut Arm32Asm, lit_names: []str) {
+    let fr = a32_layout_frame(f);
+
+    // Prologue: save {r4..r10, lr} (32 bytes, 8-byte aligned), set r7 = sp, allocate frame.
+    asmb.push_mask(0x47F0); // r4, r5, r6, r7, r8, r9, r10, lr
+    asmb.mov_reg(A32_FP, A32_SP);
+    asmb.sub_sp(fr.frame_size);
+
+    // Spill incoming AAPCS32 parameters into vreg slots 1..num_params (vreg 0 is reserved for return).
+    let reg_params = if (f.num_params < 4) f.num_params else (4 as u32);
+    for (pi in (0 as u32)..reg_params) {
+        asmb.store_vreg32_zext(pi, fr, pi + 1);
+    }
+    if (f.num_params > 4) {
+        for (pi in (4 as u32)..f.num_params) {
+            let caller_off = (32 + (pi - 4) * 4) as i32;
+            asmb.ldr_s(0, A32_FP, caller_off);
+            asmb.store_vreg32_zext(0, fr, pi + 1);
+        }
+    }
+
+    var bb_labels = List[Label].with_capacity(f.blocks.len());
+    for (_ in 0..f.blocks.len()) { bb_labels.push(asmb.new_label()); }
+
+    let l_epilogue = asmb.new_label();
+
+    for (bi, bb in f.blocks) {
+        asmb.bind(bb_labels[bi]);
+        for (inst in bb.insts) {
+            match (inst.op) {
+                .ConstI64 => {
+                    let bits = i64_bits(inst.imm);
+                    let lo = (bits & 0xFFFFFFFF) as u32;
+                    let hi = ((bits >> 32) & 0xFFFFFFFF) as u32;
+                    asmb.mov_imm32(0, lo);
+                    asmb.mov_imm32(1, hi);
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .Copy => {
+                    asmb.load_vreg64(0, 1, fr, inst.a);
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .Add, .AddOvf => {
+                    asmb.load_vreg64(0, 1, fr, inst.a);
+                    asmb.load_vreg64(2, 3, fr, inst.b);
+                    asmb.adds_reg(0, 0, 2);
+                    asmb.adc_reg(1, 1, 3);
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .AddImmOvf => {
+                    asmb.load_vreg64(0, 1, fr, inst.a);
+                    let bits = i64_bits(inst.imm);
+                    asmb.mov_imm32(2, (bits & 0xFFFFFFFF) as u32);
+                    asmb.mov_imm32(3, ((bits >> 32) & 0xFFFFFFFF) as u32);
+                    asmb.adds_reg(0, 0, 2);
+                    asmb.adc_reg(1, 1, 3);
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .Sub, .SubOvf => {
+                    asmb.load_vreg64(0, 1, fr, inst.a);
+                    asmb.load_vreg64(2, 3, fr, inst.b);
+                    asmb.subs_reg(0, 0, 2);
+                    asmb.sbc_reg(1, 1, 3);
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .SubImmOvf => {
+                    asmb.load_vreg64(0, 1, fr, inst.a);
+                    let bits = i64_bits(inst.imm);
+                    asmb.mov_imm32(2, (bits & 0xFFFFFFFF) as u32);
+                    asmb.mov_imm32(3, ((bits >> 32) & 0xFFFFFFFF) as u32);
+                    asmb.subs_reg(0, 0, 2);
+                    asmb.sbc_reg(1, 1, 3);
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .NegOvf => {
+                    asmb.load_vreg64(2, 3, fr, inst.a);
+                    asmb.movw(0, 0);
+                    asmb.movw(1, 0);
+                    asmb.subs_reg(0, 0, 2);
+                    asmb.sbc_reg(1, 1, 3);
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .Mul, .MulOvf => {
+                    asmb.load_vreg64(0, 1, fr, inst.a);
+                    asmb.load_vreg64(2, 3, fr, inst.b);
+                    asmb.umull(4, 5, 0, 2);
+                    asmb.mla(5, 0, 3, 5);
+                    asmb.mla(5, 1, 2, 5);
+                    asmb.store_vreg64(4, 5, fr, inst.dst);
+                }
+                .SDiv => {
+                    // 32-bit hardware SDIV (sign-extends result to 64 bits).
+                    asmb.load_vreg32(0, fr, inst.a);
+                    asmb.load_vreg32(2, fr, inst.b);
+                    asmb.sdiv(0, 0, 2);
+                    asmb.asr_imm(1, 0, 31);
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .SRem => {
+                    asmb.load_vreg32(0, fr, inst.a);
+                    asmb.load_vreg32(2, fr, inst.b);
+                    asmb.sdiv(3, 0, 2);
+                    asmb.mul(3, 3, 2);
+                    asmb.sub_reg(0, 0, 3);
+                    asmb.asr_imm(1, 0, 31);
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .BitAnd => {
+                    asmb.load_vreg64(0, 1, fr, inst.a);
+                    asmb.load_vreg64(2, 3, fr, inst.b);
+                    asmb.and_reg(0, 0, 2);
+                    asmb.and_reg(1, 1, 3);
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .BitOr => {
+                    asmb.load_vreg64(0, 1, fr, inst.a);
+                    asmb.load_vreg64(2, 3, fr, inst.b);
+                    asmb.orr_reg(0, 0, 2);
+                    asmb.orr_reg(1, 1, 3);
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .BitXor => {
+                    asmb.load_vreg64(0, 1, fr, inst.a);
+                    asmb.load_vreg64(2, 3, fr, inst.b);
+                    asmb.eor_reg(0, 0, 2);
+                    asmb.eor_reg(1, 1, 3);
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .ShlImm => {
+                    asmb.load_vreg64(0, 1, fr, inst.a);
+                    asmb.mov_imm32(2, (inst.imm & 63) as u32);
+                    asmb.emit_shl64();
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .ShiftLeft => {
+                    asmb.load_vreg64(0, 1, fr, inst.a);
+                    asmb.load_vreg32(2, fr, inst.b);
+                    asmb.emit_shl64();
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .ShiftRight => {
+                    asmb.load_vreg64(0, 1, fr, inst.a);
+                    asmb.load_vreg32(2, fr, inst.b);
+                    let arith = (inst.imm & 256) == 0;
+                    asmb.emit_shr64(arith);
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .ICmp => {
+                    asmb.load_vreg64(0, 1, fr, inst.a);
+                    asmb.load_vreg64(2, 3, fr, inst.b);
+                    let l_true = asmb.new_label();
+                    let l_done = asmb.new_label();
+                    asmb.emit_cmp64_branch(inst.cond, l_true);
+                    asmb.movw(0, 0);
+                    asmb.b(l_done);
+                    asmb.bind(l_true);
+                    asmb.movw(0, 1);
+                    asmb.bind(l_done);
+                    asmb.store_vreg32_zext(0, fr, inst.dst);
+                }
+                .NotBool => {
+                    asmb.load_vreg64(0, 1, fr, inst.a);
+                    asmb.orr_reg(0, 0, 1);
+                    asmb.cmp_imm8(0, 0);
+                    asmb.cset(0, A32_EQ);
+                    asmb.store_vreg32_zext(0, fr, inst.dst);
+                }
+                .Select => {
+                    asmb.load_vreg64(0, 1, fr, inst.a);
+                    asmb.load_vreg64(2, 3, fr, inst.b);
+                    let l_true = asmb.new_label();
+                    let l_done = asmb.new_label();
+                    asmb.emit_cmp64_branch(inst.cond, l_true);
+                    asmb.load_vreg64(0, 1, fr, inst.extra_b);
+                    asmb.b(l_done);
+                    asmb.bind(l_true);
+                    asmb.load_vreg64(0, 1, fr, inst.extra_a);
+                    asmb.bind(l_done);
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .SlotAddr => {
+                    let base_off = fr.slot_offs[inst.extra_a as usize];
+                    let total = ((base_off as i64) + inst.imm) as u32;
+                    asmb.add_sp_off(0, total);
+                    asmb.store_vreg32_zext(0, fr, inst.dst);
+                }
+                .ScratchAddr => {
+                    asmb.add_sp_off(0, fr.scratch_off);
+                    asmb.store_vreg32_zext(0, fr, inst.dst);
+                }
+                .StaticAddr => {
+                    let sym = f.extern_names[inst.imm as usize];
+                    asmb.mov_sym(0, sym);
+                    asmb.store_vreg32_zext(0, fr, inst.dst);
+                }
+                .LiteralAddr => {
+                    let sym = lit_names[inst.imm as usize];
+                    asmb.mov_sym(0, sym);
+                    asmb.store_vreg32_zext(0, fr, inst.dst);
+                }
+                .Load => {
+                    asmb.load_vreg32(2, fr, inst.a);
+                    asmb.emit_load_width(inst.width, inst.signed_load, 2, inst.imm);
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .Store => {
+                    asmb.load_vreg32(2, fr, inst.a);
+                    asmb.load_vreg64(0, 1, fr, inst.b);
+                    asmb.emit_store_width(inst.width, 2, inst.imm);
+                }
+                .OrderedLoad => {
+                    asmb.load_vreg32(2, fr, inst.a);
+                    asmb.emit_load_width(inst.width, inst.signed_load, 2, 0);
+                    asmb.dmb_sy();
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .OrderedStore => {
+                    asmb.dmb_sy();
+                    asmb.load_vreg32(2, fr, inst.a);
+                    asmb.load_vreg64(0, 1, fr, inst.b);
+                    asmb.emit_store_width(inst.width, 2, 0);
+                    asmb.dmb_sy();
+                }
+                .CompilerFence => {}
+                .HardwareFence => { asmb.dmb_sy(); }
+                .Memcpy => {
+                    let n = inst.imm as u32;
+                    if (n > 0) {
+                        asmb.load_vreg32(0, fr, inst.a); // dst
+                        asmb.load_vreg32(1, fr, inst.b); // src
+                        asmb.mov_imm32(2, n);            // count
+                        let l_cp = asmb.new_label();
+                        asmb.bind(l_cp);
+                        asmb.ldrb_imm(3, 1, 0);
+                        asmb.strb_imm(3, 0, 0);
+                        asmb.add_imm12(0, 0, 1);
+                        asmb.add_imm12(1, 1, 1);
+                        asmb.sub_imm12(2, 2, 1);
+                        asmb.cmp_imm8(2, 0);
+                        asmb.b_cond(A32_NE, l_cp);
+                    }
+                }
+                .Memzero => {
+                    let n = inst.imm as u32;
+                    if (n > 0) {
+                        asmb.load_vreg32(0, fr, inst.a); // dst
+                        asmb.movw(1, 0);
+                        asmb.mov_imm32(2, n);
+                        let l_z = asmb.new_label();
+                        asmb.bind(l_z);
+                        asmb.strb_imm(1, 0, 0);
+                        asmb.add_imm12(0, 0, 1);
+                        asmb.sub_imm12(2, 2, 1);
+                        asmb.cmp_imm8(2, 0);
+                        asmb.b_cond(A32_NE, l_z);
+                    }
+                }
+                .CallDirect => {
+                    let ci = inst.imm as usize;
+                    let cname = m.fns[ci].export_name ?? m.fns[ci].name;
+                    asmb.emit_call_args_a32(f, fr, inst.extra_a, inst.extra_b);
+                    asmb.bl_sym(cname);
+                    asmb.str_s(1, A32_SP, fr.ret1_off as i32);
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .CallExternal => {
+                    let cname = f.extern_names[inst.imm as usize];
+                    asmb.emit_call_args_a32(f, fr, inst.extra_a, inst.extra_b);
+                    asmb.bl_sym(cname);
+                    asmb.str_s(1, A32_SP, fr.ret1_off as i32);
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .CallIndirect => {
+                    asmb.emit_call_args_a32(f, fr, inst.extra_a, inst.extra_b);
+                    asmb.load_vreg32(A32_IP, fr, inst.a);
+                    asmb.blx_reg(A32_IP);
+                    asmb.str_s(1, A32_SP, fr.ret1_off as i32);
+                    asmb.store_vreg64(0, 1, fr, inst.dst);
+                }
+                .GetRet1 => {
+                    asmb.ldr_s(0, A32_SP, fr.ret1_off as i32);
+                    asmb.store_vreg32_zext(0, fr, inst.dst);
+                }
+                .Assembly => {
+                    asmb.emit_inline_asm_a32(target, f, fr, inst.imm as usize);
+                }
+                .FAdd, .FSub, .FMul, .FDiv, .FNeg => {
+                    // Single-precision VFPv4-SP (f32 in low 32 bits of vreg).
+                    asmb.load_vreg32(0, fr, inst.a);
+                    asmb.vmov_s_r(0, 0);
+                    if (inst.op == .FNeg) {
+                        asmb.vneg_f32(0, 0);
+                    } else {
+                        asmb.load_vreg32(1, fr, inst.b);
+                        asmb.vmov_s_r(1, 1);
+                        if (inst.op == .FAdd) { asmb.vadd_f32(0, 0, 1); }
+                        else if (inst.op == .FSub) { asmb.vsub_f32(0, 0, 1); }
+                        else if (inst.op == .FMul) { asmb.vmul_f32(0, 0, 1); }
+                        else { asmb.vdiv_f32(0, 0, 1); }
+                    }
+                    asmb.vmov_r_s(0, 0);
+                    asmb.store_vreg32_zext(0, fr, inst.dst);
+                }
+                .FCmp => {
+                    asmb.load_vreg32(0, fr, inst.a);
+                    asmb.load_vreg32(1, fr, inst.b);
+                    asmb.vmov_s_r(0, 0);
+                    asmb.vmov_s_r(1, 1);
+                    asmb.vcmp_f32(0, 1);
+                    asmb.vmrs_apsr();
+                    asmb.cset(0, a32_cond_from_lir(inst.cond));
+                    asmb.store_vreg32_zext(0, fr, inst.dst);
+                }
+                _ => {
+                    // Unimplemented VM/exotic op: trap via bkpt
+                    asmb.bkpt(0xFF);
+                }
+            }
+        }
+
+        // Terminator
+        match (bb.term) {
+            .Unreachable => { asmb.bkpt(0xFE); }
+            .Br(br) => {
+                if ((br.target as usize) != bi + 1) {
+                    asmb.b(bb_labels[br.target as usize]);
+                }
+            }
+            .BrCond(bc) => {
+                asmb.load_vreg64(0, 1, fr, bc.a);
+                asmb.load_vreg64(2, 3, fr, bc.b);
+                asmb.emit_cmp64_branch(bc.cond, bb_labels[bc.true_bb as usize]);
+                if ((bc.false_bb as usize) != bi + 1) {
+                    asmb.b(bb_labels[bc.false_bb as usize]);
+                }
+            }
+            .BrZero(bz) => {
+                asmb.load_vreg64(0, 1, fr, bz.a);
+                asmb.orr_reg(0, 0, 1);
+                asmb.cmp_imm8(0, 0);
+                asmb.b_cond(A32_EQ, bb_labels[bz.zero_bb as usize]);
+                if ((bz.nonzero_bb as usize) != bi + 1) {
+                    asmb.b(bb_labels[bz.nonzero_bb as usize]);
+                }
+            }
+            .Ret(rt) => {
+                if (rt.val != VREG_NONE) {
+                    asmb.load_vreg64(0, 1, fr, rt.val);
+                }
+                asmb.b(l_epilogue);
+            }
+            .RetPair(rp) => {
+                asmb.load_vreg32(0, fr, rp.val0);
+                asmb.load_vreg32(1, fr, rp.val1);
+                asmb.b(l_epilogue);
+            }
+        }
+    }
+
+    asmb.bind(l_epilogue);
+    asmb.mov_reg(A32_SP, A32_FP);
+    asmb.pop_mask(0x87F0); // pop {r4..r10, pc}
+    asmb.resolve_labels();
+    _ = fn_idx;
+}
+
+/// Emit a complete ARMv7E-M (Thumb-2) `AOTObject` from `LirModule`.
+pub fn emit_arm32_aot(m: LirModule, target: TargetSpec) AOTObject {
+    var obj = AOTObject{
+        target = target,
+        sections = List[ObjectSection].new(),
+        symbols = List[AOTSymbol].new(),
+        relocs = List[Reloc].new(),
+    };
+    // Section 0: default .text
+    obj.sections.push(ObjectSection{ kind = .Code, alignment = 4, bytes = List[u8].new() });
+
+    // Emit static data first (so symbols are defined).
+    obj.emit_statics(m.statics[..]);
+
+    // Emit per-function string/byte literals into .rodata.
+    var rodata_idx: ?u32 = null;
+    for (i, sec in obj.sections) {
+        if ((sec.kind is .ReadOnly) && sec.name == null) { rodata_idx = i as u32; break; }
+    }
+    var fn_lit_names = List[List[str]].with_capacity(m.fns.len());
+    for (fi, f in m.fns) {
+        var lnames = List[str].with_capacity(f.literals.len());
+        for (li, lit in f.literals) {
+            if (rodata_idx == null) {
+                rodata_idx = obj.sections.len() as u32;
+                obj.sections.push(ObjectSection{ kind = .ReadOnly, alignment = 4, bytes = List[u8].new() });
+            }
+            let ridx = rodata_idx!;
+            let off = obj.sections[ridx as usize].bytes.len();
+            for (b in lit) { obj.sections[ridx as usize].bytes.push(b); }
+            obj.sections[ridx as usize].bytes.push(0);
+            let lname = fmt.str("__bhop_lit_{}_{}", fi, li);
+            obj.symbols.push(AOTSymbol{ name = lname, section = ridx, offset = off, size = lit.len() + 1, is_global = false });
+            lnames.push(lname);
+        }
+        fn_lit_names.push(move lnames);
+    }
+
+    // Emit each function into section 0 (.text) or its custom @section.
+    for (fi, f in m.fns) {
+        var sec_idx: u32 = 0;
+        if let (pl = f.placement) {
+            var found: ?u32 = null;
+            for (si, sec in obj.sections) {
+                if ((sec.kind is .Code) && (sec.name ?? "") == pl) { found = si as u32; break; }
+            }
+            if let (idx = found) {
+                sec_idx = idx;
+            } else {
+                sec_idx = obj.sections.len() as u32;
+                obj.sections.push(ObjectSection{ name = pl, kind = .Code, alignment = 4, bytes = List[u8].new(), retain = f.retained });
+            }
+        }
+        // Align function start to 4 bytes.
+        while ((obj.sections[sec_idx as usize].bytes.len() & 3) != 0) {
+            obj.sections[sec_idx as usize].bytes.push(0);
+        }
+        let fn_off = obj.sections[sec_idx as usize].bytes.len();
+        var asmb = Arm32Asm.new();
+        emit_arm32_func(m, f, fi, target, mut asmb, fn_lit_names[fi][..]);
+        let fn_sz = asmb.bytes.len();
+        for (b in asmb.bytes) { obj.sections[sec_idx as usize].bytes.push(b); }
+        let sym_name = f.export_name ?? f.name;
+        let is_glob = f.export_name != null || !f.internal || fi == (m.entry as usize);
+        obj.symbols.push(AOTSymbol{ name = sym_name, section = sec_idx, offset = fn_off, size = fn_sz, is_global = is_glob });
+        for (r in asmb.relocs) {
+            obj.relocs.push(Reloc{
+                section = sec_idx,
+                offset = fn_off + r.offset,
+                kind = r.kind,
+                symbol = r.symbol,
+                addend = r.addend,
+                reference = r.reference,
+                span = r.span,
+            });
+        }
+    }
+
+    // Bind relocation symbol indices (adding undefined symbols as needed) and sort locals before globals.
+    var sym_map = Map[str, u32].new();
+    for (i, s in obj.symbols) { _ = sym_map.insert(s.name, i as u32); }
+    for (ri in 0..obj.relocs.len()) {
+        let name = obj.relocs[ri].symbol;
+        if let (idx = sym_map.get_ref(name)) {
+            obj.relocs[ri].symbol_index = *idx;
+        } else {
+            let new_idx = obj.symbols.len() as u32;
+            obj.symbols.push(AOTSymbol{ name = name, section = 0, offset = 0, size = 0, is_global = true, defined = false });
+            _ = sym_map.insert(name, new_idx);
+            obj.relocs[ri].symbol_index = new_idx;
+        }
+    }
+
+    // ELF requires all STB_LOCAL symbols before STB_GLOBAL symbols in .symtab.
+    var sorted = List[AOTSymbol].with_capacity(obj.symbols.len());
+    var remap = List[u32].with_capacity(obj.symbols.len());
+    for (_ in 0..obj.symbols.len()) { remap.push(0); }
+    for (i, s in obj.symbols) {
+        if (!s.is_global) {
+            remap[i] = sorted.len() as u32;
+            sorted.push(s);
+        }
+    }
+    for (i, s in obj.symbols) {
+        if (s.is_global) {
+            remap[i] = sorted.len() as u32;
+            sorted.push(s);
+        }
+    }
+    for (ri in 0..obj.relocs.len()) {
+        obj.relocs[ri].symbol_index = remap[obj.relocs[ri].symbol_index as usize];
+    }
+    obj.symbols = move sorted;
+
+    return move obj;
+}
