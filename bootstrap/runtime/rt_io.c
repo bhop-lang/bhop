@@ -346,7 +346,12 @@ static int fd_wait(const int32_t *fds, uint32_t n, uint32_t events, int64_t unti
     return r ? r : mask;
 }
 
-int bhop_wait_fd(int32_t fd, uint32_t events, int64_t until)
+BHOP_RT_WEAK void bhop_rt_fdwait_end(void *fw)
+{
+    fdwait_end((rt_fdwait *)fw);
+}
+
+BHOP_RT_WEAK int bhop_wait_fd(int32_t fd, uint32_t events, int64_t until)
 {
 
     int r = fd_wait(&fd, 1, events, until);
@@ -354,7 +359,7 @@ int bhop_wait_fd(int32_t fd, uint32_t events, int64_t until)
     return r < 0 ? r : 0;
 }
 
-int bhop_wait_fds(const int32_t *fds, uint32_t n, uint32_t events, int64_t until)
+BHOP_RT_WEAK int bhop_wait_fds(const int32_t *fds, uint32_t n, uint32_t events, int64_t until)
 {
 
     int r = fd_wait(fds, n, events, until);
@@ -469,7 +474,7 @@ BHOP_RT_WEAK int32_t bhop_poll_park(intptr_t q, int64_t until)
  * (single syscall on active event loops), then falls back to cancellation-
  * aware bhop_wait_fd when idle. Returns >0 event count, 0 on timeout,
  * -ECANCELED on cancellation, or negative errno. */
-int32_t bhop_poll_wait(intptr_t q, uintptr_t *tokens, int32_t *errors, uint32_t cap, int64_t until)
+BHOP_RT_WEAK int32_t bhop_poll_wait(intptr_t q, uintptr_t *tokens, int32_t *errors, uint32_t cap, int64_t until)
 {
     if (cap > RT_POLL_EVENTS) cap = RT_POLL_EVENTS;
     bhop_task *t = self_task();
@@ -1025,7 +1030,7 @@ BHOP_RT_WEAK void bhop_child_end(void *child)
 
 }
 
-void bhop_child_release(void *child)
+BHOP_RT_WEAK void bhop_child_release(void *child)
 {
     bhop_child *ch = child;
     lk_lock(&ch->lk);

@@ -1097,6 +1097,7 @@ static void stop_done(bhop_task *a)
 
 struct rt_fdwait;
 static void fdwait_end(struct rt_fdwait *fw);
+void bhop_rt_fdwait_end(void *fw);
 static _Noreturn void rt_stop(bhop_task *t)
 {
     /* Stopped inside a call from C: the C frames below cannot be
@@ -1117,7 +1118,7 @@ static _Noreturn void rt_stop(bhop_task *t)
         lk_unlock(lk);
     }
     if (t->fdw) {
-        fdwait_end(t->fdw);
+        bhop_rt_fdwait_end(t->fdw);
         t->fdw = NULL;
     }
     lk_lock(&t->lk);
@@ -1260,6 +1261,11 @@ static bool rt_cancelled(bhop_task *t, int64_t *until)
 {
     return rt_cancelled_in(t, until, true);
 }
+
+void *bhop_rt_self_task(void) { return self_task(); }
+bool bhop_rt_cancelled(void *t, int64_t *until) { return rt_cancelled((bhop_task *)t, until); }
+void bhop_rt_wait(void *t, int64_t until, rt_lk *lk) { rt_wait((bhop_task *)t, until, lk); }
+void bhop_rt_task_set_fdw(void *t, void *fdw) { ((bhop_task *)t)->fdw = (struct rt_fdwait *)fdw; }
 
 static void *aligned_copy(const void *p, size_t size, size_t align)
 {
