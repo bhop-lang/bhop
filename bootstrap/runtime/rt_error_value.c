@@ -1,4 +1,4 @@
-void bhop_error_retain(const bhop_error *e)
+BHOP_RT_WEAK void bhop_error_retain(const bhop_error *e)
 {
     if (e->kind == BHOP_KA_STR)
         bhop_str_retain(&e->v.s);
@@ -7,13 +7,16 @@ void bhop_error_retain(const bhop_error *e)
                            __ATOMIC_RELAXED);
 }
 
-bhop_error bhop_error_clone(const bhop_error *e)
+BHOP_RT_WEAK bhop_error bhop_error_clone(const bhop_error *e)
 {
     bhop_error_retain(e);
     return *e;
 }
 
-void bhop_fmt_error(bhop_fmt *f, const bhop_error *e)
+void bhop_rt_fmt_i128_ptr(bhop_fmt *f, const bhop_i128 *v) { bhop_fmt_i128(f, *v); }
+void bhop_rt_fmt_u128_ptr(bhop_fmt *f, const bhop_u128 *v) { bhop_fmt_u128(f, *v); }
+
+BHOP_RT_WEAK void bhop_fmt_error(bhop_fmt *f, const bhop_error *e)
 {
     switch (e->kind) {
     case BHOP_KA_I64: bhop_fmt_i128(f, e->v.i64); return;
@@ -70,7 +73,7 @@ static void free_context(void *self)
     bhop_str_release(&x->msg);
 }
 
-bhop_error bhop_error_context(const bhop_error *e, bhop_str msg)
+BHOP_RT_WEAK bhop_error bhop_error_context(const bhop_error *e, bhop_str msg)
 {
     error_context x = { msg, bhop_error_clone(e) };
     bhop_str_retain(&x.msg);
@@ -89,7 +92,7 @@ static const bhop_error *error_original(const bhop_error *e)
     return e;
 }
 
-bool bhop_error_cause(const bhop_error *e, bhop_error *out)
+BHOP_RT_WEAK bool bhop_error_cause(const bhop_error *e, bhop_error *out)
 {
     error_header *h = error_hdr(e);
     if (!h || h->tid != BHOP_TID_CONTEXT)
@@ -98,13 +101,13 @@ bool bhop_error_cause(const bhop_error *e, bhop_error *out)
     return true;
 }
 
-bool bhop_error_is(const bhop_error *e, uint64_t tid)
+BHOP_RT_WEAK bool bhop_error_is(const bhop_error *e, uint64_t tid)
 {
     error_header *h = error_hdr(error_original(e));
     return h && h->tid == tid;
 }
 
-void *bhop_error_downcast(const bhop_error *e, uint64_t tid)
+BHOP_RT_WEAK void *bhop_error_downcast(const bhop_error *e, uint64_t tid)
 {
     e = error_original(e);
     error_header *h = error_hdr(e);
@@ -112,14 +115,14 @@ void *bhop_error_downcast(const bhop_error *e, uint64_t tid)
 }
 
 /* Native code passes addresses for these aggregate arguments and results. */
-void bhop_error_from_box(bhop_error *out, void *box, bhop_fmt_fn fmt, bool cancelled)
+BHOP_RT_WEAK void bhop_error_from_box(bhop_error *out, void *box, bhop_fmt_fn fmt, bool cancelled)
 {
     *out = (bhop_error){ .kind = BHOP_KA_DYN, .cancel = cancelled };
     out->v.dyn.data = box;
     out->v.dyn.fn = (void (*)(void *, void *))fmt;
 }
 
-void bhop_error_context_into(bhop_error *out, const bhop_error *e, const bhop_str *msg)
+BHOP_RT_WEAK void bhop_error_context_into(bhop_error *out, const bhop_error *e, const bhop_str *msg)
 {
     *out = bhop_error_context(e, *msg);
 }
@@ -130,7 +133,7 @@ static void fmt_cancelled(void *self, bhop_fmt *f)
     bhop_fmt_str(f, (bhop_str){ (const uint8_t *)"Cancelled", 9, NULL });
 }
 
-bhop_error bhop_error_cancelled(void)
+BHOP_RT_WEAK bhop_error bhop_error_cancelled(void)
 {
     bhop_error e = bhop_karg_dyn(NULL, 0, 1, fmt_cancelled, NULL, NULL);
     e.cancel = true;
@@ -140,7 +143,7 @@ bhop_error bhop_error_cancelled(void)
 /* An `Error` holding the text v prints as: a fail_fast scope's record of
  * an error that the task's result keeps too, of a type with destruction
  * (DESIGN.md 7.4). */
-bhop_error bhop_error_formatted(const void *v, bhop_fmt_fn fn)
+BHOP_RT_WEAK bhop_error bhop_error_formatted(const void *v, bhop_fmt_fn fn)
 {
     bhop_kbuf b;
     bhop_kbuf_init(&b);
@@ -153,14 +156,14 @@ bhop_error bhop_error_formatted(const void *v, bhop_fmt_fn fn)
 }
 
 
-void bhop_task_cancel_error(bhop_error *out)
+BHOP_RT_WEAK void bhop_task_cancel_error(bhop_error *out)
 {
     *out = bhop_error_cancelled();
 }
 
 /* The child still owns its result. Snapshot a value with destruction before
  * publishing the error; a universal Error already has shared ownership. */
-void bhop_task_record_error(const void *value, bhop_fmt_fn fmt, size_t size, size_t align,
+BHOP_RT_WEAK void bhop_task_record_error(const void *value, bhop_fmt_fn fmt, size_t size, size_t align,
                            bool snapshot, uint64_t tid, uint32_t trace)
 {
     if (!bhop_task_wants_error(NULL))

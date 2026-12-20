@@ -1,5 +1,5 @@
 /* Error return traces and reporting for the process entry point. */
-void bhop_kbuf_arg(bhop_kbuf *b, const bhop_karg *a)
+BHOP_RT_WEAK void bhop_kbuf_arg(bhop_kbuf *b, const bhop_karg *a)
 {
     switch (a->kind) {
     case BHOP_KA_I64: bhop_kbuf_i64(b, a->v.i64); return;
@@ -44,7 +44,7 @@ static void trace_enter(void) { pthread_mutex_lock(&trace_lock); }
 static void trace_leave(void) { pthread_mutex_unlock(&trace_lock); }
 #endif
 
-uint32_t bhop_trace_push(const char *file, uint32_t line, uint32_t col, uint32_t prev)
+BHOP_RT_WEAK uint32_t bhop_trace_push(const char *file, uint32_t line, uint32_t col, uint32_t prev)
 {
     trace_enter();
     uint32_t id = ++bhop_trace.last;
@@ -68,7 +68,7 @@ static bool bhop_trace_get(uint32_t id, bhop_trace_entry *out)
     return ok;
 }
 
-bool bhop_error_trace_step(uint32_t id, bhop_str *file, uint32_t *line, uint32_t *col, uint32_t *prev)
+BHOP_RT_WEAK bool bhop_error_trace_step(uint32_t id, bhop_str *file, uint32_t *line, uint32_t *col, uint32_t *prev)
 {
     bhop_trace_entry t;
     if (!bhop_trace_get(id, &t))
@@ -80,7 +80,7 @@ bool bhop_error_trace_step(uint32_t id, bhop_str *file, uint32_t *line, uint32_t
     return true;
 }
 
-_Noreturn void bhop_main_error(const bhop_error *e, uint32_t trace)
+BHOP_RT_WEAK _Noreturn void bhop_main_error(const bhop_error *e, uint32_t trace)
 {
     /* The trace is linked newest first; ids only grow along it, so it
      * cannot loop, and it is at most BHOP_TRACE_RING long. */
@@ -117,7 +117,7 @@ _Noreturn void bhop_main_error(const bhop_error *e, uint32_t trace)
 #endif
 }
 
-_Noreturn void bhop_main_error_fmt(void *value, bhop_fmt_fn fn, uint32_t trace)
+BHOP_RT_WEAK _Noreturn void bhop_main_error_fmt(void *value, bhop_fmt_fn fn, uint32_t trace)
 {
     bhop_error e = { .kind = BHOP_KA_DYN };
     e.v.dyn.data = value;

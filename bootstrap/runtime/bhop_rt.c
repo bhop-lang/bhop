@@ -334,6 +334,11 @@ void bhop_rt_abandon(void *p)
     rt_abandon(p);
 }
 
+void bhop_rt_report_leaks(void)
+{
+    rt_report_leaks();
+}
+
 /* Snapshot representations, not a stack or a partial value's graph.
  * Word windows at every byte offset also expose packed pointer fields
  * as aligned roots to LSan. Dangling pointer bits are never followed by
