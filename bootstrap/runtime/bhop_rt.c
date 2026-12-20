@@ -108,6 +108,21 @@ static inline rt_tstate *rt_ts(void)
     return (rt_tstate *)bhop_ts();
 }
 
+void *bhop_rt_cur_ts(void)
+{
+    return (void *)rt_ts();
+}
+
+void *bhop_rt_ensure_ts(void)
+{
+    rt_tstate *ts = rt_ts();
+    if (!ts) {
+        (void)self_task();
+        ts = rt_ts();
+    }
+    return (void *)ts;
+}
+
 /* The limit is read from the block; rt_limit_set changes it there and in
  * the thread's slot bhop_slimit, which generated code reads. */
 #define bhop_stack_limit (bhop_ts()->stack_limit)
@@ -206,7 +221,13 @@ static void rt_out_write(FILE *f, const void *p, size_t n)
         rt_out_failed(errno);
 }
 
-_Noreturn void bhop_exit(int status)
+void bhop_rt_out_lock(void) { pthread_mutex_lock(&out_lock); }
+void bhop_rt_out_unlock(void) { pthread_mutex_unlock(&out_lock); }
+void *bhop_rt_stdfile(int fd) { return fd == 2 ? stderr : stdout; }
+void bhop_rt_safe_point(void) { rt_safe_point(); }
+void bhop_rt_wait_threads(void) { rt_wait_threads(); }
+
+BHOP_RT_WEAK _Noreturn void bhop_exit(int status)
 {
     rt_wait_threads();
     pthread_mutex_lock(&out_lock);
@@ -218,6 +239,11 @@ _Noreturn void bhop_exit(int status)
 /* The command line, for os.args() (std.md 6). */
 int bhop_argc;
 char **bhop_argv;
+
+#ifdef __linux__
+extern char **environ;
+BHOP_RT_WEAK char **bhop_rt_environ(void) { return environ; }
+#endif
 
 #ifndef BHOP_RT_NO_MAIN
 int main(int argc, char **argv)
@@ -271,7 +297,7 @@ static _Noreturn void panic_report(const char *kind, const char *msg, size_t msg
 }
 
 
-_Noreturn void bhop_panic(const char *kind, const char *msg, const char *file,
+BHOP_RT_WEAK _Noreturn void bhop_panic(const char *kind, const char *msg, const char *file,
                          uint32_t line, uint32_t col)
 {
     panic_report(kind, msg, strlen(msg), file, line, col);
@@ -281,7 +307,7 @@ _Noreturn void bhop_panic(const char *kind, const char *msg, const char *file,
 #include "rt_native_ops.c"
 #include "rt_native_wide.c"
 
-_Noreturn void bhop_panic_str(const char *kind, bhop_str msg, const char *file,
+BHOP_RT_WEAK _Noreturn void bhop_panic_str(const char *kind, bhop_str msg, const char *file,
                              uint32_t line, uint32_t col)
 {
     panic_report(kind, (const char *)msg.ptr, (size_t)msg.len, file, line, col);
@@ -298,6 +324,7 @@ _Static_assert(sizeof(bhop_ref_hdr) == 32, "object header");
 
 /* The objects alive, for the leak report (test contract 2.5). */
 static uint64_t rt_nobjects;
+uint64_t *bhop_rt_nobjects_ptr(void) { return &rt_nobjects; }
 
 #include "rt_object_walk.c"
 
@@ -358,7 +385,7 @@ static void rt_abandon_bytes(const void *value, size_t size)
     rt_abandon(roots);
 }
 
-void bhop_abandon_enter(bhop_abandon_guard *g, const void *value, size_t size)
+BHOP_RT_WEAK void bhop_abandon_enter(bhop_abandon_guard *g, const void *value, size_t size)
 {
     g->value = value;
     g->size = size;
@@ -366,7 +393,7 @@ void bhop_abandon_enter(bhop_abandon_guard *g, const void *value, size_t size)
     rt_ts()->abandon_guards = g;
 }
 
-void bhop_abandon_leave(bhop_abandon_guard *g)
+BHOP_RT_WEAK void bhop_abandon_leave(bhop_abandon_guard *g)
 {
     rt_ts()->abandon_guards = g->next;
 }
@@ -388,7 +415,7 @@ static void rt_abandon_active(void)
 
 /* Neither the count nor the object changes: another task may still use
  * it, and its last normal release must not destroy an abandoned handle. */
-void bhop_ref_reap(void *p)
+BHOP_RT_WEAK void bhop_ref_reap(void *p)
 {
     rt_abandon(p);
 }
@@ -424,7 +451,7 @@ static _Noreturn void bhop_reap_misuse(void)
 /* The site bhop_lend_site gave, for bhop_mutex_lock's report. */
 #define lend_site (rt_ts()->lend_site)
 
-void bhop_lend_site(const char *file, uint32_t line, uint32_t col)
+BHOP_RT_WEAK void bhop_lend_site(const char *file, uint32_t line, uint32_t col)
 {
     lend_site.file = file;
     lend_site.line = line;
@@ -909,7 +936,7 @@ static bool leaks_on(void)
  * walked once, the first time a `once let` reaches it. A count changed
  * before the mark is left as it is: the object is never destroyed either
  * way. */
-void bhop_once_reach(void *value, void (*trace)(void *value, bhop_visitor *v))
+BHOP_RT_WEAK void bhop_once_reach(void *value, void (*trace)(void *value, bhop_visitor *v))
 {
     mark_once_value(value, trace);
     if (!leaks_on())
@@ -1054,7 +1081,7 @@ static void par_pool_init(void)
     par_nworkers = started;
 }
 
-void bhop_par_for(size_t count, bhop_par_fn fn, void *ctx)
+BHOP_RT_WEAK void bhop_par_for(size_t count, bhop_par_fn fn, void *ctx)
 {
     if (count == 0)
         return;

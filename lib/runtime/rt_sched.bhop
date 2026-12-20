@@ -1,0 +1,1325 @@
+// lib/runtime: 1:1 native pthread task & scope scheduler, parking, wait lists, and C export hooks.
+// Compiled in `--freestanding --allow-simd` mode.
+
+import "std/atomic";
+import "std/target";
+
+const RT_RUNNING: i32 = 0;
+const RT_NOTIFIED: i32 = 1;
+const RT_PARKED_THREAD: i32 = 2;
+
+const RT_W_PLAIN: u8 = 0;
+const RT_W_MUTEX: u8 = 1;
+const RT_W_SEM: u8 = 2;
+const RT_W_COND: u8 = 3;
+
+const RT_GRANT_NONE: u8 = 0;
+const RT_GRANT_REFUSED: u8 = 2;
+
+const RT_SPAWN_PINNED: u32 = 8;
+const RT_SPAWN_PINNED_LIMIT: usize = 1;
+const RT_SPAWN_NO_THREAD: usize = 2;
+
+const RT_STACK_MIN: u64 = 131072;      // 128 KiB
+const RT_STACK_DEFAULT: u64 = 2097152; // 2 MiB
+const RT_STACK_RESERVE: u64 = 65536;   // 64 KiB
+
+const RT_REC_INLINE: usize = 128;
+
+@repr(C)
+pub struct RtSel {
+    pub done: u32;
+}
+
+// Exact layout matching rt_sync.bhop offsets (next=0, prev=8, task=16, list=24, grant=69).
+@repr(C)
+pub struct RtWait {
+    pub next: *u8;         // 0
+    pub prev: *u8;         // 8
+    pub task: *u8;         // 16
+    pub list: *RtWList;    // 24
+    pub lk: *u32;          // 32
+    pub tnext: *u8;        // 40
+    pub tprev: *u8;        // 48
+    pub sel: *RtSel;       // 56
+    pub idx: u32;          // 64
+    pub kind: u8;          // 68
+    pub grant: u8;         // 69
+    pub poisoned_ok: bool; // 70
+    pub pad0: u8;          // 71
+    pub obj: *u8;          // 72
+    pub buf: *u8;          // 80
+    pub op: *u8;           // 88
+}
+
+@repr(C)
+struct RtScopeWorker {
+    sc: *RtScope;
+    task: *RtTask;
+    th: [2]u64;
+    cv: [16]u64;
+    next: *RtScopeWorker;
+    next_idle: *RtScopeWorker;
+}
+
+@repr(C)
+pub struct RtScope {
+    pub lk: u32;
+    pub flags: u32;
+    pub parent: *RtScope;
+    pub owner: *RtTask;
+    pub deadline: i64;
+    pub live: u32;
+    pub cdepth: u32;
+    pub cancelled: u8; // atomic bool
+    pub has_error: bool;
+    pub root: bool;
+    pub wphase: u8;
+    pub pad0: u32;
+    pub tasks: *RtTask;
+    pub inner: *RtScope;
+    pub wpos: *RtTask;
+    pub first_error: RtError;
+    pub first_trace: u32;
+    pub pad1: u32;
+    pub wmx: [16]u64;
+    pub wmx_init: bool;
+    pub stop_workers: bool;
+    pub pad2: [6]u8;
+    pub worker_limit: usize;
+    pub worker_count: usize;
+    pub workers: *RtScopeWorker;
+    pub idle: *RtScopeWorker;
+}
+
+// ts MUST be at offset 0 so *RtTask == *rt_tstate for rt_tstate.bhop!
+@repr(C)
+pub struct RtTask {
+    pub ts: [24]u64;         // 192 bytes: matches rt_tstate offsets 0..176
+    pub lk: u32;
+    pub pstate: i32;         // atomic: RT_RUNNING / RT_NOTIFIED / RT_PARKED_THREAD
+    pub cv: [16]u64;
+    pub pmx: [16]u64;
+    pub cur: *RtScope;
+    pub home: *RtScope;
+    pub snext: *RtTask;
+    pub sprev: *RtTask;
+    pub top: *RtScope;
+    pub thunk: *u8;          // extern fn(*u8, *u8, *u8)
+    pub args: *u8;
+    pub result: *u8;
+    pub res_size: usize;
+    pub res_align: usize;
+    pub res_drop: *u8;
+    pub res_free: *u8;
+    pub refs: u32;           // atomic
+    pub exports: u32;        // atomic
+    pub done: u8;            // atomic bool
+    pub handle_gone: bool;
+    pub foreign: bool;
+    pub pinned: bool;
+    pub pad0: u32;
+    pub waiters: RtWList;
+    pub held: *u8;           // *RtMutex
+    pub onces: *u8;          // *RtOnce
+    pub regs: *u8;           // *RtWait
+    pub fdw: *u8;
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+extern fn pthread_key_create(key: *u8, dtor: *u8) i32;
+@when(target.OS == .Macos)
+extern fn pthread_getspecific(key: usize) *u8;
+@when(target.OS == .Macos)
+extern fn pthread_setspecific(key: usize, val: *u8) i32;
+@when(target.OS == .Linux)
+extern fn pthread_getspecific(key: u32) *u8;
+@when(target.OS == .Linux)
+extern fn pthread_setspecific(key: u32, val: *u8) i32;
+@when(target.OS == .Macos || target.OS == .Linux)
+extern fn pthread_mutex_destroy(mu: *u8) i32;
+@when(target.OS == .Macos || target.OS == .Linux)
+extern fn pthread_cond_destroy(cv: *u8) i32;
+@when(target.OS == .Macos || target.OS == .Linux)
+extern fn pthread_join(th: usize, retval: *u8) i32;
+@when(target.OS == .Macos)
+extern fn pthread_cond_timedwait_relative_np(cv: *u8, mu: *u8, ts: *RtPollTimespec) i32;
+@when(target.OS == .Linux)
+extern fn pthread_condattr_init(a: *u8) i32;
+@when(target.OS == .Linux)
+extern fn pthread_condattr_destroy(a: *u8) i32;
+@when(target.OS == .Linux)
+extern fn pthread_condattr_setclock(a: *u8, clk: i32) i32;
+@when(target.OS == .Linux)
+extern fn pthread_cond_timedwait(cv: *u8, mu: *u8, ts: *RtPollTimespec) i32;
+
+var RT_INIT_STATE: u32 = 0; // 0 = uninit, 1 = initing, 2 = ready
+var RT_SELF_KEY: usize = 0;
+var RT_MAIN_TASK_BUF: [96]u64;
+var RT_EXIT_MX: [16]u64;
+var RT_THREADS_CV: [16]u64;
+var RT_RUNNING_CNT: u32 = 0;
+var RT_PINNED_CNT: u64 = 1;
+var RT_PINNED_LIMIT: u64 = 256;
+
+fn sched_main_task() *RtTask {
+    return unsafe { ptr_cast[RtTask](ptr_of(mut RT_MAIN_TASK_BUF[0])) };
+}
+
+@when(target.OS == .Macos)
+fn sched_get_self() *RtTask {
+    unsafe {
+        if (RT_INIT_STATE != 2) { return int_to_ptr[RtTask](0); }
+        return ptr_cast[RtTask](pthread_getspecific(RT_SELF_KEY));
+    }
+}
+
+@when(target.OS == .Linux)
+fn sched_get_self() *RtTask {
+    unsafe {
+        if (RT_INIT_STATE != 2) { return int_to_ptr[RtTask](0); }
+        return ptr_cast[RtTask](pthread_getspecific(RT_SELF_KEY as u32));
+    }
+}
+
+@when(target.OS == .Macos)
+fn sched_set_self(t: *RtTask) {
+    unsafe { _ = pthread_setspecific(RT_SELF_KEY, ptr_cast[u8](t)); }
+}
+
+@when(target.OS == .Linux)
+fn sched_set_self(t: *RtTask) {
+    unsafe { _ = pthread_setspecific(RT_SELF_KEY as u32, ptr_cast[u8](t)); }
+}
+
+@when(target.OS == .Macos)
+fn sched_cv_init(cv: *u8) {
+    unsafe { _ = pthread_cond_init(cv, int_to_ptr[u8](0)); }
+}
+
+@when(target.OS == .Linux)
+fn sched_cv_init(cv: *u8) {
+    unsafe {
+        var attr: [8]u64 = [8]u64{};
+        let ap = ptr_cast[u8](ptr_of(mut attr[0]));
+        _ = pthread_condattr_init(ap);
+        _ = pthread_condattr_setclock(ap, 1); // CLOCK_MONOTONIC
+        _ = pthread_cond_init(cv, ap);
+        _ = pthread_condattr_destroy(ap);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+pub fn rt_now_ns() i64 {
+    var t: i64 = 0;
+    unsafe { rt_clock_ns(ptr_of(mut t)); }
+    return t;
+}
+
+pub fn rt_add_sat(a: i64, b: i64) i64 {
+    if (b > 0 && a > i64.MAX -% b) { return i64.MAX; }
+    if (b < 0 && a < i64.MIN -% b) { return i64.MIN; }
+    return a +% b;
+}
+
+@when(target.OS == .Macos)
+fn sched_cv_wait_until(cv: *u8, mu: *u8, until_in: i64) bool {
+    var until = until_in;
+    if (until < 0) { until = 0; }
+    var rem = until -% rt_now_ns();
+    if (rem < 0) { rem = 0; }
+    var ts = RtPollTimespec { tv_sec = rem / 1000000000, tv_nsec = rem % 1000000000 };
+    return unsafe { pthread_cond_timedwait_relative_np(cv, mu, ptr_of(mut ts)) == 60 }; // ETIMEDOUT
+}
+
+@when(target.OS == .Linux)
+fn sched_cv_wait_until(cv: *u8, mu: *u8, until_in: i64) bool {
+    var until = until_in;
+    if (until < 0) { until = 0; }
+    var ts = RtPollTimespec { tv_sec = until / 1000000000, tv_nsec = until % 1000000000 };
+    return unsafe { pthread_cond_timedwait(cv, mu, ptr_of(mut ts)) == 110 }; // ETIMEDOUT
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_ensure_init() {
+    unsafe {
+        let sp = ptr_cast[atomic.Atomic[u32]](ptr_of(mut RT_INIT_STATE));
+        if ((*sp).load(.Acquire) == 2) { return; }
+        let raw_sp = ptr_of(mut RT_INIT_STATE);
+        if (builtin.atomic_cas_raw(raw_sp, 0 as u32, 1 as u32, 2, 0) == 0) {
+            let nil = int_to_ptr[u8](0);
+            _ = pthread_key_create(ptr_cast[u8](ptr_of(mut RT_SELF_KEY)), nil);
+            _ = pthread_mutex_init(ptr_cast[u8](ptr_of(mut RT_EXIT_MX[0])), nil);
+            sched_cv_init(ptr_cast[u8](ptr_of(mut RT_THREADS_CV[0])));
+            let mt = sched_main_task();
+            sched_cv_init(ptr_cast[u8](ptr_of(mut (*mt).cv[0])));
+            _ = pthread_mutex_init(ptr_cast[u8](ptr_of(mut (*mt).pmx[0])), nil);
+            let rp = ptr_cast[atomic.Atomic[u32]](ptr_of(mut (*mt).refs));
+            (*rp).store(1, .Release);
+            (*sp).store(2, .Release);
+        } else {
+            while ((*sp).load(.Acquire) != 2) {
+                _ = sched_yield();
+            }
+        }
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_bind(t: *RtTask) {
+    unsafe {
+        let base = ptr_to_int(t);
+        *int_to_ptr[*u8](base +% 40) = ptr_cast[u8](t); // ts.task at offset 40
+        sched_set_self(t);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+pub fn rt_cur_ts() *u8 {
+    return unsafe { ptr_cast[u8](rt_self_task()) };
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+pub fn rt_self_task() *RtTask {
+    unsafe {
+        var t = sched_get_self();
+        if (ptr_to_int(t) == 0) {
+            sched_ensure_init();
+            t = sched_get_self();
+            if (ptr_to_int(t) == 0) {
+                t = sched_main_task();
+                sched_bind(t);
+            }
+        }
+        return t;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+pub fn rt_ensure_ts() *u8 {
+    return unsafe { ptr_cast[u8](rt_self_task()) };
+}
+
+@when(target.OS == .Macos)
+pub fn rt_lk_wake(l: *u32) {
+    _ = l;
+}
+
+@when(target.OS == .Linux)
+pub fn rt_lk_wake(l: *u32) {
+    // SYS_futex: 202 on x86_64, 98 on aarch64; FUTEX_WAKE_PRIVATE = 129
+    let sys_futex: isize = if (target.ARCH == .X86_64) 202 else 98;
+    unsafe { _ = syscall(sys_futex, ptr_to_int(l) as isize, 129 as isize, 1 as isize, 0 as isize, 0 as isize, 0 as isize); }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+pub fn rt_aligned_copy(p: *u8, size: usize, align_in: usize) *u8 {
+    unsafe {
+        var align = align_in;
+        if (align < sizeof(usize)) { align = sizeof(usize); }
+        let raw_sz = if (size != 0) size else 1;
+        let bytes = ((raw_sz +% align -% 1) / align) *% align;
+        let q = aligned_alloc(align, bytes);
+        if (ptr_to_int(q) == 0) {
+            rt_out_of_memory(c"starting a task");
+        }
+        if (ptr_to_int(p) != 0 && size != 0) {
+            _ = memcpy(q, p, size);
+        }
+        return q;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_thread_free(t: *RtTask) {
+    unsafe {
+        let ts = ptr_to_int(t);
+        let nl = *int_to_ptr[*u8](ts +% TS_NATIVE_LOCALS_OFF);
+        var cur = nl;
+        while (ptr_to_int(cur) != 0) {
+            let cb = ptr_to_int(cur);
+            let next = *int_to_ptr[*u8](cb +% 16);
+            let data = *int_to_ptr[*u8](cb +% 8);
+            free(data);
+            free(cur);
+            cur = next;
+        }
+        *int_to_ptr[*u8](ts +% TS_NATIVE_LOCALS_OFF) = int_to_ptr[u8](0);
+        let boxes = *int_to_ptr[*u8](ts +% TS_BOXES_OFF);
+        if (ptr_to_int(boxes) != 0) {
+            free(boxes);
+            *int_to_ptr[*u8](ts +% TS_BOXES_OFF) = int_to_ptr[u8](0);
+            *int_to_ptr[usize](ts +% TS_NBOXES_OFF) = 0;
+            *int_to_ptr[usize](ts +% TS_CAPBOXES_OFF) = 0;
+        }
+        let drops = *int_to_ptr[*u8](ts +% TS_DROPS_ITEMS_OFF);
+        if (ptr_to_int(drops) != 0) {
+            free(drops);
+            *int_to_ptr[*u8](ts +% TS_DROPS_ITEMS_OFF) = int_to_ptr[u8](0);
+            *int_to_ptr[usize](ts +% TS_DROPS_LEN_OFF) = 0;
+            *int_to_ptr[usize](ts +% TS_DROPS_CAP_OFF) = 0;
+        }
+        let frames = *int_to_ptr[*u8](ts +% TS_FRAMES_ITEMS_OFF);
+        if (ptr_to_int(frames) != 0) {
+            free(frames);
+            *int_to_ptr[*u8](ts +% TS_FRAMES_ITEMS_OFF) = int_to_ptr[u8](0);
+            *int_to_ptr[usize](ts +% TS_FRAMES_LEN_OFF) = 0;
+            *int_to_ptr[usize](ts +% TS_FRAMES_CAP_OFF) = 0;
+        }
+    }
+}
+
+// ---- Parking & Unparking ----
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_park_thread(t: *RtTask, until: i64) {
+    unsafe {
+        let psp = ptr_of(mut (*t).pstate);
+        let psa = ptr_cast[atomic.Atomic[i32]](psp);
+        if (ptr_to_int((*t).fdw) == 0) {
+            var end_spin: i64 = 0;
+            var n: u32 = 0;
+            while (true) {
+                if ((*psa).load(.Relaxed) == RT_NOTIFIED) {
+                    if (builtin.atomic_cas_raw(psp, RT_NOTIFIED, RT_RUNNING, 4, 2) == RT_NOTIFIED) {
+                        return;
+                    }
+                }
+                n = n +% 1;
+                if ((n & 15) == 0) {
+                    let now = rt_now_ns();
+                    if (end_spin == 0) { end_spin = now +% 50000; }
+                    if (now >= end_spin) { break; }
+                }
+            }
+        }
+        let pmx = ptr_cast[u8](ptr_of(mut (*t).pmx[0]));
+        let cv = ptr_cast[u8](ptr_of(mut (*t).cv[0]));
+        _ = pthread_mutex_lock(pmx);
+        if (builtin.atomic_cas_raw(psp, RT_RUNNING, RT_PARKED_THREAD, 4, 2) == RT_RUNNING) {
+            while ((*psa).load(.Acquire) == RT_PARKED_THREAD) {
+                if (until == i64.MAX) {
+                    _ = pthread_cond_wait(cv, pmx);
+                } else if (sched_cv_wait_until(cv, pmx, until)) {
+                    (*psa).store(RT_RUNNING, .Release);
+                    break;
+                }
+            }
+        } else {
+            (*psa).store(RT_RUNNING, .Release);
+        }
+        _ = pthread_mutex_unlock(pmx);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_park")
+pub fn rt_park(until: i64) {
+    unsafe {
+        let t = sched_get_self();
+        if (ptr_to_int(t) == 0) { return; }
+        let psp = ptr_of(mut (*t).pstate);
+        if (builtin.atomic_cas_raw(psp, RT_NOTIFIED, RT_RUNNING, 4, 2) == RT_NOTIFIED) {
+            return;
+        }
+        if (until != i64.MAX && until <= rt_now_ns()) {
+            return;
+        }
+        sched_park_thread(t, until);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_unpark")
+pub fn rt_unpark(task: *u8) {
+    unsafe {
+        let t = ptr_cast[RtTask](task);
+        let psp = ptr_of(mut (*t).pstate);
+        let psa = ptr_cast[atomic.Atomic[i32]](psp);
+        let pmx = ptr_cast[u8](ptr_of(mut (*t).pmx[0]));
+        let cv = ptr_cast[u8](ptr_of(mut (*t).cv[0]));
+        while (true) {
+            let s = (*psa).load(.Acquire);
+            if (s == RT_NOTIFIED) { return; }
+            if (s != RT_PARKED_THREAD) {
+                if (builtin.atomic_cas_raw(psp, s, RT_NOTIFIED, 4, 2) == s) {
+                    return;
+                }
+                continue;
+            }
+            _ = pthread_mutex_lock(pmx);
+            let woke = builtin.atomic_cas_raw(psp, RT_PARKED_THREAD, RT_RUNNING, 4, 2) == RT_PARKED_THREAD;
+            if (woke) {
+                _ = pthread_cond_signal(cv);
+            }
+            _ = pthread_mutex_unlock(pmx);
+            if (woke) { return; }
+        }
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_set_pinned_limit")
+pub fn rt_set_pinned_limit(n: u64) {
+    unsafe {
+        let p = ptr_cast[atomic.Atomic[u64]](ptr_of(mut RT_PINNED_LIMIT));
+        (*p).store(n, .Release);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+pub fn rt_wait_threads() {
+    unsafe {
+        if (RT_INIT_STATE != 2) { return; }
+        let self_t = sched_get_self();
+        if (ptr_to_int(self_t) != 0 && ptr_to_int(self_t) != ptr_to_int(sched_main_task())) {
+            return;
+        }
+        let mx = ptr_cast[u8](ptr_of(mut RT_EXIT_MX[0]));
+        let cv = ptr_cast[u8](ptr_of(mut RT_THREADS_CV[0]));
+        let rp = ptr_cast[atomic.Atomic[u32]](ptr_of(mut RT_RUNNING_CNT));
+        _ = pthread_mutex_lock(mx);
+        while ((*rp).load(.Acquire) != 0) {
+            _ = pthread_cond_wait(cv, mx);
+        }
+        _ = pthread_mutex_unlock(mx);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_running_dec() {
+    unsafe {
+        let rp = ptr_cast[atomic.Atomic[u32]](ptr_of(mut RT_RUNNING_CNT));
+        if ((*rp).fetch_sub(1, .AcqRel) == 1) {
+            let mx = ptr_cast[u8](ptr_of(mut RT_EXIT_MX[0]));
+            let cv = ptr_cast[u8](ptr_of(mut RT_THREADS_CV[0]));
+            _ = pthread_mutex_lock(mx);
+            _ = pthread_cond_broadcast(cv);
+            _ = pthread_mutex_unlock(mx);
+        }
+    }
+}
+
+// ---- Wait lists & cancellation ----
+
+@when(target.OS == .Macos || target.OS == .Linux)
+pub fn rt_wl_add(l: *RtWList, w: *RtWait, t: *RtTask, lk: *u32) {
+    unsafe {
+        let nil = int_to_ptr[u8](0);
+        let wp = ptr_cast[u8](w);
+        (*w).task = ptr_cast[u8](t);
+        (*w).list = l;
+        (*w).lk = lk;
+        (*w).kind = RT_W_PLAIN;
+        (*w).grant = RT_GRANT_NONE;
+        (*w).next = nil;
+        (*w).prev = (*l).tail;
+        if (ptr_to_int((*l).tail) != 0) {
+            *int_to_ptr[*u8](ptr_to_int((*l).tail) +% WAIT_NEXT_OFF) = wp;
+        } else {
+            (*l).head = wp;
+        }
+        (*l).tail = wp;
+        (*w).tprev = nil;
+        (*w).tnext = (*t).regs;
+        if (ptr_to_int((*t).regs) != 0) {
+            let old_reg = ptr_cast[RtWait]((*t).regs);
+            (*old_reg).tprev = wp;
+        }
+        (*t).regs = wp;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+pub fn rt_wl_del(w: *RtWait) {
+    unsafe {
+        rt_wl_unlink(ptr_cast[u8](w));
+        let t = ptr_cast[RtTask]((*w).task);
+        if (ptr_to_int((*w).tprev) != 0) {
+            let tp = ptr_cast[RtWait]((*w).tprev);
+            (*tp).tnext = (*w).tnext;
+        } else {
+            (*t).regs = (*w).tnext;
+        }
+        if (ptr_to_int((*w).tnext) != 0) {
+            let tn = ptr_cast[RtWait]((*w).tnext);
+            (*tn).tprev = (*w).tprev;
+        }
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+pub fn rt_wait(t: *RtTask, until: i64, lk: *u32) {
+    _ = t;
+    unsafe {
+        if (ptr_to_int(lk) != 0) { rt_lk_unlock(lk); }
+        rt_park(until);
+        if (ptr_to_int(lk) != 0) { rt_lk_lock(lk); }
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+pub fn rt_cancelled_in(t: *RtTask, until: *i64, blocking: bool) bool {
+    unsafe {
+        let cdepth = *int_to_ptr[u32](ptr_to_int(t) +% TS_CLEANUP_DEPTH_OFF);
+        var have_now = false;
+        var now: i64 = 0;
+        var s = (*t).cur;
+        while (ptr_to_int(s) != 0) {
+            if (blocking && (*s).cdepth < cdepth) {
+                break;
+            }
+            let cp = ptr_cast[atomic.Atomic[u8]](ptr_of(mut (*s).cancelled));
+            if ((*cp).load(.Acquire) != 0) {
+                return true;
+            }
+            if ((*s).deadline != i64.MAX) {
+                if (!have_now) {
+                    now = rt_now_ns();
+                    have_now = true;
+                }
+                if (now >= (*s).deadline) {
+                    return true;
+                }
+                if (ptr_to_int(until) != 0 && (*s).deadline < *until) {
+                    *until = (*s).deadline;
+                }
+            }
+            if ((*s).root) {
+                break;
+            }
+            s = (*s).parent;
+        }
+        return false;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+pub fn rt_cancelled(t: *RtTask, until: *i64) bool {
+    return rt_cancelled_in(t, until, true);
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+pub fn rt_blocking_cancelled() bool {
+    let t = rt_self_task();
+    return rt_cancelled(t, unsafe { int_to_ptr[i64](0) });
+}
+
+// ---- Task allocation, lifecycle, and scope worker pool ----
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_rec_bytes() usize {
+    return (sizeof(RtTask) +% RT_REC_INLINE +% 63) & ~(63 as usize);
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_task_alloc(what: cstr) *RtTask {
+    unsafe {
+        let raw = aligned_alloc(64, sched_rec_bytes());
+        if (ptr_to_int(raw) == 0) {
+            rt_out_of_memory(what);
+        }
+        _ = memset(raw, 0, sizeof(RtTask));
+        return ptr_cast[RtTask](raw);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_task_part(t: *RtTask, at: *usize, p: *u8, size: usize, align_in: usize) *u8 {
+    unsafe {
+        var align = align_in;
+        if (align < sizeof(usize)) { align = sizeof(usize); }
+        let o = (*at +% align -% 1) & ~(align -% 1);
+        let need = if (size != 0) size else 1;
+        if (align > 64 || o +% need > sched_rec_bytes()) {
+            return rt_aligned_copy(p, size, align);
+        }
+        *at = o +% size;
+        let q = int_to_ptr[u8](ptr_to_int(t) +% o);
+        if (ptr_to_int(p) != 0 && size != 0) {
+            _ = memcpy(q, p, size);
+        }
+        return q;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_task_inline(t: *RtTask, p: *u8) bool {
+    let tb = unsafe { ptr_to_int(t) };
+    let pb = unsafe { ptr_to_int(p) };
+    return pb >= tb && pb < tb +% sched_rec_bytes();
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_task_free(t: *RtTask) {
+    unsafe {
+        _ = pthread_cond_destroy(ptr_cast[u8](ptr_of(mut (*t).cv[0])));
+        _ = pthread_mutex_destroy(ptr_cast[u8](ptr_of(mut (*t).pmx[0])));
+        if (!sched_task_inline(t, (*t).args)) {
+            free((*t).args);
+        }
+        if (!sched_task_inline(t, (*t).result)) {
+            free((*t).result);
+        }
+        free(ptr_cast[u8](t));
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+pub fn rt_task_unref(t: *RtTask) {
+    unsafe {
+        let rp = ptr_cast[atomic.Atomic[u32]](ptr_of(mut (*t).refs));
+        if ((*rp).fetch_sub(1, .AcqRel) == 1) {
+            sched_task_free(t);
+        }
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_leave(s: *RtScope, t: *RtTask) {
+    unsafe {
+        rt_lk_lock(ptr_of(mut (*s).lk));
+        if (ptr_to_int((*t).sprev) != 0) {
+            (*(*t).sprev).snext = (*t).snext;
+        } else {
+            (*s).tasks = (*t).snext;
+        }
+        if (ptr_to_int((*t).snext) != 0) {
+            (*(*t).snext).sprev = (*t).sprev;
+        }
+        (*t).snext = int_to_ptr[RtTask](0);
+        (*t).sprev = int_to_ptr[RtTask](0);
+        (*s).live = (*s).live -% 1;
+        if ((*s).live == 0) {
+            rt_unpark(ptr_cast[u8]((*s).owner));
+        }
+        rt_lk_unlock(ptr_of(mut (*s).lk));
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_unpin(t: *RtTask) {
+    unsafe {
+        if ((*t).pinned) {
+            (*t).pinned = false;
+            let pp = ptr_cast[atomic.Atomic[u64]](ptr_of(mut RT_PINNED_CNT));
+            _ = (*pp).fetch_sub(1, .AcqRel);
+        }
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_task_complete(t: *RtTask) {
+    unsafe {
+        rt_lk_lock(ptr_of(mut (*t).lk));
+        if ((*t).handle_gone && ptr_to_int((*t).res_drop) != 0) {
+            rt_lk_unlock(ptr_of(mut (*t).lk));
+            let drop_fn = bitcast[extern fn(*u8)]((*t).res_drop);
+            drop_fn((*t).result);
+            rt_lk_lock(ptr_of(mut (*t).lk));
+            (*t).res_free = int_to_ptr[u8](0);
+        }
+        let dp = ptr_cast[atomic.Atomic[u8]](ptr_of(mut (*t).done));
+        (*dp).store(1, .Release);
+        rt_wl_wake(ptr_of(mut (*t).waiters));
+        rt_lk_unlock(ptr_of(mut (*t).lk));
+        sched_unpin(t);
+        sched_leave((*t).home, t);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_task_main(t: *RtTask) {
+    unsafe {
+        let thunk_fn = bitcast[extern fn(*u8, *u8, *u8)]((*t).thunk);
+        thunk_fn((*t).args, (*t).result, int_to_ptr[u8](0));
+        sched_task_complete(t);
+        sched_thread_free(t);
+        rt_task_unref(t);
+        sched_running_dec();
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_rt_task_thread")
+pub fn sched_task_thread(p: *u8) *u8 {
+    unsafe {
+        let t = ptr_cast[RtTask](p);
+        sched_bind(t);
+        sched_task_main(t);
+        sched_set_self(int_to_ptr[RtTask](0));
+        return int_to_ptr[u8](0);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_rt_scope_worker")
+pub fn sched_scope_worker_thread(p: *u8) *u8 {
+    unsafe {
+        let w = ptr_cast[RtScopeWorker](p);
+        let s = (*w).sc;
+        let wmx = ptr_cast[u8](ptr_of(mut (*s).wmx[0]));
+        let wcv = ptr_cast[u8](ptr_of(mut (*w).cv[0]));
+        _ = pthread_mutex_lock(wmx);
+        while (true) {
+            let t = (*w).task;
+            (*w).task = int_to_ptr[RtTask](0);
+            _ = pthread_mutex_unlock(wmx);
+            sched_bind(t);
+            sched_task_main(t);
+            sched_set_self(int_to_ptr[RtTask](0));
+            _ = pthread_mutex_lock(wmx);
+            if ((*s).stop_workers) { break; }
+            (*w).next_idle = (*s).idle;
+            (*s).idle = w;
+            while (ptr_to_int((*w).task) == 0 && !(*s).stop_workers) {
+                _ = pthread_cond_wait(wcv, wmx);
+            }
+            if ((*s).stop_workers) { break; }
+        }
+        _ = pthread_mutex_unlock(wmx);
+        return int_to_ptr[u8](0);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_stack_bytes(stack: u64, page: usize) usize {
+    var want: u64 = if (stack != 0) stack else RT_STACK_DEFAULT;
+    if (want < RT_STACK_MIN) { want = RT_STACK_MIN; }
+    let max_sz: u64 = (1 as u64) << 40;
+    if (want > max_sz) { want = max_sz; }
+    want = want +% RT_STACK_RESERVE;
+    let p64 = page as u64;
+    return (((want +% p64 -% 1) / p64) *% p64) as usize;
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_page_size() usize {
+    let sc: i32 = if (target.OS == .Macos) 29 else 30; // _SC_PAGESIZE
+    let p = unsafe { sysconf(sc) };
+    return if (p > 0) (p as usize) else 4096;
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_scope_assign_worker(s: *RtScope, t: *RtTask, stack: u64, pinned: bool) bool {
+    if (pinned || stack != 0) { return false; }
+    unsafe {
+        if (!(*s).wmx_init) {
+            if ((*s).worker_limit == 0) {
+                (*s).worker_limit = rt_available_parallelism() as usize;
+                return false;
+            }
+            _ = pthread_mutex_init(ptr_cast[u8](ptr_of(mut (*s).wmx[0])), int_to_ptr[u8](0));
+            (*s).wmx_init = true;
+        }
+        let wmx = ptr_cast[u8](ptr_of(mut (*s).wmx[0]));
+        _ = pthread_mutex_lock(wmx);
+        let idle = (*s).idle;
+        if (ptr_to_int(idle) != 0) {
+            (*s).idle = (*idle).next_idle;
+            (*idle).next_idle = int_to_ptr[RtScopeWorker](0);
+            (*idle).task = t;
+            _ = pthread_cond_signal(ptr_cast[u8](ptr_of(mut (*idle).cv[0])));
+            _ = pthread_mutex_unlock(wmx);
+            return true;
+        }
+        if ((*s).stop_workers || (*s).worker_count >= (*s).worker_limit) {
+            _ = pthread_mutex_unlock(wmx);
+            return false;
+        }
+        let raw = calloc(1, sizeof(RtScopeWorker));
+        if (ptr_to_int(raw) == 0) {
+            _ = pthread_mutex_unlock(wmx);
+            return false;
+        }
+        let w = ptr_cast[RtScopeWorker](raw);
+        (*w).sc = s;
+        (*w).task = t;
+        _ = pthread_cond_init(ptr_cast[u8](ptr_of(mut (*w).cv[0])), int_to_ptr[u8](0));
+        var attr: [16]u64 = [16]u64{};
+        let ap = ptr_cast[u8](ptr_of(mut attr[0]));
+        _ = pthread_attr_init(ap);
+        let e1 = pthread_attr_setstacksize(ap, sched_stack_bytes(0, sched_page_size()));
+        let entry: extern fn(*u8) *u8 = sched_scope_worker_thread;
+        let e2 = if (e1 == 0) pthread_create(ptr_cast[u8](ptr_of(mut (*w).th[0])), ap, bitcast[*u8](entry), raw) else e1;
+        _ = pthread_attr_destroy(ap);
+        if (e2 != 0) {
+            _ = pthread_cond_destroy(ptr_cast[u8](ptr_of(mut (*w).cv[0])));
+            free(raw);
+            _ = pthread_mutex_unlock(wmx);
+            return false;
+        }
+        (*w).next = (*s).workers;
+        (*s).workers = w;
+        (*s).worker_count = (*s).worker_count +% 1;
+        _ = pthread_mutex_unlock(wmx);
+        return true;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_scope_stop_workers(s: *RtScope) {
+    unsafe {
+        if (!(*s).wmx_init) { return; }
+        let wmx = ptr_cast[u8](ptr_of(mut (*s).wmx[0]));
+        _ = pthread_mutex_lock(wmx);
+        (*s).stop_workers = true;
+        var w = (*s).workers;
+        while (ptr_to_int(w) != 0) {
+            _ = pthread_cond_signal(ptr_cast[u8](ptr_of(mut (*w).cv[0])));
+            w = (*w).next;
+        }
+        var list = (*s).workers;
+        (*s).workers = int_to_ptr[RtScopeWorker](0);
+        (*s).idle = int_to_ptr[RtScopeWorker](0);
+        _ = pthread_mutex_unlock(wmx);
+        while (ptr_to_int(list) != 0) {
+            let next = (*list).next;
+            let th_val = *ptr_cast[usize](ptr_of(mut (*list).th[0]));
+            _ = pthread_join(th_val, int_to_ptr[u8](0));
+            _ = pthread_cond_destroy(ptr_cast[u8](ptr_of(mut (*list).cv[0])));
+            free(ptr_cast[u8](list));
+            list = next;
+        }
+        _ = pthread_mutex_destroy(wmx);
+        (*s).wmx_init = false;
+    }
+}
+
+// ---- Calls from C (export_enter / export_leave) ----
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_export_enter")
+pub fn rt_export_enter() i32 {
+    unsafe {
+        sched_ensure_init();
+        var t = sched_get_self();
+        var attached: i32 = 0;
+        if (ptr_to_int(t) == 0) {
+            t = sched_task_alloc(c"attaching a thread");
+            sched_cv_init(ptr_cast[u8](ptr_of(mut (*t).cv[0])));
+            _ = pthread_mutex_init(ptr_cast[u8](ptr_of(mut (*t).pmx[0])), int_to_ptr[u8](0));
+            let rp = ptr_cast[atomic.Atomic[u32]](ptr_of(mut (*t).refs));
+            (*rp).store(1, .Release);
+            (*t).foreign = true;
+            sched_bind(t);
+            attached = 1;
+        }
+        let ep = ptr_cast[atomic.Atomic[u32]](ptr_of(mut (*t).exports));
+        _ = (*ep).fetch_add(1, .AcqRel);
+        return attached;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_export_leave")
+pub fn rt_export_leave(attached: i32) {
+    unsafe {
+        let t = sched_get_self();
+        if (attached == 1) {
+            sched_thread_free(t);
+        }
+        let ep = ptr_cast[atomic.Atomic[u32]](ptr_of(mut (*t).exports));
+        _ = (*ep).fetch_sub(1, .AcqRel);
+        if (attached != 1) { return; }
+        sched_set_self(int_to_ptr[RtTask](0));
+        let dp = ptr_cast[atomic.Atomic[u8]](ptr_of(mut (*t).done));
+        (*dp).store(1, .Release);
+        rt_task_unref(t);
+    }
+}
+
+// ---- Task spawn / join / drop / reap ----
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_spawn_refused(t: *RtTask, why: usize) usize {
+    unsafe {
+        let thunk_fn = bitcast[extern fn(*u8, *u8, *u8)]((*t).thunk);
+        thunk_fn((*t).args, int_to_ptr[u8](0), int_to_ptr[u8](3)); // BHOP_THUNK_DESTROY
+        sched_task_free(t);
+        return why;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_pin_take() bool {
+    unsafe {
+        let pp = ptr_cast[atomic.Atomic[u64]](ptr_of(mut RT_PINNED_CNT));
+        let lp = ptr_cast[atomic.Atomic[u64]](ptr_of(mut RT_PINNED_LIMIT));
+        let raw_pp = ptr_of(mut RT_PINNED_CNT);
+        var n = (*pp).load(.Acquire);
+        while (true) {
+            if (n >= (*lp).load(.Acquire)) { return false; }
+            let prev = builtin.atomic_cas_raw(raw_pp, n, n +% 1, 4, 2);
+            if (prev == n) { return true; }
+            n = prev;
+        }
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_task_spawn")
+pub fn rt_task_spawn(thunk: *u8, args: *u8, args_size: usize, args_align: usize,
+                     res_size: usize, res_align: usize, res_drop: *u8, res_free: *u8,
+                     stack: u64, sc: usize, flags: u32, file: cstr, line: u32, col: u32) usize {
+    _ = file;
+    _ = line;
+    _ = col;
+    unsafe {
+        _ = rt_self_task();
+        let s = int_to_ptr[RtScope](sc);
+        let t = sched_task_alloc(c"starting a task");
+        sched_cv_init(ptr_cast[u8](ptr_of(mut (*t).cv[0])));
+        _ = pthread_mutex_init(ptr_cast[u8](ptr_of(mut (*t).pmx[0])), int_to_ptr[u8](0));
+        (*t).thunk = thunk;
+        var at: usize = sizeof(RtTask);
+        (*t).args = sched_task_part(t, ptr_of(mut at), args, args_size, args_align);
+        (*t).result = sched_task_part(t, ptr_of(mut at), int_to_ptr[u8](0), res_size, res_align);
+        (*t).res_size = res_size;
+        (*t).res_align = res_align;
+        (*t).res_drop = res_drop;
+        (*t).res_free = res_free;
+        (*t).home = s;
+        (*t).cur = s;
+        (*t).refs = 2;
+        let pinned = (flags & RT_SPAWN_PINNED) != 0;
+        if (pinned) {
+            if (!sched_pin_take()) {
+                return sched_spawn_refused(t, RT_SPAWN_PINNED_LIMIT);
+            }
+            (*t).pinned = true;
+        }
+        let rp = ptr_cast[atomic.Atomic[u32]](ptr_of(mut RT_RUNNING_CNT));
+        _ = (*rp).fetch_add(1, .AcqRel);
+        rt_lk_lock(ptr_of(mut (*s).lk));
+        (*s).live = (*s).live +% 1;
+        (*t).snext = (*s).tasks;
+        if (ptr_to_int((*s).tasks) != 0) {
+            (*(*s).tasks).sprev = t;
+        }
+        (*s).tasks = t;
+        rt_lk_unlock(ptr_of(mut (*s).lk));
+        if (sched_scope_assign_worker(s, t, stack, pinned)) {
+            return ptr_to_int(t);
+        }
+        var attr: [16]u64 = [16]u64{};
+        let ap = ptr_cast[u8](ptr_of(mut attr[0]));
+        _ = pthread_attr_init(ap);
+        let detached: i32 = if (target.OS == .Macos) 2 else 1;
+        _ = pthread_attr_setdetachstate(ap, detached);
+        let e1 = pthread_attr_setstacksize(ap, sched_stack_bytes(stack, sched_page_size()));
+        var th: [2]u64 = [2]u64{};
+        let entry: extern fn(*u8) *u8 = sched_task_thread;
+        let e2 = if (e1 == 0) pthread_create(ptr_cast[u8](ptr_of(mut th[0])), ap, bitcast[*u8](entry), ptr_cast[u8](t)) else e1;
+        _ = pthread_attr_destroy(ap);
+        if (e2 != 0) {
+            if (!pinned) {
+                rt_out_of_memory(c"starting a task's thread");
+            }
+            sched_unpin(t);
+            sched_running_dec();
+            sched_leave(s, t);
+            return sched_spawn_refused(t, RT_SPAWN_NO_THREAD);
+        }
+        return ptr_to_int(t);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_task_join")
+pub fn rt_task_join(task: usize, out: *u8) {
+    unsafe {
+        let self_t = rt_self_task();
+        let t = int_to_ptr[RtTask](task);
+        let dp = ptr_cast[atomic.Atomic[u8]](ptr_of(mut (*t).done));
+        if ((*dp).load(.Acquire) == 0) {
+            rt_lk_lock(ptr_of(mut (*t).lk));
+            if ((*dp).load(.Acquire) == 0) {
+                var w = RtWait {
+                    next = int_to_ptr[u8](0), prev = int_to_ptr[u8](0),
+                    task = int_to_ptr[u8](0), list = int_to_ptr[RtWList](0),
+                    lk = int_to_ptr[u32](0), tnext = int_to_ptr[u8](0), tprev = int_to_ptr[u8](0),
+                    sel = int_to_ptr[RtSel](0), idx = 0, kind = 0, grant = 0,
+                    poisoned_ok = false, pad0 = 0, obj = int_to_ptr[u8](0),
+                    buf = int_to_ptr[u8](0), op = int_to_ptr[u8](0),
+                };
+                rt_wl_add(ptr_of(mut (*t).waiters), ptr_of(mut w), self_t, ptr_of(mut (*t).lk));
+                while ((*dp).load(.Acquire) == 0) {
+                    rt_wait(self_t, i64.MAX, ptr_of(mut (*t).lk));
+                }
+                rt_wl_del(ptr_of(mut w));
+            }
+            rt_lk_unlock(ptr_of(mut (*t).lk));
+        }
+        if (ptr_to_int(out) != 0 && (*t).res_size != 0) {
+            _ = memcpy(out, (*t).result, (*t).res_size);
+        }
+        rt_task_unref(t);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_task_let_go(t: *RtTask) bool {
+    unsafe {
+        let dp = ptr_cast[atomic.Atomic[u8]](ptr_of(mut (*t).done));
+        if ((*dp).load(.Acquire) != 0) { return true; }
+        rt_lk_lock(ptr_of(mut (*t).lk));
+        let done = (*dp).load(.Acquire) != 0;
+        if (!done) { (*t).handle_gone = true; }
+        rt_lk_unlock(ptr_of(mut (*t).lk));
+        return done;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_task_drop")
+pub fn rt_task_drop(task: usize) {
+    if (task == 0) { return; }
+    unsafe {
+        let t = int_to_ptr[RtTask](task);
+        if (sched_task_let_go(t) && ptr_to_int((*t).res_drop) != 0) {
+            let drop_fn = bitcast[extern fn(*u8)]((*t).res_drop);
+            drop_fn((*t).result);
+        }
+        rt_task_unref(t);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_task_reap")
+pub fn rt_task_reap(task: usize) {
+    rt_task_drop(task);
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_task_wants_error")
+pub fn rt_task_wants_error(task: *u8) bool {
+    unsafe {
+        let t = if (ptr_to_int(task) != 0) ptr_cast[RtTask](task) else rt_self_task();
+        return ptr_to_int((*t).home) != 0 && ((*(*t).home).flags & 1) != 0;
+    }
+}
+
+// ---- Scope tree ----
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_scope_link(t: *RtTask, s: *RtScope) {
+    unsafe {
+        let p = (*t).cur;
+        if (ptr_to_int(p) == 0) {
+            (*t).top = s;
+            return;
+        }
+        rt_lk_lock(ptr_of(mut (*p).lk));
+        if (ptr_to_int(p) != ptr_to_int((*t).home)) {
+            (*p).inner = s;
+        } else {
+            (*t).top = s;
+        }
+        rt_lk_unlock(ptr_of(mut (*p).lk));
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_scope_unlink(t: *RtTask, s: *RtScope, home: *RtScope) {
+    unsafe {
+        let p = (*s).parent;
+        let nil = int_to_ptr[RtScope](0);
+        if (ptr_to_int(p) == 0) {
+            (*t).top = nil;
+            return;
+        }
+        rt_lk_lock(ptr_of(mut (*p).lk));
+        if (ptr_to_int(p) != ptr_to_int(home)) {
+            (*p).inner = nil;
+        } else {
+            (*t).top = nil;
+        }
+        rt_lk_unlock(ptr_of(mut (*p).lk));
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_scope_walk_wake(r: *RtScope) {
+    unsafe {
+        rt_lk_lock(ptr_of(mut (*r).lk));
+        var s = r;
+        (*s).wpos = (*s).tasks;
+        (*s).wphase = 0;
+        while (true) {
+            var next = int_to_ptr[RtScope](0);
+            while (ptr_to_int(next) == 0 && ptr_to_int((*s).wpos) != 0) {
+                let x = (*s).wpos;
+                (*s).wpos = (*x).snext;
+                rt_unpark(ptr_cast[u8](x));
+                next = (*x).top;
+            }
+            if (ptr_to_int(next) == 0 && (*s).wphase == 0) {
+                (*s).wphase = 1;
+                next = (*s).inner;
+            }
+            if (ptr_to_int(next) != 0) {
+                rt_lk_lock(ptr_of(mut (*next).lk));
+                (*next).wpos = (*next).tasks;
+                (*next).wphase = 0;
+                s = next;
+                continue;
+            }
+            let p = if (ptr_to_int(s) == ptr_to_int(r)) int_to_ptr[RtScope](0) else (*s).parent;
+            rt_lk_unlock(ptr_of(mut (*s).lk));
+            if (ptr_to_int(p) == 0) { return; }
+            s = p;
+        }
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn sched_scope_cancel(s: *RtScope) {
+    unsafe {
+        let cp = ptr_of(mut (*s).cancelled);
+        if (builtin.atomic_cas_raw(cp, 0 as u8, 1 as u8, 4, 2) != 0) {
+            return;
+        }
+        if (ptr_to_int((*s).owner) != ptr_to_int(sched_get_self())) {
+            rt_unpark(ptr_cast[u8]((*s).owner));
+        }
+        sched_scope_walk_wake(s);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_task_fail")
+pub fn rt_task_fail(task: *u8, e: *const RtError, trace: u32) {
+    unsafe {
+        let t = if (ptr_to_int(task) != 0) ptr_cast[RtTask](task) else rt_self_task();
+        let s = (*t).home;
+        var keep = false;
+        if (ptr_to_int(s) != 0 && ((*s).flags & 1) != 0) {
+            rt_lk_lock(ptr_of(mut (*s).lk));
+            if (!(*s).has_error) {
+                (*s).first_error = *e;
+                (*s).first_trace = trace;
+                (*s).has_error = true;
+                keep = true;
+            }
+            rt_lk_unlock(ptr_of(mut (*s).lk));
+            sched_scope_cancel(s);
+        }
+        if (!keep) {
+            rt_error_drop(bitcast[*RtError](e));
+        }
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_task_scope_begin")
+pub fn rt_task_scope_begin(h: *usize, flags: u32, timeout: i64, deadline: i64) {
+    unsafe {
+        let t = rt_self_task();
+        let raw = calloc(1, sizeof(RtScope));
+        if (ptr_to_int(raw) == 0) {
+            rt_out_of_memory(c"entering a scope");
+        }
+        let s = ptr_cast[RtScope](raw);
+        (*s).owner = t;
+        (*s).flags = flags;
+        let cd = *int_to_ptr[u32](ptr_to_int(t) +% TS_CLEANUP_DEPTH_OFF);
+        (*s).cdepth = cd;
+        (*s).root = cd > 0;
+        (*s).deadline = i64.MAX;
+        if ((flags & 2) != 0) {
+            let now = rt_now_ns();
+            (*s).deadline = if (timeout <= 0) now else rt_add_sat(now, timeout);
+        }
+        if ((flags & 4) != 0) {
+            (*s).deadline = deadline;
+        }
+        (*s).parent = (*t).cur;
+        sched_scope_link(t, s);
+        (*t).cur = s;
+        *h = ptr_to_int(raw);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_task_scope_end")
+pub fn rt_task_scope_end(h: usize, early: bool, e: *RtError, trace: *u32, file: cstr, line: u32, col: u32) {
+    unsafe {
+        let t = rt_self_task();
+        let s = int_to_ptr[RtScope](h);
+        if (early) {
+            sched_scope_cancel(s);
+        }
+        rt_lk_lock(ptr_of(mut (*s).lk));
+        while ((*s).live != 0) {
+            rt_wait(t, i64.MAX, ptr_of(mut (*s).lk));
+        }
+        rt_lk_unlock(ptr_of(mut (*s).lk));
+        sched_scope_unlink(t, s, (*t).home);
+        (*t).cur = (*s).parent;
+        if (ptr_to_int(e) != 0 && (*e).cancel && (*s).has_error) {
+            rt_error_drop(e);
+            *e = (*s).first_error;
+            *trace = rt_trace_push(file, line, col, (*s).first_trace);
+            (*s).has_error = false;
+        }
+        if ((*s).has_error) {
+            rt_error_drop(ptr_of(mut (*s).first_error));
+        }
+        sched_scope_stop_workers(s);
+        free(int_to_ptr[u8](h));
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_task_scope_cancel")
+pub fn rt_task_scope_cancel(h: usize) {
+    unsafe { sched_scope_cancel(int_to_ptr[RtScope](h)); }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_task_scope_is_cancelled")
+pub fn rt_task_scope_is_cancelled(h: usize) bool {
+    unsafe {
+        _ = rt_self_task();
+        let now = rt_now_ns();
+        var s = int_to_ptr[RtScope](h);
+        while (ptr_to_int(s) != 0) {
+            let cp = ptr_cast[atomic.Atomic[u8]](ptr_of(mut (*s).cancelled));
+            if ((*cp).load(.Acquire) != 0 || now >= (*s).deadline) {
+                return true;
+            }
+            if ((*s).root) { break; }
+            s = (*s).parent;
+        }
+        return false;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_task_scope_first_error")
+pub fn rt_task_scope_first_error(h: usize, out: *RtError) bool {
+    unsafe {
+        let s = int_to_ptr[RtScope](h);
+        rt_lk_lock(ptr_of(mut (*s).lk));
+        let r = (*s).has_error;
+        if (r) {
+            *out = rt_error_clone_impl(ptr_of(mut (*s).first_error));
+        }
+        rt_lk_unlock(ptr_of(mut (*s).lk));
+        return r;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_task_is_cancelled")
+pub fn rt_task_is_cancelled() bool {
+    let t = rt_self_task();
+    return rt_cancelled_in(t, unsafe { int_to_ptr[i64](0) }, false);
+}
+
+@export("bhop_stack_slow")
+pub fn rt_stack_slow(need: usize, file: cstr, line: u32, col: u32) {
+    _ = need;
+    rt_panic(c"stack-overflow", c"the task's stack is exhausted", file, line, col);
+}

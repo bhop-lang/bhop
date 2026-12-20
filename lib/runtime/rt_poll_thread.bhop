@@ -1,0 +1,778 @@
+// lib/runtime: Background descriptor poll thread, fd_wait, poll_wait, and child_release.
+// Compiled in `--freestanding --allow-simd` mode.
+
+import "std/atomic";
+import "std/target";
+
+const PT_PREC_CHUNK: usize = 1024;
+const PT_POLL_EVENTS: usize = 64;
+const PT_FDW_MAX: u32 = 4;
+
+@repr(C)
+struct RtKevent {
+    ident: usize;
+    filter: i16;
+    flags: u16;
+    fflags: u32;
+    data: isize;
+    udata: usize;
+}
+
+@repr(C)
+struct RtPollTimespec {
+    tv_sec: i64;
+    tv_nsec: i64;
+}
+
+@repr(C)
+struct RtPRec {
+    gen: u32;
+    next: u32;
+    ready: i32;
+    pad0: u32;
+    task: *u8;
+    cb: *u8;   // fn(*RtPRec)
+    arg: *u8;
+    fd: i32;
+    events: u32;
+    idx: u32;
+    pad1: u32;
+}
+
+@repr(C)
+struct RtFdWaitItem {
+    fd: i32;
+    dup: bool;
+    pad0: [3]u8;
+    idx: u32;
+}
+
+@repr(C)
+struct RtFdWait {
+    n: u32;
+    events: u32;
+    w: [4]RtFdWaitItem;
+}
+
+@when(target.OS == .Macos)
+extern fn kqueue() i32;
+@when(target.OS == .Macos)
+extern fn kevent(kq: i32, chg: *RtKevent, nchg: i32, ev: *RtKevent, nev: i32, ts: *RtPollTimespec) i32;
+
+@when(target.OS == .Linux)
+extern fn epoll_create1(flags: i32) i32;
+@when(target.OS == .Linux)
+extern fn epoll_ctl(epfd: i32, op: i32, fd: i32, ev: *u8) i32;
+@when(target.OS == .Linux)
+extern fn epoll_wait(epfd: i32, ev: *u8, maxevents: i32, timeout: i32) i32;
+
+@when(target.OS == .Macos || target.OS == .Linux)
+extern fn fcntl(fd: i32, cmd: i32, ..) i32;
+@when(target.OS == .Macos || target.OS == .Linux)
+extern fn close(fd: i32) i32;
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn pt_now_ns() i64 {
+    var t: i64 = 0;
+    unsafe { rt_clock_ns(ptr_of(mut t)); }
+    return t;
+}
+
+var PT_INIT_STATE: u32 = 0; // 0 = uninit, 1 = initing, 2 = ready
+var PT_MX: [16]u64;
+var PT_FD: i32 = -1;
+var PT_CHUNKS: usize = 0;   // **RtPRec
+var PT_NCHUNKS: u32 = 0;
+var PT_LEN: u32 = 0;
+var PT_FREE: u32 = 0;
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn pt_etimedout() i32 {
+    return if (target.OS == .Macos) 60 else 110;
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn pt_f_dupfd_cloexec() i32 {
+    return if (target.OS == .Macos) 67 else 1030;
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn pt_prec_at(idx: u32) *RtPRec {
+    unsafe {
+        let chunk_idx = (idx as usize) / PT_PREC_CHUNK;
+        let off = (idx as usize) % PT_PREC_CHUNK;
+        let chunk_ptr = *int_to_ptr[usize](PT_CHUNKS +% chunk_idx *% sizeof(usize));
+        return int_to_ptr[RtPRec](chunk_ptr +% off *% sizeof(RtPRec));
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn pt_prec_new(t: *u8, cb: *u8, arg: *u8) u32 {
+    unsafe {
+        var idx: u32 = 0;
+        if (PT_FREE != 0) {
+            idx = PT_FREE -% 1;
+            PT_FREE = (*pt_prec_at(idx)).next;
+        } else {
+            if ((PT_LEN as usize) == (PT_NCHUNKS as usize) *% PT_PREC_CHUNK) {
+                let new_n = (PT_NCHUNKS as usize) +% 1;
+                let c = realloc(int_to_ptr[u8](PT_CHUNKS), new_n *% sizeof(usize));
+                if (ptr_to_int(c) == 0) {
+                    rt_out_of_memory(c"a wait for a descriptor");
+                }
+                let chunk = calloc(PT_PREC_CHUNK, sizeof(RtPRec));
+                if (ptr_to_int(chunk) == 0) {
+                    rt_out_of_memory(c"a wait for a descriptor");
+                }
+                PT_CHUNKS = ptr_to_int(c);
+                *int_to_ptr[usize](PT_CHUNKS +% (PT_NCHUNKS as usize) *% sizeof(usize)) = ptr_to_int(chunk);
+                PT_NCHUNKS = PT_NCHUNKS +% 1;
+            }
+            idx = PT_LEN;
+            PT_LEN = PT_LEN +% 1;
+            (*pt_prec_at(idx)).idx = idx;
+        }
+        let r = pt_prec_at(idx);
+        (*r).task = t;
+        (*r).cb = cb;
+        (*r).arg = arg;
+        let rp = ptr_cast[atomic.Atomic[i32]](ptr_of(mut (*r).ready));
+        (*rp).store(0, .Relaxed);
+        return idx;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn pt_prec_free(idx: u32) {
+    unsafe {
+        let r = pt_prec_at(idx);
+        (*r).gen = (*r).gen +% 1;
+        (*r).task = int_to_ptr[u8](0);
+        (*r).cb = int_to_ptr[u8](0);
+        (*r).next = PT_FREE;
+        PT_FREE = idx +% 1;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn pt_prec_key(idx: u32) u64 {
+    unsafe {
+        return (((*pt_prec_at(idx)).gen as u64) << 32) | (idx as u64);
+    }
+}
+
+@when(target.OS == .Macos)
+fn pt_poll_add(fd: i32, events: u32, key: u64) i32 {
+    var k: [2]RtKevent = [2]RtKevent{};
+    var n: i32 = 0;
+    let u = key as usize;
+    if ((events & IO_FD_PROC) != 0) {
+        k[n as usize] = RtKevent {
+            ident = fd as usize,
+            filter = -5,        // EVFILT_PROC
+            flags = 0x11,       // EV_ADD | EV_ONESHOT
+            fflags = 0x80000000,// NOTE_EXIT
+            data = 0,
+            udata = u,
+        };
+        n = n +% 1;
+    }
+    if ((events & IO_FD_READ) != 0) {
+        k[n as usize] = RtKevent {
+            ident = fd as usize,
+            filter = -1,        // EVFILT_READ
+            flags = 0x11,
+            fflags = 0,
+            data = 0,
+            udata = u,
+        };
+        n = n +% 1;
+    }
+    if ((events & IO_FD_WRITE) != 0 && n < 2) {
+        k[n as usize] = RtKevent {
+            ident = fd as usize,
+            filter = -2,        // EVFILT_WRITE
+            flags = 0x11,
+            fflags = 0,
+            data = 0,
+            udata = u,
+        };
+        n = n +% 1;
+    }
+    unsafe {
+        if (kevent(PT_FD, ptr_of(mut k[0]), n, int_to_ptr[RtKevent](0), 0, int_to_ptr[RtPollTimespec](0)) == 0) {
+            return 0;
+        }
+        return *stdio_errno_ptr();
+    }
+}
+
+@when(target.OS == .Linux)
+fn pt_poll_add(fd: i32, events: u32, key: u64) i32 {
+    var mask: u32 = 0x40000000; // EPOLLONESHOT
+    if ((events & IO_FD_READ) != 0) { mask = mask | 0x2001; } // EPOLLIN | EPOLLRDHUP
+    if ((events & IO_FD_WRITE) != 0) { mask = mask | 0x4; }   // EPOLLOUT
+    var buf: [16]u8 = [16]u8{};
+    unsafe {
+        let base = ptr_to_int(ptr_of(mut buf[0]));
+        *int_to_ptr[u32](base) = mask;
+        let data_off: usize = if (target.ARCH == .X86_64) 4 else 8;
+        var k = key;
+        _ = memcpy(int_to_ptr[u8](base +% data_off), ptr_cast[u8](ptr_of(mut k)), 8);
+        if (epoll_ctl(PT_FD, 1, fd, ptr_of(mut buf[0])) == 0) { return 0; }
+        return *stdio_errno_ptr();
+    }
+}
+
+@when(target.OS == .Macos)
+fn pt_poll_rearm(fd: i32, events: u32, key: u64) i32 {
+    return pt_poll_add(fd, events, key);
+}
+
+@when(target.OS == .Linux)
+fn pt_poll_rearm(fd: i32, events: u32, key: u64) i32 {
+    var mask: u32 = 0x40000000;
+    if ((events & IO_FD_READ) != 0) { mask = mask | 0x2001; }
+    if ((events & IO_FD_WRITE) != 0) { mask = mask | 0x4; }
+    var buf: [16]u8 = [16]u8{};
+    unsafe {
+        let base = ptr_to_int(ptr_of(mut buf[0]));
+        *int_to_ptr[u32](base) = mask;
+        let data_off: usize = if (target.ARCH == .X86_64) 4 else 8;
+        var k = key;
+        _ = memcpy(int_to_ptr[u8](base +% data_off), ptr_cast[u8](ptr_of(mut k)), 8);
+        if (epoll_ctl(PT_FD, 3, fd, ptr_of(mut buf[0])) == 0) { return 0; }
+        return *stdio_errno_ptr();
+    }
+}
+
+@when(target.OS == .Macos)
+fn pt_poll_del(fd: i32, events: u32) {
+    var k: [2]RtKevent = [2]RtKevent{};
+    var n: i32 = 0;
+    if ((events & IO_FD_PROC) != 0) {
+        k[n as usize] = RtKevent { ident = fd as usize, filter = -5, flags = 0x2, fflags = 0, data = 0, udata = 0 };
+        n = n +% 1;
+    }
+    if ((events & IO_FD_READ) != 0) {
+        k[n as usize] = RtKevent { ident = fd as usize, filter = -1, flags = 0x2, fflags = 0, data = 0, udata = 0 };
+        n = n +% 1;
+    }
+    if ((events & IO_FD_WRITE) != 0 && n < 2) {
+        k[n as usize] = RtKevent { ident = fd as usize, filter = -2, flags = 0x2, fflags = 0, data = 0, udata = 0 };
+        n = n +% 1;
+    }
+    unsafe {
+        var i: i32 = 0;
+        while (i < n) {
+            _ = kevent(PT_FD, ptr_of(mut k[i as usize]), 1, int_to_ptr[RtKevent](0), 0, int_to_ptr[RtPollTimespec](0));
+            i = i +% 1;
+        }
+    }
+}
+
+@when(target.OS == .Linux)
+fn pt_poll_del(fd: i32, events: u32) {
+    _ = events;
+    var buf: [16]u8 = [16]u8{};
+    unsafe {
+        _ = epoll_ctl(PT_FD, 2, fd, ptr_of(mut buf[0]));
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn pt_poll_dispatch(keys: *u64, n: i32) {
+    unsafe {
+        var calls: [64]usize = [64]usize{};
+        var ncalls: usize = 0;
+        let mx = ptr_cast[u8](ptr_of(mut PT_MX[0]));
+        _ = pthread_mutex_lock(mx);
+        var i: i32 = 0;
+        while (i < n) {
+            let key = *int_to_ptr[u64](ptr_to_int(keys) +% (i as usize) *% 8);
+            let idx = (key & 0xFFFFFFFF) as u32;
+            if (idx < PT_LEN) {
+                let r = pt_prec_at(idx);
+                if ((*r).gen == ((key >> 32) as u32)) {
+                    if (ptr_to_int((*r).cb) != 0) {
+                        calls[ncalls] = ptr_to_int(r);
+                        ncalls = ncalls +% 1;
+                    } else if (ptr_to_int((*r).task) != 0) {
+                        let rp = ptr_cast[atomic.Atomic[i32]](ptr_of(mut (*r).ready));
+                        if ((*rp).load(.Relaxed) == 0) {
+                            (*rp).store(1, .Release);
+                            rt_unpark((*r).task);
+                        }
+                    }
+                }
+            }
+            i = i +% 1;
+        }
+        _ = pthread_mutex_unlock(mx);
+        var j: usize = 0;
+        while (j < ncalls) {
+            let r = int_to_ptr[RtPRec](calls[j]);
+            let fn_ptr = bitcast[extern fn(*RtPRec)]((*r).cb);
+            fn_ptr(r);
+            j = j +% 1;
+        }
+    }
+}
+
+@when(target.OS == .Macos)
+fn pt_poll_run() {
+    var ev: [64]RtKevent = [64]RtKevent{};
+    var keys: [64]u64 = [64]u64{};
+    unsafe {
+        let n = kevent(PT_FD, int_to_ptr[RtKevent](0), 0, ptr_of(mut ev[0]), PT_POLL_EVENTS as i32, int_to_ptr[RtPollTimespec](0));
+        if (n <= 0) { return; }
+        var i: i32 = 0;
+        while (i < n) {
+            keys[i as usize] = ev[i as usize].udata as u64;
+            i = i +% 1;
+        }
+        pt_poll_dispatch(ptr_of(mut keys[0]), n);
+    }
+}
+
+@when(target.OS == .Linux)
+fn pt_poll_run() {
+    let elem_size: usize = if (target.ARCH == .X86_64) 12 else 16;
+    let data_off: usize = if (target.ARCH == .X86_64) 4 else 8;
+    var buf: [1024]u8 = [1024]u8{};
+    var keys: [64]u64 = [64]u64{};
+    unsafe {
+        let n = epoll_wait(PT_FD, ptr_of(mut buf[0]), PT_POLL_EVENTS as i32, -1);
+        if (n <= 0) { return; }
+        let base = ptr_to_int(ptr_of(mut buf[0]));
+        var i: i32 = 0;
+        while (i < n) {
+            var k: u64 = 0;
+            _ = memcpy(ptr_cast[u8](ptr_of(mut k)), int_to_ptr[u8](base +% (i as usize) *% elem_size +% data_off), 8);
+            keys[i as usize] = k;
+            i = i +% 1;
+        }
+        pt_poll_dispatch(ptr_of(mut keys[0]), n);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_rt_poll_thread_main")
+pub fn pt_poll_thread_main(arg: *u8) *u8 {
+    _ = arg;
+    while (true) {
+        pt_poll_run();
+    }
+    return unsafe { int_to_ptr[u8](0) };
+}
+
+@when(target.OS == .Macos)
+fn pt_poll_open_fd() i32 {
+    unsafe {
+        let fd = kqueue();
+        if (fd < 0 || fcntl(fd, 2 as i32, 1 as i32) != 0) {
+            rt_out_of_memory(c"making the poll for descriptors (kqueue)");
+        }
+        return fd;
+    }
+}
+
+@when(target.OS == .Linux)
+fn pt_poll_open_fd() i32 {
+    unsafe {
+        let fd = epoll_create1(0x80000);
+        if (fd < 0) {
+            rt_out_of_memory(c"making the poll for descriptors (epoll)");
+        }
+        return fd;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn pt_ensure_init() {
+    unsafe {
+        let sp = ptr_cast[atomic.Atomic[u32]](ptr_of(mut PT_INIT_STATE));
+        if ((*sp).load(.Acquire) == 2) { return; }
+        let raw_sp = ptr_of(mut PT_INIT_STATE);
+        if (builtin.atomic_cas_raw(raw_sp, 0 as u32, 1 as u32, 2, 0) == 0) {
+            let nil = int_to_ptr[u8](0);
+            _ = pthread_mutex_init(ptr_cast[u8](ptr_of(mut PT_MX[0])), nil);
+            PT_FD = pt_poll_open_fd();
+            var attr: [16]u64 = [16]u64{};
+            let ap = ptr_cast[u8](ptr_of(mut attr[0]));
+            _ = pthread_attr_init(ap);
+            let detached: i32 = if (target.OS == .Macos) 2 else 1;
+            _ = pthread_attr_setdetachstate(ap, detached);
+            _ = pthread_attr_setstacksize(ap, 131072);
+            var th: [2]u64 = [2]u64{};
+            let entry: extern fn(*u8) *u8 = pt_poll_thread_main;
+            let e = pthread_create(ptr_cast[u8](ptr_of(mut th[0])), ap, bitcast[*u8](entry), nil);
+            _ = pthread_attr_destroy(ap);
+            if (e != 0) {
+                rt_out_of_memory(c"starting the poll thread");
+            }
+            (*sp).store(2, .Release);
+        } else {
+            while ((*sp).load(.Acquire) != 2) {
+                _ = sched_yield();
+            }
+        }
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_rt_fdwait_end")
+pub fn pt_fdwait_end(raw: *u8) {
+    unsafe {
+        let fw = ptr_cast[RtFdWait](raw);
+        if ((*fw).n == 0) { return; }
+        var i: u32 = 0;
+        while (i < (*fw).n) {
+            pt_poll_del((*fw).w[i as usize].fd, (*fw).events);
+            if ((*fw).w[i as usize].dup) {
+                _ = close((*fw).w[i as usize].fd);
+            }
+            i = i +% 1;
+        }
+        let mx = ptr_cast[u8](ptr_of(mut PT_MX[0]));
+        _ = pthread_mutex_lock(mx);
+        i = 0;
+        while (i < (*fw).n) {
+            pt_prec_free((*fw).w[i as usize].idx);
+            i = i +% 1;
+        }
+        _ = pthread_mutex_unlock(mx);
+        (*fw).n = 0;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn pt_fd_wait(fds: *const i32, n: u32, events: u32, until: i64) i32 {
+    let ecanc = io_ecanceled();
+    let etime = pt_etimedout();
+    let dup_cmd = pt_f_dupfd_cloexec();
+    unsafe {
+        let t = rt_self_task();
+        if (rt_cancelled(t, int_to_ptr[i64](0))) {
+            return -ecanc;
+        }
+        if (n > PT_FDW_MAX) {
+            return -22; // -EINVAL
+        }
+        pt_ensure_init();
+        var fw = RtFdWait { n = 0, events = events, w = [4]RtFdWaitItem{} };
+        var mask: i32 = 0;
+        var r: i32 = 0;
+        let fds_base = ptr_to_int(fds);
+        let mx = ptr_cast[u8](ptr_of(mut PT_MX[0]));
+        var i: u32 = 0;
+        while (i < n && r == 0) {
+            let orig_fd = *int_to_ptr[i32](fds_base +% (i as usize) *% 4);
+            if (orig_fd < 0) {
+                i = i +% 1;
+                continue;
+            }
+            var fd = orig_fd;
+            var dup = false;
+            if (target.OS == .Macos && (events & IO_FD_PROC) == 0) {
+                fd = fcntl(orig_fd, dup_cmd, 0 as i32);
+                if (fd < 0) {
+                    r = -*stdio_errno_ptr();
+                    break;
+                }
+                dup = true;
+            }
+            _ = pthread_mutex_lock(mx);
+            let idx = pt_prec_new(ptr_cast[u8](t), int_to_ptr[u8](0), int_to_ptr[u8](0));
+            let key = pt_prec_key(idx);
+            _ = pthread_mutex_unlock(mx);
+            var e = pt_poll_add(fd, events, key);
+            if (e == 17 && !dup) { // EEXIST
+                fd = fcntl(orig_fd, dup_cmd, 0 as i32);
+                if (fd < 0) {
+                    e = *stdio_errno_ptr();
+                } else {
+                    e = pt_poll_add(fd, events, key);
+                    dup = true;
+                }
+            }
+            if (e != 0 && dup) {
+                _ = close(fd);
+            }
+            if (e != 0) {
+                _ = pthread_mutex_lock(mx);
+                pt_prec_free(idx);
+                _ = pthread_mutex_unlock(mx);
+                if (e == 1 || (e == 3 && (events & IO_FD_PROC) != 0)) { // EPERM or ESRCH
+                    mask = mask | (1 << i);
+                } else {
+                    r = -e;
+                }
+                i = i +% 1;
+                continue;
+            }
+            let k = fw.n as usize;
+            fw.w[k].fd = fd;
+            fw.w[k].dup = dup;
+            fw.w[k].idx = idx;
+            fw.n = fw.n +% 1;
+            i = i +% 1;
+        }
+        if (mask != 0 || r != 0 || fw.n == 0) {
+            pt_fdwait_end(ptr_cast[u8](ptr_of(mut fw)));
+            return if (r != 0) r else mask;
+        }
+        (*t).fdw = ptr_cast[u8](ptr_of(mut fw));
+        while (true) {
+            var idx_i: u32 = 0;
+            var k: u32 = 0;
+            while (idx_i < n) {
+                let orig_fd = *int_to_ptr[i32](fds_base +% (idx_i as usize) *% 4);
+                if (orig_fd >= 0 && k < fw.n) {
+                    let rec = pt_prec_at(fw.w[k as usize].idx);
+                    k = k +% 1;
+                    let rp = ptr_cast[atomic.Atomic[i32]](ptr_of(mut (*rec).ready));
+                    if ((*rp).load(.Acquire) != 0) {
+                        mask = mask | (1 << idx_i);
+                    }
+                }
+                idx_i = idx_i +% 1;
+            }
+            if (mask != 0) { break; }
+            var lim = until;
+            if (rt_cancelled(t, ptr_of(mut lim))) {
+                r = -ecanc;
+                break;
+            }
+            if (until != i64.MAX && pt_now_ns() >= until) {
+                r = -etime;
+                break;
+            }
+            rt_wait(t, lim, int_to_ptr[u32](0));
+        }
+        (*t).fdw = int_to_ptr[u8](0);
+        pt_fdwait_end(ptr_cast[u8](ptr_of(mut fw)));
+        return if (r != 0) r else mask;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_wait_fd")
+pub fn rt_wait_fd(fd: i32, events: u32, until: i64) i32 {
+    var f = fd;
+    let r = unsafe { pt_fd_wait(ptr_of(f), 1, events, until) };
+    return if (r < 0) r else 0;
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_wait_fds")
+pub fn rt_wait_fds(fds: *const i32, n: u32, events: u32, until: i64) i32 {
+    return pt_fd_wait(fds, n, events, until);
+}
+
+@when(target.OS == .Macos)
+fn pt_poll_wait_os(q: isize, tokens: *usize, errors: *i32, cap: u32, direct_ns: i64) i32 {
+    var ev: [64]RtKevent = [64]RtKevent{};
+    var ts = RtPollTimespec { tv_sec = 0, tv_nsec = direct_ns };
+    unsafe {
+        var n: i32 = 0;
+        while (true) {
+            n = kevent(q as i32, int_to_ptr[RtKevent](0), 0, ptr_of(mut ev[0]), cap as i32, ptr_of(mut ts));
+            if (n >= 0 || *stdio_errno_ptr() != 4) { break; }
+        }
+        let tb = ptr_to_int(tokens);
+        let eb = ptr_to_int(errors);
+        var i: i32 = 0;
+        while (i < n) {
+            *int_to_ptr[usize](tb +% (i as usize) *% sizeof(usize)) = ev[i as usize].udata;
+            let err_val: i32 = if ((ev[i as usize].flags & 0x4000) != 0) (ev[i as usize].data as i32) else 0;
+            *int_to_ptr[i32](eb +% (i as usize) *% 4) = err_val;
+            i = i +% 1;
+        }
+        return if (n < 0) -*stdio_errno_ptr() else n;
+    }
+}
+
+@when(target.OS == .Linux)
+fn pt_poll_wait_os(q: isize, tokens: *usize, errors: *i32, cap: u32, direct_ns: i64) i32 {
+    let elem_size: usize = if (target.ARCH == .X86_64) 12 else 16;
+    let data_off: usize = if (target.ARCH == .X86_64) 4 else 8;
+    var buf: [1024]u8 = [1024]u8{};
+    let ms: i32 = if (direct_ns == 0) 0 else (((direct_ns +% 999999) / 1000000) as i32);
+    unsafe {
+        var n: i32 = 0;
+        while (true) {
+            n = epoll_wait(q as i32, ptr_of(mut buf[0]), cap as i32, ms);
+            if (n >= 0 || *stdio_errno_ptr() != 4) { break; }
+        }
+        let base = ptr_to_int(ptr_of(mut buf[0]));
+        let tb = ptr_to_int(tokens);
+        let eb = ptr_to_int(errors);
+        var i: i32 = 0;
+        while (i < n) {
+            var tok: u64 = 0;
+            _ = memcpy(ptr_cast[u8](ptr_of(mut tok)), int_to_ptr[u8](base +% (i as usize) *% elem_size +% data_off), 8);
+            *int_to_ptr[usize](tb +% (i as usize) *% sizeof(usize)) = tok as usize;
+            *int_to_ptr[i32](eb +% (i as usize) *% 4) = 0;
+            i = i +% 1;
+        }
+        return if (n < 0) -*stdio_errno_ptr() else n;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_poll_wait")
+pub fn rt_poll_wait(q: isize, tokens: *usize, errors: *i32, cap_in: u32, until: i64) i32 {
+    let ecanc = io_ecanceled();
+    let etime = pt_etimedout();
+    var cap = cap_in;
+    if (cap > (PT_POLL_EVENTS as u32)) { cap = PT_POLL_EVENTS as u32; }
+    unsafe {
+        let t = rt_self_task();
+        var lim = until;
+        if (rt_cancelled(t, ptr_of(mut lim))) {
+            return -ecanc;
+        }
+        let now = pt_now_ns();
+        var rem: i64 = 1000000;
+        if (lim != i64.MAX) {
+            rem = if (lim > now) (lim -% now) else 0;
+        }
+        let direct_ns: i64 = if (rem < 1000000) rem else 1000000;
+        let n = pt_poll_wait_os(q, tokens, errors, cap, direct_ns);
+        if (n != 0) {
+            return n;
+        }
+        if (rt_cancelled(t, ptr_of(mut lim))) {
+            return -ecanc;
+        }
+        if (lim != i64.MAX && pt_now_ns() >= lim) {
+            return 0;
+        }
+        let r = rt_wait_fd(q as i32, IO_FD_READ, lim);
+        if (r == -ecanc) { return -ecanc; }
+        if (r == -etime) { return 0; }
+        if (r < 0) { return r; }
+        return pt_poll_wait_os(q, tokens, errors, cap, 0);
+    }
+}
+
+// ---- Orphan child reaping (bhop_child_release) ----
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn pt_child_free(ch: *RtChild) {
+    unsafe {
+        if ((*ch).pidfd >= 0) {
+            _ = close((*ch).pidfd);
+        }
+        free(ptr_cast[u8](ch));
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_rt_child_reap_thread")
+pub fn pt_child_reap_thread(arg: *u8) *u8 {
+    unsafe {
+        let ch = ptr_cast[RtChild](arg);
+        var si: [128]u8 = [128]u8{};
+        let opts: i32 = if (target.OS == .Macos) (4 | 32) else (4 | 0x01000000); // WEXITED | WNOWAIT
+        while (waitid(1, (*ch).pid as u32, ptr_of(mut si[0]), opts) < 0 && *stdio_errno_ptr() == 4) {}
+        rt_lk_lock(ptr_of(mut (*ch).lk));
+        child_reap_locked(ch);
+        rt_lk_unlock(ptr_of(mut (*ch).lk));
+        pt_child_free(ch);
+        return unsafe { int_to_ptr[u8](0) };
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn pt_child_reap_later(ch: *RtChild) {
+    unsafe {
+        var attr: [16]u64 = [16]u64{};
+        let ap = ptr_cast[u8](ptr_of(mut attr[0]));
+        _ = pthread_attr_init(ap);
+        let detached: i32 = if (target.OS == .Macos) 2 else 1;
+        _ = pthread_attr_setdetachstate(ap, detached);
+        _ = pthread_attr_setstacksize(ap, 131072);
+        var th: [2]u64 = [2]u64{};
+        let entry: extern fn(*u8) *u8 = pt_child_reap_thread;
+        if (pthread_create(ptr_cast[u8](ptr_of(mut th[0])), ap, bitcast[*u8](entry), ptr_cast[u8](ch)) != 0) {
+            free(ptr_cast[u8](ch));
+        }
+        _ = pthread_attr_destroy(ap);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_rt_child_orphan")
+pub fn pt_child_orphan(r: *RtPRec) {
+    unsafe {
+        let ch = ptr_cast[RtChild]((*r).arg);
+        rt_lk_lock(ptr_of(mut (*ch).lk));
+        child_reap_locked(ch);
+        let done = (*ch).done;
+        rt_lk_unlock(ptr_of(mut (*ch).lk));
+        let mx = ptr_cast[u8](ptr_of(mut PT_MX[0]));
+        _ = pthread_mutex_lock(mx);
+        let key = pt_prec_key((*r).idx);
+        _ = pthread_mutex_unlock(mx);
+        if (!done && pt_poll_rearm((*r).fd, (*r).events, key) == 0) {
+            return;
+        }
+        pt_poll_del((*r).fd, (*r).events);
+        _ = pthread_mutex_lock(mx);
+        pt_prec_free((*r).idx);
+        _ = pthread_mutex_unlock(mx);
+        if (done) {
+            pt_child_free(ch);
+        } else {
+            pt_child_reap_later(ch);
+        }
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_child_release")
+pub fn rt_child_release(child: *u8) {
+    unsafe {
+        let ch = ptr_cast[RtChild](child);
+        rt_lk_lock(ptr_of(mut (*ch).lk));
+        if (!(*ch).done) {
+            child_reap_locked(ch);
+        }
+        let done = (*ch).done;
+        rt_lk_unlock(ptr_of(mut (*ch).lk));
+        if (done) {
+            pt_child_free(ch);
+            return;
+        }
+        pt_ensure_init();
+        let id: i32 = if (target.OS == .Linux) (*ch).pidfd else (*ch).pid;
+        let ev: u32 = if (target.OS == .Linux) IO_FD_READ else IO_FD_PROC;
+        let mx = ptr_cast[u8](ptr_of(mut PT_MX[0]));
+        _ = pthread_mutex_lock(mx);
+        let cb: extern fn(*RtPRec) = pt_child_orphan;
+        let idx = pt_prec_new(int_to_ptr[u8](0), bitcast[*u8](cb), child);
+        let r = pt_prec_at(idx);
+        (*r).fd = id;
+        (*r).events = ev;
+        let key = pt_prec_key(idx);
+        _ = pthread_mutex_unlock(mx);
+        let e = pt_poll_add(id, ev, key);
+        if (e == 0) {
+            return;
+        }
+        _ = pthread_mutex_lock(mx);
+        pt_prec_free(idx);
+        _ = pthread_mutex_unlock(mx);
+        rt_lk_lock(ptr_of(mut (*ch).lk));
+        child_reap_locked(ch);
+        let done2 = (*ch).done;
+        rt_lk_unlock(ptr_of(mut (*ch).lk));
+        if (done2) {
+            pt_child_free(ch);
+        } else {
+            pt_child_reap_later(ch);
+        }
+    }
+}

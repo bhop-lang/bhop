@@ -346,7 +346,12 @@ static int fd_wait(const int32_t *fds, uint32_t n, uint32_t events, int64_t unti
     return r ? r : mask;
 }
 
-int bhop_wait_fd(int32_t fd, uint32_t events, int64_t until)
+BHOP_RT_WEAK void bhop_rt_fdwait_end(void *fw)
+{
+    fdwait_end((rt_fdwait *)fw);
+}
+
+BHOP_RT_WEAK int bhop_wait_fd(int32_t fd, uint32_t events, int64_t until)
 {
 
     int r = fd_wait(&fd, 1, events, until);
@@ -354,7 +359,7 @@ int bhop_wait_fd(int32_t fd, uint32_t events, int64_t until)
     return r < 0 ? r : 0;
 }
 
-int bhop_wait_fds(const int32_t *fds, uint32_t n, uint32_t events, int64_t until)
+BHOP_RT_WEAK int bhop_wait_fds(const int32_t *fds, uint32_t n, uint32_t events, int64_t until)
 {
 
     int r = fd_wait(fds, n, events, until);
@@ -469,7 +474,7 @@ BHOP_RT_WEAK int32_t bhop_poll_park(intptr_t q, int64_t until)
  * (single syscall on active event loops), then falls back to cancellation-
  * aware bhop_wait_fd when idle. Returns >0 event count, 0 on timeout,
  * -ECANCELED on cancellation, or negative errno. */
-int32_t bhop_poll_wait(intptr_t q, uintptr_t *tokens, int32_t *errors, uint32_t cap, int64_t until)
+BHOP_RT_WEAK int32_t bhop_poll_wait(intptr_t q, uintptr_t *tokens, int32_t *errors, uint32_t cap, int64_t until)
 {
     if (cap > RT_POLL_EVENTS) cap = RT_POLL_EVENTS;
     bhop_task *t = self_task();
@@ -535,6 +540,11 @@ static bool rt_blocking_cancelled(void)
     return rt_cancelled(t, NULL);
 }
 
+bool bhop_rt_blocking_cancelled(void)
+{
+    return rt_blocking_cancelled();
+}
+
 /* Waits until fd, which keeps the mode its other holders gave it, looks
  * ready for `events` (BHOP_FD_*): poll(2) first, which says so at once for
  * a regular file and for data already there. 0, or -ECANCELED or -errno. */
@@ -591,7 +601,7 @@ static int64_t fd_rw(int fd, void *p, uint64_t n, bool write_, bool owned)
     }
 }
 
-int64_t bhop_fd_read(int32_t fd, void *p, uint64_t n)
+BHOP_RT_WEAK int64_t bhop_fd_read(int32_t fd, void *p, uint64_t n)
 {
 
     rt_safe_point();
@@ -600,7 +610,7 @@ int64_t bhop_fd_read(int32_t fd, void *p, uint64_t n)
     return r;
 }
 
-int64_t bhop_fd_write(int32_t fd, const void *p, uint64_t n)
+BHOP_RT_WEAK int64_t bhop_fd_write(int32_t fd, const void *p, uint64_t n)
 {
 
     rt_safe_point();
@@ -615,7 +625,7 @@ int64_t bhop_fd_write(int32_t fd, const void *p, uint64_t n)
  * (std.md 4.3): cancelled at once in cancelled code, and while they wait
  * for the stream to be ready. The streams keep their mode, which they
  * share with other processes (fd_rw). */
-int64_t bhop_stream_read(int32_t fd, uint8_t *p, uint64_t n)
+BHOP_RT_WEAK int64_t bhop_stream_read(int32_t fd, uint8_t *p, uint64_t n)
 {
     rt_safe_point();
     if (rt_blocking_cancelled())
@@ -671,7 +681,7 @@ static int stream_way(int fd)
  * that may be full it never writes more than fits (stream_way), so it
  * does not block once it has begun, unless another process fills the
  * stream meanwhile, as a C call the monitor hands off. */
-int64_t bhop_stream_write(int32_t fd, const uint8_t *p, uint64_t n)
+BHOP_RT_WEAK int64_t bhop_stream_write(int32_t fd, const uint8_t *p, uint64_t n)
 {
     rt_safe_point();
     if (rt_blocking_cancelled())
@@ -720,7 +730,7 @@ int64_t bhop_stream_write(int32_t fd, const uint8_t *p, uint64_t n)
     }
 }
 
-int64_t bhop_stream_flush(int32_t fd)
+BHOP_RT_WEAK int64_t bhop_stream_flush(int32_t fd)
 {
     FILE *f = fd == 2 ? stderr : stdout;
 
@@ -913,7 +923,7 @@ static void child_orphan_watch(bhop_child *ch)
         child_reap_later(ch);
 }
 
-void *bhop_child_watch(intptr_t pid, int *err)
+BHOP_RT_WEAK void *bhop_child_watch(intptr_t pid, int *err)
 {
     bhop_child *ch = calloc(1, sizeof *ch);
     if (!ch)
@@ -943,7 +953,7 @@ void *bhop_child_watch(intptr_t pid, int *err)
 
 static int child_wait(bhop_child *ch, int *code, int *sig);
 
-int bhop_child_wait(void *child, int *code, int *sig)
+BHOP_RT_WEAK int bhop_child_wait(void *child, int *code, int *sig)
 {
 
     int r = child_wait(child, code, sig);
@@ -984,7 +994,7 @@ static int child_wait(bhop_child *ch, int *code, int *sig)
     }
 }
 
-int bhop_child_kill(void *child)
+BHOP_RT_WEAK int bhop_child_kill(void *child)
 {
     bhop_child *ch = child;
     int r = 0;
@@ -998,7 +1008,7 @@ int bhop_child_kill(void *child)
 /* Command.output cancelled (std.md 6): kills the child and reaps it,
  * which is not cancelled. A killed child ends soon, so the wait for it is
  * a C call, which the monitor hands off if it lasts. */
-void bhop_child_end(void *child)
+BHOP_RT_WEAK void bhop_child_end(void *child)
 {
     bhop_child *ch = child;
 
@@ -1020,7 +1030,7 @@ void bhop_child_end(void *child)
 
 }
 
-void bhop_child_release(void *child)
+BHOP_RT_WEAK void bhop_child_release(void *child)
 {
     bhop_child *ch = child;
     lk_lock(&ch->lk);
@@ -1039,7 +1049,7 @@ void bhop_child_release(void *child)
 _Noreturn
 #endif
 /* The assembly trampoline also calls this without a C reference. */
-__attribute__((cold, used)) void bhop_stack_slow(uintptr_t need, const char *file, uint32_t line, uint32_t col)
+BHOP_RT_WEAK __attribute__((cold, used)) void bhop_stack_slow(uintptr_t need, const char *file, uint32_t line, uint32_t col)
 {
 #ifdef __APPLE__
     (void)need;

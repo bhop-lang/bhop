@@ -5,7 +5,7 @@ static size_t ref_offset(const bhop_type *ti)
     return ti->align > sizeof(bhop_ref_hdr) ? (size_t)ti->align : sizeof(bhop_ref_hdr);
 }
 
-void *bhop_share_new(const bhop_type *ti)
+BHOP_RT_WEAK void *bhop_share_new(const bhop_type *ti)
 {
     size_t off = ref_offset(ti);
     size_t bytes = off + (size_t)(ti->size ? ti->size : 1);
@@ -38,7 +38,7 @@ BHOP_RT_WEAK void bhop_unshare_last(void *p, bool *last)
 }
 
 /* Frees the object of the last handle p, whose value was moved out. */
-void bhop_unshare_free(void *p)
+BHOP_RT_WEAK void bhop_unshare_free(void *p)
 {
     ref_free(p);
 }
@@ -137,7 +137,7 @@ BHOP_RT_WEAK void *bhop_ref_release_take(void *p)
     return p && release_last(p) ? p : NULL;
 }
 
-void bhop_ref_release(void *p)
+BHOP_RT_WEAK void bhop_ref_release(void *p)
 {
 #ifndef _WIN32
     /* Pure drop glue may also serve as read-only abandonment glue. */

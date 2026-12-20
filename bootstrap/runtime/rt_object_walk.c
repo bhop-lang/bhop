@@ -55,7 +55,7 @@ static void walk_from(obj_walk *w, void *value, void (*trace)(void *value, bhop_
     }
 }
 
-void bhop_trace_elements(void *base, uint64_t count, uint64_t stride,
+BHOP_RT_WEAK void bhop_trace_elements(void *base, uint64_t count, uint64_t stride,
                         void (*trace)(void *, bhop_visitor *), bhop_visitor *visitor)
 {
     uint8_t *p = base;

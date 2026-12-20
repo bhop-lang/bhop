@@ -181,7 +181,7 @@ static void chan_hold_cleanup(chan_hold *h)
         h->c->freev(h->v);
 }
 
-uint32_t bhop_chan_send(uintptr_t ch, void *v)
+BHOP_RT_WEAK uint32_t bhop_chan_send(uintptr_t ch, void *v)
 {
     bhop_task *t = self_task();
     bhop_chan *c = (bhop_chan *)ch;
@@ -224,7 +224,7 @@ uint32_t bhop_chan_send(uintptr_t ch, void *v)
     return r;
 }
 
-uint32_t bhop_chan_recv(uintptr_t ch, void *out)
+BHOP_RT_WEAK uint32_t bhop_chan_recv(uintptr_t ch, void *out)
 {
     bhop_task *t = self_task();
     bhop_chan *c = (bhop_chan *)ch;
@@ -313,7 +313,7 @@ BHOP_RT_WEAK void bhop_chan_reap(uintptr_t ch)
 
 #include "rt_spsc.c"
 
-int64_t bhop_spsc_wait_send(uintptr_t raw)
+BHOP_RT_WEAK int64_t bhop_spsc_wait_send(uintptr_t raw)
 {
     int64_t r = bhop_spsc_begin_send(raw);
     if (r != -1)
@@ -351,7 +351,7 @@ int64_t bhop_spsc_wait_send(uintptr_t raw)
     }
 }
 
-int64_t bhop_spsc_wait_recv(uintptr_t raw)
+BHOP_RT_WEAK int64_t bhop_spsc_wait_recv(uintptr_t raw)
 {
     int64_t r = bhop_spsc_begin_recv(raw);
     if (r != -1)
@@ -650,7 +650,7 @@ static void sel_hold_cleanup(sel_hold *h)
         free(h->w);
 }
 
-void bhop_task_select(bhop_op **ops, uint32_t n, uint32_t flags, uint32_t *idx, const char *file,
+BHOP_RT_WEAK void bhop_task_select(bhop_op **ops, uint32_t n, uint32_t flags, uint32_t *idx, const char *file,
                      uint32_t line, uint32_t col)
 {
     bhop_task *t = self_task();
@@ -726,7 +726,7 @@ void bhop_task_select(bhop_op **ops, uint32_t n, uint32_t flags, uint32_t *idx, 
         task_stopped_panic(file, line, col);
 }
 
-void bhop_op_finish(bhop_op *o)
+BHOP_RT_WEAK void bhop_op_finish(bhop_op *o)
 {
     if (o->kind == OP_RECV && o->val) {
         free((void *)o->val);
