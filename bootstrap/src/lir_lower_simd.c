@@ -403,13 +403,28 @@ bool lir_lower_simd_agg(LowerCx *cx, const KirRvalue *rv, TypeId dst_u, LirVReg 
                 return true;
             }
         }
+        /* Half lanes have integer storage, not integer arithmetic. As in
+         * matrix lowering, widen operands and narrow each non-mask result. */
+        TypeKind ek = type_kind(cx->c, type_underlying(cx->c, ety));
+        bool half = ek == TY_F16 || ek == TY_BF16;
+        uint8_t widen = ek == TY_F16 ? LI_F16_TO_F32 : LI_BF16_TO_F32;
+        uint8_t narrow = ek == TY_F16 ? LI_F32_TO_F16 : LI_F32_TO_BF16;
+        LirType storage = elt;
+        if (half) elt = LT_F32;
         bool is_fp_lane = (elt == LT_F32 || elt == LT_F64);
         for (uint64_t i = 0; i < nl; i++) {
             LirVReg a = a_scalar ? pa : new_vreg(cx);
             LirVReg b = b_scalar ? pb : new_vreg(cx);
             LirVReg r = new_vreg(cx);
-            if (!a_scalar) emit_inst(cx, (LirInst){ .op = LI_LOAD, .ty = (uint8_t)elt, .dst = a, .a = emit_add_off(cx, pa, i * esz) });
+            if (!a_scalar) emit_inst(cx, (LirInst){ .op = LI_LOAD, .ty = (uint8_t)storage, .dst = a, .a = emit_add_off(cx, pa, i * esz) });
             if (!b_scalar) emit_inst(cx, (LirInst){ .op = LI_LOAD, .ty = (uint8_t)belt, .dst = b, .a = emit_add_off(cx, pb, i * besz) });
+            if (half) {
+                LirVReg fa = new_vreg(cx), fb = new_vreg(cx);
+                emit_inst(cx, (LirInst){ .op = widen, .ty = LT_F32, .dst = fa, .a = a });
+                emit_inst(cx, (LirInst){ .op = widen, .ty = LT_F32, .dst = fb, .a = b });
+                a = fa;
+                b = fb;
+            }
             switch (bop) {
             case BOP_ADD:      emit_inst(cx, (LirInst){ .op = is_fp_lane ? LI_FADD : (chk ? LI_ADD_OVF : LI_ADD), .ty = (uint8_t)elt, .cond = sgn ? 1 : 0, .dst = r, .a = a, .b = b }); break;
             case BOP_ADD_WRAP: emit_inst(cx, (LirInst){ .op = is_fp_lane ? LI_FADD : LI_ADD, .ty = (uint8_t)elt, .dst = r, .a = a, .b = b }); break;
@@ -451,6 +466,11 @@ bool lir_lower_simd_agg(LowerCx *cx, const KirRvalue *rv, TypeId dst_u, LirVReg 
                 break;
             }
             default: lower_fail(cx, "unsupported vector binary op"); return true;
+            }
+            if (half && delt == LT_I16) {
+                LirVReg bits = new_vreg(cx);
+                emit_inst(cx, (LirInst){ .op = narrow, .ty = LT_I16, .dst = bits, .a = r });
+                r = bits;
             }
             emit_inst(cx, (LirInst){ .op = LI_STORE, .ty = (uint8_t)delt, .a = emit_add_off(cx, daddr, i * desz), .b = r });
         }

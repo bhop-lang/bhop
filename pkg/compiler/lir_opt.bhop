@@ -468,6 +468,288 @@ fn opt_early_mem(f: mut LirFunc) {
     opt_forward_memcpy_slot(mut f);
     opt_forward_temp_memcpy(mut f);
     opt_fold_const_slots(mut f);
+    opt_lower_small_memops(mut f);
+}
+
+// Lower 1/2/4-byte Memcpy and small Memzero into explicit scalar Load/Store
+// operations before SROA so small enums, optionals (e.g. `?TokenKind`), and
+// small struct fields can be promoted into virtual registers.
+fn opt_lower_small_memops(f: mut LirFunc) {
+    let nb = f.blocks.len();
+    if (nb == 0 || f.asm_sites.len() != 0) { return; }
+    var has_small = false;
+    for (blk in f.blocks) {
+        for (inst in blk.insts) {
+            if ((inst.op == .Memcpy && (inst.imm == 1 || inst.imm == 2 || inst.imm == 4)) ||
+                (inst.op == .Memzero && (inst.imm == 1 || inst.imm == 2 || inst.imm == 4 || inst.imm == 8))) {
+                has_small = true;
+                break;
+            }
+        }
+        if (has_small) { break; }
+    }
+    if (!has_small) { return; }
+
+    let nv = f.num_vregs as usize;
+    let ns = f.slots.len();
+    var def_cnt = List[u8].with_capacity(nv);
+    var c_val = List[?i64].with_capacity(nv);
+    var v_slot = List[u32].with_capacity(nv);
+    var v_off = List[i64].with_capacity(nv);
+    for (_ in 0..nv) {
+        def_cnt.push(0);
+        c_val.push(null);
+        v_slot.push(VREG_NONE);
+        v_off.push(0);
+    }
+    for (p in 0..((f.num_params as usize) + 2)) { if (p < nv) { def_cnt[p] = 2; } }
+    for (blk in f.blocks) {
+        for (inst in blk.insts) {
+            if (lir_op_has_dst(inst.op) && vreg_defined(inst.dst, nv)) {
+                let d = inst.dst as usize;
+                if (def_cnt[d] < 2) { def_cnt[d] += 1; }
+                if (inst.op == .ConstI64 && def_cnt[d] == 1) { c_val[d] = inst.imm; }
+                else { c_val[d] = null; }
+            }
+        }
+    }
+    for (blk in f.blocks) {
+        for (inst in blk.insts) {
+            if (inst.op == .SlotAddr && vreg_defined(inst.dst, nv) && (inst.extra_a as usize) < ns && def_cnt[inst.dst as usize] == 1) {
+                v_slot[inst.dst as usize] = inst.extra_a;
+                v_off[inst.dst as usize] = inst.imm;
+            }
+        }
+    }
+    var prop_changed = true;
+    while (prop_changed) {
+        prop_changed = false;
+        for (blk in f.blocks) {
+            for (inst in blk.insts) {
+                if (!lir_op_has_dst(inst.op) || !vreg_defined(inst.dst, nv)) { continue; }
+                let d = inst.dst as usize;
+                if (v_slot[d] != VREG_NONE || def_cnt[d] != 1) { continue; }
+                if (inst.op == .Copy && vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) {
+                    v_slot[d] = v_slot[inst.a as usize];
+                    v_off[d] = v_off[inst.a as usize];
+                    prop_changed = true;
+                } else if (inst.op == .Add && (inst.imm == 0 || inst.imm == 64 || inst.imm == 320 || inst.imm == 832) &&
+                    vreg_defined(inst.a, nv) && vreg_defined(inst.b, nv)) {
+                    var sv = VREG_NONE;
+                    var cv: ?i64 = null;
+                    if (v_slot[inst.a as usize] != VREG_NONE && v_slot[inst.b as usize] == VREG_NONE) {
+                        sv = inst.a; cv = c_val[inst.b as usize];
+                    } else if (v_slot[inst.b as usize] != VREG_NONE && v_slot[inst.a as usize] == VREG_NONE) {
+                        sv = inst.b; cv = c_val[inst.a as usize];
+                    }
+                    if (sv != VREG_NONE && cv != null) {
+                        v_slot[d] = v_slot[sv as usize];
+                        v_off[d] = v_off[sv as usize] + cv!;
+                        prop_changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    var byte_mask = List[u64].with_capacity(ns);
+    var half_mask = List[u64].with_capacity(ns);
+    var word_mask = List[u64].with_capacity(ns);
+    for (_ in 0..ns) { byte_mask.push(0); half_mask.push(0); word_mask.push(0); }
+    for (blk in f.blocks) {
+        for (inst in blk.insts) {
+            if ((inst.op == .Load || inst.op == .Store) && vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) {
+                let s = v_slot[inst.a as usize] as usize;
+                let off = v_off[inst.a as usize] + inst.imm;
+                if (off >= 0 && off < 64) {
+                    let bit = (1 as u64) << (off as u64);
+                    if (inst.width == .Byte) { byte_mask[s] |= bit; }
+                    else if (inst.width == .Half) { half_mask[s] |= bit; }
+                    else if (inst.width == .Word) { word_mask[s] |= bit; }
+                }
+            }
+        }
+    }
+
+    for (bi in 0..nb) {
+        var out = List[LirInst].with_capacity(f.blocks[bi].insts.len());
+        var changed = false;
+        for (inst in f.blocks[bi].insts) {
+            if (inst.op == .Memcpy && (inst.imm == 1 || inst.imm == 2 || inst.imm == 4)) {
+                let sz = inst.imm;
+                let sa = if (vreg_defined(inst.a, nv)) v_slot[inst.a as usize] else VREG_NONE;
+                let sb = if (vreg_defined(inst.b, nv)) v_slot[inst.b as usize] else VREG_NONE;
+                var bm: u64 = 0;
+                var hm: u64 = 0;
+                var wm: u64 = 0;
+                if (sa != VREG_NONE) {
+                    let oa = v_off[inst.a as usize];
+                    if (oa >= 0 && oa + sz <= 64) {
+                        bm |= byte_mask[sa as usize] >> (oa as u64);
+                        hm |= half_mask[sa as usize] >> (oa as u64);
+                        wm |= word_mask[sa as usize] >> (oa as u64);
+                    }
+                }
+                if (sb != VREG_NONE) {
+                    let ob = v_off[inst.b as usize];
+                    if (ob >= 0 && ob + sz <= 64) {
+                        bm |= byte_mask[sb as usize] >> (ob as u64);
+                        hm |= half_mask[sb as usize] >> (ob as u64);
+                        wm |= word_mask[sb as usize] >> (ob as u64);
+                    }
+                }
+                if (sz == 1) {
+                    let t0 = f.num_vregs; f.num_vregs += 1;
+                    var ld = LirInst.make(.Load, t0, inst.b, VREG_NONE, 0);
+                    ld.width = .Byte;
+                    var st = LirInst.make(.Store, VREG_NONE, inst.a, t0, 0);
+                    st.width = .Byte;
+                    out.push(ld);
+                    out.push(st);
+                    changed = true;
+                    continue;
+                } else if (sz == 2) {
+                    if ((bm & 3) != 0 && (hm & 3) == 0) {
+                        let t0 = f.num_vregs; f.num_vregs += 1;
+                        let t1 = f.num_vregs; f.num_vregs += 1;
+                        var ld0 = LirInst.make(.Load, t0, inst.b, VREG_NONE, 0); ld0.width = .Byte;
+                        var ld1 = LirInst.make(.Load, t1, inst.b, VREG_NONE, 1); ld1.width = .Byte;
+                        var st0 = LirInst.make(.Store, VREG_NONE, inst.a, t0, 0); st0.width = .Byte;
+                        var st1 = LirInst.make(.Store, VREG_NONE, inst.a, t1, 1); st1.width = .Byte;
+                        out.push(ld0); out.push(ld1); out.push(st0); out.push(st1);
+                    } else {
+                        let t0 = f.num_vregs; f.num_vregs += 1;
+                        var ld0 = LirInst.make(.Load, t0, inst.b, VREG_NONE, 0); ld0.width = .Half;
+                        var st0 = LirInst.make(.Store, VREG_NONE, inst.a, t0, 0); st0.width = .Half;
+                        out.push(ld0); out.push(st0);
+                    }
+                    changed = true;
+                    continue;
+                } else if (sz == 4) {
+                    if ((bm & 15) == 0 && (hm & 15) == 0) {
+                        let t0 = f.num_vregs; f.num_vregs += 1;
+                        var ld0 = LirInst.make(.Load, t0, inst.b, VREG_NONE, 0); ld0.width = .Word;
+                        var st0 = LirInst.make(.Store, VREG_NONE, inst.a, t0, 0); st0.width = .Word;
+                        out.push(ld0); out.push(st0);
+                        changed = true;
+                        continue;
+                    } else if ((wm & 15) == 0) {
+                        // Split into 2 halves, each further split into bytes if accessed by byte.
+                        var lo_bytes = (bm & 3) != 0 && (hm & 3) == 0;
+                        var hi_bytes = (bm & 12) != 0 && (hm & 12) == 0;
+                        var lds = List[LirInst].with_capacity(4);
+                        var sts = List[LirInst].with_capacity(4);
+                        if (lo_bytes) {
+                            for (o in 0..2) {
+                                let t = f.num_vregs; f.num_vregs += 1;
+                                var ld = LirInst.make(.Load, t, inst.b, VREG_NONE, o as i64); ld.width = .Byte;
+                                var st = LirInst.make(.Store, VREG_NONE, inst.a, t, o as i64); st.width = .Byte;
+                                lds.push(ld); sts.push(st);
+                            }
+                        } else {
+                            let t = f.num_vregs; f.num_vregs += 1;
+                            var ld = LirInst.make(.Load, t, inst.b, VREG_NONE, 0); ld.width = .Half;
+                            var st = LirInst.make(.Store, VREG_NONE, inst.a, t, 0); st.width = .Half;
+                            lds.push(ld); sts.push(st);
+                        }
+                        if (hi_bytes) {
+                            for (o in 2..4) {
+                                let t = f.num_vregs; f.num_vregs += 1;
+                                var ld = LirInst.make(.Load, t, inst.b, VREG_NONE, o as i64); ld.width = .Byte;
+                                var st = LirInst.make(.Store, VREG_NONE, inst.a, t, o as i64); st.width = .Byte;
+                                lds.push(ld); sts.push(st);
+                            }
+                        } else {
+                            let t = f.num_vregs; f.num_vregs += 1;
+                            var ld = LirInst.make(.Load, t, inst.b, VREG_NONE, 2); ld.width = .Half;
+                            var st = LirInst.make(.Store, VREG_NONE, inst.a, t, 2); st.width = .Half;
+                            lds.push(ld); sts.push(st);
+                        }
+                        for (ld in lds) { out.push(ld); }
+                        for (st in sts) { out.push(st); }
+                        changed = true;
+                        continue;
+                    }
+                }
+            } else if (inst.op == .Memzero && (inst.imm == 1 || inst.imm == 2 || inst.imm == 4 || inst.imm == 8)) {
+                let sz = inst.imm;
+                let sa = if (vreg_defined(inst.a, nv)) v_slot[inst.a as usize] else VREG_NONE;
+                var bm: u64 = 0;
+                var hm: u64 = 0;
+                var wm: u64 = 0;
+                var is_partial = false;
+                if (sa != VREG_NONE) {
+                    let oa = v_off[inst.a as usize];
+                    is_partial = oa != 0 || sz != (f.slots[sa as usize].size as i64);
+                    if (oa >= 0 && oa + sz <= 64) {
+                        bm = byte_mask[sa as usize] >> (oa as u64);
+                        hm = half_mask[sa as usize] >> (oa as u64);
+                        wm = word_mask[sa as usize] >> (oa as u64);
+                    }
+                }
+                if (sz == 1) {
+                    let z = f.num_vregs; f.num_vregs += 1;
+                    out.push(LirInst.make(.ConstI64, z, VREG_NONE, VREG_NONE, 0));
+                    var st = LirInst.make(.Store, VREG_NONE, inst.a, z, 0); st.width = .Byte;
+                    out.push(st);
+                    changed = true;
+                    continue;
+                } else if (sz == 2) {
+                    let z = f.num_vregs; f.num_vregs += 1;
+                    out.push(LirInst.make(.ConstI64, z, VREG_NONE, VREG_NONE, 0));
+                    if ((bm & 3) != 0 && (hm & 3) == 0) {
+                        var st0 = LirInst.make(.Store, VREG_NONE, inst.a, z, 0); st0.width = .Byte;
+                        var st1 = LirInst.make(.Store, VREG_NONE, inst.a, z, 1); st1.width = .Byte;
+                        out.push(st0); out.push(st1);
+                    } else {
+                        var st0 = LirInst.make(.Store, VREG_NONE, inst.a, z, 0); st0.width = .Half;
+                        out.push(st0);
+                    }
+                    changed = true;
+                    continue;
+                } else if (sz == 4) {
+                    if ((bm & 15) == 0 && (hm & 15) == 0) {
+                        let z = f.num_vregs; f.num_vregs += 1;
+                        out.push(LirInst.make(.ConstI64, z, VREG_NONE, VREG_NONE, 0));
+                        var st0 = LirInst.make(.Store, VREG_NONE, inst.a, z, 0); st0.width = .Word;
+                        out.push(st0);
+                        changed = true;
+                        continue;
+                    } else if ((wm & 15) == 0) {
+                        let z = f.num_vregs; f.num_vregs += 1;
+                        out.push(LirInst.make(.ConstI64, z, VREG_NONE, VREG_NONE, 0));
+                        if ((bm & 3) != 0 && (hm & 3) == 0) {
+                            var st0 = LirInst.make(.Store, VREG_NONE, inst.a, z, 0); st0.width = .Byte;
+                            var st1 = LirInst.make(.Store, VREG_NONE, inst.a, z, 1); st1.width = .Byte;
+                            out.push(st0); out.push(st1);
+                        } else {
+                            var st0 = LirInst.make(.Store, VREG_NONE, inst.a, z, 0); st0.width = .Half;
+                            out.push(st0);
+                        }
+                        if ((bm & 12) != 0 && (hm & 12) == 0) {
+                            var st2 = LirInst.make(.Store, VREG_NONE, inst.a, z, 2); st2.width = .Byte;
+                            var st3 = LirInst.make(.Store, VREG_NONE, inst.a, z, 3); st3.width = .Byte;
+                            out.push(st2); out.push(st3);
+                        } else {
+                            var st2 = LirInst.make(.Store, VREG_NONE, inst.a, z, 2); st2.width = .Half;
+                            out.push(st2);
+                        }
+                        changed = true;
+                        continue;
+                    }
+                } else if (sz == 8 && is_partial && (bm & 255) == 0 && (hm & 255) == 0 && (wm & 255) == 0) {
+                    let z = f.num_vregs; f.num_vregs += 1;
+                    out.push(LirInst.make(.ConstI64, z, VREG_NONE, VREG_NONE, 0));
+                    var st0 = LirInst.make(.Store, VREG_NONE, inst.a, z, 0); st0.width = .Double;
+                    out.push(st0);
+                    changed = true;
+                    continue;
+                }
+            }
+            out.push(inst);
+        }
+        if (changed) { f.blocks[bi].insts = move out; }
+    }
 }
 
 /// Post-SSA loop, SIMD, peephole, and memory-forwarding passes (run once per function).
@@ -477,19 +759,22 @@ fn opt_late_passes(f: mut LirFunc) {
     opt_reassoc_and_strength_reduce(mut f);
     opt_simplify_bitwise_select(mut f);
     opt_fold_copy_latches(mut f);
-    opt_unroll_strided_store(mut f);
     opt_vec_i32_minmax(mut f);
-    opt_vec_i32_minmax_down(mut f);
     opt_vec_i32_min_3load(mut f);
     opt_vec_byte_count(mut f);
     opt_fold_guard_chains(mut f);
+    opt_rotate_loops(mut f, true);
+    opt_unroll_strided_store(mut f);
+    opt_local_byte_or(mut f);
     opt_forward_loop_adj_store(mut f);
     opt_shorten_extrema_feedback(mut f);
-    opt_rotate_loops(mut f, true);
+    opt_vec_i32_minmax_down(mut f);
     opt_fuse_v16_temp_copy(mut f);
     opt_fuse_v16_rotate(mut f);
     opt_combine_byte_loads(mut f);
     opt_pair_div_rem(mut f);
+    // Expose the success path to local forwarding before folding addresses.
+    if (opt_forward_entry_payload(mut f)) { opt_simplify_cfg(mut f); }
     opt_forward_temp_memcpy(mut f);
     opt_forward_memcpy_slot(mut f);
     opt_fold_global_ptr_offsets(mut f);
@@ -509,8 +794,9 @@ fn opt_forward_memcpy_slot(f: mut LirFunc) {
 
     var def_cnt = List[u32].with_capacity(nv);
     var v_def_slot = List[u32].with_capacity(nv);
+    var v_def_off = List[i64].with_capacity(nv);
     var v_add_slot = List[u32].with_capacity(nv);
-    for (_ in 0..nv) { def_cnt.push(0); v_def_slot.push(VREG_NONE); v_add_slot.push(VREG_NONE); }
+    for (_ in 0..nv) { def_cnt.push(0); v_def_slot.push(VREG_NONE); v_def_off.push(0); v_add_slot.push(VREG_NONE); }
     for (bi in 0..nb) {
         for (inst in f.blocks[bi].insts) {
             if (vreg_defined(inst.dst, nv)) {
@@ -525,10 +811,11 @@ fn opt_forward_memcpy_slot(f: mut LirFunc) {
         for (inst in f.blocks[bi].insts) {
             if (inst.op == .SlotAddr && (inst.extra_a as usize) < ns) {
                 let s = inst.extra_a as usize;
-                if (inst.imm != 0 || !vreg_defined(inst.dst, nv) || def_cnt[inst.dst as usize] != 1) {
+                if (inst.imm < 0 || !vreg_defined(inst.dst, nv) || def_cnt[inst.dst as usize] != 1) {
                     t_bad[s] = true;
                 } else {
                     v_def_slot[inst.dst as usize] = inst.extra_a;
+                    v_def_off[inst.dst as usize] = inst.imm;
                 }
             }
         }
@@ -547,20 +834,32 @@ fn opt_forward_memcpy_slot(f: mut LirFunc) {
                             t_bad[s as usize] = true;
                         } else if (v_def_slot[d] == VREG_NONE && v_add_slot[d] == VREG_NONE) {
                             v_def_slot[d] = v_def_slot[inst.a as usize];
+                            v_def_off[d] = v_def_off[inst.a as usize];
                             v_add_slot[d] = v_add_slot[inst.a as usize];
                             prop_mc = true;
                         }
                     }
                 } else if (inst.op == .Add) {
                     var s = VREG_NONE;
+                    var bad_off = false;
                     if (vreg_defined(inst.a, nv)) {
-                        s = if (v_def_slot[inst.a as usize] != VREG_NONE) v_def_slot[inst.a as usize] else v_add_slot[inst.a as usize];
+                        if (v_def_slot[inst.a as usize] != VREG_NONE) {
+                            s = v_def_slot[inst.a as usize];
+                            if (v_def_off[inst.a as usize] != 0) { bad_off = true; }
+                        } else if (v_add_slot[inst.a as usize] != VREG_NONE) {
+                            s = v_add_slot[inst.a as usize];
+                        }
                     }
                     if (s == VREG_NONE && vreg_defined(inst.b, nv)) {
-                        s = if (v_def_slot[inst.b as usize] != VREG_NONE) v_def_slot[inst.b as usize] else v_add_slot[inst.b as usize];
+                        if (v_def_slot[inst.b as usize] != VREG_NONE) {
+                            s = v_def_slot[inst.b as usize];
+                            if (v_def_off[inst.b as usize] != 0) { bad_off = true; }
+                        } else if (v_add_slot[inst.b as usize] != VREG_NONE) {
+                            s = v_add_slot[inst.b as usize];
+                        }
                     }
                     if (s != VREG_NONE) {
-                        if (def_cnt[d] != 1) {
+                        if (def_cnt[d] != 1 || bad_off) {
                             t_bad[s as usize] = true;
                         } else if (v_add_slot[d] == VREG_NONE && v_def_slot[d] == VREG_NONE) {
                             v_add_slot[d] = s;
@@ -576,7 +875,7 @@ fn opt_forward_memcpy_slot(f: mut LirFunc) {
         for (inst in f.blocks[bi].insts) {
             if (inst.op == .SlotAddr && (inst.extra_a as usize) < ns) {
                 let s = inst.extra_a as usize;
-                if (inst.imm != 0) { t_bad[s] = true; }
+                if (inst.imm < 0) { t_bad[s] = true; }
                 if (t_bb[s] == VREG_NONE) { t_bb[s] = bu; } else if (t_bb[s] != bu) { t_bad[s] = true; }
             }
             if (vreg_defined(inst.a, nv)) {
@@ -616,7 +915,7 @@ fn opt_forward_memcpy_slot(f: mut LirFunc) {
         f.blocks[bi].term.inputs(mut tr);
         for (rv in tr) {
             if (vreg_defined(rv, nv)) {
-                let s = if (v_def_slot[rv as usize] != VREG_NONE) v_def_slot[rv as usize] else v_add_slot[rv as usize];
+                let s = if (vreg_defined(rv, nv) && v_def_slot[rv as usize] != VREG_NONE) v_def_slot[rv as usize] else v_add_slot[rv as usize];
                 if (s != VREG_NONE) { t_bad[s as usize] = true; }
             }
         }
@@ -631,9 +930,8 @@ fn opt_forward_memcpy_slot(f: mut LirFunc) {
             for (mc_idx in 0..n) {
                 let mc = f.blocks[bi].insts[mc_idx];
                 if (mc.op != .Memcpy || !vreg_defined(mc.a, nv) || !vreg_defined(mc.b, nv)) { continue; }
-                if (def_cnt[mc.b as usize] > 1) { continue; }
                 let ts = v_def_slot[mc.a as usize];
-                if (ts == VREG_NONE || (ts as usize) >= ns || t_bad[ts as usize] || t_bb[ts as usize] != (bi as u32)) { continue; }
+                if (ts == VREG_NONE || v_def_off[mc.a as usize] != 0 || (ts as usize) >= ns || t_bad[ts as usize] || t_bb[ts as usize] != (bi as u32)) { continue; }
                 if (mc.imm <= 8 || (mc.imm as u32) != f.slots[ts as usize].size) { continue; }
                 let src_slot = if (v_def_slot[mc.b as usize] != VREG_NONE) v_def_slot[mc.b as usize] else v_add_slot[mc.b as usize];
                 if (src_slot == ts) { continue; }
@@ -654,19 +952,24 @@ fn opt_forward_memcpy_slot(f: mut LirFunc) {
                     }
                     if (inst.op == .SlotAddr && inst.extra_a == ts) {
                         if (ii > last_use) { last_use = ii; }
+                    } else if (inst.op == .Copy && ta && !tb && vreg_defined(inst.dst, nv) && (v_def_slot[inst.dst as usize] == ts || v_add_slot[inst.dst as usize] == ts)) {
+                        if (ii > last_use) { last_use = ii; }
                     } else if (inst.op == .Add && ta && !tb && vreg_defined(inst.dst, nv) && v_add_slot[inst.dst as usize] == ts) {
                         if (ii > last_use) { last_use = ii; }
                     } else if (inst.op == .Load && ta) {
+                        if (ii > last_use) { last_use = ii; }
+                    } else if (inst.op == .Memcpy && tb && !ta && v_def_slot[inst.b as usize] == ts && v_def_off[inst.b as usize] == 0) {
                         if (ii > last_use) { last_use = ii; }
                     } else {
                         ok = false; break;
                     }
                 }
                 if (!ok) { continue; }
-                // Ensure no aliasing store or call occurs between mc_idx and last_use.
+                // Ensure no aliasing store/call and no redefinition of `mc.b` occur between mc_idx and last_use.
                 var ii_chk = mc_idx + 1;
                 while (ii_chk <= last_use) {
                     let inst = f.blocks[bi].insts[ii_chk];
+                    if (lir_op_has_dst(inst.op) && inst.dst == mc.b) { ok = false; break; }
                     if (inst.op == .Store || inst.op == .Memcpy || inst.op == .Memzero) {
                         let ws = if (vreg_defined(inst.a, nv)) (if (v_def_slot[inst.a as usize] != VREG_NONE) v_def_slot[inst.a as usize] else v_add_slot[inst.a as usize]) else VREG_NONE;
                         if (ws == VREG_NONE || (ws as usize) >= ns || t_bad[ws as usize] || (src_slot != VREG_NONE && ws == src_slot)) { ok = false; break; }
@@ -687,8 +990,13 @@ fn opt_forward_memcpy_slot(f: mut LirFunc) {
                         continue;
                     }
                     if (ii > mc_idx && ii <= last_use) {
-                        if (vreg_defined(inst.a, nv) && v_def_slot[inst.a as usize] == ts) { inst.a = src_v; }
-                        if (vreg_defined(inst.b, nv) && v_def_slot[inst.b as usize] == ts) { inst.b = src_v; }
+                        if (inst.op == .Load && vreg_defined(inst.a, nv) && v_def_slot[inst.a as usize] == ts) {
+                            inst.imm += v_def_off[inst.a as usize];
+                            inst.a = src_v;
+                        } else {
+                            if (vreg_defined(inst.a, nv) && v_def_slot[inst.a as usize] == ts) { inst.a = src_v; }
+                            if (vreg_defined(inst.b, nv) && v_def_slot[inst.b as usize] == ts) { inst.b = src_v; }
+                        }
                         if (inst.op == .Add && vreg_defined(inst.dst, nv) && v_add_slot[inst.dst as usize] == ts) {
                             v_add_slot[inst.dst as usize] = src_slot;
                         }
@@ -1455,7 +1763,7 @@ fn opt_fuse_v16_temp_copy(f: mut LirFunc) {
             }
             if (inst.op == .CallExternal && (inst.imm as usize) < f.extern_names.len() && inst.extra_b >= 3) {
                 let cn = f.extern_names[inst.imm as usize];
-                let is_v16 = cn.starts_with("__bhop_a64_") || cn.starts_with("__bhop_simd_u32x4_") ||
+                let is_v16 = cn.starts_with("__bhop_simd_fp_") || cn.starts_with("__bhop_a64_") || cn.starts_with("__bhop_simd_u32x4_") ||
                     cn == "__bhop_simd_u64x2_add" ||
                     cn == "__bhop_simd_u8x16_eq_s" || cn == "__bhop_simd_u8x16_lt_s" || cn == "__bhop_simd_u8x16_eq_v" ||
                     cn == "__bhop_simd_b16_or" || cn == "__bhop_simd_b16_and";
@@ -2102,165 +2410,492 @@ fn opt_pair_div_rem(f: mut LirFunc) {
 // those loads to `Load(src + off)` and delete the `Memcpy`.
 fn opt_forward_temp_memcpy(f: mut LirFunc) {
     let ns = f.slots.len();
-    let nv = f.num_vregs as usize;
-    if (ns == 0 || nv == 0 || f.asm_sites.len() != 0) { return; }
-    var def_cnt = List[u8].with_capacity(nv);
-    var v_slot = List[u32].with_capacity(nv);
-    var v_off = List[i64].with_capacity(nv);
-    var slot_bb = List[i64].with_capacity(ns);
-    var slot_bad = List[bool].with_capacity(ns);
-    for (_ in 0..nv) { def_cnt.push(0); v_slot.push(VREG_NONE); v_off.push(0); }
-    for (_ in 0..ns) { slot_bb.push(-1); slot_bad.push(false); }
-    for (bi in 0..f.blocks.len()) {
-        for (inst in f.blocks[bi].insts) {
-            if (lir_op_has_dst(inst.op) && vreg_defined(inst.dst, nv)) {
-                let d = inst.dst as usize;
-                if (def_cnt[d] < 2) { def_cnt[d] += 1; }
-                if (inst.op == .SlotAddr && (inst.extra_a as usize) < ns) {
-                    if (v_slot[d] != VREG_NONE) { slot_bad[v_slot[d] as usize] = true; }
-                    let s = inst.extra_a as usize;
-                    v_slot[d] = inst.extra_a;
-                    v_off[d] = inst.imm;
-                    if (slot_bb[s] == -1) { slot_bb[s] = bi as i64; }
-                    else if (slot_bb[s] != (bi as i64)) { slot_bad[s] = true; }
-                    if (def_cnt[d] > 1) { slot_bad[s] = true; }
-                } else {
-                    if (v_slot[d] != VREG_NONE) { slot_bad[v_slot[d] as usize] = true; }
-                    v_slot[d] = VREG_NONE;
+    if (ns == 0 || f.num_vregs == 0 || f.asm_sites.len() != 0) { return; }
+    while (true) {
+        let nv = f.num_vregs as usize;
+        var def_cnt = List[u8].with_capacity(nv);
+        var c_val = List[?i64].with_capacity(nv);
+        var v_slot = List[u32].with_capacity(nv);
+        var v_off = List[i64].with_capacity(nv);
+        var slot_bb = List[i64].with_capacity(ns);
+        var slot_multi_bb = List[bool].with_capacity(ns);
+        var slot_bad = List[bool].with_capacity(ns);
+        var blk_touches_slot = List[List[u32]].with_capacity(f.blocks.len());
+        for (_ in 0..nv) { def_cnt.push(0); c_val.push(null); v_slot.push(VREG_NONE); v_off.push(0); }
+        for (_ in 0..ns) { slot_bb.push(-1); slot_multi_bb.push(false); slot_bad.push(false); }
+        for (_ in 0..f.blocks.len()) { blk_touches_slot.push(List[u32].new()); }
+        for (p in 0..((f.num_params as usize) + 2)) { if (p < nv) { def_cnt[p] = 2; } }
+        for (bi in 0..f.blocks.len()) {
+            for (inst in f.blocks[bi].insts) {
+                if (lir_op_has_dst(inst.op) && vreg_defined(inst.dst, nv)) {
+                    let d = inst.dst as usize;
+                    if (def_cnt[d] < 2) { def_cnt[d] += 1; }
+                    if (inst.op == .ConstI64 && def_cnt[d] == 1) { c_val[d] = inst.imm; }
+                    else { c_val[d] = null; }
+                    if (inst.op == .SlotAddr && (inst.extra_a as usize) < ns) {
+                        if (v_slot[d] != VREG_NONE) { slot_bad[v_slot[d] as usize] = true; }
+                        let s = inst.extra_a as usize;
+                        v_slot[d] = inst.extra_a;
+                        v_off[d] = inst.imm;
+                        if (slot_bb[s] == -1) { slot_bb[s] = bi as i64; }
+                        else if (slot_bb[s] != (bi as i64)) { slot_multi_bb[s] = true; }
+                        if (def_cnt[d] > 1) { slot_bad[s] = true; }
+                    } else {
+                        if (v_slot[d] != VREG_NONE) { slot_bad[v_slot[d] as usize] = true; }
+                        v_slot[d] = VREG_NONE;
+                    }
                 }
             }
         }
-    }
-    for (v in 0..nv) {
-        if (v_slot[v] != VREG_NONE && def_cnt[v] != 1) {
-            slot_bad[v_slot[v] as usize] = true;
-            v_slot[v] = VREG_NONE;
-        }
-    }
-    // Disqualify any slot whose address escapes to anything other than Load/Store/Memcpy,
-    // or is used in a different block than its SlotAddr definition.
-    for (bi in 0..f.blocks.len()) {
-        for (inst in f.blocks[bi].insts) {
-            if (inst.op == .Load || inst.op == .Memcpy) {
-                if (vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE && slot_bb[v_slot[inst.a as usize] as usize] != (bi as i64)) {
-                    slot_bad[v_slot[inst.a as usize] as usize] = true;
-                }
-                if (inst.op == .Memcpy && vreg_defined(inst.b, nv) && v_slot[inst.b as usize] != VREG_NONE && slot_bb[v_slot[inst.b as usize] as usize] != (bi as i64)) {
-                    slot_bad[v_slot[inst.b as usize] as usize] = true;
-                }
-                continue;
-            }
-            if (inst.op == .Store) {
-                if (vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE && slot_bb[v_slot[inst.a as usize] as usize] != (bi as i64)) {
-                    slot_bad[v_slot[inst.a as usize] as usize] = true;
-                }
-                if (vreg_defined(inst.b, nv) && v_slot[inst.b as usize] != VREG_NONE) {
-                    slot_bad[v_slot[inst.b as usize] as usize] = true;
-                }
-                continue;
-            }
-            if (lir_op_is_call(inst.op)) {
-                if (vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) { slot_bad[v_slot[inst.a as usize] as usize] = true; }
-                let start = inst.extra_a as usize;
-                let cnt = inst.extra_b as usize;
-                for (ai in 0..cnt) {
-                    let ar = f.call_args[start + ai];
-                    if (vreg_defined(ar, nv) && v_slot[ar as usize] != VREG_NONE) { slot_bad[v_slot[ar as usize] as usize] = true; }
-                }
-            } else {
-                if (vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) { slot_bad[v_slot[inst.a as usize] as usize] = true; }
-                if (vreg_defined(inst.b, nv) && v_slot[inst.b as usize] != VREG_NONE) { slot_bad[v_slot[inst.b as usize] as usize] = true; }
-                if (inst.op.uses_extra_a() && vreg_defined(inst.extra_a, nv) && v_slot[inst.extra_a as usize] != VREG_NONE) { slot_bad[v_slot[inst.extra_a as usize] as usize] = true; }
-                if (inst.op == .Select && vreg_defined(inst.extra_b, nv) && v_slot[inst.extra_b as usize] != VREG_NONE) { slot_bad[v_slot[inst.extra_b as usize] as usize] = true; }
+        for (v in 0..nv) {
+            if (v_slot[v] != VREG_NONE && def_cnt[v] != 1) {
+                slot_bad[v_slot[v] as usize] = true;
+                v_slot[v] = VREG_NONE;
             }
         }
-        match (f.blocks[bi].term) {
-            .BrCond(bc) => {
-                if (vreg_defined(bc.a, nv) && v_slot[bc.a as usize] != VREG_NONE) { slot_bad[v_slot[bc.a as usize] as usize] = true; }
-                if (vreg_defined(bc.b, nv) && v_slot[bc.b as usize] != VREG_NONE) { slot_bad[v_slot[bc.b as usize] as usize] = true; }
-            },
-            .BrZero(bz) => {
-                if (vreg_defined(bz.a, nv) && v_slot[bz.a as usize] != VREG_NONE) { slot_bad[v_slot[bz.a as usize] as usize] = true; }
-            },
-            .Ret(rt) => {
-                if (vreg_defined(rt.val, nv) && v_slot[rt.val as usize] != VREG_NONE) { slot_bad[v_slot[rt.val as usize] as usize] = true; }
-            },
-            .RetPair(rp) => {
-                if (vreg_defined(rp.val0, nv) && v_slot[rp.val0 as usize] != VREG_NONE) { slot_bad[v_slot[rp.val0 as usize] as usize] = true; }
-                if (vreg_defined(rp.val1, nv) && v_slot[rp.val1 as usize] != VREG_NONE) { slot_bad[v_slot[rp.val1 as usize] as usize] = true; }
-            },
-            _ => {},
-        }
-    }
-
-    for (bi in 0..f.blocks.len()) {
-        let n = f.blocks[bi].insts.len();
-        if (n < 2) { continue; }
-        var del = List[bool].with_capacity(n);
-        for (_ in 0..n) { del.push(false); }
-        var any_del = false;
-        for (mc_i in 0..n) {
-            if (del[mc_i]) { continue; }
-            let mc = f.blocks[bi].insts[mc_i];
-            if (mc.op != .Memcpy || !vreg_defined(mc.a, nv) || !vreg_defined(mc.b, nv) || mc.imm <= 0) { continue; }
-            let dst_s = v_slot[mc.a as usize];
-            let src_s = v_slot[mc.b as usize];
-            // Pattern A: Read-only Memcpy(ts, src, sz) -> forward subsequent Loads/Memcpys from ts to src.
-            if (dst_s != VREG_NONE && !slot_bad[dst_s as usize] && v_off[mc.a as usize] == 0 && src_s != dst_s) {
-                var ok = true;
-                var last_use: usize = mc_i;
-                for (k in 0..n) {
-                    if (del[k] || k == mc_i) { continue; }
-                    let ki = f.blocks[bi].insts[k];
-                    let touches_a = vreg_defined(ki.a, nv) && v_slot[ki.a as usize] == dst_s;
-                    let touches_b = vreg_defined(ki.b, nv) && v_slot[ki.b as usize] == dst_s;
-                    if (touches_a || touches_b) {
-                        if (k < mc_i) { ok = false; break; }
-                        if (ki.op == .Load && touches_a) {
-                            let off = v_off[ki.a as usize] + ki.imm;
-                            let sz: i64 = (1 as i64) << (ki.width as i64);
-                            if (off < 0 || off + sz > mc.imm) { ok = false; break; }
-                            if (k > last_use) { last_use = k; }
-                        } else if (ki.op == .Memcpy && touches_b && !touches_a && v_off[ki.b as usize] == 0 && ki.imm <= mc.imm) {
-                            if (k > last_use) { last_use = k; }
+        // Propagate single-def Copy and Add(slot_v, const).
+        var prop = true;
+        while (prop) {
+            prop = false;
+            for (bi in 0..f.blocks.len()) {
+                for (inst in f.blocks[bi].insts) {
+                    if (!lir_op_has_dst(inst.op) || !vreg_defined(inst.dst, nv)) { continue; }
+                    let d = inst.dst as usize;
+                    if (v_slot[d] != VREG_NONE) { continue; }
+                    if (inst.op == .Copy && vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) {
+                        let s = v_slot[inst.a as usize];
+                        if (def_cnt[d] == 1) {
+                            v_slot[d] = s;
+                            v_off[d] = v_off[inst.a as usize];
+                            prop = true;
                         } else {
-                            ok = false; break;
+                            slot_bad[s as usize] = true;
+                        }
+                    } else if (inst.op == .Add && (inst.imm == 0 || inst.imm == 64 || inst.imm == 320 || inst.imm == 832) &&
+                        vreg_defined(inst.a, nv) && vreg_defined(inst.b, nv)) {
+                        var sv = VREG_NONE;
+                        var cv: ?i64 = null;
+                        if (v_slot[inst.a as usize] != VREG_NONE && v_slot[inst.b as usize] == VREG_NONE) {
+                            sv = inst.a; cv = c_val[inst.b as usize];
+                        } else if (v_slot[inst.b as usize] != VREG_NONE && v_slot[inst.a as usize] == VREG_NONE) {
+                            sv = inst.b; cv = c_val[inst.a as usize];
+                        }
+                        if (sv != VREG_NONE) {
+                            let s = v_slot[sv as usize];
+                            if (def_cnt[d] == 1 && cv != null && cv! >= 0 &&
+                                v_off[sv as usize] + cv! <= (f.slots[s as usize].size as i64)) {
+                                v_slot[d] = s;
+                                v_off[d] = v_off[sv as usize] + cv!;
+                                prop = true;
+                            } else {
+                                slot_bad[s as usize] = true;
+                            }
                         }
                     }
-                }
-                if (ok && last_use > mc_i) {
-                    // Verify src vreg is not redefined and no intervening write/call/asm occurs in (mc_i..last_use).
-                    for (k in (mc_i + 1)..last_use) {
-                        if (del[k]) { continue; }
-                        let ki = f.blocks[bi].insts[k];
-                        if (ki.op == .Store || ki.op == .Memcpy || ki.op == .Memzero || ki.op == .Assembly || ki.invalidates_memory()) {
-                            ok = false; break;
-                        }
-                        if (lir_op_has_dst(ki.op) && ki.dst == mc.b) { ok = false; break; }
-                    }
-                }
-                if (ok && last_use > mc_i) {
-                    for (k in (mc_i + 1)..n) {
-                        if (del[k]) { continue; }
-                        var ki = f.blocks[bi].insts[k];
-                        if (ki.op == .Load && vreg_defined(ki.a, nv) && v_slot[ki.a as usize] == dst_s) {
-                            ki.imm = v_off[ki.a as usize] + ki.imm;
-                            ki.a = mc.b;
-                            f.blocks[bi].insts[k] = ki;
-                        } else if (ki.op == .Memcpy && vreg_defined(ki.b, nv) && v_slot[ki.b as usize] == dst_s) {
-                            ki.b = mc.b;
-                            f.blocks[bi].insts[k] = ki;
-                        }
-                    }
-                    del[mc_i] = true;
-                    any_del = true;
                 }
             }
         }
-        if (any_del) {
-            var kept = List[LirInst].with_capacity(n);
-            for (k in 0..n) { if (!del[k]) { kept.push(f.blocks[bi].insts[k]); } }
-            f.blocks[bi].insts = move kept;
+        // Disqualify any slot whose address escapes to anything other than Load/Store/Memcpy/Memzero,
+        // and record which blocks touch each slot for exact reachability checks.
+        for (bi in 0..f.blocks.len()) {
+            for (inst in f.blocks[bi].insts) {
+                if (inst.op == .SlotAddr) { continue; }
+                if (inst.op == .Copy && vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE &&
+                    vreg_defined(inst.dst, nv) && v_slot[inst.dst as usize] == v_slot[inst.a as usize]) {
+                    continue;
+                }
+                if (inst.op == .Add && vreg_defined(inst.dst, nv) && v_slot[inst.dst as usize] != VREG_NONE) {
+                    continue;
+                }
+                if (inst.op == .Load || inst.op == .Memcpy || inst.op == .Memzero) {
+                    if (vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) {
+                        let s = v_slot[inst.a as usize];
+                        if (slot_bb[s as usize] != (bi as i64)) { slot_multi_bb[s as usize] = true; }
+                        blk_touches_slot[bi].push(s);
+                    }
+                    if (inst.op == .Memcpy && vreg_defined(inst.b, nv) && v_slot[inst.b as usize] != VREG_NONE) {
+                        let s = v_slot[inst.b as usize];
+                        if (slot_bb[s as usize] != (bi as i64)) { slot_multi_bb[s as usize] = true; }
+                        blk_touches_slot[bi].push(s);
+                    }
+                    continue;
+                }
+                if (inst.op == .Store) {
+                    if (vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) {
+                        let s = v_slot[inst.a as usize];
+                        if (slot_bb[s as usize] != (bi as i64)) { slot_multi_bb[s as usize] = true; }
+                        blk_touches_slot[bi].push(s);
+                    }
+                    if (vreg_defined(inst.b, nv) && v_slot[inst.b as usize] != VREG_NONE) {
+                        slot_bad[v_slot[inst.b as usize] as usize] = true;
+                    }
+                    continue;
+                }
+                if (lir_op_is_call(inst.op)) {
+                    if (vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) { slot_bad[v_slot[inst.a as usize] as usize] = true; }
+                    if (vreg_defined(inst.b, nv) && v_slot[inst.b as usize] != VREG_NONE) { slot_bad[v_slot[inst.b as usize] as usize] = true; }
+                    let start = inst.extra_a as usize;
+                    let cnt = inst.extra_b as usize;
+                    for (ai in 0..cnt) {
+                        let ar = f.call_args[start + ai];
+                        if (vreg_defined(ar, nv) && v_slot[ar as usize] != VREG_NONE) { slot_bad[v_slot[ar as usize] as usize] = true; }
+                    }
+                } else {
+                    if (vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) { slot_bad[v_slot[inst.a as usize] as usize] = true; }
+                    if (vreg_defined(inst.b, nv) && v_slot[inst.b as usize] != VREG_NONE) { slot_bad[v_slot[inst.b as usize] as usize] = true; }
+                    if (inst.op.uses_extra_a() && vreg_defined(inst.extra_a, nv) && v_slot[inst.extra_a as usize] != VREG_NONE) { slot_bad[v_slot[inst.extra_a as usize] as usize] = true; }
+                    if (inst.op == .Select && vreg_defined(inst.extra_b, nv) && v_slot[inst.extra_b as usize] != VREG_NONE) { slot_bad[v_slot[inst.extra_b as usize] as usize] = true; }
+                }
+            }
+            match (f.blocks[bi].term) {
+                .BrCond(bc) => {
+                    if (vreg_defined(bc.a, nv) && v_slot[bc.a as usize] != VREG_NONE) { slot_bad[v_slot[bc.a as usize] as usize] = true; }
+                    if (vreg_defined(bc.b, nv) && v_slot[bc.b as usize] != VREG_NONE) { slot_bad[v_slot[bc.b as usize] as usize] = true; }
+                },
+                .BrZero(bz) => {
+                    if (vreg_defined(bz.a, nv) && v_slot[bz.a as usize] != VREG_NONE) { slot_bad[v_slot[bz.a as usize] as usize] = true; }
+                },
+                .Ret(rt) => {
+                    if (vreg_defined(rt.val, nv) && v_slot[rt.val as usize] != VREG_NONE) { slot_bad[v_slot[rt.val as usize] as usize] = true; }
+                },
+                .RetPair(rp) => {
+                    if (vreg_defined(rp.val0, nv) && v_slot[rp.val0 as usize] != VREG_NONE) { slot_bad[v_slot[rp.val0 as usize] as usize] = true; }
+                    if (vreg_defined(rp.val1, nv) && v_slot[rp.val1 as usize] != VREG_NONE) { slot_bad[v_slot[rp.val1 as usize] as usize] = true; }
+                },
+                _ => {},
+            }
+        }
+
+        let preds = lir_predecessors(f);
+        let nb = f.blocks.len();
+        var round_changed = false;
+        for (bi in 0..nb) {
+            let n = f.blocks[bi].insts.len();
+            if (n < 2) { continue; }
+            var del = List[bool].with_capacity(n);
+            var ins_before = List[List[LirInst]].with_capacity(n);
+            for (_ in 0..n) { del.push(false); ins_before.push(List[LirInst].new()); }
+            var any_del = false;
+            var reach_computed = false;
+            var slot_other_reach = List[bool].new();
+            for (mc_i in 0..n) {
+                if (del[mc_i]) { continue; }
+                let mc = f.blocks[bi].insts[mc_i];
+                if (mc.op != .Memcpy || !vreg_defined(mc.a, nv) || !vreg_defined(mc.b, nv) || mc.imm <= 0) { continue; }
+                let dst_s = v_slot[mc.a as usize];
+                let src_s = v_slot[mc.b as usize];
+                let need_reach = (dst_s != VREG_NONE && !slot_bad[dst_s as usize] && slot_multi_bb[dst_s as usize]) ||
+                    (src_s != VREG_NONE && !slot_bad[src_s as usize] && slot_multi_bb[src_s as usize]);
+                if (need_reach && !reach_computed) {
+                    reach_computed = true;
+                    slot_other_reach = List[bool].with_capacity(ns);
+                    for (_ in 0..ns) { slot_other_reach.push(false); }
+                    var vis = List[bool].with_capacity(nb);
+                    for (_ in 0..nb) { vis.push(false); }
+                    var q = List[usize].new();
+                    // Reverse BFS from preds[bi]
+                    for (p in preds[bi]) { if (!vis[p]) { vis[p] = true; q.push(p); } }
+                    var qi: usize = 0;
+                    while (qi < q.len()) {
+                        let b = q[qi]; qi += 1;
+                        for (s in blk_touches_slot[b]) { slot_other_reach[s as usize] = true; }
+                        for (p in preds[b]) { if (!vis[p]) { vis[p] = true; q.push(p); } }
+                    }
+                    // Forward BFS from succs of bi
+                    for (k in 0..nb) { vis[k] = false; }
+                    q.clear(); qi = 0;
+                    var succs = List[usize].new();
+                    match (f.blocks[bi].term) {
+                        .Br(br) => { succs.push(br.target as usize); },
+                        .BrCond(bc) => { succs.push(bc.true_bb as usize); succs.push(bc.false_bb as usize); },
+                        .BrZero(bz) => { succs.push(bz.zero_bb as usize); succs.push(bz.nonzero_bb as usize); },
+                        _ => {},
+                    }
+                    for (su in succs) { if (su < nb && !vis[su]) { vis[su] = true; q.push(su); } }
+                    while (qi < q.len()) {
+                        let b = q[qi]; qi += 1;
+                        for (s in blk_touches_slot[b]) { slot_other_reach[s as usize] = true; }
+                        match (f.blocks[b].term) {
+                            .Br(br) => { let t = br.target as usize; if (t < nb && !vis[t]) { vis[t] = true; q.push(t); } },
+                            .BrCond(bc) => {
+                                let t1 = bc.true_bb as usize; if (t1 < nb && !vis[t1]) { vis[t1] = true; q.push(t1); }
+                                let t2 = bc.false_bb as usize; if (t2 < nb && !vis[t2]) { vis[t2] = true; q.push(t2); }
+                            },
+                            .BrZero(bz) => {
+                                let t1 = bz.zero_bb as usize; if (t1 < nb && !vis[t1]) { vis[t1] = true; q.push(t1); }
+                                let t2 = bz.nonzero_bb as usize; if (t2 < nb && !vis[t2]) { vis[t2] = true; q.push(t2); }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+                let dst_local_ok = dst_s != VREG_NONE && !slot_bad[dst_s as usize] &&
+                    (!slot_multi_bb[dst_s as usize] || !slot_other_reach[dst_s as usize]);
+                let src_local_ok = src_s != VREG_NONE && !slot_bad[src_s as usize] &&
+                    (!slot_multi_bb[src_s as usize] || !slot_other_reach[src_s as usize]);
+                // Pattern A: Read-only Memcpy(ts, src, sz) -> forward subsequent Loads/Memcpys from ts to src.
+                if (dst_local_ok && v_off[mc.a as usize] == 0 && src_s != dst_s) {
+                    var ok = true;
+                    var last_use: usize = mc_i;
+                    for (k in 0..n) {
+                        if (del[k] || k == mc_i) { continue; }
+                        let ki = f.blocks[bi].insts[k];
+                        if (ki.op == .SlotAddr || (ki.op == .Copy && vreg_defined(ki.dst, nv) && v_slot[ki.dst as usize] == dst_s) ||
+                            (ki.op == .Add && vreg_defined(ki.dst, nv) && v_slot[ki.dst as usize] == dst_s)) { continue; }
+                        let touches_a = vreg_defined(ki.a, nv) && v_slot[ki.a as usize] == dst_s;
+                        let touches_b = vreg_defined(ki.b, nv) && v_slot[ki.b as usize] == dst_s;
+                        if (touches_a || touches_b) {
+                            if (k < mc_i) {
+                                if (ki.op == .Memzero && touches_a && !touches_b) { continue; }
+                                ok = false; break;
+                            }
+                            if (ki.op == .Load && touches_a) {
+                                let off = v_off[ki.a as usize] + ki.imm;
+                                let sz: i64 = (1 as i64) << (ki.width as i64);
+                                if (off < 0 || off + sz > mc.imm) { ok = false; break; }
+                                if (k > last_use) { last_use = k; }
+                            } else if (ki.op == .Memcpy && touches_b && !touches_a && v_off[ki.b as usize] == 0 && ki.imm <= mc.imm) {
+                                if (k > last_use) { last_use = k; }
+                            } else {
+                                ok = false; break;
+                            }
+                        }
+                    }
+                    if (ok && last_use > mc_i) {
+                        for (k in (mc_i + 1)..last_use) {
+                            if (del[k]) { continue; }
+                            let ki = f.blocks[bi].insts[k];
+                            if (ki.op == .Store || ki.op == .Memcpy || ki.op == .Memzero || ki.op == .Assembly || ki.invalidates_memory()) {
+                                ok = false; break;
+                            }
+                            if (lir_op_has_dst(ki.op) && ki.dst == mc.b) { ok = false; break; }
+                        }
+                    }
+                    if (ok && last_use > mc_i) {
+                        for (k in 0..mc_i) {
+                            if (!del[k] && f.blocks[bi].insts[k].op == .Memzero &&
+                                vreg_defined(f.blocks[bi].insts[k].a, nv) && v_slot[f.blocks[bi].insts[k].a as usize] == dst_s) {
+                                del[k] = true;
+                            }
+                        }
+                        for (k in (mc_i + 1)..n) {
+                            if (del[k]) { continue; }
+                            var ki = f.blocks[bi].insts[k];
+                            if (ki.op == .Load && vreg_defined(ki.a, nv) && v_slot[ki.a as usize] == dst_s) {
+                                ki.imm = v_off[ki.a as usize] + ki.imm;
+                                ki.a = mc.b;
+                                f.blocks[bi].insts[k] = ki;
+                            } else if (ki.op == .Memcpy && vreg_defined(ki.b, nv) && v_slot[ki.b as usize] == dst_s) {
+                                ki.b = mc.b;
+                                f.blocks[bi].insts[k] = ki;
+                            }
+                        }
+                        del[mc_i] = true;
+                        any_del = true;
+                        slot_bad[dst_s as usize] = true;
+                        continue;
+                    }
+                }
+                // Pattern B (NRVO / write-direct): Write-only temp `src_s` written before `mc_i`
+                // and copied into `mc.a` at `mc_i` with no uses after `mc_i` -> redirect writes
+                // directly into `mc.a` and delete `mc_i`.
+                if (src_local_ok && v_off[mc.b as usize] == 0 && dst_s != src_s) {
+                    var ok = true;
+                    var first_w: usize = n;
+                    for (k in 0..n) {
+                        if (del[k] || k == mc_i) { continue; }
+                        let ki = f.blocks[bi].insts[k];
+                        if (ki.op == .SlotAddr || (ki.op == .Copy && vreg_defined(ki.dst, nv) && v_slot[ki.dst as usize] == src_s) ||
+                            (ki.op == .Add && vreg_defined(ki.dst, nv) && v_slot[ki.dst as usize] == src_s)) { continue; }
+                        let touches_a = vreg_defined(ki.a, nv) && v_slot[ki.a as usize] == src_s;
+                        let touches_b = vreg_defined(ki.b, nv) && v_slot[ki.b as usize] == src_s;
+                        if (touches_a || touches_b) {
+                            if (k > mc_i) { ok = false; break; }
+                            if (ki.op == .Store && touches_a && !touches_b) {
+                                let off = v_off[ki.a as usize] + ki.imm;
+                                let sz: i64 = (1 as i64) << (ki.width as i64);
+                                if (off < 0 || off + sz > mc.imm) { ok = false; break; }
+                                if (k < first_w) { first_w = k; }
+                            } else if (ki.op == .Memzero && touches_a && v_off[ki.a as usize] == 0 && ki.imm == mc.imm) {
+                                if (k < first_w) { first_w = k; }
+                            } else if (ki.op == .Memcpy && touches_a && !touches_b && v_off[ki.a as usize] == 0 && ki.imm <= mc.imm) {
+                                // Only allow nested Memcpy into src_s if its source is a distinct local slot (provably non-aliasing with dst).
+                                let s2 = if (vreg_defined(ki.b, nv)) v_slot[ki.b as usize] else VREG_NONE;
+                                if (s2 == VREG_NONE || s2 == dst_s || s2 == src_s) { ok = false; break; }
+                                if (k < first_w) { first_w = k; }
+                            } else {
+                                ok = false; break;
+                            }
+                        }
+                    }
+                    if (ok && first_w < mc_i) {
+                        // Ensure destination address is available at `first_w` (either a local slot we can
+                        // rematerialize via SlotAddr, or a vreg not defined/redefined in [first_w..mc_i]).
+                        let dst_off = if (dst_s != VREG_NONE) v_off[mc.a as usize] else 0;
+                        if (dst_s == VREG_NONE) {
+                            for (k in first_w..mc_i) {
+                                if (del[k]) { continue; }
+                                let ki = f.blocks[bi].insts[k];
+                                if (lir_op_has_dst(ki.op) && ki.dst == mc.a) { ok = false; break; }
+                            }
+                        }
+                        // Ensure no aliasing read/write/call occurs in [first_w..mc_i).
+                        if (ok) {
+                            for (k in first_w..mc_i) {
+                                if (del[k]) { continue; }
+                                let ki = f.blocks[bi].insts[k];
+                                let is_src_w = (ki.op == .Store || ki.op == .Memzero || ki.op == .Memcpy) &&
+                                    vreg_defined(ki.a, nv) && v_slot[ki.a as usize] == src_s;
+                                if (is_src_w) { continue; }
+                                if (ki.op == .Assembly || ki.invalidates_memory() || lir_op_is_call(ki.op)) {
+                                    ok = false; break;
+                                }
+                                if (ki.op == .Load) {
+                                    let ls = if (vreg_defined(ki.a, nv)) v_slot[ki.a as usize] else VREG_NONE;
+                                    if (dst_s == VREG_NONE || ls == VREG_NONE || ls == dst_s) { ok = false; break; }
+                                } else if (ki.op == .Store || ki.op == .Memzero || ki.op == .Memcpy) {
+                                    let ws = if (vreg_defined(ki.a, nv)) v_slot[ki.a as usize] else VREG_NONE;
+                                    if (dst_s == VREG_NONE || ws == VREG_NONE) { ok = false; break; }
+                                    if (ws == dst_s) {
+                                        let w_off = v_off[ki.a as usize] + (if (ki.op == .Store) ki.imm else 0);
+                                        let w_sz: i64 = if (ki.op == .Store) ((1 as i64) << (ki.width as i64)) else ki.imm;
+                                        if (w_off < dst_off + mc.imm && dst_off < w_off + w_sz) { ok = false; break; }
+                                    }
+                                    if (ki.op == .Memcpy) {
+                                        let rs = if (vreg_defined(ki.b, nv)) v_slot[ki.b as usize] else VREG_NONE;
+                                        if (rs == VREG_NONE || rs == dst_s) { ok = false; break; }
+                                    }
+                                }
+                            }
+                        }
+                        if (ok) {
+                            var base_v = mc.a;
+                            if (dst_s != VREG_NONE) {
+                                let nv_base = f.num_vregs;
+                                f.num_vregs += 1;
+                                var sa = LirInst.make(.SlotAddr, nv_base, VREG_NONE, VREG_NONE, dst_off);
+                                sa.extra_a = dst_s;
+                                ins_before[first_w].push(sa);
+                                base_v = nv_base;
+                            }
+                            for (k in first_w..mc_i) {
+                                if (del[k]) { continue; }
+                                var ki = f.blocks[bi].insts[k];
+                                if (vreg_defined(ki.a, nv) && v_slot[ki.a as usize] == src_s) {
+                                    if (ki.op == .Store) {
+                                        ki.imm = v_off[ki.a as usize] + ki.imm;
+                                        ki.a = base_v;
+                                        f.blocks[bi].insts[k] = ki;
+                                    } else if (ki.op == .Memzero || ki.op == .Memcpy) {
+                                        ki.a = base_v;
+                                        f.blocks[bi].insts[k] = ki;
+                                    }
+                                }
+                            }
+                            del[mc_i] = true;
+                            any_del = true;
+                            slot_bad[src_s as usize] = true;
+                            if (dst_s != VREG_NONE) { slot_bad[dst_s as usize] = true; }
+                        }
+                    }
+                }
+            }
+            if (any_del) {
+                round_changed = true;
+                var kept = List[LirInst].with_capacity(n);
+                for (k in 0..n) {
+                    for (ii in ins_before[k]) { kept.push(ii); }
+                    if (!del[k]) { kept.push(f.blocks[bi].insts[k]); }
+                }
+                f.blocks[bi].insts = move kept;
+            }
+        }
+        if (!round_changed) { break; }
+    }
+}
+
+// If-convert `--i; ... || local[i - w]` only when every incoming edge
+// proves i > w and the counter starts within the local byte array. A zero
+// test and select preserve the short-circuit result even for non-Boolean bytes.
+fn opt_local_byte_or(f: mut LirFunc) {
+    if (f.asm_sites.len() != 0 || f.slots.len() == 0) { return; }
+    for (bi in (1 as usize)..f.blocks.len()) {
+        if (f.blocks[bi].insts.len() != 3) { continue; }
+        if let (.BrZero(bz) = f.blocks[bi].term) {
+            let a = bz.zero_bb as usize;
+            let b = bz.nonzero_bb as usize;
+            if (a == 0 || b == 0 || f.blocks[a].insts.len() != 4 || f.blocks[b].insts.len() != 1) { continue; }
+            var join = VREG_NONE;
+            if let (.Br(x) = f.blocks[a].term) { join = x.target; } else { continue; }
+            if let (.Br(x) = f.blocks[b].term) { if (x.target != join) { continue; } } else { continue; }
+            let dec = f.blocks[bi].insts[0];
+            let off = f.blocks[a].insts[0];
+            let base = f.blocks[a].insts[1];
+            let addr = f.blocks[a].insts[2];
+            let ld = f.blocks[a].insts[3];
+            let k = f.blocks[b].insts[0];
+            if (dec.op != .Sub || dec.imm != 320 || dec.dst != dec.a || off.op != .Sub || off.imm != 320 || off.a != dec.dst ||
+                base.op != .SlotAddr || base.imm != 0 || (base.extra_a as usize) >= f.slots.len() ||
+                addr.op != .Add || addr.imm != 0 || addr.a != base.dst || addr.b != off.dst || off.dst == base.dst ||
+                ld.op != .Load || ld.width != .Byte || ld.imm != 0 || ld.a != addr.dst ||
+                k.op != .ConstI64 || k.imm != 1 || k.dst != ld.dst) { continue; }
+            let slot = f.slots[base.extra_a as usize];
+            if (dec.dst <= f.num_params || dec.b <= f.num_params || dec.dst == off.b || dec.dst == dec.b) { continue; }
+            let first = f.blocks[bi].insts[1];
+            let lhs = f.blocks[bi].insts[2];
+            if (first.op != .Add || first.imm != 0 || first.b != dec.dst || first.a <= f.num_params ||
+                lhs.op != .Load || lhs.width != .Byte || lhs.a != first.dst || lhs.dst != bz.a || lhs.imm != 0) { continue; }
+            // Every definition must preserve the bound, not just the one on
+            // the entry edge. Neither load may change the index or weight.
+            var ok = true;
+            var init = false;
+            var unit = false;
+            var same_base = false;
+            for (pi, block in f.blocks) {
+                let edges = successors(block.term);
+                for (j in 0..edges.count) {
+                    if (edges.targets[j] != bi) { continue; }
+                    if let (.BrCond(c) = block.term) {
+                        if (c.cond != .Ugt || c.a != dec.dst || c.b != off.b || c.false_bb == bi as u32) { ok = false; }
+                    } else { ok = false; }
+                }
+                for (ii, x in block.insts) {
+                    if (x.dst == first.a) {
+                        if (x.op != .SlotAddr || x.imm != 0 || x.extra_a != base.extra_a) { ok = false; }
+                        same_base = true;
+                    }
+                    if (pi == bi && ii == 0) { continue; }
+                    if (pi == bi && x.dst == off.b) { ok = false; }
+                    if (x.dst == dec.dst) {
+                        if (x.op != .ConstI64 || (x.imm as u64) > slot.size as u64) { ok = false; }
+                        init = true;
+                    }
+                    if (x.dst == dec.b) {
+                        if (x.op != .ConstI64 || x.imm != 1) { ok = false; }
+                        unit = true;
+                    }
+                }
+            }
+            if (!ok || !init || !unit || !same_base) { continue; }
+            var uses = List[u32].new();
+            lir_use_counts(f, mut uses);
+            var dst = VREG_NONE;
+            var reads = false;
+            if (!if_conv_check_arm_ex(f.blocks[a], uses[..], true, mut dst, mut reads)) { continue; }
+            // Use fresh temporaries: the original arms may have other callers.
+            let idx = f.num_vregs; f.num_vregs += 1;
+            let ptr = f.num_vregs; f.num_vregs += 1;
+            let rhs = f.num_vregs; f.num_vregs += 1;
+            f.blocks[bi].insts.push(LirInst.make(.Sub, idx, dec.dst, off.b, off.imm));
+            f.blocks[bi].insts.push(LirInst.make(.Add, ptr, first.a, idx, 0));
+            var load = ld; load.dst = rhs; load.a = ptr;
+            f.blocks[bi].insts.push(load);
+            let zero = f.num_vregs; f.num_vregs += 1;
+            f.blocks[bi].insts.push(LirInst.make(.ConstI64, zero, VREG_NONE, VREG_NONE, 0));
+            var sel = LirInst.make(.Select, k.dst, bz.a, zero, 0);
+            sel.cond = .Eq; sel.extra_a = rhs; sel.extra_b = dec.b;
+            f.blocks[bi].insts.push(sel);
+            f.blocks[bi].term = .Br{ target = join };
         }
     }
 }
@@ -2353,27 +2988,9 @@ fn opt_unroll_strided_store(f: mut LirFunc) {
             }
         }
         if (!ok) { continue; }
-        // Check that bi has at least one non-self predecessor and wasn't already unrolled.
-        var has_entry = false;
-        var already_unrolled = false;
-        for (pi in 0..f.blocks.len()) {
-            if (pi == bi) { continue; }
-            let e = successors(f.blocks[pi].term);
-            var reaches_bi = false;
-            for (k in 0..e.count) { if (e.targets[k] == bi) { reaches_bi = true; break; } }
-            if (reaches_bi) {
-                has_entry = true;
-                if (f.blocks[pi].insts.len() == 0) {
-                    if let (.BrCond(pbc) = f.blocks[pi].term) {
-                        if (pbc.false_bb == exit_bb || pbc.true_bb == exit_bb) {
-                            already_unrolled = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if (!has_entry || already_unrolled) { continue; }
+        // A rotated loop commonly has an empty entry guard. This pass runs
+        // once, before any of its new tail blocks can become candidates.
+        if (st.b == idx_v || !loop_body_safe(f, bi, idx_v, step_v, lim_v, VREG_NONE)) { continue; }
 
         // Build 3 blocks: `pre_bi` (guard + step2/3/4), `unroll_bi` (4x stores), `tail_chk_bi` (jump to bi or exit).
         let pre_bi = f.blocks.len() as u32;
@@ -2779,6 +3396,46 @@ fn opt_vec_i32_minmax(f: mut LirFunc) {
     }
 }
 
+// The unrolled and vectorized loops only reproduce the store and the updated counter. Reject
+// other effects, loop-carried temporaries, changing inputs and live-outs.
+fn loop_body_safe(f: LirFunc, bi: usize, cap: u32, weight: u32, value: u32, one: u32) bool {
+    var defs = List[bool].with_capacity(f.num_vregs as usize);
+    for (_ in 0..(f.num_vregs as usize)) { defs.push(false); }
+    for (x in f.blocks[bi].insts) {
+        if (x.op == .Store) { continue; }
+        // The strided store matcher already filters opcodes. Only countdowns
+        // need the unit decrement and the SIMD-specific whitelist.
+        if (one != VREG_NONE && x.op != .Load && x.op != .Sub && x.op != .Add && x.op != .ShlImm &&
+            x.op != .Copy && x.op != .Select) { return false; }
+        if (x.dst == weight || x.dst == value || x.dst == one || defs[x.dst as usize]) { return false; }
+        defs[x.dst as usize] = true;
+    }
+    defs[cap as usize] = false;
+    var reads = List[u32].new();
+    // Any use before its definition carries a value from a previous iteration.
+    var seen = List[bool].with_capacity(f.num_vregs as usize);
+    for (_ in 0..(f.num_vregs as usize)) { seen.push(false); }
+    for (x in f.blocks[bi].insts) {
+        x.inputs(f.call_args[..], mut reads);
+        for (v in reads) {
+            if (v < f.num_vregs && defs[v as usize] && !seen[v as usize]) { return false; }
+        }
+        if (x.dst < f.num_vregs) { seen[x.dst as usize] = true; }
+    }
+    var one_defs: usize = 0;
+    for (i, block in f.blocks) {
+        if (i == bi) { continue; }
+        for (x in block.insts) {
+            if (x.dst == one) { one_defs += 1; }
+            x.inputs(f.call_args[..], mut reads);
+            for (v in reads) { if (v < f.num_vregs && defs[v as usize]) { return false; } }
+        }
+        block.term.inputs(mut reads);
+        for (v in reads) { if (v < f.num_vregs && defs[v as usize]) { return false; } }
+    }
+    return one == VREG_NONE || one_defs == 1;
+}
+
 // Vectorize single-block countdown `i32` min/max-add loops:
 //   `while (cap > w) { cap -= 1; a[cap] = min/max(a[cap], a[cap - w] + val); }` (e.g. `knapsack`)
 // Guarded by `w >= 4 && cap >= w + 4` so 4-wide `[cap-4..cap-1]` and `[cap-4-w..cap-1-w]` never overlap.
@@ -2805,10 +3462,8 @@ fn opt_vec_i32_minmax_down(f: mut LirFunc) {
         }
         let n = f.blocks[bi].insts.len();
         if (n < 6) { continue; }
-        // Find `step_v = Sub(cap_phi, 1)` where `cap_phi == step_v` or `cap_phi = Copy(step_v)` in `bi`,
-        // single Store(.Word), two Loads(.Word, signed).
+        // Require an in-place decrement: the scalar tail resumes with this same register.
         let step_v = cap_v;
-        var cap_phi = step_v;
         var dec_i: i64 = -1;
         var st_i: i64 = -1;
         var ld0_i: i64 = -1;
@@ -2817,18 +3472,8 @@ fn opt_vec_i32_minmax_down(f: mut LirFunc) {
         for (ii in 0..n) {
             let ci = f.blocks[bi].insts[ii];
             if (ci.op == .Sub && (ci.imm == 0 || ci.imm == 64 || ci.imm == 320 || ci.imm == 832) &&
-                ci.dst == step_v && dec_i < 0) {
-                var a_ok = ci.a == step_v;
-                if (!a_ok) {
-                    for (jj in 0..n) {
-                        let cj = f.blocks[bi].insts[jj];
-                        if (cj.op == .Copy && cj.dst == ci.a && cj.a == step_v) { a_ok = true; break; }
-                    }
-                }
-                if (a_ok) {
-                    dec_i = ii as i64;
-                    cap_phi = ci.a;
-                }
+                ci.dst == step_v && ci.a == step_v && dec_i < 0) {
+                dec_i = ii as i64;
             } else if (ci.op == .Store) {
                 if (st_i >= 0 || ci.width != .Word || ci.imm != 0) { ok = false; break; }
                 st_i = ii as i64;
@@ -2843,7 +3488,6 @@ fn opt_vec_i32_minmax_down(f: mut LirFunc) {
             }
         }
         if (!ok || dec_i < 0 || st_i < 0 || ld0_i < 0 || ld1_i < 0 || dec_i > ld0_i) { continue; }
-        cap_v = cap_phi;
         let dec_in = f.blocks[bi].insts[dec_i as usize];
         var one_ok = false;
         for (bk in f.blocks) {
@@ -2907,20 +3551,6 @@ fn opt_vec_i32_minmax_down(f: mut LirFunc) {
             if (ci.op == .ShlImm && ci.imm == 2) {
                 if (ci.a == step_v) { off_a = ci.dst; }
                 if (ci.a == cap_w) { off_b = ci.dst; }
-            } else if (ci.op == .ShiftLeft || ci.op == .Mul) {
-                var is_x4 = false;
-                let cv = if (ci.a == step_v || ci.a == cap_w) ci.b else ci.a;
-                for (bk in f.blocks) {
-                    for (ki in bk.insts) {
-                        if (ki.op == .ConstI64 && ki.dst == cv && ((ci.op == .ShiftLeft && ki.imm == 2) || (ci.op == .Mul && ki.imm == 4))) {
-                            is_x4 = true;
-                        }
-                    }
-                }
-                if (is_x4) {
-                    if (ci.a == step_v || ci.b == step_v) { off_a = ci.dst; }
-                    if (ci.a == cap_w || ci.b == cap_w) { off_b = ci.dst; }
-                }
             }
         }
         if (off_a == VREG_NONE || off_b == VREG_NONE) { continue; }
@@ -2948,49 +3578,35 @@ fn opt_vec_i32_minmax_down(f: mut LirFunc) {
         }
         let ab_same = base_a == base_b || (sa_a >= 0 && sa_a == sa_b);
         let ast_same = st.a == lda.a || base_st == base_a || (sa_a >= 0 && sa_a == sa_st);
-        if (!ab_same || !ast_same) { continue; }
-        // Idempotency check.
-        var has_entry = false;
-        var already_vec = false;
+        if (!ab_same || !ast_same || sa_a < 0) { continue; }
+        // A rotated while has an empty guard identical to the latch. This is
+        // the proof cap > w before computing gap, not evidence of vectorization.
+        // A generated scalar tail has additional predecessors with different tests.
+        var entry = f.blocks.len();
         for (pi in 0..f.blocks.len()) {
             if (pi == bi) { continue; }
             let e = successors(f.blocks[pi].term);
-            var reaches = false;
-            for (k in 0..e.count) { if (e.targets[k] == bi) { reaches = true; break; } }
-            if (reaches) {
-                has_entry = true;
-                if (f.blocks[pi].insts.len() == 0) {
-                    if let (.BrCond(pbc) = f.blocks[pi].term) {
-                        if (pbc.false_bb == exit_bb || pbc.true_bb == exit_bb) { already_vec = true; break; }
-                    }
+            for (k in 0..e.count) {
+                if (e.targets[k] != bi) { continue; }
+                if (entry != f.blocks.len()) { ok = false; break; }
+                entry = pi;
+                if let (.BrCond(bc) = f.blocks[pi].term) {
+                    if (bc.cond == .Ugt && bc.a == cap_v && bc.b == w_v &&
+                        (bc.true_bb as usize) == bi && bc.false_bb == exit_bb) { continue; }
                 }
+                ok = false;
             }
         }
-        if (!has_entry || already_vec) { continue; }
+        if (!ok || entry == f.blocks.len()) { continue; }
+        if (!loop_body_safe(f, bi, cap_v, w_v, val_v, dec_in.b)) { continue; }
 
         let pre_bi = f.blocks.len() as u32;
         let pre2_bi = pre_bi + 1;
         let vec_bi = pre_bi + 2;
         let tail_chk_bi = pre_bi + 3;
-        for (pi in 0..(pre_bi as usize)) {
-            if (pi == bi) { continue; }
-            match (f.blocks[pi].term) {
-                .Br(br) => { if ((br.target as usize) == bi) { f.blocks[pi].term = .Br{ target = pre_bi }; } },
-                .BrCond(bc) => {
-                    let nt = if ((bc.true_bb as usize) == bi) pre_bi else bc.true_bb;
-                    let nf = if ((bc.false_bb as usize) == bi) pre_bi else bc.false_bb;
-                    f.blocks[pi].term = .BrCond{ cond = bc.cond, a = bc.a, b = bc.b, true_bb = nt, false_bb = nf };
-                },
-                .BrZero(bz) => {
-                    let nz = if ((bz.zero_bb as usize) == bi) pre_bi else bz.zero_bb;
-                    let nn = if ((bz.nonzero_bb as usize) == bi) pre_bi else bz.nonzero_bb;
-                    f.blocks[pi].term = .BrZero{ a = bz.a, zero_bb = nz, nonzero_bb = nn };
-                },
-                _ => {},
-            }
-        }
+        f.blocks[entry].term = .BrCond{ cond = .Ugt, a = cap_v, b = w_v, true_bb = pre_bi, false_bb = exit_bb };
 
-        // pre: guard `w >= 4`, compute `lim_v = w + 4` (cannot overflow for realistic weights; guard `w <= cap - 4` via `cap >= w + 4`).
+        // The entry proves cap > w; the gap guard below proves w + 4 fits on the vector path.
         var pre = LirBlock.new(pre_bi);
         var u_base = base_a;
         if let (bd = base_def) {
@@ -3864,6 +4480,15 @@ fn opt_fold_guard_chains(f: mut LirFunc) {
     }
 }
 
+// Would storing this result to a word and reloading it signed be a no-op?
+fn row_signed_word(x: LirInst, known: []bool) bool {
+    return (x.op == .ConstI64 && x.imm >= -2147483648 && x.imm <= 2147483647) ||
+        (x.op == .Load && x.width == .Word && x.signed_load) ||
+        ((x.op == .Add || x.op == .Sub || x.op == .Mul) && x.imm == 32) ||
+        (x.op == .Select && known[x.extra_a as usize] && known[x.extra_b as usize]) ||
+        (x.op == .Copy && known[x.a as usize]);
+}
+
 // Loop-carried adjacent-index store-to-load forwarding (mirrors `bootstrap/src/lir_opt_mem.c:2232`):
 // In a `for (j in 0..N)` loop with unique preheader initializing `j = 0`, if the loop's ONLY store
 // writes `S[j + 1] = v_new` to a local stack array `S` and an earlier load reads `S[j]`, carry
@@ -3877,7 +4502,7 @@ fn opt_forward_loop_adj_store(f: mut LirFunc) {
         // Match either:
         //  (A) `hdr -> body -> hdr` slice-for loop where `hdr` computes `j1 = j + 1` and guards
         //      bounds into `body`, and `body` stores `S[j1]` and loops back to `hdr` via `BrCond(Ult, j1, len, hdr, exit)`.
-        //  (B) `body -> inc_bb -> body` range-for loop where `inc_bb` increments `j += 1`.
+        //  (B) Rotated self-loop with a final j = next copy before the branch.
         var hdr_bi: usize = bi;
         var body_bi: usize = bi;
         var latch_bi: usize = nb;
@@ -3885,6 +4510,7 @@ fn opt_forward_loop_adj_store(f: mut LirFunc) {
         var j1_v: u32 = VREG_NONE;
         var hdr_inc_pos: usize = 0;
         var matched_shape = false;
+        var copied_latch = false;
 
         // Try shape (A): `bi` is `body`, ending in `BrCond(Ult/Ne, j1_v, lim, hdr_bi, exit)` where `hdr_bi -> bi` (and optional trap).
         match (f.blocks[bi].term) {
@@ -3896,6 +4522,16 @@ fn opt_forward_loop_adj_store(f: mut LirFunc) {
                 } else if ((bc.cond == .Uge || bc.cond == .Eq) && (bc.false_bb as usize) < nb) {
                     cand_hdr = bc.false_bb as usize;
                     j1_v = bc.a;
+                }
+                // A rotated slice loop tests j after the final j = next copy.
+                // Match addresses against next, not against the updated j.
+                if (cand_hdr == bi && f.blocks[bi].insts.len() > 0) {
+                    let last = f.blocks[bi].insts[f.blocks[bi].insts.len() - 1];
+                    if (last.op == .Copy && last.dst == j1_v) {
+                        copied_latch = true;
+                        j_v = last.dst;
+                        j1_v = last.a;
+                    }
                 }
                 if (cand_hdr < nb) {
                     var hdr_reaches_body = cand_hdr == bi;
@@ -3929,6 +4565,7 @@ fn opt_forward_loop_adj_store(f: mut LirFunc) {
                                 else if (a1) { found_j = ci.b; hdr_inc_ii = hi; break; }
                             }
                         }
+                        if (j_v != VREG_NONE && found_j != j_v) { continue; }
                         if (found_j != VREG_NONE) {
                             // Verify `found_j` is updated from `j1_v` (either `found_j == j1_v` or `found_j = Copy(j1_v)` in `bi` or `cand_hdr`).
                             var upd_ok = found_j == j1_v;
@@ -3964,8 +4601,21 @@ fn opt_forward_loop_adj_store(f: mut LirFunc) {
             }
         }
         if (pre_cnt != 1 || pre_bi >= nb) { continue; }
+        // Rotation leaves an empty entry test between the initializer and
+        // the self-loop. Seed the carry there, but prove zero one block up.
+        var init_bi = pre_bi;
+        if (copied_latch && f.blocks[pre_bi].insts.len() == 0) {
+            var incoming: usize = 0;
+            for (pi in 0..nb) {
+                let e = successors(f.blocks[pi].term);
+                for (k in 0..e.count) {
+                    if (e.targets[k] == pre_bi) { incoming += 1; init_bi = pi; }
+                }
+            }
+            if (incoming != 1 || init_bi == bi || init_bi == pre_bi) { continue; }
+        }
         var j_init_zero = false;
-        for (ci in f.blocks[pre_bi].insts) {
+        for (ci in f.blocks[init_bi].insts) {
             if (ci.dst == j_v) {
                 if (ci.op == .ConstI64 && ci.imm == 0) { j_init_zero = true; }
                 else if (ci.op == .Copy) {
@@ -3980,12 +4630,23 @@ fn opt_forward_loop_adj_store(f: mut LirFunc) {
             }
         }
         if (!j_init_zero) { continue; }
+        if (copied_latch) {
+            // Require a single full-width increment and no earlier update of j.
+            let inc = f.blocks[bi].insts[hdr_inc_pos];
+            if (j_v == j1_v || (inc.imm != 320 && inc.imm != 0 && inc.imm != 832)) { continue; }
+            var valid = true;
+            for (ii, x in f.blocks[bi].insts) {
+                if (x.dst == j_v && ii + 1 != f.blocks[bi].insts.len()) { valid = false; }
+                if (x.dst == j1_v && ii != hdr_inc_pos) { valid = false; }
+            }
+            if (!valid) { continue; }
+        }
 
         // Require no calls/Memcpy/Memzero/Assembly in `hdr_bi` or `body_bi`, no stores in `hdr_bi` (when separate), and a SINGLE Store in `body_bi`.
         var ok = true;
         if (hdr_bi != body_bi) {
             for (ci in f.blocks[hdr_bi].insts) {
-                if (ci.op == .Store || lir_op_is_call(ci.op) || ci.op == .Memcpy || ci.op == .Memzero || ci.op == .Assembly) {
+                if (ci.op != .Load && !lir_op_is_pure(ci.op)) {
                     ok = false; break;
                 }
             }
@@ -3998,7 +4659,7 @@ fn opt_forward_loop_adj_store(f: mut LirFunc) {
             if (ci.op == .Store) {
                 if (st_i >= 0 || ci.imm != 0) { ok = false; break; }
                 st_i = ii as i64;
-            } else if (lir_op_is_call(ci.op) || ci.op == .Memcpy || ci.op == .Memzero || ci.op == .Assembly) {
+            } else if (ci.op != .Load && !lir_op_is_pure(ci.op)) {
                 ok = false; break;
             }
         }
@@ -4009,13 +4670,29 @@ fn opt_forward_loop_adj_store(f: mut LirFunc) {
 
         // Collect all ConstI64(elem_scale), ConstI64(elem_shift), and SlotAddr(slot, 0) across f.
         let nv = f.num_vregs as usize;
+        // Only use immutable address components and constants. In particular,
+        // a loop-carried register that was once 1 is not an increment constant.
+        var defs = List[u8].with_capacity(nv);
+        for (r in 0..nv) { defs.push(if (r < (f.num_params as usize) + 2) 2 else 0); }
+        for (bk in f.blocks) {
+            for (x in bk.insts) {
+                if (vreg_defined(x.dst, nv) && defs[x.dst as usize] < 2) { defs[x.dst as usize] += 1; }
+            }
+        }
+        let inc = f.blocks[hdr_bi].insts[hdr_inc_pos];
+        let step = if (inc.a == j_v) inc.b else inc.a;
+        if (defs[step as usize] != 1) { continue; }
+        for (x in f.blocks[init_bi].insts) {
+            if (x.dst == j_v && x.op == .Copy && defs[x.a as usize] != 1) { ok = false; }
+        }
+        if (!ok) { continue; }
         var is_cscale = List[bool].with_capacity(nv);
         var is_cshift = List[bool].with_capacity(nv);
         var v_slot = List[i64].with_capacity(nv);
         for (_ in 0..nv) { is_cscale.push(false); is_cshift.push(false); v_slot.push(-1); }
         for (bk in f.blocks) {
             for (ci in bk.insts) {
-                if (ci.dst != VREG_NONE && (ci.dst as usize) < nv) {
+                if (vreg_defined(ci.dst, nv) && defs[ci.dst as usize] == 1) {
                     if (ci.op == .ConstI64) {
                         if (ci.imm == elem_scale) { is_cscale[ci.dst as usize] = true; }
                         if (ci.imm == elem_shift) { is_cshift[ci.dst as usize] = true; }
@@ -4032,7 +4709,7 @@ fn opt_forward_loop_adj_store(f: mut LirFunc) {
         for (_ in 0..nv) { is_off_j.push(false); is_off_j1.push(false); }
         for (scan_bi in [_]usize{ hdr_bi, body_bi }) {
             for (si_i, ci in f.blocks[scan_bi].insts) {
-                if (ci.dst == VREG_NONE || (ci.dst as usize) >= nv) { continue; }
+                if (!vreg_defined(ci.dst, nv) || defs[ci.dst as usize] != 1) { continue; }
                 let before_inc = scan_bi == hdr_bi && si_i < hdr_inc_pos;
                 let after_inc = (hdr_bi != body_bi && scan_bi == body_bi) || si_i > hdr_inc_pos;
                 if (ci.op == .ShlImm && elem_shift > 0 && ci.imm == elem_shift && (ci.a as usize) < nv) {
@@ -4055,14 +4732,14 @@ fn opt_forward_loop_adj_store(f: mut LirFunc) {
         var target_slot: i64 = -1;
         for (ii in 0..(st_i as usize)) {
             let ci = f.blocks[body_bi].insts[ii];
-            if (ci.op == .Add && ci.dst == st.a && (ci.a as usize) < nv && (ci.b as usize) < nv) {
+            if (ci.op == .Add && ci.dst == st.a && defs[st.a as usize] == 1 && (ci.a as usize) < nv && (ci.b as usize) < nv) {
                 let a_off1 = if (elem_shift == 0) (ci.a == j1_v) else is_off_j1[ci.a as usize];
                 let b_off1 = if (elem_shift == 0) (ci.b == j1_v) else is_off_j1[ci.b as usize];
                 if (v_slot[ci.a as usize] >= 0 && b_off1) { target_slot = v_slot[ci.a as usize]; }
                 else if (v_slot[ci.b as usize] >= 0 && a_off1) { target_slot = v_slot[ci.b as usize]; }
             }
         }
-        if (target_slot < 0) { continue; }
+        if (target_slot < 0 || (f.slots[target_slot as usize].size as i64) < elem_scale) { continue; }
         // Find matching Load(st.width) from `Add(SlotAddr(target_slot, 0), off_j)` before `st_i` in `body_bi`.
         var ld_i: i64 = -1;
         for (ii in 0..(st_i as usize)) {
@@ -4070,7 +4747,7 @@ fn opt_forward_loop_adj_store(f: mut LirFunc) {
             if (li.op == .Load && li.width == st.width && li.imm == 0 && (li.a as usize) < nv) {
                 for (kk in 0..ii) {
                     let ci = f.blocks[body_bi].insts[kk];
-                    if (ci.op == .Add && ci.dst == li.a && (ci.a as usize) < nv && (ci.b as usize) < nv) {
+                    if (ci.op == .Add && ci.dst == li.a && defs[li.a as usize] == 1 && (ci.a as usize) < nv && (ci.b as usize) < nv) {
                         let a_off0 = if (elem_shift == 0) (ci.a == j_v) else is_off_j[ci.a as usize];
                         let b_off0 = if (elem_shift == 0) (ci.b == j_v) else is_off_j[ci.b as usize];
                         if ((v_slot[ci.a as usize] == target_slot && b_off0) ||
@@ -4085,6 +4762,41 @@ fn opt_forward_loop_adj_store(f: mut LirFunc) {
         }
         if (ld_i < 0) { continue; }
         let ld = f.blocks[body_bi].insts[ld_i as usize];
+
+        // A copy must have the same extension as a store followed by a load.
+        // Track signed i32 producers through the selects in a DP recurrence;
+        // leave unproven narrow stores in memory.
+        if (ld.width != .Double) {
+            if (ld.width != .Word || !ld.signed_load) { continue; }
+            var signed32 = List[bool].with_capacity(nv);
+            for (_ in 0..nv) { signed32.push(false); }
+            if (copied_latch) {
+                // A diagonal can enter through either the initializer or the
+                // backedge. Prove each independently, starting with no facts.
+                var back = List[bool].with_capacity(nv);
+                for (_ in 0..nv) { back.push(false); }
+                for (x in f.blocks[init_bi].insts) {
+                    if (vreg_defined(x.dst, nv)) { signed32[x.dst as usize] = row_signed_word(x, signed32[..]); }
+                }
+                for (x in f.blocks[body_bi].insts) {
+                    if (vreg_defined(x.dst, nv)) { back[x.dst as usize] = row_signed_word(x, back[..]); }
+                }
+                for (r in 0..nv) { signed32[r] = signed32[r] && back[r]; }
+            }
+            // Single-definition constants may have been hoisted past both loops.
+            for (bk in f.blocks) {
+                for (x in bk.insts) {
+                    if (x.op == .ConstI64 && defs[x.dst as usize] == 1) {
+                        signed32[x.dst as usize] = row_signed_word(x, signed32[..]);
+                    }
+                }
+            }
+            for (ii in 0..(st_i as usize)) {
+                let x = f.blocks[body_bi].insts[ii];
+                if (vreg_defined(x.dst, nv)) { signed32[x.dst as usize] = row_signed_word(x, signed32[..]); }
+            }
+            if (!signed32[st.b as usize]) { continue; }
+        }
 
         // Emit `carry_v = S[0]` at the end of `pre_bi`, replace `ld` with `Copy(carry_v)`,
         // and update `carry_v = Copy(st.b)` right after `st`!
@@ -4492,22 +5204,56 @@ fn opt_local_cse(f: mut LirFunc) {
                     }
                 }
             }
-            // 0b. Same-block SlotAddr store-to-load forwarding (exact `.Double` match, or narrow unsigned const match).
-            if (inst.op == .Load && !inst.signed_load &&
+            // 0b. Same-block SlotAddr store-to-load forwarding (exact match, or little-endian sub-width match, signed or unsigned).
+            if (inst.op == .Load &&
                 vreg_defined(inst.a, nv) && vreg_defined(inst.dst, nv) && v_slot_id[inst.a as usize] != VREG_NONE) {
                 let sid = v_slot_id[inst.a as usize];
                 let off = v_slot_off[inst.a as usize] + inst.imm;
                 let sz: i64 = (1 as i64) << (inst.width as i64);
                 var hit: u32 = VREG_NONE;
+                var sub_hit: u32 = VREG_NONE;
                 for (e in slot_vals) {
-                    if (e.alive && e.slot_id == sid && e.off == off && e.size == sz) {
-                        hit = e.val;
-                        break;
+                    if (e.alive && e.slot_id == sid && e.off == off) {
+                        if (e.size == sz) {
+                            hit = e.val;
+                            break;
+                        } else if (e.size > sz && sz < 8) {
+                            sub_hit = e.val;
+                        }
                     }
                 }
-                if (hit != VREG_NONE) {
+                let fwd_src = if (hit != VREG_NONE) hit else sub_hit;
+                if (fwd_src != VREG_NONE && inst.signed_load && sz < 8) {
+                    let bits: i64 = sz * 8;
+                    if let (cv = c_val[fwd_src as usize]) {
+                        let sh = (64 - bits) as u64;
+                        let sext = unsafe { bitcast[i64]((bitcast[u64](cv)) << sh) } >> sh;
+                        inst = LirInst.make(.ConstI64, inst.dst, VREG_NONE, VREG_NONE, sext);
+                        any_fwd = true;
+                    } else {
+                        let zv = f.num_vregs;
+                        f.num_vregs += 1;
+                        out_insts.push(LirInst.make(.ConstI64, zv, VREG_NONE, VREG_NONE, 0));
+                        inst = LirInst.make(.ShiftRight, inst.dst, fwd_src, zv, bits | 512);
+                        rewrote_block = true;
+                        any_fwd = true;
+                    }
+                } else if (hit != VREG_NONE) {
                     inst = LirInst.make(.Copy, inst.dst, hit, VREG_NONE, 0);
                     any_fwd = true;
+                } else if (sub_hit != VREG_NONE) {
+                    let mask: i64 = if (sz == 1) 0xFF else if (sz == 2) 0xFFFF else 0xFFFFFFFF;
+                    if let (cv = c_val[sub_hit as usize]) {
+                        inst = LirInst.make(.ConstI64, inst.dst, VREG_NONE, VREG_NONE, cv & mask);
+                        any_fwd = true;
+                    } else {
+                        let mv = f.num_vregs;
+                        f.num_vregs += 1;
+                        out_insts.push(LirInst.make(.ConstI64, mv, VREG_NONE, VREG_NONE, mask));
+                        inst = LirInst.make(.BitAnd, inst.dst, sub_hit, mv, 0);
+                        rewrote_block = true;
+                        any_fwd = true;
+                    }
                 }
             }
             // 1. Check if an identical live expression is already available in `table`.
@@ -4564,7 +5310,21 @@ fn opt_local_cse(f: mut LirFunc) {
                 } else {
                     slot_vals.clear();
                 }
-            } else if (inst.invalidates_memory() || inst.op == .Memcpy || inst.op == .Memzero) {
+            } else if (inst.op == .Memzero || inst.op == .Memcpy) {
+                if (vreg_defined(inst.a, nv) && v_slot_id[inst.a as usize] != VREG_NONE) {
+                    let sid = v_slot_id[inst.a as usize];
+                    let off = v_slot_off[inst.a as usize];
+                    let sz = inst.imm;
+                    for (ti in 0..slot_vals.len()) {
+                        if (slot_vals[ti].alive && slot_vals[ti].slot_id == sid &&
+                            slot_vals[ti].off < off + sz && off < slot_vals[ti].off + slot_vals[ti].size) {
+                            slot_vals[ti].alive = false;
+                        }
+                    }
+                } else {
+                    slot_vals.clear();
+                }
+            } else if (inst.invalidates_memory()) {
                 slot_vals.clear();
             }
             if (inst.op == .ListSet) {
@@ -4662,96 +5422,178 @@ fn opt_local_cse(f: mut LirFunc) {
         dirty_cse.clear();
         dirty_inslot.clear();
     }
-    // 4. Dead write-only slot store elimination: if every SlotAddr(s, _) vreg is single-def and
-    // ONLY used as `inst.a` of `.Store` across the entire function, those stores are dead.
-    let ns = f.slots.len();
+    // 4. Dead write-only slot store elimination (fixed point across chained dead slots).
     let _ = any_fwd;
-    if (ns > 0 && f.asm_sites.len() == 0) {
+    _ = opt_elim_dead_slots(mut f);
+}
+
+// Fixed-point dead write-only slot elimination:
+// If every address derived from slot `s` (via SlotAddr, Copy, Add) is ONLY used
+// as the destination of Store / Memzero / Memcpy (never read, never stored as a
+// value into another slot, never passed to a call or returned), all writes to `s`
+// are dead. Removing them can expose previously-escaping slots (e.g. dead closure
+// envs from inlined `do`-blocks) as dead or non-escaping for SROA.
+fn opt_elim_dead_slots(f: mut LirFunc) bool {
+    let ns = f.slots.len();
+    if (ns == 0 || f.blocks.len() == 0 || f.asm_sites.len() != 0) { return false; }
+    var any_removed = false;
+    while (true) {
+        let nv = f.num_vregs as usize;
         var def_cnt = List[u8].with_capacity(nv);
-        var def_slot = List[u32].with_capacity(nv);
+        var v_slot = List[u32].with_capacity(nv);
         var slot_live = List[bool].with_capacity(ns);
-        for (_ in 0..nv) { def_cnt.push(0); def_slot.push(VREG_NONE); }
-        for (_ in 0..ns) { slot_live.push(false); }
+        var slot_has_write = List[bool].with_capacity(ns);
+        for (_ in 0..nv) { def_cnt.push(0); v_slot.push(VREG_NONE); }
+        for (_ in 0..ns) { slot_live.push(false); slot_has_write.push(false); }
+        for (hs in f.param_hfa_slots) {
+            if ((hs as usize) < ns) { slot_live[hs as usize] = true; }
+        }
+        for (p in 0..((f.num_params as usize) + 2)) { if (p < nv) { def_cnt[p] = 2; } }
         for (blk in f.blocks) {
             for (inst in blk.insts) {
                 if (lir_op_has_dst(inst.op) && vreg_defined(inst.dst, nv)) {
                     let d = inst.dst as usize;
                     if (def_cnt[d] < 2) { def_cnt[d] += 1; }
-                    if (inst.op == .SlotAddr && (inst.extra_a as usize) < ns) {
-                        if (def_slot[d] != VREG_NONE) { slot_live[def_slot[d] as usize] = true; }
-                        def_slot[d] = inst.extra_a;
-                        if (def_cnt[d] > 1) { slot_live[inst.extra_a as usize] = true; }
-                    } else {
-                        if (def_slot[d] != VREG_NONE) { slot_live[def_slot[d] as usize] = true; }
-                        def_slot[d] = VREG_NONE;
-                    }
                 }
-            }
-        }
-        for (v in 0..nv) {
-            if (def_slot[v] != VREG_NONE && def_cnt[v] != 1) {
-                slot_live[def_slot[v] as usize] = true;
-                def_slot[v] = VREG_NONE;
             }
         }
         for (blk in f.blocks) {
             for (inst in blk.insts) {
-                if (inst.op == .Store) {
-                    if (vreg_defined(inst.b, nv) && def_slot[inst.b as usize] != VREG_NONE) {
-                        slot_live[def_slot[inst.b as usize] as usize] = true;
+                if (inst.op == .SlotAddr && (inst.extra_a as usize) < ns) {
+                    let s = inst.extra_a as usize;
+                    if (vreg_defined(inst.dst, nv) && def_cnt[inst.dst as usize] == 1) {
+                        v_slot[inst.dst as usize] = inst.extra_a;
+                    } else {
+                        slot_live[s] = true;
+                    }
+                }
+            }
+        }
+        var prop = true;
+        while (prop) {
+            prop = false;
+            for (blk in f.blocks) {
+                for (inst in blk.insts) {
+                    if (!lir_op_has_dst(inst.op) || !vreg_defined(inst.dst, nv)) { continue; }
+                    let d = inst.dst as usize;
+                    if (v_slot[d] != VREG_NONE) { continue; }
+                    if (inst.op == .Copy && vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) {
+                        let s = v_slot[inst.a as usize];
+                        if (def_cnt[d] == 1) {
+                            v_slot[d] = s;
+                            prop = true;
+                        } else {
+                            slot_live[s as usize] = true;
+                        }
+                    } else if (inst.op == .Add && vreg_defined(inst.a, nv) && vreg_defined(inst.b, nv)) {
+                        let sa = v_slot[inst.a as usize];
+                        let sb = v_slot[inst.b as usize];
+                        if (sa != VREG_NONE && sb != VREG_NONE) {
+                            slot_live[sa as usize] = true;
+                            slot_live[sb as usize] = true;
+                        } else {
+                            let s = if (sa != VREG_NONE) sa else sb;
+                            if (s != VREG_NONE) {
+                                if (def_cnt[d] == 1) {
+                                    v_slot[d] = s;
+                                    prop = true;
+                                } else {
+                                    slot_live[s as usize] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (blk in f.blocks) {
+            for (inst in blk.insts) {
+                if (inst.op == .SlotAddr) { continue; }
+                if (inst.op == .Copy && vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE &&
+                    vreg_defined(inst.dst, nv) && v_slot[inst.dst as usize] == v_slot[inst.a as usize]) {
+                    continue;
+                }
+                if (inst.op == .Add && vreg_defined(inst.dst, nv) && v_slot[inst.dst as usize] != VREG_NONE) {
+                    continue;
+                }
+                if (inst.op == .Store && vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) {
+                    slot_has_write[v_slot[inst.a as usize] as usize] = true;
+                    if (vreg_defined(inst.b, nv) && v_slot[inst.b as usize] != VREG_NONE) {
+                        slot_live[v_slot[inst.b as usize] as usize] = true;
+                    }
+                    continue;
+                }
+                if (inst.op == .Memzero && vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) {
+                    slot_has_write[v_slot[inst.a as usize] as usize] = true;
+                    continue;
+                }
+                if (inst.op == .Memcpy && vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) {
+                    slot_has_write[v_slot[inst.a as usize] as usize] = true;
+                    if (vreg_defined(inst.b, nv) && v_slot[inst.b as usize] != VREG_NONE) {
+                        slot_live[v_slot[inst.b as usize] as usize] = true;
                     }
                     continue;
                 }
                 if (lir_op_is_call(inst.op)) {
-                    if (vreg_defined(inst.a, nv) && def_slot[inst.a as usize] != VREG_NONE) {
-                        slot_live[def_slot[inst.a as usize] as usize] = true;
+                    if (vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) {
+                        slot_live[v_slot[inst.a as usize] as usize] = true;
+                    }
+                    if (vreg_defined(inst.b, nv) && v_slot[inst.b as usize] != VREG_NONE) {
+                        slot_live[v_slot[inst.b as usize] as usize] = true;
                     }
                     let start = inst.extra_a as usize;
                     let cnt = inst.extra_b as usize;
                     for (ai in 0..cnt) {
                         let ar = f.call_args[start + ai];
-                        if (vreg_defined(ar, nv) && def_slot[ar as usize] != VREG_NONE) {
-                            slot_live[def_slot[ar as usize] as usize] = true;
+                        if (vreg_defined(ar, nv) && v_slot[ar as usize] != VREG_NONE) {
+                            slot_live[v_slot[ar as usize] as usize] = true;
                         }
                     }
                 } else {
-                    if (vreg_defined(inst.a, nv) && def_slot[inst.a as usize] != VREG_NONE) {
-                        slot_live[def_slot[inst.a as usize] as usize] = true;
+                    if (vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE) {
+                        slot_live[v_slot[inst.a as usize] as usize] = true;
                     }
-                    if (vreg_defined(inst.b, nv) && def_slot[inst.b as usize] != VREG_NONE) {
-                        slot_live[def_slot[inst.b as usize] as usize] = true;
+                    if (vreg_defined(inst.b, nv) && v_slot[inst.b as usize] != VREG_NONE) {
+                        slot_live[v_slot[inst.b as usize] as usize] = true;
                     }
-                    if (inst.op.uses_extra_a() && vreg_defined(inst.extra_a, nv) && def_slot[inst.extra_a as usize] != VREG_NONE) {
-                        slot_live[def_slot[inst.extra_a as usize] as usize] = true;
+                    if (inst.op.uses_extra_a() && vreg_defined(inst.extra_a, nv) && v_slot[inst.extra_a as usize] != VREG_NONE) {
+                        slot_live[v_slot[inst.extra_a as usize] as usize] = true;
                     }
-                    if (inst.op == .Select && vreg_defined(inst.extra_b, nv) && def_slot[inst.extra_b as usize] != VREG_NONE) {
-                        slot_live[def_slot[inst.extra_b as usize] as usize] = true;
+                    if (inst.op == .Select && vreg_defined(inst.extra_b, nv) && v_slot[inst.extra_b as usize] != VREG_NONE) {
+                        slot_live[v_slot[inst.extra_b as usize] as usize] = true;
                     }
                 }
             }
             match (blk.term) {
                 .BrCond(bc) => {
-                    if (vreg_defined(bc.a, nv) && def_slot[bc.a as usize] != VREG_NONE) { slot_live[def_slot[bc.a as usize] as usize] = true; }
-                    if (vreg_defined(bc.b, nv) && def_slot[bc.b as usize] != VREG_NONE) { slot_live[def_slot[bc.b as usize] as usize] = true; }
+                    if (vreg_defined(bc.a, nv) && v_slot[bc.a as usize] != VREG_NONE) { slot_live[v_slot[bc.a as usize] as usize] = true; }
+                    if (vreg_defined(bc.b, nv) && v_slot[bc.b as usize] != VREG_NONE) { slot_live[v_slot[bc.b as usize] as usize] = true; }
                 },
                 .BrZero(bz) => {
-                    if (vreg_defined(bz.a, nv) && def_slot[bz.a as usize] != VREG_NONE) { slot_live[def_slot[bz.a as usize] as usize] = true; }
+                    if (vreg_defined(bz.a, nv) && v_slot[bz.a as usize] != VREG_NONE) { slot_live[v_slot[bz.a as usize] as usize] = true; }
                 },
                 .Ret(rt) => {
-                    if (vreg_defined(rt.val, nv) && def_slot[rt.val as usize] != VREG_NONE) { slot_live[def_slot[rt.val as usize] as usize] = true; }
+                    if (vreg_defined(rt.val, nv) && v_slot[rt.val as usize] != VREG_NONE) { slot_live[v_slot[rt.val as usize] as usize] = true; }
                 },
                 .RetPair(rp) => {
-                    if (vreg_defined(rp.val0, nv) && def_slot[rp.val0 as usize] != VREG_NONE) { slot_live[def_slot[rp.val0 as usize] as usize] = true; }
-                    if (vreg_defined(rp.val1, nv) && def_slot[rp.val1 as usize] != VREG_NONE) { slot_live[def_slot[rp.val1 as usize] as usize] = true; }
+                    if (vreg_defined(rp.val0, nv) && v_slot[rp.val0 as usize] != VREG_NONE) { slot_live[v_slot[rp.val0 as usize] as usize] = true; }
+                    if (vreg_defined(rp.val1, nv) && v_slot[rp.val1 as usize] != VREG_NONE) { slot_live[v_slot[rp.val1 as usize] as usize] = true; }
                 },
                 _ => {},
             }
         }
+        var round_dead = false;
+        for (s in 0..ns) {
+            if (!slot_live[s] && slot_has_write[s]) { round_dead = true; break; }
+        }
+        if (!round_dead) { break; }
+        any_removed = true;
         for (bi in 0..f.blocks.len()) {
             var kept = List[LirInst].with_capacity(f.blocks[bi].insts.len());
             for (inst in f.blocks[bi].insts) {
-                if (inst.op == .Store && vreg_defined(inst.a, nv) && def_slot[inst.a as usize] != VREG_NONE &&
-                    !slot_live[def_slot[inst.a as usize] as usize]) {
+                if ((inst.op == .Store || inst.op == .Memzero || inst.op == .Memcpy) &&
+                    vreg_defined(inst.a, nv) && v_slot[inst.a as usize] != VREG_NONE &&
+                    !slot_live[v_slot[inst.a as usize] as usize]) {
                     continue;
                 }
                 kept.push(inst);
@@ -4759,6 +5601,7 @@ fn opt_local_cse(f: mut LirFunc) {
             f.blocks[bi].insts = move kept;
         }
     }
+    return any_removed;
 }
 
 struct SroaField {
@@ -4771,7 +5614,8 @@ struct SroaField {
 // Splits non-escaping local slots (`size <= 64`) into disjoint scalar field vregs so SSA passes
 // (SCCP, GVN, Ranges, SimplifyCFG) fold drop flags, slice/str temporaries, Option/Result tags,
 // and scalar locals directly in registers without stack traffic or Memcpy chains.
-fn opt_sroa_promote(f: mut LirFunc) {
+fn opt_sroa_promote(f: mut LirFunc, zero_upper_f32: bool) {
+    _ = opt_elim_dead_slots(mut f);
     let ns = f.slots.len();
     if (ns == 0 || f.blocks.len() == 0 || f.asm_sites.len() != 0) { return; }
     let nv = f.num_vregs as usize;
@@ -4787,6 +5631,11 @@ fn opt_sroa_promote(f: mut LirFunc) {
         if ((hs as usize) < ns) { sroa_ok[hs as usize] = false; }
     }
 
+    // AArch64 scalar S operations clear the high bits. Avoid routing those
+    // values through a GPR mask when promoting f32 fields. SSE can preserve
+    // the upper bits, so retain the mask there.
+    var clean_word = List[bool].with_capacity(nv);
+    for (_ in 0..nv) { clean_word.push(false); }
     // 1. Identify single-def ConstI64 values and single-def vreg definitions.
     var def_cnt = List[u8].with_capacity(nv);
     var c_val = List[?i64].with_capacity(nv);
@@ -4797,6 +5646,9 @@ fn opt_sroa_promote(f: mut LirFunc) {
             if (lir_op_has_dst(inst.op) && vreg_defined(inst.dst, nv)) {
                 let d = inst.dst as usize;
                 if (def_cnt[d] < 2) { def_cnt[d] += 1; }
+                clean_word[d] = def_cnt[d] == 1 && inst.width == .Word &&
+                    ((inst.op == .Load && !inst.signed_load) ||
+                     (zero_upper_f32 && (inst.op.is_fp_binary() || inst.op.is_fp_unary())));
                 if (inst.op == .ConstI64 && def_cnt[d] == 1) { c_val[d] = inst.imm; }
                 else { c_val[d] = null; }
             }
@@ -4884,7 +5736,7 @@ fn opt_sroa_promote(f: mut LirFunc) {
                 if (inst.op == .Store && vreg_defined(inst.b, nv) && v_slot[inst.b as usize] != VREG_NONE) {
                     sroa_ok[v_slot[inst.b as usize] as usize] = false;
                 }
-                if (off < 0 || off + sz > (f.slots[s].size as i64) || (inst.op == .Load && inst.signed_load && w != 3)) {
+                if (off < 0 || off + sz > (f.slots[s].size as i64)) {
                     sroa_ok[s] = false;
                     continue;
                 }
@@ -4893,7 +5745,12 @@ fn opt_sroa_promote(f: mut LirFunc) {
                     for (fld in s_fields[s]) {
                         let fsz: i64 = (1 as i64) << (fld.width as i64);
                         if (fld.off == off) {
-                            if (fld.width != w) { sroa_ok[s] = false; }
+                            // On our little-endian targets a narrow unsigned read
+                            // at the start of a word observes its low bits. Never
+                            // treat a partial store as defining the whole word.
+                            if (fld.width != w && !(inst.op == .Load && fld.width == 3)) {
+                                sroa_ok[s] = false;
+                            }
                             found = true;
                             break;
                         }
@@ -4920,7 +5777,7 @@ fn opt_sroa_promote(f: mut LirFunc) {
                 let sa = if (vreg_defined(inst.a, nv)) v_slot[inst.a as usize] else VREG_NONE;
                 let sb = if (vreg_defined(inst.b, nv)) v_slot[inst.b as usize] else VREG_NONE;
                 if (sa != VREG_NONE || sb != VREG_NONE) {
-                    let ok_len = inst.imm == 8 || inst.imm == 16 || inst.imm == 24 || inst.imm == 32;
+                    let ok_len = inst.imm == 8 || inst.imm == 12 || inst.imm == 16 || inst.imm == 24 || inst.imm == 32;
                     if (sa != VREG_NONE && sa == sb) {
                         sroa_ok[sa as usize] = false;
                     } else {
@@ -5049,22 +5906,24 @@ fn opt_sroa_promote(f: mut LirFunc) {
         }
     }
 
-    // 4. Finalize field lists for Memcpy-touched slots (must be pure 8-byte .Double words).
+    // 4. Use the same transfer width on both sides of each whole-slot copy.
     var any_promoted = false;
     for (s in 0..ns) {
         if (!sroa_ok[s]) { continue; }
         if (s_needs_words[s]) {
             let sz = f.slots[s].size as i64;
-            if (sz != 8 && sz != 16 && sz != 24 && sz != 32) { sroa_ok[s] = false; continue; }
+            if (sz != 8 && sz != 12 && sz != 16 && sz != 24 && sz != 32) { sroa_ok[s] = false; continue; }
+            // Three-component f32 aggregates need three words, never a padded 16-byte touch.
+            let stride: i64 = if (sz == 12) 4 else 8;
             for (fld in s_fields[s]) {
-                if ((fld.off & 7) != 0) { sroa_ok[s] = false; break; }
+                if (fld.off % stride != 0 || (stride == 4 && fld.width != 2)) { sroa_ok[s] = false; break; }
             }
             if (!sroa_ok[s]) { continue; }
-            let nwords = (sz / 8) as usize;
+            let nwords = (sz / stride) as usize;
             var wf = List[SroaField].with_capacity(nwords);
             for (wi in 0..nwords) {
                 let fv = f.num_vregs; f.num_vregs += 1;
-                wf.push(SroaField{ off = (wi as i64) * 8, width = 3, vreg = fv });
+                wf.push(SroaField{ off = (wi as i64) * stride, width = if (stride == 4) 2 else 3, vreg = fv });
             }
             s_fields[s] = move wf;
             any_promoted = true;
@@ -5100,10 +5959,18 @@ fn opt_sroa_promote(f: mut LirFunc) {
                 let s = v_slot[inst.a as usize] as usize;
                 let off = v_off[inst.a as usize] + inst.imm;
                 var fv: u32 = VREG_NONE;
-                for (fld in s_fields[s]) { if (fld.off == off) { fv = fld.vreg; break; } }
+                var field_width: u8 = 0;
+                for (fld in s_fields[s]) {
+                    if (fld.off == off) { fv = fld.vreg; field_width = fld.width; break; }
+                }
                 if (fv != VREG_NONE) {
                     let lw = inst.width as u8;
-                    if (lw == 3 || !s_needs_words[s]) {
+                    if (inst.signed_load && lw < 3) {
+                        let bits: i64 = if (lw == 0) 8 else if (lw == 1) 16 else 32;
+                        let zc = f.num_vregs; f.num_vregs += 1;
+                        out.push(LirInst.make(.ConstI64, zc, VREG_NONE, VREG_NONE, 0));
+                        out.push(LirInst.make(.ShiftRight, inst.dst, fv, zc, bits | 512));
+                    } else if (lw == field_width) {
                         out.push(LirInst.make(.Copy, inst.dst, fv, VREG_NONE, 0));
                     } else {
                         let mask: i64 = if (lw == 0) 0xFF else if (lw == 1) 0xFFFF else 0xFFFFFFFF;
@@ -5120,7 +5987,7 @@ fn opt_sroa_promote(f: mut LirFunc) {
                 for (fld in s_fields[s]) { if (fld.off == off) { fv = fld.vreg; break; } }
                 if (fv != VREG_NONE) {
                     let sw = inst.width as u8;
-                    if (sw == 3) {
+                    if (sw == 3 || (sw == 2 && clean_word[inst.b as usize])) {
                         out.push(LirInst.make(.Copy, fv, inst.b, VREG_NONE, 0));
                     } else {
                         let mask: i64 = if (sw == 0) 0xFF else if (sw == 1) 0xFFFF else 0xFFFFFFFF;
@@ -5150,14 +6017,14 @@ fn opt_sroa_promote(f: mut LirFunc) {
                 } else if (b_ok) {
                     for (fld in s_fields[sb as usize]) {
                         var st = LirInst.make(.Store, VREG_NONE, inst.a, fld.vreg, fld.off);
-                        st.width = .Double;
+                        st.width = if (fld.width == 2) .Word else .Double;
                         out.push(st);
                     }
                     continue;
                 } else if (a_ok) {
                     for (fld in s_fields[sa as usize]) {
                         var ld = LirInst.make(.Load, fld.vreg, inst.b, VREG_NONE, fld.off);
-                        ld.width = .Double;
+                        ld.width = if (fld.width == 2) .Word else .Double;
                         out.push(ld);
                     }
                     continue;
