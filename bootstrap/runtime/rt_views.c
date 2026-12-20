@@ -1,4 +1,4 @@
-_Noreturn void bhop_panic_index(uint64_t index, uint64_t len, const char *file,
+BHOP_RT_WEAK _Noreturn void bhop_panic_index(uint64_t index, uint64_t len, const char *file,
                                uint32_t line, uint32_t col)
 {
     char msg[96];
@@ -7,7 +7,7 @@ _Noreturn void bhop_panic_index(uint64_t index, uint64_t len, const char *file,
     bhop_panic("index-out-of-bounds", msg, file, line, col);
 }
 
-_Noreturn void bhop_panic_slice(uint64_t start, uint64_t end, uint64_t len,
+BHOP_RT_WEAK _Noreturn void bhop_panic_slice(uint64_t start, uint64_t end, uint64_t len,
                                const char *file, uint32_t line, uint32_t col)
 {
     char msg[96];
@@ -35,7 +35,7 @@ _Noreturn static void view_panic(const char *kind, const char *msg, const char *
     bhop_panic(kind, msg, file, line, col);
 }
 
-void bhop_view_reshape(uint64_t *ext, uint64_t *str, uint64_t rank, const uint64_t *extents,
+BHOP_RT_WEAK void bhop_view_reshape(uint64_t *ext, uint64_t *str, uint64_t rank, const uint64_t *extents,
                       uint64_t len, bool col_major, const char *file, uint32_t line, uint32_t col)
 {
     /* The exact product: once it passes len (or overflows), it cannot
@@ -68,7 +68,7 @@ void bhop_view_reshape(uint64_t *ext, uint64_t *str, uint64_t rank, const uint64
     }
 }
 
-void bhop_view_strided(uint64_t *ext, uint64_t *str, uint64_t rank, const uint64_t *extents,
+BHOP_RT_WEAK void bhop_view_strided(uint64_t *ext, uint64_t *str, uint64_t rank, const uint64_t *extents,
                       const uint64_t *strides, uint64_t len, bool mut, const char *file,
                       uint32_t line, uint32_t col)
 {
@@ -123,7 +123,7 @@ void bhop_view_strided(uint64_t *ext, uint64_t *str, uint64_t rank, const uint64
     }
 }
 
-uint64_t bhop_view_offset(const uint64_t *ext, const uint64_t *str, uint64_t rank, const uint64_t *idx,
+BHOP_RT_WEAK uint64_t bhop_view_offset(const uint64_t *ext, const uint64_t *str, uint64_t rank, const uint64_t *idx,
                          const char *file, uint32_t line, uint32_t col)
 {
     uint64_t off = 0;
@@ -135,7 +135,7 @@ uint64_t bhop_view_offset(const uint64_t *ext, const uint64_t *str, uint64_t ran
     return off;
 }
 
-uint64_t bhop_view_dim(const uint64_t *dims, uint64_t rank, uint64_t d, const char *file, uint32_t line,
+BHOP_RT_WEAK uint64_t bhop_view_dim(const uint64_t *dims, uint64_t rank, uint64_t d, const char *file, uint32_t line,
                       uint32_t col)
 {
     if (d >= rank)
@@ -143,7 +143,7 @@ uint64_t bhop_view_dim(const uint64_t *dims, uint64_t rank, uint64_t d, const ch
     return dims[d];
 }
 
-bool bhop_view_contiguous(const uint64_t *ext, const uint64_t *str, uint64_t rank)
+BHOP_RT_WEAK bool bhop_view_contiguous(const uint64_t *ext, const uint64_t *str, uint64_t rank)
 {
     uint64_t need = 1;
     for (uint64_t i = rank; i-- > 0;) {
@@ -154,7 +154,7 @@ bool bhop_view_contiguous(const uint64_t *ext, const uint64_t *str, uint64_t ran
     return true;
 }
 
-uint64_t bhop_view_block(uint64_t *ext_out, uint64_t *str_out, const uint64_t *ext, const uint64_t *str,
+BHOP_RT_WEAK uint64_t bhop_view_block(uint64_t *ext_out, uint64_t *str_out, const uint64_t *ext, const uint64_t *str,
                         uint64_t rank, const uint64_t *lo, const uint64_t *hi, const uint64_t *hi_omitted,
                         const char *file, uint32_t line, uint32_t col)
 {
@@ -174,7 +174,7 @@ uint64_t bhop_view_block(uint64_t *ext_out, uint64_t *str_out, const uint64_t *e
     return empty ? 0 : off;
 }
 
-uint64_t bhop_view_line(const uint64_t *ext, const uint64_t *str, uint64_t rank, uint64_t dim,
+BHOP_RT_WEAK uint64_t bhop_view_line(const uint64_t *ext, const uint64_t *str, uint64_t rank, uint64_t dim,
                        const uint64_t *lo, uint64_t hi, bool hi_omitted, uint64_t *len,
                        const char *file, uint32_t line, uint32_t col)
 {
