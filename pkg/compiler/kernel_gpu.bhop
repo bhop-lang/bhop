@@ -1,0 +1,729 @@
+import "std/fmt";
+
+// Compute kernel GPU operations (`workgroup.*`, `subgroup.*`, `tile.*`),
+// sema checking, AST -> KIR lowering, and CPU single-lane fallback lowering.
+// Kept separate from `check_kernel.bhop`, `kir_builtins.bhop`, and `kir_to_lir.bhop`
+// so device-facing kernel IR stays modular and clean.
+
+pub enum KirGpuOp: u8 {
+    SubgroupSum;
+    SubgroupMax;
+    SubgroupMin;
+    SubgroupBroadcast;
+    SubgroupCount;
+    SubgroupPrefixCount;
+    SubgroupBarrier;
+    WorkgroupSum;
+    WorkgroupMax;
+    WorkgroupMin;
+    WgIdX;
+    WgIdY;
+    WgIdZ;
+    WgLocalIdX;
+    WgLocalIdY;
+    WgLocalIdZ;
+    WgLocalIndex;
+    WgSizeX;
+    WgSizeY;
+    WgSizeZ;
+    SgLane;
+    SgIndex;
+    SgSize;
+    WgSubgroupCount;
+    TileZero;
+    TileFill;
+    TileLoad;
+    TileLoadT;
+    TileLoadOr;
+    TileLoadTOr;
+    TileLoadPacked;
+    TileLoadTPacked;
+    TileStore;
+    TileStoreBounds;
+    TileMma;
+    TileRowMax;
+    TileRowSum;
+    TileScale;
+    TileSubRows;
+    TileMulRows;
+    TileMulCols;
+    TileMulRowsSlice;
+    TileMulColsSlice;
+    TileAdd;
+    TileExp;
+    TileMaskCausal;
+    TileCastF32;
+    TileCastF16;
+}
+
+pub pure fn KirGpuOp.eq(self, o: KirGpuOp) bool {
+    return (self as u8) == (o as u8);
+}
+
+pub pure fn KirGpuOp.is_tile(self) bool {
+    let v = self as u8;
+    return v >= (KirGpuOp.TileZero as u8) && v <= (KirGpuOp.TileCastF16 as u8);
+}
+
+pub pure fn KirGpuOp.is_geometry(self) bool {
+    if (self.is_tile()) { return true; }
+    return match (self) {
+        .WgIdX, .WgIdY, .WgIdZ,
+        .WgLocalIdX, .WgLocalIdY, .WgLocalIdZ, .WgLocalIndex,
+        .WgSizeX, .WgSizeY, .WgSizeZ,
+        .SgLane, .SgIndex, .SgSize, .WgSubgroupCount => true,
+        _ => false,
+    };
+}
+
+pub fn gpu_tile_op_from_rvalue(rv: KirRvalue) ?KirGpuOp {
+    match (rv) {
+        .GpuOp(go) => { if (go.op.is_tile()) { return go.op; } return null; },
+        .BuiltinCall(bc) => {
+            if (bc.name == "tile_load") { return .TileLoad; }
+            if (bc.name == "tile_load_t") { return .TileLoadT; }
+            if (bc.name == "tile_load_or") { return .TileLoadOr; }
+            if (bc.name == "tile_load_t_or") { return .TileLoadTOr; }
+            if (bc.name == "tile_store") { return .TileStore; }
+            return null;
+        },
+        _ => return null,
+    }
+}
+
+pub pure fn KirGpuOp.is_workgroup_reduction(self) bool {
+    return self == .WorkgroupSum || self == .WorkgroupMax || self == .WorkgroupMin;
+}
+
+pub pure fn KirGpuOp.is_subgroup_reduction(self) bool {
+    return self == .SubgroupSum || self == .SubgroupMax || self == .SubgroupMin;
+}
+
+fn gpu_is_scalar_reduce_ty(ty: TypeId) bool {
+    return ty == TY_F32 || ty == TY_U32 || ty == TY_I32;
+}
+
+fn gpu_is_subgroup_sum_ty(types: TypeStore, ty: TypeId) bool {
+    if (gpu_is_scalar_reduce_ty(ty)) { return true; }
+    let t = types.items[types.underlying(ty) as usize];
+    return t.kind == .Vector && t.a == TY_F32 && t.n == 4;
+}
+
+// Type-check `workgroup.*` and `subgroup.*` intrinsics (Spec 12.5).
+// Returns null if `call` is not a `workgroup.*` or `subgroup.*` intrinsic.
+fn Checker.check_kernel_gpu_intrinsic(mut self, ast: AstModule, call: AstExpr, diags: mut DiagBag) ?TypeId {
+    let member = ast.exprs[call.a as usize];
+    if (member.kind != .Field) { return null; }
+    let base = ast.exprs[member.a as usize];
+    if (base.kind != .Ident) { return null; }
+    if (base.name != "workgroup" && base.name != "subgroup") { return null; }
+    if (self.find_local(base.name) >= 0) { return null; }
+
+    let m = member.name;
+    let argc = call.range.len;
+
+    if (base.name == "workgroup") {
+        if (m == "barrier") {
+            if (!self.in_kernel) { diags.error("kernel-only-operation", "workgroup.barrier requires a kernel function", call.span); }
+            if (argc != 0) {
+                diags.error("type-mismatch", "workgroup.barrier takes no arguments", call.span);
+                self.recover_arguments(ast, call, mut diags);
+            }
+            return TY_VOID;
+        }
+        if (m == "id_x" || m == "id_y" || m == "id_z" ||
+            m == "local_id_x" || m == "local_id_y" || m == "local_id_z" ||
+            m == "local_index" || m == "size_x" || m == "size_y" || m == "size_z" ||
+            m == "subgroup_count") {
+            if (!self.in_kernel) { diags.error("kernel-only-operation", "workgroup geometry requires a kernel function", call.span); }
+            if (argc != 0) {
+                diags.error("type-mismatch", fmt.str("workgroup.{} takes no arguments", m), call.span);
+                self.recover_arguments(ast, call, mut diags);
+            }
+            return if (m == "subgroup_count") TY_U32 else TY_USIZE;
+        }
+        if (m == "sum" || m == "max" || m == "min") {
+            if (!self.in_kernel) { diags.error("kernel-only-operation", "workgroup reductions require a kernel function", call.span); }
+            if (argc != 1) {
+                diags.error("type-mismatch", fmt.str("workgroup.{} expects 1 argument", m), call.span);
+                self.recover_arguments(ast, call, mut diags);
+                return TY_ERROR;
+            }
+            let arg = ast.args[call.range.start as usize];
+            let got = self.check_expr(ast, arg.expr, TY_NONE, mut diags);
+            let u = self.types.underlying(got);
+            if (u != TY_ERROR && !gpu_is_scalar_reduce_ty(u)) {
+                diags.error("type-mismatch", fmt.str("workgroup.{} requires f32, u32, or i32", m), arg.span);
+                return TY_ERROR;
+            }
+            return got;
+        }
+        return null;
+    }
+
+    // `subgroup.*`
+    if (m == "barrier") {
+        if (!self.in_kernel) { diags.error("kernel-only-operation", "subgroup.barrier requires a kernel function", call.span); }
+        if (argc != 0) {
+            diags.error("type-mismatch", "subgroup.barrier takes no arguments", call.span);
+            self.recover_arguments(ast, call, mut diags);
+        }
+        return TY_VOID;
+    }
+    if (m == "lane" || m == "index" || m == "size") {
+        if (!self.in_kernel) { diags.error("kernel-only-operation", "subgroup geometry requires a kernel function", call.span); }
+        if (argc != 0) {
+            diags.error("type-mismatch", fmt.str("subgroup.{} takes no arguments", m), call.span);
+            self.recover_arguments(ast, call, mut diags);
+        }
+        return TY_U32;
+    }
+    if (m == "sum" || m == "max" || m == "min") {
+        if (!self.in_kernel) { diags.error("kernel-only-operation", "subgroup reductions require a kernel function", call.span); }
+        if (argc != 1) {
+            diags.error("type-mismatch", fmt.str("subgroup.{} expects 1 argument", m), call.span);
+            self.recover_arguments(ast, call, mut diags);
+            return TY_ERROR;
+        }
+        let arg = ast.args[call.range.start as usize];
+        let got = self.check_expr(ast, arg.expr, TY_NONE, mut diags);
+        let u = self.types.underlying(got);
+        let ok_ty = if (m == "sum") gpu_is_subgroup_sum_ty(self.types, u) else gpu_is_scalar_reduce_ty(u);
+        if (u != TY_ERROR && !ok_ty) {
+            diags.error("type-mismatch", fmt.str("subgroup.{} requires f32, u32, or i32", m), arg.span);
+            return TY_ERROR;
+        }
+        return got;
+    }
+    if (m == "broadcast") {
+        if (!self.in_kernel) { diags.error("kernel-only-operation", "subgroup.broadcast requires a kernel function", call.span); }
+        if (argc != 2) {
+            diags.error("type-mismatch", "subgroup.broadcast expects 2 arguments", call.span);
+            self.recover_arguments(ast, call, mut diags);
+            return TY_ERROR;
+        }
+        let a0 = ast.args[call.range.start as usize];
+        let a1 = ast.args[(call.range.start + 1) as usize];
+        let val_ty = self.check_expr(ast, a0.expr, TY_NONE, mut diags);
+        let lane_ty = self.check_expr(ast, a1.expr, TY_U32, mut diags);
+        if (lane_ty != TY_ERROR && !self.is_assignable(TY_U32, lane_ty)) {
+            diags.error("type-mismatch", "subgroup.broadcast lane must be u32", a1.span);
+        }
+        let u = self.types.underlying(val_ty);
+        if (u != TY_ERROR && !gpu_is_scalar_reduce_ty(u)) {
+            diags.error("type-mismatch", "subgroup.broadcast requires f32, u32, or i32", a0.span);
+            return TY_ERROR;
+        }
+        return val_ty;
+    }
+    if (m == "count" || m == "prefix_count") {
+        if (!self.in_kernel) { diags.error("kernel-only-operation", "subgroup ballot requires a kernel function", call.span); }
+        if (argc != 1) {
+            diags.error("type-mismatch", fmt.str("subgroup.{} expects 1 argument", m), call.span);
+            self.recover_arguments(ast, call, mut diags);
+            return TY_ERROR;
+        }
+        let a0 = ast.args[call.range.start as usize];
+        let cond_ty = self.check_expr(ast, a0.expr, TY_BOOL, mut diags);
+        if (cond_ty != TY_ERROR && !self.is_assignable(TY_BOOL, cond_ty)) {
+            diags.error("type-mismatch", fmt.str("subgroup.{} requires bool", m), a0.span);
+        }
+        return TY_U32;
+    }
+    if (m == "mma") {
+        if (!self.in_kernel) { diags.error("kernel-only-operation", "subgroup.mma requires a kernel function", call.span); }
+        if (argc != 3) {
+            diags.error("type-mismatch", "subgroup.mma expects 3 arguments (a, b, acc)", call.span);
+            self.recover_arguments(ast, call, mut diags);
+            return TY_ERROR;
+        }
+        let a0 = ast.args[call.range.start as usize];
+        let a1 = ast.args[(call.range.start + 1) as usize];
+        let a2 = ast.args[(call.range.start + 2) as usize];
+        let ta_raw = self.check_expr(ast, a0.expr, TY_NONE, mut diags);
+        let tb_raw = self.check_expr(ast, a1.expr, TY_NONE, mut diags);
+        let tc_raw = self.check_expr(ast, a2.expr, TY_NONE, mut diags);
+        let ta = self.types.underlying(ta_raw);
+        let tb = self.types.underlying(tb_raw);
+        let tc = self.types.underlying(tc_raw);
+        if (ta == TY_ERROR || tb == TY_ERROR || tc == TY_ERROR) { return TY_ERROR; }
+        let ti_a = self.types.items[ta as usize];
+        let ti_b = self.types.items[tb as usize];
+        let ti_c = self.types.items[tc as usize];
+        if (ti_a.kind != .Tile || ti_b.kind != .Tile || ti_c.kind != .Tile) {
+            diags.error("type-mismatch", "subgroup.mma arguments must be tiles", call.span);
+            return TY_ERROR;
+        }
+        if ((ti_a.n as u32) != ti_b.b || ti_a.b != ti_c.b || ti_b.n != ti_c.n) {
+            diags.error("type-mismatch", "subgroup.mma tile dimensions do not match", call.span);
+            return TY_ERROR;
+        }
+        return tc;
+    }
+    return null;
+}
+
+fn gpu_valid_tile_elem(types: TypeStore, elem: TypeId) bool {
+    let u = types.underlying(elem);
+    return u == TY_F16 || u == TY_F32 || u == TY_I8 || u == TY_I32;
+}
+
+fn gpu_valid_tile_dim(d: i64) bool {
+    return d == 8 || d == 16 || d == 32;
+}
+
+fn Checker.type_contains_tile(self, ty: TypeId, depth: u32) bool {
+    if (depth > 16 || ty == TY_NONE || ty == TY_ERROR || (ty as usize) >= self.types.items.len()) { return false; }
+    let t = self.types.items[ty as usize];
+    if (t.kind == .Tile) { return true; }
+    if (t.kind == .Distinct) { return self.type_contains_tile(t.b, depth + 1); }
+    if (t.kind == .Array || t.kind == .Slice || t.kind == .Optional || t.kind == .Borrow || t.kind == .Ptr || t.kind == .Box || t.kind == .Shared) {
+        return self.type_contains_tile(t.a, depth + 1);
+    }
+    if (t.kind == .Tuple) {
+        for (i in 0..(t.list_len as usize)) {
+            if (self.type_contains_tile(self.types.list_pool[(t.list_start as usize) + i], depth + 1)) { return true; }
+        }
+        return false;
+    }
+    if (t.kind == .Struct && (t.a as usize) < self.syms.len()) {
+        let s = self.syms[t.a as usize];
+        for (fi in 0..(s.field_len as usize)) {
+            let fty = kir_struct_field_ty(self.types, ty, self.sym_fields[(s.field_start as usize) + fi].ty);
+            if (self.type_contains_tile(fty, depth + 1)) { return true; }
+        }
+        return false;
+    }
+    if (t.kind == .Enum && (t.a as usize) < self.syms.len()) {
+        let s = self.syms[t.a as usize];
+        for (vi in 0..(s.var_len as usize)) {
+            let v = self.sym_variants[(s.var_start as usize) + vi];
+            if (v.payload_ty != TY_VOID && v.payload_ty != TY_NONE && self.type_contains_tile(v.payload_ty, depth + 1)) { return true; }
+            for (fi in 0..(v.field_len as usize)) {
+                if (self.type_contains_tile(self.sym_fields[(v.field_start as usize) + fi].ty, depth + 1)) { return true; }
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+// Resolve `tile[T, M, N]` in type position (Spec 12.6).
+fn Checker.resolve_tile_type(mut self, modules: []LoadedModule, ast: AstModule, args: AstRange, sp: Span, diags: mut DiagBag) TypeId {
+    if (args.len != 3) {
+        diags.error("type-argument-count", "tile requires element type, rows and columns", sp);
+        return TY_ERROR;
+    }
+    let elem = self.resolve_type_m(modules, ast, ast.id_pool[args.start as usize], mut diags);
+    let r_tid = ast.id_pool[(args.start + 1) as usize];
+    let c_tid = ast.id_pool[(args.start + 2) as usize];
+    let rt = ast.types[r_tid as usize];
+    let ct = ast.types[c_tid as usize];
+    if (rt.kind != .ExprArg || ct.kind != .ExprArg) {
+        diags.error("invalid-builtin-type-argument", "tile dimensions must be 8, 16, or 32", sp);
+        return TY_ERROR;
+    }
+    let (ok_r, rows) = self.eval_const_i64(ast, rt.extra);
+    let (ok_c, cols) = self.eval_const_i64(ast, ct.extra);
+    if (elem != TY_ERROR && !gpu_valid_tile_elem(self.types, elem)) {
+        diags.error("invalid-builtin-type-argument", "tile element type must be f16, f32, i8, or i32", sp);
+        return TY_ERROR;
+    }
+    if (!ok_r || !ok_c || !gpu_valid_tile_dim(rows) || !gpu_valid_tile_dim(cols)) {
+        diags.error("invalid-builtin-type-argument", "tile dimensions must be 8, 16, or 32", sp);
+        return TY_ERROR;
+    }
+    return self.types.intern_simple(.Tile, 0, elem, rows as u32, cols as u64);
+}
+
+// Type-check `tile[T, M, N].<static_op>(...)`.
+fn Checker.check_tile_static_call(mut self, ast: AstModule, call: AstExpr, diags: mut DiagBag) ?TypeId {
+    let member = ast.exprs[call.a as usize];
+    if (member.kind != .Field) { return null; }
+    let base = ast.exprs[member.a as usize];
+    if (base.kind != .Index || ast.exprs[base.a as usize].name != "tile" || self.find_local("tile") >= 0) { return null; }
+    let m = member.name;
+    let is_load = m == "load" || m == "load_t" || m == "load_or" || m == "load_t_or" || m == "load_packed" || m == "load_t_packed";
+    if (!is_load && m != "zero" && m != "fill") { return null; }
+    if (!self.in_kernel) {
+        diags.error("kernel-only-operation", "tile operations are allowed only inside a `kernel fn`", call.span);
+        return TY_ERROR;
+    }
+    if (base.range.len != 3) {
+        diags.error("type-argument-count", "tile requires element type, rows and columns", base.span);
+        return TY_ERROR;
+    }
+    let start = base.range.start as usize;
+    let elem = self.resolve_expr_type_arg(ast, ast.args[start], mut diags);
+    let (ok_r, rows) = self.eval_const_i64(ast, ast.args[start + 1].expr);
+    let (ok_c, cols) = self.eval_const_i64(ast, ast.args[start + 2].expr);
+    if (elem != TY_ERROR && !gpu_valid_tile_elem(self.types, elem)) {
+        diags.error("invalid-builtin-type-argument", "tile element type must be f16, f32, i8, or i32", base.span);
+        return TY_ERROR;
+    }
+    if (!ok_r || !ok_c || !gpu_valid_tile_dim(rows) || !gpu_valid_tile_dim(cols)) {
+        diags.error("invalid-builtin-type-argument", "tile dimensions must be 8, 16, or 32", base.span);
+        return TY_ERROR;
+    }
+    let tile_ty = self.types.intern_simple(.Tile, 0, elem, rows as u32, cols as u64);
+    if (m == "zero") {
+        if (call.range.len != 0) {
+            diags.error("type-mismatch", "tile.zero takes no arguments", call.span);
+            self.recover_arguments(ast, call, mut diags);
+        }
+        return tile_ty;
+    }
+    if (m == "fill") {
+        if (call.range.len != 1) {
+            diags.error("type-mismatch", "tile.fill takes 1 argument", call.span);
+            self.recover_arguments(ast, call, mut diags);
+            return tile_ty;
+        }
+        let arg = ast.args[call.range.start as usize];
+        let got = self.check_expr(ast, arg.expr, elem, mut diags);
+        if (!self.is_assignable(elem, got)) { diags.error("type-mismatch", "invalid tile.fill argument", arg.span); }
+        return tile_ty;
+    }
+    let pad = m == "load_t_or" || m == "load_or";
+    let packed = m == "load_packed" || m == "load_t_packed";
+    let want_argc: u32 = if (pad) 6 else 3;
+    if (call.range.len != want_argc) {
+        diags.error("type-mismatch", "wrong number of tile load arguments", call.span);
+        self.recover_arguments(ast, call, mut diags);
+        return tile_ty;
+    }
+    let sl_elem = if (packed) TY_U32 else elem;
+    for (i in 0..call.range.len) {
+        let arg = ast.args[(call.range.start + i) as usize];
+        let want = if (i == 0) self.types.mk_slice(sl_elem, false) else if (i == 5) elem else TY_USIZE;
+        let got = self.check_expr(ast, arg.expr, want, mut diags);
+        if (!self.is_assignable(want, got)) { diags.error("type-mismatch", "invalid tile load argument", arg.span); }
+    }
+    return tile_ty;
+}
+
+// Type-check instance methods on `tile[T, M, N]`.
+fn Checker.check_tile_method(mut self, recv_ty: TypeId, m: str, sp: Span, diags: mut DiagBag) TypeId {
+    let rt = self.types.items[self.types.underlying(recv_ty) as usize];
+    let elem = rt.a;
+    let rows = rt.b;
+    let cols = rt.n;
+    if (m == "store") {
+        let dst = self.types.mk_slice(elem, true);
+        let ps = [3]TypeId{ dst, TY_USIZE, TY_USIZE };
+        return self.types.mk_fn(TY_VOID, ps[..], 0);
+    }
+    if (m == "store_bounds") {
+        let dst = self.types.mk_slice(elem, true);
+        let ps = [5]TypeId{ dst, TY_USIZE, TY_USIZE, TY_USIZE, TY_USIZE };
+        return self.types.mk_fn(TY_VOID, ps[..], 0);
+    }
+    if (m == "row_max" || m == "row_sum") {
+        let ps = List[TypeId].new();
+        let ret = self.types.mk_array(TY_F32, rows as u64);
+        return self.types.mk_fn(ret, ps[..], 0);
+    }
+    if (m == "scale") {
+        let ps = [1]TypeId{ TY_F32 };
+        return self.types.mk_fn(recv_ty, ps[..], 0);
+    }
+    if (m == "sub_rows" || m == "mul_rows") {
+        let arr = self.types.mk_array(TY_F32, rows as u64);
+        let ps = [1]TypeId{ arr };
+        return self.types.mk_fn(recv_ty, ps[..], 0);
+    }
+    if (m == "mul_cols") {
+        let arr = self.types.mk_array(TY_F32, cols);
+        let ps = [1]TypeId{ arr };
+        return self.types.mk_fn(recv_ty, ps[..], 0);
+    }
+    if (m == "mul_rows_slice" || m == "mul_cols_slice") {
+        let sl = self.types.mk_slice(TY_F32, false);
+        let ps = [2]TypeId{ sl, TY_USIZE };
+        return self.types.mk_fn(recv_ty, ps[..], 0);
+    }
+    if (m == "add") {
+        let ps = [1]TypeId{ recv_ty };
+        return self.types.mk_fn(recv_ty, ps[..], 0);
+    }
+    if (m == "exp") {
+        let ps = List[TypeId].new();
+        return self.types.mk_fn(recv_ty, ps[..], 0);
+    }
+    if (m == "mask_causal") {
+        let ps = [4]TypeId{ TY_USIZE, TY_USIZE, TY_USIZE, TY_F32 };
+        return self.types.mk_fn(recv_ty, ps[..], 0);
+    }
+    if (m == "cast_f32") {
+        let ps = List[TypeId].new();
+        let ret = self.types.intern_simple(.Tile, 0, TY_F32, rows, cols);
+        return self.types.mk_fn(ret, ps[..], 0);
+    }
+    if (m == "cast_f16") {
+        let ps = List[TypeId].new();
+        let ret = self.types.intern_simple(.Tile, 0, TY_F16, rows, cols);
+        return self.types.mk_fn(ret, ps[..], 0);
+    }
+    diags.error("unknown-member", fmt.str("tile has no method `{}`", m), sp);
+    return TY_ERROR;
+}
+
+fn gpu_op_for_member(ns: str, m: str) ?KirGpuOp {
+    if (ns == "workgroup") {
+        if (m == "sum") { return .WorkgroupSum; }
+        if (m == "max") { return .WorkgroupMax; }
+        if (m == "min") { return .WorkgroupMin; }
+        if (m == "id_x") { return .WgIdX; }
+        if (m == "id_y") { return .WgIdY; }
+        if (m == "id_z") { return .WgIdZ; }
+        if (m == "local_id_x") { return .WgLocalIdX; }
+        if (m == "local_id_y") { return .WgLocalIdY; }
+        if (m == "local_id_z") { return .WgLocalIdZ; }
+        if (m == "local_index") { return .WgLocalIndex; }
+        if (m == "size_x") { return .WgSizeX; }
+        if (m == "size_y") { return .WgSizeY; }
+        if (m == "size_z") { return .WgSizeZ; }
+        if (m == "subgroup_count") { return .WgSubgroupCount; }
+        return null;
+    }
+    if (ns == "subgroup") {
+        if (m == "sum") { return .SubgroupSum; }
+        if (m == "max") { return .SubgroupMax; }
+        if (m == "min") { return .SubgroupMin; }
+        if (m == "broadcast") { return .SubgroupBroadcast; }
+        if (m == "count") { return .SubgroupCount; }
+        if (m == "prefix_count") { return .SubgroupPrefixCount; }
+        if (m == "barrier") { return .SubgroupBarrier; }
+        if (m == "lane") { return .SgLane; }
+        if (m == "index") { return .SgIndex; }
+        if (m == "size") { return .SgSize; }
+        if (m == "mma") { return .TileMma; }
+        return null;
+    }
+    return null;
+}
+
+fn tile_method_gpu_op(m: str) ?KirGpuOp {
+    if (m == "store_bounds") { return .TileStoreBounds; }
+    if (m == "row_max") { return .TileRowMax; }
+    if (m == "row_sum") { return .TileRowSum; }
+    if (m == "scale") { return .TileScale; }
+    if (m == "sub_rows") { return .TileSubRows; }
+    if (m == "mul_rows") { return .TileMulRows; }
+    if (m == "mul_cols") { return .TileMulCols; }
+    if (m == "mul_rows_slice") { return .TileMulRowsSlice; }
+    if (m == "mul_cols_slice") { return .TileMulColsSlice; }
+    if (m == "add") { return .TileAdd; }
+    if (m == "exp") { return .TileExp; }
+    if (m == "mask_causal") { return .TileMaskCausal; }
+    if (m == "cast_f32") { return .TileCastF32; }
+    if (m == "cast_f16") { return .TileCastF16; }
+    return null;
+}
+
+fn KirLower.lower_tile_static_call(
+    mut self,
+    ast: AstModule,
+    types: mut TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    expressions: []CheckedExpr,
+    stmt_locals: []u32,
+    insts: mut InstTable,
+    e: AstExpr,
+    mname: str,
+    ty: TypeId
+) ?KirOperand ! KirLowerError {
+    let gop: KirGpuOp = if (mname == "zero") .TileZero
+        else if (mname == "fill") .TileFill
+        else if (mname == "load_packed") .TileLoadPacked
+        else if (mname == "load_t_packed") .TileLoadTPacked
+        else return null;
+    self.body.explicit_geometry = true;
+    let elem_ty = types.items[types.underlying(ty) as usize].a;
+    var lowered = List[KirOperand].new();
+    for (ai in 0..(e.range.len as usize)) {
+        let raw = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[(e.range.start as usize) + ai].expr);
+        if (gop == .TileFill) {
+            lowered.push(self.coerce_value(types, raw, elem_ty, e.span));
+        } else if (ai == 1 || ai == 2) {
+            lowered.push(self.coerce_value(types, raw, TY_USIZE, e.span));
+        } else {
+            lowered.push(raw);
+        }
+    }
+    let astart = self.body.call_args.len() as u32;
+    for (op in lowered) { self.body.call_args.push(op); }
+    let dst = KirPlace.local(self.new_temp(ty), ty);
+    self.emit_assign(dst, .GpuOp{ op = gop, ty = ty, args_start = astart, args_len = lowered.len() as u32 }, e.span);
+    return .Move{ place = dst };
+}
+
+fn KirLower.lower_tile_method_call(
+    mut self,
+    ast: AstModule,
+    types: mut TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    expressions: []CheckedExpr,
+    stmt_locals: []u32,
+    insts: mut InstTable,
+    e: AstExpr,
+    recv_expr: u32,
+    mname: str,
+    ty: TypeId
+) ?KirOperand ! KirLowerError {
+    let gop = tile_method_gpu_op(mname) ?? return null;
+    self.body.explicit_geometry = true;
+    let rop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, recv_expr);
+    var lowered = List[KirOperand].new();
+    lowered.push(rop);
+    for (ai in 0..(e.range.len as usize)) {
+        let raw = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[(e.range.start as usize) + ai].expr);
+        if (gop == .TileStoreBounds && ai >= 1) {
+            lowered.push(self.coerce_value(types, raw, TY_USIZE, e.span));
+        } else if (gop == .TileScale && ai == 0) {
+            lowered.push(self.coerce_value(types, raw, TY_F32, e.span));
+        } else if ((gop == .TileMulRowsSlice || gop == .TileMulColsSlice) && ai == 1) {
+            lowered.push(self.coerce_value(types, raw, TY_USIZE, e.span));
+        } else if (gop == .TileMaskCausal && ai < 3) {
+            lowered.push(self.coerce_value(types, raw, TY_USIZE, e.span));
+        } else if (gop == .TileMaskCausal && ai == 3) {
+            lowered.push(self.coerce_value(types, raw, TY_F32, e.span));
+        } else {
+            lowered.push(raw);
+        }
+    }
+    let astart = self.body.call_args.len() as u32;
+    for (op in lowered) { self.body.call_args.push(op); }
+    if (gop == .TileStoreBounds) {
+        let dst = KirPlace.local(self.new_temp(TY_VOID), TY_VOID);
+        self.emit_assign(dst, .GpuOp{ op = gop, ty = TY_VOID, args_start = astart, args_len = lowered.len() as u32 }, e.span);
+        return .ConstInt{ val = 0, ty = TY_VOID };
+    }
+    let dst = KirPlace.local(self.new_temp(ty), ty);
+    self.emit_assign(dst, .GpuOp{ op = gop, ty = ty, args_start = astart, args_len = lowered.len() as u32 }, e.span);
+    return .Move{ place = dst };
+}
+
+// Lower `workgroup.*` and `subgroup.*` calls to KIR `Barrier` / `GpuOp`.
+// Preserves GPU semantics in KIR so device emitters (HLSL/MSL/PTX) see them intact;
+// CPU fallback lowering happens later in `kir_to_lir.bhop` via `lower_gpu_op_cpu`.
+fn KirLower.lower_kernel_gpu_call(
+    mut self,
+    ast: AstModule,
+    types: mut TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    expressions: []CheckedExpr,
+    stmt_locals: []u32,
+    insts: mut InstTable,
+    e: AstExpr,
+    recv_name: str,
+    mname: str,
+    ty: TypeId
+) ?KirOperand ! KirLowerError {
+    if (recv_name != "workgroup" && recv_name != "subgroup") { return null; }
+    if (recv_name == "workgroup" && mname == "barrier") {
+        self.body.blocks[self.cur_bb as usize].stmts.push(KirStmt{
+            span = e.span,
+            kind = .Barrier,
+        });
+        return KirOperand.ConstInt{ val = 0, ty = TY_VOID };
+    }
+    let gop = gpu_op_for_member(recv_name, mname) ?? return null;
+    if (gop.is_geometry()) {
+        self.body.explicit_geometry = true;
+    }
+    var lowered = List[KirOperand].new();
+    for (ai in 0..(e.range.len as usize)) {
+        let a_expr = ast.args[(e.range.start as usize) + ai].expr;
+        let op = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, a_expr);
+        if (gop == .SubgroupBroadcast && ai == 1) {
+            lowered.push(self.coerce_value(types, op, TY_U32, e.span));
+        } else if (gop == .SubgroupCount || gop == .SubgroupPrefixCount) {
+            lowered.push(self.coerce_value(types, op, TY_BOOL, e.span));
+        } else {
+            lowered.push(op);
+        }
+    }
+    let astart = self.body.call_args.len() as u32;
+    for (op in lowered) { self.body.call_args.push(op); }
+    if (gop == .SubgroupBarrier) {
+        let dst = KirPlace.local(self.new_temp(TY_VOID), TY_VOID);
+        self.emit_assign(dst, .GpuOp{ op = gop, ty = TY_VOID, args_start = astart, args_len = lowered.len() as u32 }, e.span);
+        return KirOperand.ConstInt{ val = 0, ty = TY_VOID };
+    }
+    let dst = KirPlace.local(self.new_temp(ty), ty);
+    self.emit_assign(dst, .GpuOp{ op = gop, ty = ty, args_start = astart, args_len = lowered.len() as u32 }, e.span);
+    return KirOperand.Move{ place = dst };
+}
+
+// Single-lane CPU fallback for `KirRvalue.GpuOp` (Spec 12.5).
+fn lower_gpu_op_cpu(
+    kb: KirBody,
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    local_vreg: []u32,
+    local_is_ptr: []bool,
+    local_slot: []u32,
+    dst_v: u32,
+    is_agg: bool,
+    daddr: u32,
+    op: KirGpuOp,
+    ty: TypeId,
+    args_start: u32,
+    args_len: u32,
+    lb: mut LirBlock,
+    next_vreg: mut u32
+) {
+    match (op) {
+        .SubgroupBarrier => {},
+        .WgIdX, .WgIdY, .WgIdZ,
+        .WgLocalIdX, .WgLocalIdY, .WgLocalIdZ, .WgLocalIndex,
+        .SgLane, .SgIndex, .SubgroupPrefixCount => {
+            if (!is_agg && dst_v != VREG_NONE) {
+                lb.insts.push(LirInst.make(.ConstI64, dst_v, VREG_NONE, VREG_NONE, 0));
+            }
+        },
+        .WgSizeX, .WgSizeY, .WgSizeZ, .WgSubgroupCount, .SgSize => {
+            if (!is_agg && dst_v != VREG_NONE) {
+                lb.insts.push(LirInst.make(.ConstI64, dst_v, VREG_NONE, VREG_NONE, 1));
+            }
+        },
+        .SubgroupCount => {
+            if (!is_agg && dst_v != VREG_NONE) {
+                if (args_len >= 1) {
+                    let c = kir_op_to_vreg(kb, types, syms, sym_fields, sym_variants, local_vreg, local_is_ptr, local_slot, kb.call_args[args_start as usize], mut lb, mut next_vreg);
+                    lb.insts.push(LirInst.make(.Copy, dst_v, c, VREG_NONE, 0));
+                } else {
+                    lb.insts.push(LirInst.make(.ConstI64, dst_v, VREG_NONE, VREG_NONE, 0));
+                }
+            }
+        },
+        .WorkgroupSum, .WorkgroupMax, .WorkgroupMin,
+        .SubgroupSum, .SubgroupMax, .SubgroupMin, .SubgroupBroadcast => {
+            if (args_len >= 1) {
+                let arg0 = kb.call_args[args_start as usize];
+                if (is_agg) {
+                    kir_store_operand_to_addr(kb, types, syms, sym_fields, sym_variants, local_vreg, local_is_ptr, local_slot, daddr, 0, ty, arg0, mut lb, mut next_vreg);
+                } else if (dst_v != VREG_NONE) {
+                    let v = kir_op_to_vreg(kb, types, syms, sym_fields, sym_variants, local_vreg, local_is_ptr, local_slot, arg0, mut lb, mut next_vreg);
+                    lb.insts.push(LirInst.make(.Copy, dst_v, v, VREG_NONE, 0));
+                }
+            }
+        },
+        _ => {},
+    }
+}

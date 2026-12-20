@@ -1,0 +1,706 @@
+import "std/fmt";
+
+// CUDA PTX emitter: statement lowering, `workgroup.*` / `subgroup.*` reductions
+// & ballot, fragment assignments, `@inline` helper expansion, and `.func` calls.
+// Ported from `bootstrap/src/ptx_emit.c`.
+
+fn ptx_fragment_assign(
+    p: mut PtxCtx,
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    b: KirBody,
+    dst: KirPlace,
+    rv: KirRvalue,
+    scratch: u32
+) bool {
+    if (dst.base_kind != .Local) { return false; }
+    if (dst.nproj > 0) {
+        if (!ptx_indexed(mut p, types, syms, sym_fields, sym_variants, b, dst)) { return false; }
+        let sp = ptx_place_space(p, types, b, dst.base);
+        let ar = ptx_addr_reg(p, types, b, dst.base);
+        for (i in 0..4 as u32) {
+            match (rv) {
+                .Use(u) => {
+                    if (!ptx_fragment_lane(mut p, types, syms, sym_fields, sym_variants, b, u.op, i, scratch)) { return false; }
+                },
+                .Aggregate(ag) => {
+                    if (ag.fields_len != 4) { return false; }
+                    if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[(ag.fields_start as usize) + (i as usize)], scratch)) { return false; }
+                },
+                _ => return false,
+            }
+            ptx_puts(mut p.out, fmt.str("  st.{}.b32 [{}+{}], r{};\n", sp, ar, i * 4, scratch));
+        }
+        return true;
+    }
+    let dl = dst.base;
+    if let (.GpuOp(go) = rv) {
+        if (go.op == .SubgroupSum && go.args_len == 1) {
+            let src = b.call_args[go.args_start as usize];
+            let spl = match (src) { .Copy(c) => c.place, .Move(mv) => mv.place, _ => return false };
+            if (spl.base_kind != .Local || spl.nproj != 0) { return false; }
+            ptx_puts(mut p.out, "  { .reg .b32 mask, rem, lane, bit, peer, orig<4>; .reg .pred p;\n");
+            if (!p.helper && p.in_sg_uniform) {
+                ptx_puts(mut p.out, "    bar.warp.sync wmask;\n    mov.b32 mask, wmask;\n");
+            } else {
+                ptx_puts(mut p.out, "    activemask.b32 mask;\n");
+            }
+            for (lane in 0..4 as u32) {
+                ptx_puts(mut p.out, fmt.str("    mov.b32 orig{}, v{}_{}; mov.b32 v{}_{}, orig{};\n", lane, spl.base, lane, dl, lane, lane));
+            }
+            ptx_puts(mut p.out, "    setp.ne.u32 p, mask, 0xffffffff; @p bra.uni $part;\n");
+            let deltas = [5]u32{ 16, 8, 4, 2, 1 };
+            for (di in 0..5 as usize) {
+                for (lane in 0..4 as u32) {
+                    ptx_puts(mut p.out, fmt.str("    shfl.sync.bfly.b32 peer, v{}_{}, {}, 31, mask; add.rn.f32 v{}_{}, v{}_{}, peer;\n", dl, lane, deltas[di], dl, lane, dl, lane));
+                }
+            }
+            ptx_puts(mut p.out, "    bra.uni $done;\n  $part: mov.b32 rem, mask; bfind.u32 lane, rem;\n");
+            for (lane in 0..4 as u32) {
+                ptx_puts(mut p.out, fmt.str("    shfl.sync.idx.b32 v{}_{}, orig{}, lane, 31, mask;\n", dl, lane, lane));
+            }
+            ptx_puts(mut p.out, "    shl.b32 bit, 1, lane; xor.b32 rem, rem, bit; setp.eq.u32 p, rem, 0; @p bra.uni $done;\n  $loop: bfind.u32 lane, rem;\n");
+            for (lane in 0..4 as u32) {
+                ptx_puts(mut p.out, fmt.str("    shfl.sync.idx.b32 peer, orig{}, lane, 31, mask; add.rn.f32 v{}_{}, v{}_{}, peer;\n", lane, dl, lane, dl, lane));
+            }
+            ptx_puts(mut p.out, "    shl.b32 bit, 1, lane; xor.b32 rem, rem, bit; setp.ne.u32 p, rem, 0; @p bra.uni $loop;\n  $done: }\n");
+            return true;
+        }
+    }
+    for (i in 0..4 as u32) {
+        match (rv) {
+            .Use(u) => {
+                if (!ptx_fragment_lane(mut p, types, syms, sym_fields, sym_variants, b, u.op, i, scratch)) { return false; }
+            },
+            .Aggregate(ag) => {
+                if (ag.fields_len != 4) { return false; }
+                if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[(ag.fields_start as usize) + (i as usize)], scratch)) { return false; }
+            },
+            _ => return false,
+        }
+        ptx_puts(mut p.out, fmt.str("  mov.b32 v{}_{}, r{};\n", dl, i, scratch));
+    }
+    return true;
+}
+
+fn ptx_emit_math_call(
+    p: mut PtxCtx,
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    b: KirBody,
+    mi: str,
+    args_start: u32,
+    args_len: u32,
+    scratch: u32
+) bool {
+    let a0 = args_start as usize;
+    if (args_len == 1) {
+        if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0], scratch)) { return false; }
+        if (mi == "exp") {
+            ptx_puts(mut p.out, fmt.str("  mul.rn.f32 r{}, r{}, 0f3fb8aa3b;\n  ex2.approx.f32 r{}, r{};\n", scratch, scratch, scratch, scratch));
+        } else if (mi == "log") {
+            ptx_puts(mut p.out, fmt.str("  lg2.approx.f32 r{}, r{};\n  mul.rn.f32 r{}, r{}, 0f3f317218;\n", scratch, scratch, scratch, scratch));
+        } else {
+            ptx_puts(mut p.out, fmt.str("  {} r{}, r{};\n", mi, scratch, scratch));
+        }
+        return true;
+    }
+    if (args_len == 2) {
+        ptx_puts(mut p.out, "  {\n  .reg .b32 _ma, _mb;\n");
+        if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0], scratch)) { return false; }
+        ptx_puts(mut p.out, fmt.str("  mov.b32 _ma, r{};\n", scratch));
+        if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 1], scratch)) { return false; }
+        ptx_puts(mut p.out, fmt.str("  mov.b32 _mb, r{};\n", scratch));
+        if (mi == "copysign") {
+            ptx_puts(mut p.out, fmt.str("  copysign.f32 r{}, _mb, _ma;\n  }}\n", scratch));
+        } else if (mi == "pow") {
+            ptx_puts(mut p.out, fmt.str(
+                "  .reg .f32 _p; .reg .pred _pz;\n  setp.eq.f32 _pz, _mb, 0f00000000;\n  lg2.approx.f32 _p, _ma;\n  mul.rn.f32 _p, _p, _mb;\n  ex2.approx.f32 _p, _p;\n  selp.f32 r{}, 0f3f800000, _p, _pz;\n  }}\n", scratch));
+        } else {
+            ptx_puts(mut p.out, fmt.str("  {} r{}, _ma, _mb;\n  }}\n", mi, scratch));
+        }
+        return true;
+    }
+    if (args_len == 3) {
+        ptx_puts(mut p.out, "  {\n  .reg .b32 _ma, _mb, _mc;\n");
+        if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0], scratch)) { return false; }
+        ptx_puts(mut p.out, fmt.str("  mov.b32 _ma, r{};\n", scratch));
+        if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 1], scratch)) { return false; }
+        ptx_puts(mut p.out, fmt.str("  mov.b32 _mb, r{};\n", scratch));
+        if (!ptx_operand(mut p, types, syms, sym_fields, sym_variants, b, b.call_args[a0 + 2], scratch)) { return false; }
+        ptx_puts(mut p.out, fmt.str("  mov.b32 _mc, r{};\n", scratch));
+        ptx_puts(mut p.out, fmt.str("  {} r{}, _ma, _mb, _mc;\n  }}\n", mi, scratch));
+        return true;
+    }
+    return false;
+}
+
+fn ptx_store_scalar_dst(p: mut PtxCtx, types: TypeStore, syms: []Symbol, sym_fields: []SymField, sym_variants: []SymVariant, b: KirBody, dest: KirPlace, reg: u32) bool {
+    let t = types.underlying(dest.ty);
+    if (dest.base_kind != .Local) { return false; }
+    if (ptx_half_pair(types, t)) {
+        if (dest.nproj == 0) {
+            if (b.locals[dest.base as usize].is_workgroup) {
+                ptx_puts(mut p.out, fmt.str("  st.shared.b32 [wg{}_{}], r{};\n", p.site, dest.base, reg));
+            } else {
+                ptx_puts(mut p.out, fmt.str("  mov.b32 r{}, r{};\n", dest.base, reg));
+            }
+        } else if (ptx_indexed(mut p, types, syms, sym_fields, sym_variants, b, dest)) {
+            ptx_puts(mut p.out, fmt.str("  st.{}.b32 [{}], r{};\n", ptx_place_space(p, types, b, dest.base), ptx_addr_reg(p, types, b, dest.base), reg));
+        } else {
+            return false;
+        }
+        return true;
+    }
+    if (dest.nproj == 0) {
+        if (b.locals[dest.base as usize].is_workgroup) {
+            ptx_puts(mut p.out, fmt.str("  st.shared.{} [wg{}_{}], {}{};\n", ptx_memory_type(types, t), p.site, dest.base, ptx_bank(types, t), reg));
+        } else {
+            ptx_puts(mut p.out, fmt.str("  mov.b{} {}{}, {}{};\n", ptx_width(types, t), ptx_bank(types, t), dest.base, ptx_bank(types, t), reg));
+        }
+    } else if (ptx_indexed(mut p, types, syms, sym_fields, sym_variants, b, dest)) {
+        ptx_puts(mut p.out, fmt.str("  st.{}.{} [{}], {}{};\n", ptx_place_space(p, types, b, dest.base), ptx_memory_type(types, t), ptx_addr_reg(p, types, b, dest.base), ptx_bank(types, t), reg));
+    } else {
+        return false;
+    }
+    return true;
+}
+
+fn ptx_inline_call(
+    p: mut PtxCtx,
+    kir: KirModule,
+    checked: CheckedProgram,
+    prog: Program,
+    caller: KirBody,
+    callee_fn: u32,
+    args_start: u32,
+    args_len: u32,
+    dst: KirPlace
+) bool {
+    let fi = callee_fn as usize;
+    if (fi >= kir.bodies.len()) { return false; }
+    let np = kir.bodies[fi].num_params;
+    if (kir.bodies[fi].param_locals.len() > 0 || args_len != np) { return false; }
+    let scratch = caller.locals.len() as u32;
+    let site = p.next_site;
+    p.next_site += 1;
+    let a0 = args_start as usize;
+
+    ptx_puts(mut p.out, "  {\n");
+    for (i in 1..(np + 1)) {
+        let param = kir.bodies[fi].locals[i as usize];
+        if (param.by_pointer) { return false; }
+        let arg_op = caller.call_args[a0 + ((i - 1) as usize)];
+        let pt = kir.types.underlying(param.ty);
+        if (kir.types.items[pt as usize].kind == .Slice) {
+            let sl = ptx_slice_op_local(kir.types, caller, arg_op) ?? return false;
+            ptx_puts(mut p.out, fmt.str(
+                "  .reg .b64 in{}_{}, size{}_{};\n  mov.b64 in{}_{}, d{};\n  mov.b64 size{}_{}, len{};\n",
+                site, i, site, i, site, i, sl, site, i, sl));
+        } else if (ptx_fragment_type(kir.types, pt)) {
+            for (lane in 0..4 as u32) {
+                if (!ptx_fragment_lane(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], caller, arg_op, lane, scratch)) { return false; }
+                ptx_puts(mut p.out, fmt.str("  .reg .b32 in{}_{}_{}; mov.b32 in{}_{}_{}, r{};\n", site, i, lane, site, i, lane, scratch));
+            }
+        } else {
+            if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], caller, arg_op, scratch)) { return false; }
+            let w = ptx_width(kir.types, pt);
+            ptx_puts(mut p.out, fmt.str("  .reg .b{} in{}_{};\n  mov.b{} in{}_{}, {}{};\n", w, site, i, w, site, i, ptx_bank(kir.types, pt), scratch));
+        }
+    }
+
+    let ret_ty = kir.types.underlying(dst.ty);
+    let vector_result = ptx_fragment_type(kir.types, ret_ty);
+    if (vector_result) {
+        ptx_puts(mut p.out, fmt.str("  .reg .b32 result{}_<4>;\n", site));
+    } else if (ret_ty != TY_VOID && ret_ty != TY_NEVER) {
+        ptx_puts(mut p.out, fmt.str("  .reg .b{} result{};\n", ptx_width(kir.types, ret_ty), site));
+    }
+    let hn = kir.bodies[fi].locals.len() + 2;
+    ptx_puts(mut p.out, fmt.str("  {{\n  .reg .b32 r<{}>;\n  .reg .b64 d<{}>, len<{}>;\n", hn, hn, hn));
+    for (i in 1..(np + 1)) {
+        let pt = kir.types.underlying(kir.bodies[fi].locals[i as usize].ty);
+        if (kir.types.items[pt as usize].kind == .Slice) {
+            ptx_puts(mut p.out, fmt.str("  mov.b64 d{}, in{}_{};\n  mov.b64 len{}, size{}_{};\n", i, site, i, i, site, i));
+        } else if (!ptx_fragment_type(kir.types, pt)) {
+            ptx_puts(mut p.out, fmt.str("  mov.b{} {}{}, in{}_{};\n", ptx_width(kir.types, pt), ptx_bank(kir.types, pt), i, site, i));
+        }
+    }
+
+    var callee_ctx = PtxCtx.new(p.helper, p.target_sm, p.cur_sg_max, p.cur_tid_max);
+    callee_ctx.site = site;
+    callee_ctx.next_site = p.next_site;
+    callee_ctx.in_sg_uniform = p.in_sg_uniform;
+    callee_ctx.uses_tile_storage = p.uses_tile_storage;
+    ptx_init_bounds_tables(mut callee_ctx, kir.bodies[fi]);
+    for (i in 1..(np + 1)) {
+        let pt = kir.types.underlying(kir.bodies[fi].locals[i as usize].ty);
+        if (kir.types.items[pt as usize].kind == .Slice) {
+            let arg_op = caller.call_args[a0 + ((i - 1) as usize)];
+            if let (sl = ptx_slice_op_local(kir.types, caller, arg_op)) {
+                if ((sl as usize) < p.shared_slice.len() && p.shared_slice[sl as usize]) {
+                    callee_ctx.shared_slice[i as usize] = true;
+                }
+            }
+        }
+    }
+    let ok = ptx_blocks(mut callee_ctx, kir, checked, prog, callee_fn);
+    p.next_site = callee_ctx.next_site;
+    if (callee_ctx.uses_tile_storage) { p.uses_tile_storage = true; }
+    ptx_put_bytes(mut p.out, callee_ctx.out[..]);
+    if (!ok) { return false; }
+
+    ptx_puts(mut p.out, fmt.str("inline_end{}:\n  }}\n", site));
+    if (vector_result) {
+        if (dst.base_kind != .Local || dst.nproj != 0) { return false; }
+        for (lane in 0..4 as u32) {
+            ptx_puts(mut p.out, fmt.str("  mov.b32 v{}_{}, result{}_{};\n", dst.base, lane, site, lane));
+        }
+    } else if (ret_ty != TY_VOID && ret_ty != TY_NEVER) {
+        ptx_puts(mut p.out, fmt.str("  mov.b{} {}{}, result{};\n", ptx_width(kir.types, ret_ty), ptx_bank(kir.types, ret_ty), scratch, site));
+        if (!ptx_store_scalar_dst(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], caller, dst, scratch)) { return false; }
+    }
+    ptx_puts(mut p.out, "  }\n");
+    return true;
+}
+
+fn ptx_call_term(
+    p: mut PtxCtx,
+    kir: KirModule,
+    checked: CheckedProgram,
+    prog: Program,
+    b: KirBody,
+    callee_fn: u32,
+    args_start: u32,
+    args_len: u32,
+    dst: KirPlace
+) bool {
+    let scratch = b.locals.len() as u32;
+    let a0 = args_start as usize;
+    let ret_ty = kir.types.underlying(dst.ty);
+
+    if (args_len == 0 && ptx_is_std_target_fn(kir, checked, prog, callee_fn, "ptx_sm")) {
+        ptx_puts(mut p.out, fmt.str("  mov.u32 r{}, {};\n", scratch, p.target_sm));
+        return ptx_store_scalar_dst(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, dst, scratch);
+    }
+    if (args_len == 0 && ptx_is_std_target_fn(kir, checked, prog, callee_fn, "metal_version")) {
+        ptx_puts(mut p.out, fmt.str("  mov.u32 r{}, 0;\n", scratch));
+        return ptx_store_scalar_dst(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, dst, scratch);
+    }
+    if (args_len == 1 && ptx_is_std_math_fn(kir, checked, prog, callee_fn, "decode_e4m3x2")) {
+        if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, b.call_args[a0], scratch)) { return false; }
+        ptx_puts(mut p.out, fmt.str("  {{ .reg .b16 e2; cvt.u16.u32 e2, r{}; cvt.rn.f16x2.e4m3x2 r{}, e2; }}\n", scratch, scratch));
+        return ptx_store_scalar_dst(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, dst, scratch);
+    }
+    if (args_len == 2 && ptx_is_std_math_fn(kir, checked, prog, callee_fn, "dot_i8x4")) {
+        if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, b.call_args[a0], scratch) ||
+            !ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, b.call_args[a0 + 1], scratch + 1)) { return false; }
+        ptx_puts(mut p.out, fmt.str("  dp4a.s32.s32 r{}, r{}, r{}, 0;\n", scratch, scratch, scratch + 1));
+        return ptx_store_scalar_dst(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, dst, scratch);
+    }
+    if (args_len == 4 && ptx_is_std_math_fn(kir, checked, prog, callee_fn, "pack_s8x4")) {
+        ptx_puts(mut p.out, "  { .reg .b32 x, trunc, tail, step; .reg .b16 byte<4>; .reg .b8 packed<4>; .reg .pred adjust;\n");
+        for (i in 0..4 as u32) {
+            if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, b.call_args[a0 + (i as usize)], scratch)) { return false; }
+            ptx_puts(mut p.out, fmt.str(
+                "  mov.b32 x, r{}; cvt.rzi.sat.s8.f32 byte{}, x; cvt.s32.s8 trunc, byte{};\n  cvt.rn.f32.s32 tail, trunc; sub.rn.f32 tail, x, tail; abs.f32 tail, tail;\n  setp.ge.f32 adjust, tail, 0f3f000000; shr.s32 step, x, 31; or.b32 step, step, 1;\n  @adjust add.s32 trunc, trunc, step; cvt.sat.s8.s32 byte{}, trunc; cvt.u8.u16 packed{}, byte{};\n",
+                scratch, i, i, i, i, i));
+        }
+        ptx_puts(mut p.out, fmt.str("  mov.b32 r{}, {{packed0,packed1,packed2,packed3}}; }}\n", scratch));
+        return ptx_store_scalar_dst(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, dst, scratch);
+    }
+    if let (mi = ptx_math_instruction(kir, checked, prog, callee_fn, args_len, ret_ty)) {
+        if (!ptx_emit_math_call(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, mi, args_start, args_len, scratch)) { return false; }
+        return ptx_store_scalar_dst(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, dst, scratch);
+    }
+
+    let fi = callee_fn as usize;
+    if (fi >= kir.bodies.len()) { return false; }
+    let csid = kir.bodies[fi].sym_id;
+    let is_inl = csid != SYM_NONE && (csid as usize) < checked.syms.len() && checked.syms[csid as usize].is_inline;
+    // Also inline helpers that take/return tiles, slices, fragments, or void (since `.func` only supports scalar ABI).
+    var force_inline = is_inl || ret_ty == TY_VOID || ptx_scalar(kir.types, ret_ty) == null;
+    if (!force_inline) {
+        for (i in 1..(kir.bodies[fi].num_params + 1)) {
+            let pt = kir.types.underlying(kir.bodies[fi].locals[i as usize].ty);
+            if (ptx_scalar(kir.types, pt) == null || kir.bodies[fi].locals[i as usize].by_pointer) {
+                force_inline = true;
+                break;
+            }
+        }
+    }
+    if (force_inline) {
+        return ptx_inline_call(mut p, kir, checked, prog, b, callee_fn, args_start, args_len, dst);
+    }
+
+    // Separate `.func` call with retval[16] status protocol
+    ptx_puts(mut p.out, "  {\n");
+    for (i in 0..(args_len as usize)) {
+        let arg_op = b.call_args[a0 + i];
+        let at = kir.types.underlying(arg_op.value_type());
+        if (ptx_scalar(kir.types, at) == null ||
+            !ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, arg_op, scratch)) { return false; }
+        let w = ptx_width(kir.types, at);
+        ptx_puts(mut p.out, fmt.str("  .reg .b{} argv{};\n  mov.b{} argv{}, {}{};\n", w, i + 1, w, i + 1, ptx_bank(kir.types, at), scratch));
+    }
+    let ret_p = if (p.helper) "cretval" else "retval";
+    let arg_p = if (p.helper) "carg" else "arg";
+    let live_p = if (p.helper) "c_live_n" else "_live_n";
+    let stat_p = if (p.helper) "c_status" else "_status";
+    ptx_puts(mut p.out, fmt.str("  ld.param.u64 addr, [status];\n  .param .align 8 .b8 {}[16];\n", ret_p));
+    for (i in 0..(args_len as usize)) {
+        let at = kir.types.underlying(b.call_args[a0 + i].value_type());
+        ptx_puts(mut p.out, fmt.str("  .param .b{} {}{};\n", ptx_width(kir.types, at), arg_p, i + 1));
+    }
+    ptx_puts(mut p.out, fmt.str("  .param .b32 {};\n  .param .u64 {};\n", live_p, stat_p));
+    for (i in 0..(args_len as usize)) {
+        let at = kir.types.underlying(b.call_args[a0 + i].value_type());
+        ptx_puts(mut p.out, fmt.str("  st.param.b{} [{}{}], argv{};\n", ptx_width(kir.types, at), arg_p, i + 1, i + 1));
+    }
+    ptx_puts(mut p.out, fmt.str("  st.param.b32 [{}], live_n;\n  st.param.u64 [{}], addr;\n", live_p, stat_p));
+    ptx_puts(mut p.out, fmt.str("  call ({}), helper{}, (", ret_p, callee_fn));
+    for (i in 0..(args_len as usize)) {
+        if (i > 0) { ptx_puts(mut p.out, ", "); }
+        ptx_puts(mut p.out, fmt.str("{}{}", arg_p, i + 1));
+    }
+    if (args_len > 0) { ptx_puts(mut p.out, ", "); }
+    ptx_puts(mut p.out, fmt.str("{}, {});\n  ld.param.b{} {}{}, [{}+0];\n  {{ .reg .b32 hfail; ld.param.b32 hfail, [{}+8]; setp.ne.u32 pred, hfail, 0; }}\n  @pred bra bounds_error;\n  }}\n",
+        live_p, stat_p, ptx_width(kir.types, ret_ty), ptx_bank(kir.types, ret_ty), scratch, ret_p, ret_p));
+    return ptx_store_scalar_dst(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, dst, scratch);
+}
+
+fn ptx_statement(p: mut PtxCtx, kir: KirModule, checked: CheckedProgram, b: KirBody, st: KirStmt) bool {
+    let a = b.locals.len() as u32;
+    let bv = a + 1;
+    match (st.kind) {
+        .ScopeDrop(_), .Drop(_), .Kprint(_), .Panic(_) => return true,
+        .Barrier => {
+            ptx_puts(mut p.out, "  bar.sync 0;\n");
+            return true;
+        },
+        .CheckBounds(cb) => {
+            if (kir.types.underlying(cb.index.value_type()) != TY_USIZE || kir.types.underlying(cb.len.value_type()) != TY_USIZE) { return false; }
+            if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, cb.index, a) ||
+                !ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, cb.len, bv)) { return false; }
+            ptx_puts(mut p.out, fmt.str("  setp.ge.u64 pred, d{}, d{};\n  @pred bra bounds_error;\n", a, bv));
+            return true;
+        },
+        .Assign(asgn) => {
+            let dst = asgn.dst;
+            let t = kir.types.underlying(dst.ty);
+            // Tile ops (both GpuOp and BuiltinCall tile_load*/tile_store)
+            if let (top = gpu_tile_op_from_rvalue(asgn.rvalue)) {
+                let (t_ty, t_as) = match (asgn.rvalue) {
+                    .GpuOp(go) => (go.ty, go.args_start),
+                    .BuiltinCall(bc) => (bc.ty, bc.args_start),
+                    _ => (TY_VOID, 0 as u32),
+                };
+                return ptx_tile_op(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, dst, top, t_ty, t_as);
+            }
+            if let (.GpuOp(go) = asgn.rvalue) {
+                if (go.op == .SubgroupBarrier) {
+                    if (!p.helper) { ptx_puts(mut p.out, "  bar.warp.sync wmask;\n"); }
+                    return true;
+                }
+            }
+            // Reject narrow integer arithmetic (only Use, Cast to/from f16/i8 allowed)
+            if (t == TY_U8 || ptx_narrow_storage(kir.types, t)) {
+                let ok_narrow = match (asgn.rvalue) {
+                    .Use(_) => true,
+                    .Cast(_) => t == TY_F16 || t == TY_I8,
+                    _ => false,
+                };
+                if (!ok_narrow) { return false; }
+            }
+            match (asgn.rvalue) {
+                .Binary(bin) => {
+                    if (ptx_narrow_storage(kir.types, bin.lhs.value_type()) || kir.types.underlying(bin.lhs.value_type()) == TY_U8) { return false; }
+                },
+                .Unary(un) => {
+                    if (ptx_narrow_storage(kir.types, un.val.value_type())) { return false; }
+                },
+                _ => {},
+            }
+            // Half-pair (f16x2)
+            if (ptx_half_pair(kir.types, t)) {
+                match (asgn.rvalue) {
+                    .ZeroValue => {
+                        ptx_puts(mut p.out, fmt.str("  mov.b32 r{}, 0x0;\n", a));
+                    },
+                    .Aggregate(ag) => {
+                        if (ag.fields_len != 2) { return false; }
+                        if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, b.call_args[ag.fields_start as usize], a) ||
+                            !ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, b.call_args[(ag.fields_start as usize) + 1], bv)) { return false; }
+                        ptx_puts(mut p.out, fmt.str("  {{ .reg .b16 lo, hi; cvt.u16.u32 lo, r{}; cvt.u16.u32 hi, r{}; mov.b32 r{}, {{lo,hi}}; }}\n", a, bv, a));
+                    },
+                    .Use(u) => {
+                        if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, u.op, a)) { return false; }
+                    },
+                    _ => return false,
+                }
+                return ptx_store_scalar_dst(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, dst, a);
+            }
+            // Tile copy
+            if (dst.base_kind == .Local && dst.nproj == 0 && ptx_tile_local(kir.types, b, dst.base)) {
+                if let (.Use(u) = asgn.rvalue) {
+                    if let (src_l = ptx_bare_tile_op(kir.types, b, u.op)) {
+                        let dk = ptx_tile_reg_kind(p, dst.base);
+                        if (dk != PTX_TREG_NONE && dk == ptx_tile_reg_kind(p, src_l)) {
+                            if (dst.base != src_l) {
+                                let nregs = ptx_tile_nregs(p, kir.types, b, dst.base);
+                                for (k in 0..nregs) { ptx_puts(mut p.out, fmt.str("  mov.b32 tr{}_{}, tr{}_{};\n", dst.base, k, src_l, k)); }
+                            }
+                            return true;
+                        }
+                        let src_slot = ptx_tile_slot(p, src_l);
+                        let dst_slot = ptx_tile_slot(p, dst.base);
+                        if (src_slot == dst_slot) { return true; }
+                        let lay = kir_type_layout_v(kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], dst.ty);
+                        ptx_puts(mut p.out, fmt.str(
+                            "  {{ .reg .u32 lane, wid, idx; .reg .u64 bs, bd, off, ps, pd; .reg .b16 v16; .reg .pred lp;\n    mov.u32 lane, %laneid; shr.u32 wid, linear_tid, 5;\n    mov.u64 bs, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 bs, bs, off;\n    mov.u64 bd, tile{}_{}; mul.wide.u32 off, wid, {}; add.u64 bd, bd, off;\n    mov.u32 idx, lane;\n$tclp: setp.ge.u32 lp, idx, {}; @lp bra $tcd;\n    mul.wide.u32 off, idx, 2; add.u64 ps, bs, off; add.u64 pd, bd, off;\n    ld.shared.b16 v16, [ps]; st.shared.b16 [pd], v16;\n    add.u32 idx, idx, 32; bra $tclp;\n$tcd: bar.warp.sync 0xffffffff; }}\n",
+                            p.site, src_slot, lay.size, p.site, dst_slot, lay.size, lay.size / 2));
+                        return true;
+                    }
+                }
+                return false;
+            }
+            // Local array copy / zero-init / aggregate init
+            if (dst.base_kind == .Local && dst.nproj == 0 && ptx_local_array(kir.types, b, dst.base)) {
+                let at = kir.types.items[t as usize];
+                let et = kir.types.underlying(at.a);
+                let n_el = at.n;
+                let elay = kir_type_layout_v(kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], et);
+                let esz = elay.size;
+                match (asgn.rvalue) {
+                    .Use(u) => {
+                        if let (src_l = ptx_bare_loc_array_op(kir.types, b, u.op)) {
+                            let eb = (esz * 8) as u32;
+                            ptx_puts(mut p.out, fmt.str(
+                                "  {{ .reg .u32 i; .reg .u64 bs, bd, off, ps, pd; .reg .b{} vel; .reg .pred lp;\n    mov.u64 bs, loc{}_{}; mov.u64 bd, loc{}_{}; mov.u32 i, 0;\n$lac: setp.ge.u32 lp, i, {}; @lp bra $lad;\n    mul.wide.u32 off, i, {}; add.u64 ps, bs, off; add.u64 pd, bd, off;\n    ld.local.b{} vel, [ps]; st.local.b{} [pd], vel; add.u32 i, i, 1; bra $lac;\n$lad: }}\n",
+                                eb, p.site, src_l, p.site, dst.base, n_el, esz, eb, eb));
+                            return true;
+                        }
+                    },
+                    .ZeroValue => {
+                        ptx_puts(mut p.out, fmt.str(
+                            "  {{ .reg .u32 i; .reg .u64 bd, off, pd; .reg .pred lp;\n    mov.u64 bd, loc{}_{}; mov.u32 i, 0;\n$lar: setp.ge.u32 lp, i, {}; @lp bra $lard;\n    mul.wide.u32 off, i, {}; add.u64 pd, bd, off;\n    st.local.{} [pd], 0; add.u32 i, i, 1; bra $lar;\n$lard: }}\n",
+                            p.site, dst.base, n_el, esz, ptx_memory_type(kir.types, et)));
+                        return true;
+                    },
+                    .Aggregate(ag) => {
+                        if (ag.fields_len == 0) {
+                            ptx_puts(mut p.out, fmt.str(
+                                "  {{ .reg .u32 i; .reg .u64 bd, off, pd; .reg .pred lp;\n    mov.u64 bd, loc{}_{}; mov.u32 i, 0;\n$lar: setp.ge.u32 lp, i, {}; @lp bra $lard;\n    mul.wide.u32 off, i, {}; add.u64 pd, bd, off;\n    st.local.{} [pd], 0; add.u32 i, i, 1; bra $lar;\n$lard: }}\n",
+                                p.site, dst.base, n_el, esz, ptx_memory_type(kir.types, et)));
+                            return true;
+                        }
+                        if ((ag.fields_len as u64) == n_el) {
+                            for (i in 0..(n_el as usize)) {
+                                if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, b.call_args[(ag.fields_start as usize) + i], a)) { return false; }
+                                ptx_puts(mut p.out, fmt.str("  {{ .reg .u64 pd; mov.u64 pd, loc{}_{}; add.u64 pd, pd, {}; st.local.{} [pd], {}{}; }}\n",
+                                    p.site, dst.base, (i as u64) * esz, ptx_memory_type(kir.types, et), ptx_bank(kir.types, et), a));
+                            }
+                            return true;
+                        }
+                    },
+                    _ => {},
+                }
+                return false;
+            }
+            // Fragment (f32x4 / i32x4)
+            if (ptx_fragment_type(kir.types, t)) {
+                return ptx_fragment_assign(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, dst, asgn.rvalue, a);
+            }
+            // Slice creation & slice copy
+            if (kir.types.items[t as usize].kind == .Slice && dst.base_kind == .Local && dst.nproj == 0 && ptx_slice_local(kir.types, b, dst.base)) {
+                match (asgn.rvalue) {
+                    .Slice(sl) => {
+                        if (sl.place.base_kind != .Local || sl.place.nproj != 0) { return false; }
+                        let src_ty = kir.types.underlying(sl.place.ty);
+                        let src_ti = kir.types.items[src_ty as usize];
+                        let stride = ptx_element_layout(kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], src_ti.a) ?? return false;
+                        if let (lo = sl.lo) {
+                            if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, lo, a)) { return false; }
+                        } else {
+                            ptx_puts(mut p.out, fmt.str("  mov.b64 d{}, 0x0;\n", a));
+                        }
+                        if let (hi = sl.hi) {
+                            if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, hi, bv)) { return false; }
+                            if (sl.inclusive) { ptx_puts(mut p.out, fmt.str("  add.u64 d{}, d{}, 1;\n", bv, bv)); }
+                        } else if (src_ti.kind == .Array) {
+                            ptx_puts(mut p.out, fmt.str("  mov.b64 d{}, {};\n", bv, ptx_hex_u64(src_ti.n)));
+                        } else {
+                            ptx_puts(mut p.out, fmt.str("  mov.b64 d{}, len{};\n", bv, sl.place.base));
+                        }
+                        if (b.locals[sl.place.base as usize].is_workgroup && src_ti.kind == .Array) {
+                            ptx_puts(mut p.out, fmt.str("  mov.u64 d{}, wg{}_{};\n  mad.lo.u64 d{}, d{}, {}, d{};\n  sub.u64 len{}, d{}, d{};\n",
+                                dst.base, p.site, sl.place.base, dst.base, a, stride, dst.base, dst.base, bv, a));
+                            if ((dst.base as usize) < p.shared_slice.len()) { p.shared_slice[dst.base as usize] = true; }
+                            return true;
+                        }
+                        if (ptx_slice_local(kir.types, b, sl.place.base) && src_ti.kind == .Slice) {
+                            ptx_puts(mut p.out, fmt.str("  mad.lo.u64 d{}, d{}, {}, d{};\n  sub.u64 len{}, d{}, d{};\n",
+                                dst.base, a, stride, sl.place.base, dst.base, bv, a));
+                            if ((sl.place.base as usize) < p.shared_slice.len() && p.shared_slice[sl.place.base as usize] && (dst.base as usize) < p.shared_slice.len()) {
+                                p.shared_slice[dst.base as usize] = true;
+                            }
+                            return true;
+                        }
+                        return false;
+                    },
+                    .Use(u) => {
+                        let sl = ptx_slice_op_local(kir.types, b, u.op) ?? return false;
+                        ptx_puts(mut p.out, fmt.str("  mov.b64 d{}, d{};\n  mov.b64 len{}, len{};\n", dst.base, sl, dst.base, sl));
+                        if ((sl as usize) < p.shared_slice.len() && p.shared_slice[sl as usize] && (dst.base as usize) < p.shared_slice.len()) {
+                            p.shared_slice[dst.base as usize] = true;
+                        }
+                        return true;
+                    },
+                    _ => return false,
+                }
+            }
+
+            if (ptx_scalar(kir.types, t) == null) { return false; }
+            match (asgn.rvalue) {
+                .ZeroValue => {
+                    ptx_puts(mut p.out, fmt.str("  mov.b{} {}{}, 0x0;\n", ptx_width(kir.types, t), ptx_bank(kir.types, t), a));
+                },
+                .Use(u) => {
+                    if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, u.op, a)) { return false; }
+                },
+                .Len(l) => {
+                    let oty = kir.types.underlying(l.op.value_type());
+                    let oti = kir.types.items[oty as usize];
+                    if (oti.kind == .Array || oti.kind == .Vector) {
+                        ptx_puts(mut p.out, fmt.str("  mov.b64 d{}, {};\n", a, ptx_hex_u64(oti.n)));
+                    } else if (oti.kind == .Slice) {
+                        let sl = ptx_slice_op_local(kir.types, b, l.op) ?? return false;
+                        ptx_puts(mut p.out, fmt.str("  mov.b64 d{}, len{};\n", a, sl));
+                    } else {
+                        return false;
+                    }
+                },
+                .Binary(bin) => {
+                    if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, bin.lhs, a)) { return false; }
+                    if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, bin.rhs, bv)) { return false; }
+                    if (!ptx_binary(mut p, kir.types, bin.op, bin.lhs.value_type(), a, bv)) { return false; }
+                },
+                .Cast(c) => {
+                    if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, c.val, a)) { return false; }
+                    if (!ptx_convert(mut p, kir.types, c.val.value_type(), c.dst, false, a)) { return false; }
+                },
+                .Unary(un) => {
+                    if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, un.val, a)) { return false; }
+                    let sc = ptx_scalar(kir.types, t) ?? return false;
+                    let w = ptx_width(kir.types, t);
+                    let r = ptx_bank(kir.types, t);
+                    if (un.op == .Bang) { ptx_puts(mut p.out, fmt.str("  xor.b32 r{}, r{}, 1;\n", a, a)); }
+                    else if (un.op == .Tilde) { ptx_puts(mut p.out, fmt.str("  not.b{} {}{}, {}{};\n", w, r, a, r, a)); }
+                    else if (un.op == .Minus) { ptx_puts(mut p.out, fmt.str("  neg.{}{} {}{}, {}{};\n", if (sc.bytes()[0] == b'f') "f" else "s", w, r, a, r, a)); }
+                    else { return false; }
+                },
+                .BuiltinCall(bc) => {
+                    var bname = bc.name;
+                    if (bname.starts_with("pending_")) { bname = bname.slice_bytes_from(8); }
+                    else if (bname.starts_with("math_")) { bname = bname.slice_bytes_from(5); }
+                    if (bname == "bitcast" && bc.args_len == 1) {
+                        let a0 = b.call_args[bc.args_start as usize];
+                        if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, a0, a)) { return false; }
+                        if (!ptx_convert(mut p, kir.types, a0.value_type(), bc.ty, true, a)) { return false; }
+                    } else if (t == TY_F32) {
+                        let mi = ptx_math_name_to_inst(bname, bc.args_len) ?? return false;
+                        if (!ptx_emit_math_call(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, mi, bc.args_start, bc.args_len, a)) { return false; }
+                    } else {
+                        return false;
+                    }
+                },
+                .GpuOp(go) => {
+                    match (go.op) {
+                        .WgIdX => { ptx_puts(mut p.out, fmt.str("  {{ .reg .u32 g; mov.u32 g, %ctaid.x; cvt.u64.u32 d{}, g; }}\n", a)); },
+                        .WgIdY => { ptx_puts(mut p.out, fmt.str("  {{ .reg .u32 g; mov.u32 g, %ctaid.y; cvt.u64.u32 d{}, g; }}\n", a)); },
+                        .WgIdZ => { ptx_puts(mut p.out, fmt.str("  {{ .reg .u32 g; mov.u32 g, %ctaid.z; cvt.u64.u32 d{}, g; }}\n", a)); },
+                        .WgLocalIdX => { ptx_puts(mut p.out, fmt.str("  {{ .reg .u32 g; mov.u32 g, %tid.x; cvt.u64.u32 d{}, g; }}\n", a)); },
+                        .WgLocalIdY => { ptx_puts(mut p.out, fmt.str("  {{ .reg .u32 g; mov.u32 g, %tid.y; cvt.u64.u32 d{}, g; }}\n", a)); },
+                        .WgLocalIdZ => { ptx_puts(mut p.out, fmt.str("  {{ .reg .u32 g; mov.u32 g, %tid.z; cvt.u64.u32 d{}, g; }}\n", a)); },
+                        .WgSizeX => { ptx_puts(mut p.out, fmt.str("  {{ .reg .u32 g; mov.u32 g, %ntid.x; cvt.u64.u32 d{}, g; }}\n", a)); },
+                        .WgSizeY => { ptx_puts(mut p.out, fmt.str("  {{ .reg .u32 g; mov.u32 g, %ntid.y; cvt.u64.u32 d{}, g; }}\n", a)); },
+                        .WgSizeZ => { ptx_puts(mut p.out, fmt.str("  {{ .reg .u32 g; mov.u32 g, %ntid.z; cvt.u64.u32 d{}, g; }}\n", a)); },
+                        .WgLocalIndex => {
+                            ptx_puts(mut p.out, fmt.str(
+                                "  {{ .reg .u32 tx, ty, tz, nx, ny, lin;\n    mov.u32 tx, %tid.x; mov.u32 ty, %tid.y; mov.u32 tz, %tid.z;\n    mov.u32 nx, %ntid.x; mov.u32 ny, %ntid.y;\n    mad.lo.u32 lin, tz, ny, ty; mad.lo.u32 lin, lin, nx, tx;\n    cvt.u64.u32 d{}, lin; }}\n", a));
+                        },
+                        .SgLane => { ptx_puts(mut p.out, fmt.str("  mov.u32 r{}, %laneid;\n", a)); },
+                        .SgIndex => {
+                            ptx_puts(mut p.out, fmt.str(
+                                "  {{ .reg .u32 tx, ty, tz, nx, ny, lin;\n    mov.u32 tx, %tid.x; mov.u32 ty, %tid.y; mov.u32 tz, %tid.z;\n    mov.u32 nx, %ntid.x; mov.u32 ny, %ntid.y;\n    mad.lo.u32 lin, tz, ny, ty; mad.lo.u32 lin, lin, nx, tx;\n    shr.u32 r{}, lin, 5; }}\n", a));
+                        },
+                        .WgSubgroupCount => {
+                            ptx_puts(mut p.out, fmt.str(
+                                "  {{ .reg .u32 x, y, z; mov.u32 x, %ntid.x; mov.u32 y, %ntid.y; mov.u32 z, %ntid.z;\n    mul.lo.u32 x, x, y; mad.lo.u32 x, x, z, 31; shr.u32 r{}, x, 5; }}\n", a));
+                        },
+                        .SgSize => { ptx_puts(mut p.out, fmt.str("  mov.u32 r{}, WARP_SZ;\n", a)); },
+                        .SubgroupCount, .SubgroupPrefixCount => {
+                            if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, b.call_args[go.args_start as usize], a)) { return false; }
+                            ptx_puts(mut p.out, "  { .reg .b32 amask, mask; .reg .pred sel;\n");
+                            if (!p.helper && p.in_sg_uniform) {
+                                ptx_puts(mut p.out, "    bar.warp.sync wmask;\n    mov.b32 amask, wmask;\n");
+                            } else {
+                                ptx_puts(mut p.out, "    activemask.b32 amask;\n");
+                            }
+                            ptx_puts(mut p.out, fmt.str("    setp.ne.u32 sel, r{}, 0;\n    vote.sync.ballot.b32 mask, sel, amask;\n", a));
+                            if (go.op == .SubgroupPrefixCount) {
+                                ptx_puts(mut p.out, "    .reg .b32 lo; mov.u32 lo, %lanemask_lt; and.b32 mask, mask, lo;\n");
+                            }
+                            ptx_puts(mut p.out, fmt.str("    popc.b32 r{}, mask; }}\n", a));
+                        },
+                        .SubgroupBroadcast => {
+                            if (go.args_len != 2) { return false; }
+                            if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, b.call_args[go.args_start as usize], a) ||
+                                !ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, b.call_args[(go.args_start as usize) + 1], bv)) { return false; }
+                            ptx_puts(mut p.out, "  { .reg .b32 amask, bit, first, src; .reg .pred live;\n");
+                            if (!p.helper && p.in_sg_uniform) {
+                                ptx_puts(mut p.out, "    bar.warp.sync wmask;\n    mov.b32 amask, wmask;\n");
+                            } else {
+                                ptx_puts(mut p.out, "    activemask.b32 amask;\n");
+                            }
+                            ptx_puts(mut p.out, fmt.str(
+                                "    shr.u32 bit, amask, r{}; and.b32 bit, bit, 1;\n    setp.ne.u32 live, bit, 0; brev.b32 first, amask; bfind.u32 first, first;\n    sub.u32 first, 31, first; selp.b32 src, r{}, first, live;\n    shfl.sync.idx.b32 r{}, r{}, src, 31, amask; }}\n", bv, bv, a, a));
+                        },
+                        .SubgroupSum, .SubgroupMax, .SubgroupMin => {
+                            if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, b.call_args[go.args_start as usize], a)) { return false; }
+                            let ins = if (t == TY_F32) (if (go.op == .SubgroupSum) "add.rn.f32" else if (go.op == .SubgroupMax) "max.f32" else "min.f32")
+                                else if (t == TY_U32) (if (go.op == .SubgroupSum) "add.u32" else if (go.op == .SubgroupMax) "max.u32" else "min.u32")
+                                else if (t == TY_I32) (if (go.op == .SubgroupSum) "add.s32" else if (go.op == .SubgroupMax) "max.s32" else "min.s32")
+                                else return false;
+                            let mask_init = if (!p.helper && p.in_sg_uniform) " bar.warp.sync wmask; mov.b32 mask, wmask;" else " activemask.b32 mask;";
+                            ptx_puts(mut p.out, fmt.str(
+                                "  {{ .reg .b32 mask, rem, lane, bit, peer, orig; .reg .pred p;\n    mov.b32 orig, r{};{}\n    setp.ne.u32 p, mask, 0xffffffff; @p bra.uni $spart;\n    shfl.sync.bfly.b32 peer, r{}, 16, 31, mask; {} r{}, r{}, peer;\n    shfl.sync.bfly.b32 peer, r{}, 8, 31, mask; {} r{}, r{}, peer;\n    shfl.sync.bfly.b32 peer, r{}, 4, 31, mask; {} r{}, r{}, peer;\n    shfl.sync.bfly.b32 peer, r{}, 2, 31, mask; {} r{}, r{}, peer;\n    shfl.sync.bfly.b32 peer, r{}, 1, 31, mask; {} r{}, r{}, peer;\n    bra.uni $sdone;\n  $spart: mov.b32 rem, mask; bfind.u32 lane, rem;\n    shfl.sync.idx.b32 r{}, orig, lane, 31, mask;\n    shl.b32 bit, 1, lane; xor.b32 rem, rem, bit;\n    setp.eq.u32 p, rem, 0; @p bra.uni $sdone;\n  $sloop: bfind.u32 lane, rem;\n    shfl.sync.idx.b32 peer, orig, lane, 31, mask; {} r{}, r{}, peer;\n    shl.b32 bit, 1, lane; xor.b32 rem, rem, bit;\n    setp.ne.u32 p, rem, 0; @p bra.uni $sloop;\n  $sdone: }}\n",
+                                a, mask_init, a, ins, a, a, a, ins, a, a, a, ins, a, a, a, ins, a, a, a, ins, a, a,
+                                a, ins, a, a));
+                        },
+                        .WorkgroupSum, .WorkgroupMax, .WorkgroupMin => {
+                            if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, b.call_args[go.args_start as usize], a)) { return false; }
+                            let ins = if (t == TY_F32) (if (go.op == .WorkgroupSum) "add.rn.f32" else if (go.op == .WorkgroupMax) "max.f32" else "min.f32")
+                                else if (t == TY_U32) (if (go.op == .WorkgroupSum) "add.u32" else if (go.op == .WorkgroupMax) "max.u32" else "min.u32")
+                                else if (t == TY_I32) (if (go.op == .WorkgroupSum) "add.s32" else if (go.op == .WorkgroupMax) "max.s32" else "min.s32")
+                                else return false;
+                            let mask_init = if (!p.helper) " bar.warp.sync wmask; mov.b32 mask, wmask;" else " activemask.b32 mask;";
+                            ptx_puts(mut p.out, fmt.str(
+                                "  {{ .reg .b32 mask, rem, lane, bit, peer, orig, ltid, warp, sa, idx; .reg .pred p, ok;\n    mov.b32 orig, r{};{}\n    setp.ne.u32 p, mask, 0xffffffff; @p bra.uni $wpart;\n    shfl.sync.bfly.b32 peer, r{}, 16, 31, mask; {} r{}, r{}, peer;\n    shfl.sync.bfly.b32 peer, r{}, 8, 31, mask; {} r{}, r{}, peer;\n    shfl.sync.bfly.b32 peer, r{}, 4, 31, mask; {} r{}, r{}, peer;\n    shfl.sync.bfly.b32 peer, r{}, 2, 31, mask; {} r{}, r{}, peer;\n    shfl.sync.bfly.b32 peer, r{}, 1, 31, mask; {} r{}, r{}, peer;\n    bra.uni $wdone;\n  $wpart: mov.b32 rem, mask; bfind.u32 lane, rem;\n    shfl.sync.idx.b32 r{}, orig, lane, 31, mask;\n    shl.b32 bit, 1, lane; xor.b32 rem, rem, bit;\n    setp.eq.u32 p, rem, 0; @p bra.uni $wdone;\n  $wloop: bfind.u32 lane, rem;\n    shfl.sync.idx.b32 peer, orig, lane, 31, mask; {} r{}, r{}, peer;\n    shl.b32 bit, 1, lane; xor.b32 rem, rem, bit;\n    setp.ne.u32 p, rem, 0; @p bra.uni $wloop;\n  $wdone:\n    mov.u32 ltid, linear_tid; and.b32 lane, ltid, 31; shr.u32 warp, ltid, 5;\n    mov.u32 sa, wgr{}; mad.lo.u32 sa, warp, 4, sa;\n    setp.eq.u32 ok, lane, 0; @ok st.shared.b32 [sa], r{}; bar.sync 0;\n    mov.u32 sa, wgr{}; ld.shared.b32 r{}, [sa]; mov.u32 idx, 32;\n  $wgr_l: setp.ge.u32 p, idx, live_n; @p bra.uni $wgr_d;\n    add.u32 sa, sa, 4; ld.shared.b32 peer, [sa]; {} r{}, r{}, peer;\n    add.u32 idx, idx, 32; bra.uni $wgr_l;\n  $wgr_d: bar.sync 0; }}\n",
+                                a, mask_init, a, ins, a, a, a, ins, a, a, a, ins, a, a, a, ins, a, a, a, ins, a, a,
+                                a, ins, a, a, p.site, a, p.site, a, ins, a, a));
+                        },
+                        _ => return false,
+                    }
+                },
+                _ => return false,
+            }
+            return ptx_store_scalar_dst(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], b, dst, a);
+        },
+        _ => return false,
+    }
+}

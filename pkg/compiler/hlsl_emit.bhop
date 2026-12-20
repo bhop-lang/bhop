@@ -1,0 +1,513 @@
+import "std/fmt";
+
+// D3D12 HLSL compute shader emitter for scalar maps (`BHOP_MAP_U32`, `BHOP_MAP_F32`)
+// and indexed `f32` slice kernels (`BHOP_SLICE_F32`), ported from `bootstrap/src/hlsl_emit.c`.
+// The host selects the physical workgroup shape (`TX`, `TY`, `TZ`, optional `WIDTH`)
+// when preparing a D3D12 pipeline.
+
+fn hlsl_hex_u32(v: u32) str {
+    let digits = "0123456789abcdef";
+    var out = List[u8].with_capacity(8);
+    var sh: u32 = 28;
+    while (true) {
+        out.push(digits.bytes()[((v >> sh) & 0xF) as usize]);
+        if (sh == 0) { break; }
+        sh -= 4;
+    }
+    return str.from_utf8(out[..]) catch "00000000";
+}
+
+fn hlsl_push_str(out: mut List[u8], s: str) {
+    for (b in s.bytes()) { out.push(b); }
+}
+
+fn hlsl_place(out: mut List[u8], b: KirBody, q: KirPlace) bool {
+    if (q.base_kind != .Local) { return false; }
+    if (q.nproj == 0) {
+        hlsl_push_str(mut out, fmt.str("v{}", q.base));
+        return true;
+    }
+    if (q.nproj != 1 || q.base == 0 || q.base > b.num_params) { return false; }
+    let idx = b.projs[q.first_proj as usize];
+    if (idx.kind != .Index) { return false; }
+    hlsl_push_str(mut out, fmt.str("buf{}[(uint)v{}]", q.base, idx.a));
+    return true;
+}
+
+fn hlsl_operand(out: mut List[u8], b: KirBody, types: TypeStore, op: KirOperand) bool {
+    match (op) {
+        .ConstInt(c) => {
+            let u = types.underlying(c.ty);
+            if (u == TY_F32) {
+                let bits = (i64_bits(c.val) & 0xFFFFFFFF) as u32;
+                hlsl_push_str(mut out, fmt.str("asfloat(0x{}u)", hlsl_hex_u32(bits)));
+                return true;
+            }
+            if (u == TY_BOOL) {
+                hlsl_push_str(mut out, if (c.val != 0) "true" else "false");
+                return true;
+            }
+            if (u == TY_I32) {
+                hlsl_push_str(mut out, fmt.str("{}", c.val));
+                return true;
+            }
+            if (c.val < 0) { return false; }
+            let mag = i64_bits(c.val);
+            if (u == TY_USIZE && types.underlying(b.ret_ty) == TY_VOID) {
+                hlsl_push_str(mut out, fmt.str("{}ull", mag));
+                return true;
+            }
+            if (mag > 0xFFFFFFFF) { return false; }
+            hlsl_push_str(mut out, fmt.str("{}u", mag as u32));
+            return true;
+        },
+        .ConstBool(cb) => {
+            hlsl_push_str(mut out, if (cb.val) "true" else "false");
+            return true;
+        },
+        .Copy(c) => return hlsl_place(mut out, b, c.place),
+        .Move(m) => return hlsl_place(mut out, b, m.place),
+    }
+}
+
+fn hlsl_binary_op(op: TokKind) ?str {
+    return match (op) {
+        .Plus, .PlusPct => "+",
+        .Minus, .MinusPct => "-",
+        .Star, .StarPct => "*",
+        .Pipe => "|",
+        .Caret => "^",
+        .Amp => "&",
+        _ => null,
+    };
+}
+
+fn hlsl_cmp_op(op: TokKind) ?str {
+    return match (op) {
+        .EqEq => " == ",
+        .BangEq => " != ",
+        .Lt => " < ",
+        .LtEq => " <= ",
+        .Gt => " > ",
+        .GtEq => " >= ",
+        _ => null,
+    };
+}
+
+fn hlsl_reduction_name(op: KirGpuOp) ?str {
+    return match (op) {
+        .WorkgroupSum => "sum",
+        .WorkgroupMax => "max",
+        .WorkgroupMin => "min",
+        _ => null,
+    };
+}
+
+fn hlsl_emit_reduction(out: mut List[u8], op: KirGpuOp) {
+    let name = hlsl_reduction_name(op) ?? return;
+    hlsl_push_str(mut out, fmt.str(
+        "KScalar group_{}(KScalar value, uint local) {{\n  scratch[local] = value; GroupMemoryBarrierWithGroupSync();\n  for (uint n = TX*TY*TZ; n > 1; n = (n+1)/2) {{\n    uint half_n = (n+1)/2;\n    if (local < n-half_n) {{\n",
+        name));
+    if (op == .WorkgroupSum) {
+        hlsl_push_str(mut out, "      scratch[local] += scratch[local+half_n];\n");
+    } else {
+        hlsl_push_str(mut out, fmt.str("      scratch[local] = {}(scratch[local], scratch[local+half_n]);\n", name));
+    }
+    hlsl_push_str(mut out, "    }\n    GroupMemoryBarrierWithGroupSync();\n  }\n  KScalar result = scratch[0]; GroupMemoryBarrierWithGroupSync(); return result; }\n");
+}
+
+fn hlsl_stmt(out: mut List[u8], b: KirBody, types: TypeStore, st: KirStmt, slices: u32) bool {
+    match (st.kind) {
+        .ScopeDrop(_) => return true,
+        .CheckBounds(cb) => {
+            if (slices == 0) { return false; }
+            hlsl_push_str(mut out, "if (");
+            if (!hlsl_operand(mut out, b, types, cb.index)) { return false; }
+            hlsl_push_str(mut out, " >= ");
+            if (!hlsl_operand(mut out, b, types, cb.len)) { return false; }
+            hlsl_push_str(mut out, ") { InterlockedOr(status[0], 1); return; }\n");
+            return true;
+        },
+        .Barrier => {
+            if (slices != 0) { return false; }
+            hlsl_push_str(mut out, "GroupMemoryBarrierWithGroupSync();\n");
+            return true;
+        },
+        .Assign(a) => {
+            if (a.dst.base_kind != .Local) { return false; }
+            let dst_u = types.underlying(a.dst.ty);
+            if (slices == 0 && dst_u == TY_USIZE && !(a.rvalue is .GpuOp) && !(a.rvalue is .Use)) { return false; }
+            if let (.Cast(c) = a.rvalue) {
+                let src_u = types.underlying(c.src);
+                let c_dst_u = types.underlying(c.dst);
+                if (slices != 0 && src_u == TY_F32 && c_dst_u == TY_I32) {
+                    hlsl_push_str(mut out, "if (!(");
+                    if (!hlsl_operand(mut out, b, types, c.val)) { return false; }
+                    hlsl_push_str(mut out, " >= -2147483648.0 && ");
+                    if (!hlsl_operand(mut out, b, types, c.val)) { return false; }
+                    hlsl_push_str(mut out, " < 2147483648.0)) { InterlockedOr(status[0], 2); return; }\n");
+                }
+                if (slices != 0 && src_u == TY_I32 && c_dst_u == TY_USIZE) {
+                    hlsl_push_str(mut out, "if (");
+                    if (!hlsl_operand(mut out, b, types, c.val)) { return false; }
+                    hlsl_push_str(mut out, " < 0) { InterlockedOr(status[0], 2); return; }\n");
+                }
+            }
+            if (!hlsl_place(mut out, b, a.dst)) { return false; }
+            hlsl_push_str(mut out, " = ");
+            match (a.rvalue) {
+                .Use(u) => {
+                    if (!hlsl_operand(mut out, b, types, u.op)) { return false; }
+                },
+                .Len(l) => {
+                    if (slices == 0) { return false; }
+                    let q = match (l.op) { .Copy(c) => c.place, .Move(m) => m.place, _ => return false };
+                    if (q.base_kind != .Local || q.nproj != 0 || q.base == 0 || q.base > slices) { return false; }
+                    hlsl_push_str(mut out, fmt.str("word({})", q.base - 1));
+                },
+                .Cast(c) => {
+                    let src_u = types.underlying(c.src);
+                    let c_dst_u = types.underlying(c.dst);
+                    if (slices != 0 &&
+                        ((c_dst_u == TY_F32 && (src_u == TY_I32 || src_u == TY_USIZE)) ||
+                         (c_dst_u == TY_I32 && src_u == TY_F32) ||
+                         (c_dst_u == TY_USIZE && src_u == TY_I32))) {
+                        hlsl_push_str(mut out, if (c_dst_u == TY_F32) "float(" else if (c_dst_u == TY_I32) "int(" else "uint64_t(");
+                        if (!hlsl_operand(mut out, b, types, c.val)) { return false; }
+                        hlsl_push_str(mut out, ")");
+                    } else if (slices == 0 && src_u == TY_USIZE && dst_u == TY_U32) {
+                        if (!hlsl_operand(mut out, b, types, c.val)) { return false; }
+                    } else {
+                        return false;
+                    }
+                },
+                .Unary(u) => {
+                    if (slices != 0 && u.op == .Minus && types.underlying(u.ty) == TY_F32) {
+                        hlsl_push_str(mut out, "-");
+                        if (!hlsl_operand(mut out, b, types, u.val)) { return false; }
+                    } else if (slices != 0 && u.op == .Tilde) {
+                        hlsl_push_str(mut out, "~");
+                        if (!hlsl_operand(mut out, b, types, u.val)) { return false; }
+                    } else {
+                        return false;
+                    }
+                },
+                .Binary(bin) => {
+                    let bty = types.underlying(bin.ty);
+                    if (slices != 0 && bin.op == .Percent && bty == TY_USIZE) {
+                        if let (.ConstInt(ci) = bin.rhs) {
+                            if (ci.val <= 0) { return false; }
+                            if (!hlsl_operand(mut out, b, types, bin.lhs)) { return false; }
+                            hlsl_push_str(mut out, " % ");
+                            if (!hlsl_operand(mut out, b, types, bin.rhs)) { return false; }
+                        } else {
+                            return false;
+                        }
+                    } else if (slices != 0 && bin.op == .Slash && bty == TY_F32) {
+                        if (!hlsl_operand(mut out, b, types, bin.lhs)) { return false; }
+                        hlsl_push_str(mut out, " / ");
+                        if (!hlsl_operand(mut out, b, types, bin.rhs)) { return false; }
+                    } else if let (cop = hlsl_cmp_op(bin.op)) {
+                        if (slices == 0) { return false; }
+                        if (!hlsl_operand(mut out, b, types, bin.lhs)) { return false; }
+                        hlsl_push_str(mut out, cop);
+                        if (!hlsl_operand(mut out, b, types, bin.rhs)) { return false; }
+                    } else if let (bop = hlsl_binary_op(bin.op)) {
+                        if (!hlsl_operand(mut out, b, types, bin.lhs)) { return false; }
+                        hlsl_push_str(mut out, fmt.str(" {} ", bop));
+                        if (!hlsl_operand(mut out, b, types, bin.rhs)) { return false; }
+                    } else {
+                        return false;
+                    }
+                },
+                .BuiltinCall(bc) => {
+                    if (slices == 0 || types.underlying(bc.ty) != TY_F32) { return false; }
+                    var mfn: ?str = null;
+                    if (bc.name == "pending_abs" || bc.name == "abs") { mfn = "abs"; }
+                    else if (bc.name == "pending_sqrt" || bc.name == "math_sqrt") { mfn = "sqrt"; }
+                    else if (bc.name == "pending_sin" || bc.name == "math_sin") { mfn = "sin"; }
+                    else if (bc.name == "pending_cos" || bc.name == "math_cos") { mfn = "cos"; }
+                    else if (bc.name == "pending_exp" || bc.name == "math_exp") { mfn = "exp"; }
+                    else if (bc.name == "pending_atan2" || bc.name == "math_atan2") { mfn = "atan2"; }
+                    let fn_name = mfn ?? return false;
+                    let want_args: u32 = if (fn_name == "atan2") 2 else 1;
+                    if (bc.args_len != want_args) { return false; }
+                    hlsl_push_str(mut out, fmt.str("{}(", fn_name));
+                    for (ai in 0..(bc.args_len as usize)) {
+                        if (ai > 0) { hlsl_push_str(mut out, ","); }
+                        let aop = b.call_args[(bc.args_start as usize) + ai];
+                        if (types.underlying(aop.value_type()) != TY_F32) { return false; }
+                        if (!hlsl_operand(mut out, b, types, aop)) { return false; }
+                    }
+                    hlsl_push_str(mut out, ")");
+                },
+                .GpuOp(go) => {
+                    if (slices != 0) { return false; }
+                    match (go.op) {
+                        .WgIdX => hlsl_push_str(mut out, "group.x"),
+                        .WgIdY => hlsl_push_str(mut out, "group.y"),
+                        .WgIdZ => hlsl_push_str(mut out, "group.z"),
+                        .WgLocalIdX => hlsl_push_str(mut out, "pos.x"),
+                        .WgLocalIdY => hlsl_push_str(mut out, "pos.y"),
+                        .WgLocalIdZ => hlsl_push_str(mut out, "pos.z"),
+                        .WgLocalIndex => hlsl_push_str(mut out, "local"),
+                        .WgSizeX => hlsl_push_str(mut out, "TX"),
+                        .WgSizeY => hlsl_push_str(mut out, "TY"),
+                        .WgSizeZ => hlsl_push_str(mut out, "TZ"),
+                        .WgSubgroupCount => hlsl_push_str(mut out, "wave_count"),
+                        .SgIndex => hlsl_push_str(mut out, "wave_index"),
+                        .SgSize => hlsl_push_str(mut out, "WaveGetLaneCount()"),
+                        .SgLane => hlsl_push_str(mut out, "WaveGetLaneIndex()"),
+                        .WorkgroupSum, .WorkgroupMax, .WorkgroupMin => {
+                            if (dst_u != types.underlying(b.ret_ty) || go.args_len != 1) { return false; }
+                            let rname = hlsl_reduction_name(go.op) ?? return false;
+                            hlsl_push_str(mut out, fmt.str("group_{}(", rname));
+                            if (!hlsl_operand(mut out, b, types, b.call_args[go.args_start as usize])) { return false; }
+                            hlsl_push_str(mut out, ", local)");
+                        },
+                        .SubgroupSum, .SubgroupMax, .SubgroupMin => {
+                            if (go.args_len != 1) { return false; }
+                            let wfn = if (go.op == .SubgroupSum) "WaveActiveSum(" else if (go.op == .SubgroupMin) "WaveActiveMin(" else "WaveActiveMax(";
+                            hlsl_push_str(mut out, wfn);
+                            if (!hlsl_operand(mut out, b, types, b.call_args[go.args_start as usize])) { return false; }
+                            hlsl_push_str(mut out, ")");
+                        },
+                        _ => return false,
+                    }
+                },
+                _ => return false,
+            }
+            hlsl_push_str(mut out, ";\n");
+            return true;
+        },
+        _ => return false,
+    }
+}
+
+fn hlsl_std_math_call(out: mut List[u8], kir: KirModule, checked: CheckedProgram, prog: Program, b: KirBody, cl_fn: u32, args_start: u32, args_len: u32, dst: KirPlace) bool {
+    if ((cl_fn as usize) >= kir.bodies.len()) { return false; }
+    let callee_sym = kir.bodies[cl_fn as usize].sym_id;
+    if (callee_sym == SYM_NONE || (callee_sym as usize) >= checked.syms.len()) { return false; }
+    let csym = checked.syms[callee_sym as usize];
+    if ((csym.mod_id as usize) >= prog.modules.len()) { return false; }
+    if (prog.modules[csym.mod_id as usize].import_path != "std/math") { return false; }
+    let name = csym.name;
+    let want_args: u32 = if (name == "atan2") 2 else if (name == "sqrt" || name == "abs" || name == "sin" || name == "cos" || name == "exp") 1 else return false;
+    if (args_len != want_args || kir.types.underlying(dst.ty) != TY_F32) { return false; }
+    if (!hlsl_place(mut out, b, dst)) { return false; }
+    hlsl_push_str(mut out, fmt.str(" = {}(", name));
+    for (ai in 0..(args_len as usize)) {
+        if (ai > 0) { hlsl_push_str(mut out, ","); }
+        let aop = b.call_args[(args_start as usize) + ai];
+        if (kir.types.underlying(aop.value_type()) != TY_F32) { return false; }
+        if (!hlsl_operand(mut out, b, kir.types, aop)) { return false; }
+    }
+    hlsl_push_str(mut out, ");\n");
+    return true;
+}
+
+fn hlsl_emit_slices(kir: KirModule, checked: CheckedProgram, prog: Program, b: KirBody) ?KernelPayload {
+    var slices: u32 = 0;
+    while (slices < b.num_params) {
+        let lt = kir.types.items[kir.types.underlying(b.locals[(slices + 1) as usize].ty) as usize];
+        if (lt.kind != .Slice || kir.types.underlying(lt.a) != TY_F32) { break; }
+        slices += 1;
+    }
+    if (slices == 0 || slices > 8 || slices >= b.num_params || b.explicit_geometry) { return null; }
+    let params = b.num_params - slices - 1;
+    if (params > 12 || kir.types.underlying(b.locals[b.num_params as usize].ty) != TY_USIZE) { return null; }
+    for (i in 1..((b.num_params as usize) + 1)) {
+        let l = b.locals[i];
+        let lu = kir.types.underlying(l.ty);
+        if (l.by_pointer || ((i as u32) > slices && lu != TY_USIZE && lu != TY_F32)) { return null; }
+    }
+
+    var out = List[u8].new();
+    for (i in 1..((slices as usize) + 1)) {
+        hlsl_push_str(mut out, fmt.str("RWStructuredBuffer<float> buf{} : register(u{});\n", i, i - 1));
+    }
+    hlsl_push_str(mut out, fmt.str("RWStructuredBuffer<uint> status : register(u{});\n", slices));
+    hlsl_push_str(mut out, "cbuffer Grid : register(b0) { uint4 words[9]; };\n");
+    hlsl_push_str(mut out, "uint word(uint i) { return words[i/4][i%4]; }\n");
+    hlsl_push_str(mut out, "#ifdef WIDTH\n[WaveSize(WIDTH)]\n#endif\n");
+    hlsl_push_str(mut out, "[numthreads(TX,TY,TZ)] void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex) {\n");
+    hlsl_push_str(mut out, "uint64_t id = (uint64_t(group.y)*word(33)+group.x)*(TX*TY*TZ)+local;\n");
+    hlsl_push_str(mut out, "if (id >= word(32)) return;\n");
+
+    for (i in ((slices as usize) + 1)..b.locals.len()) {
+        let l = b.locals[i];
+        let t = kir.types.underlying(l.ty);
+        if ((t != TY_USIZE && t != TY_F32 && t != TY_BOOL && t != TY_I32) || l.is_workgroup) { return null; }
+        let tname = if (t == TY_USIZE) "uint64_t" else if (t == TY_BOOL) "bool" else if (t == TY_I32) "int" else "precise float";
+        hlsl_push_str(mut out, fmt.str("{} v{}", tname, i));
+        if ((i as u32) == b.num_params) {
+            hlsl_push_str(mut out, " = id");
+        } else if ((i as u32) < b.num_params) {
+            let w = 8 + 2 * ((i as u32) - slices - 1);
+            if (t == TY_F32) {
+                hlsl_push_str(mut out, fmt.str(" = asfloat(word({}))", w));
+            } else {
+                hlsl_push_str(mut out, fmt.str(" = uint64_t(word({})) | (uint64_t(word({})) << 32)", w, w + 1));
+            }
+        }
+        hlsl_push_str(mut out, ";\n");
+    }
+
+    var branching = false;
+    for (bb in b.blocks) {
+        if (bb.term is .Branch) { branching = true; break; }
+    }
+    if (branching) {
+        hlsl_push_str(mut out, "uint block = 0; [loop] while (true) { switch (block) {\n");
+    }
+    var block: usize = 0;
+    for (step in 0..b.blocks.len()) {
+        if (branching) {
+            block = step;
+            hlsl_push_str(mut out, fmt.str("case {}:\n", block));
+        }
+        if (block >= b.blocks.len()) { return null; }
+        for (st in b.blocks[block].stmts) {
+            if (!hlsl_stmt(mut out, b, kir.types, st, slices)) { return null; }
+        }
+        match (b.blocks[block].term) {
+            .Return => {
+                if (!branching) { break; }
+                hlsl_push_str(mut out, "return;\n");
+            },
+            .Branch(br) => {
+                hlsl_push_str(mut out, "block = ");
+                if (!hlsl_operand(mut out, b, kir.types, br.cond)) { return null; }
+                hlsl_push_str(mut out, fmt.str(" ? {} : {}; break;\n", br.true_bb, br.false_bb));
+            },
+            .Goto(g) => {
+                if ((g.target as usize) >= b.blocks.len()) { return null; }
+                block = g.target as usize;
+                if (branching) {
+                    hlsl_push_str(mut out, fmt.str("block = {}; break;\n", block));
+                } else if (step + 1 == b.blocks.len()) {
+                    return null;
+                }
+            },
+            .Call(cl) => {
+                if (cl.callee_extern != null) { return null; }
+                if (!hlsl_std_math_call(mut out, kir, checked, prog, b, cl.callee_fn, cl.args_start, cl.args_len, cl.dst)) { return null; }
+                if ((cl.next_bb as usize) >= b.blocks.len()) { return null; }
+                block = cl.next_bb as usize;
+                if (branching) {
+                    hlsl_push_str(mut out, fmt.str("block = {}; break;\n", block));
+                } else if (step + 1 == b.blocks.len()) {
+                    return null;
+                }
+            },
+            _ => return null,
+        }
+    }
+    if (branching) {
+        hlsl_push_str(mut out, "default: return; } }\n");
+    }
+    hlsl_push_str(mut out, "}\n");
+
+    return KernelPayload{
+        bytes = move out,
+        grid_dims = 1,
+        num_buffers = slices,
+        args_size = params * 8,
+        max_group_invocations = 0,
+        map_scalar = .SliceF32,
+    };
+}
+
+pub fn emit_hlsl_kernel(job: KernelJob, kir: KirModule, checked: CheckedProgram, prog: Program) KernelPayload ! KernelFailure {
+    let fi = job.fn_idx as usize;
+    if (!kir.bodies[fi].is_kernel || kir.bodies[fi].inherits_overflow) {
+        fail .Unsupported("D3D12 entry must be a kernel fn");
+    }
+    let ret_u = kir.types.underlying(kir.bodies[fi].ret_ty);
+    if (ret_u == TY_VOID) {
+        if let (payload = hlsl_emit_slices(kir, checked, prog, kir.bodies[fi])) {
+            return move payload;
+        }
+        fail .Unsupported("unsupported signature or operation in an indexed D3D12 kernel");
+    }
+    if (kir.bodies[fi].num_params != 1 || (ret_u != TY_U32 && ret_u != TY_F32) ||
+        kir.types.underlying(kir.bodies[fi].locals[1].ty) != ret_u || kir.bodies[fi].locals[1].by_pointer) {
+        fail .Unsupported("D3D12 map kernels require fn(u32) u32 or fn(f32) f32");
+    }
+
+    var out = List[u8].new();
+    let fp = ret_u == TY_F32;
+    hlsl_push_str(mut out, fmt.str("RWStructuredBuffer<{}> data : register(u0);\n", if (fp) "float" else "uint"));
+
+    var number_waves = false;
+    var red_sum = false;
+    var red_max = false;
+    var red_min = false;
+    for (bb in kir.bodies[fi].blocks) {
+        for (st in bb.stmts) {
+            if let (.Assign(a) = st.kind) {
+                if let (.GpuOp(go) = a.rvalue) {
+                    if (go.op == .WorkgroupSum) { red_sum = true; }
+                    else if (go.op == .WorkgroupMax) { red_max = true; }
+                    else if (go.op == .WorkgroupMin) { red_min = true; }
+                    if (go.op == .WgSubgroupCount || go.op == .SgIndex) { number_waves = true; }
+                }
+            }
+        }
+    }
+    if (red_sum || red_max || red_min) {
+        hlsl_push_str(mut out, fmt.str("typedef {} KScalar;\ngroupshared KScalar scratch[TX*TY*TZ];\n", if (fp) "float" else "uint"));
+        if (red_sum) { hlsl_emit_reduction(mut out, .WorkgroupSum); }
+        if (red_max) { hlsl_emit_reduction(mut out, .WorkgroupMax); }
+        if (red_min) { hlsl_emit_reduction(mut out, .WorkgroupMin); }
+    }
+    if (number_waves) {
+        hlsl_push_str(mut out, "groupshared uint wave_count;\n");
+    }
+    hlsl_push_str(mut out, "cbuffer Grid : register(b0) { uint groups_x; uint groups_y; };\n");
+    hlsl_push_str(mut out, "#ifdef WIDTH\n[WaveSize(WIDTH)]\n#endif\n");
+    hlsl_push_str(mut out, "[numthreads(TX,TY,TZ)] void main(uint3 group : SV_GroupID, uint local : SV_GroupIndex, uint3 pos : SV_GroupThreadID) {\n");
+    hlsl_push_str(mut out, "uint index = ((group.z * groups_y + group.y) * groups_x + group.x) * (TX*TY*TZ) + local;\n");
+    if (number_waves) {
+        hlsl_push_str(mut out, "if (local == 0) wave_count = 0;\nGroupMemoryBarrierWithGroupSync();\n");
+        hlsl_push_str(mut out, "uint wave_index = 0;\nif (WaveIsFirstLane()) InterlockedAdd(wave_count, 1, wave_index);\n");
+        hlsl_push_str(mut out, "wave_index = WaveReadLaneFirst(wave_index);\nGroupMemoryBarrierWithGroupSync();\n");
+    }
+
+    for (i, l in kir.bodies[fi].locals) {
+        let ty = kir.types.underlying(l.ty);
+        if ((ty != TY_U32 && ty != TY_F32 && ty != TY_USIZE) || l.is_workgroup) {
+            fail .Unsupported("unsupported local type in D3D12 scalar map");
+        }
+        hlsl_push_str(mut out, fmt.str("{} v{} = {};\n", if (ty == TY_F32) "precise float" else "uint", i, if (i == 1) "data[index]" else "0"));
+    }
+
+    var block: usize = 0;
+    var step: usize = 0;
+    while (true) {
+        if (step >= kir.bodies[fi].blocks.len() || block >= kir.bodies[fi].blocks.len()) {
+            fail .Unsupported("unsupported control flow in D3D12 scalar map");
+        }
+        for (st in kir.bodies[fi].blocks[block].stmts) {
+            if (!hlsl_stmt(mut out, kir.bodies[fi], kir.types, st, 0)) {
+                fail .Unsupported("unsupported operation in D3D12 scalar map");
+            }
+        }
+        match (kir.bodies[fi].blocks[block].term) {
+            .Return => break,
+            .Goto(g) => { block = g.target as usize; },
+            _ => fail .Unsupported("unsupported control flow in D3D12 scalar map"),
+        }
+        step += 1;
+    }
+    hlsl_push_str(mut out, "data[index] = v0;\n}\n");
+
+    return KernelPayload{
+        bytes = move out,
+        grid_dims = 3,
+        num_buffers = 1,
+        args_size = 0,
+        max_group_invocations = 0,
+        map_scalar = if (fp) .F32 else .U32,
+    };
+}

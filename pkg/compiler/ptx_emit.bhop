@@ -1,0 +1,396 @@
+import "std/fmt";
+
+// CUDA PTX emitter: basic-block emission, helper `.func` emission, SM version
+// checking, and top-level `.visible .entry bhop_<name>` assembly.
+// Ported from `bootstrap/src/ptx_emit.c`.
+
+fn ptx_blocks(p: mut PtxCtx, kir: KirModule, checked: CheckedProgram, prog: Program, fn_idx: u32) bool {
+    let fi = fn_idx as usize;
+    p.tile_reg = ptx_analyze_tile_regs(p, kir.types, kir.bodies[fi]);
+    let (tslots, tslot_bytes) = ptx_color_tiles(p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], kir.bodies[fi]);
+    p.tile_slot = move tslots;
+
+    for (i in 0..kir.bodies[fi].locals.len()) {
+        let lt = kir.bodies[fi].locals[i].ty;
+        if (ptx_fragment_type(kir.types, lt)) {
+            ptx_puts(mut p.out, fmt.str("  .reg .b32 v{}_0, v{}_1, v{}_2, v{}_3;\n", i, i, i, i));
+        }
+        if (ptx_tile_reg_kind(p, i as u32) != PTX_TREG_NONE) {
+            let nregs = ptx_tile_nregs(p, kir.types, kir.bodies[fi], i as u32);
+            ptx_puts(mut p.out, fmt.str("  .reg .b32 tr{}_0", i));
+            for (ri in 1..nregs) { ptx_puts(mut p.out, fmt.str(", tr{}_{}", i, ri)); }
+            ptx_puts(mut p.out, ";\n");
+        }
+        if (kir.bodies[fi].locals[i].is_workgroup) {
+            let lay = kir_type_layout_v(kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], lt);
+            ptx_puts(mut p.out, fmt.str("  .shared .align 16 .b8 wg{}_{}[{}];\n", p.site, i, if (lay.size > 0) lay.size else 16));
+        } else if (ptx_local_array(kir.types, kir.bodies[fi], i as u32)) {
+            let lay = kir_type_layout_v(kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], lt);
+            ptx_puts(mut p.out, fmt.str("  .local .align 16 .b8 loc{}_{}[{}];\n", p.site, i, if (lay.size > 0) lay.size else 16));
+        }
+    }
+
+    if (tslot_bytes.len() > 0) { p.uses_tile_storage = true; }
+    for (s in 0..tslot_bytes.len()) {
+        ptx_puts(mut p.out, fmt.str("  .shared .align 16 .b8 tile{}_{}[{}];\n", p.site, s, tslot_bytes[s] * 8));
+    }
+
+    var need_wgr = false;
+    for (blk in kir.bodies[fi].blocks) {
+        if (need_wgr) { break; }
+        for (st in blk.stmts) {
+            if let (.Assign(a) = st.kind) {
+                if let (.GpuOp(go) = a.rvalue) {
+                    if (go.op.is_workgroup_reduction()) { need_wgr = true; break; }
+                }
+            }
+        }
+    }
+    if (need_wgr) {
+        ptx_puts(mut p.out, fmt.str("  .shared .align 4 .b32 wgr{}[32];\n", p.site));
+    }
+    if (tslot_bytes.len() > 0 || need_wgr) {
+        ptx_puts(mut p.out,
+            "  .reg .u32 linear_tid, lx, ly, lz, nx, ny;\n  mov.u32 lx, %tid.x; mov.u32 ly, %tid.y; mov.u32 lz, %tid.z;\n  mov.u32 nx, %ntid.x; mov.u32 ny, %ntid.y;\n  mad.lo.u32 linear_tid, lz, ny, ly; mad.lo.u32 linear_tid, linear_tid, nx, lx;\n");
+    }
+    if (p.site != 0) {
+        for (i in 1..(kir.bodies[fi].num_params + 1)) {
+            if (ptx_fragment_type(kir.types, kir.bodies[fi].locals[i as usize].ty)) {
+                for (lane in 0..4 as u32) {
+                    ptx_puts(mut p.out, fmt.str("  mov.b32 v{}_{}, in{}_{}_{};\n", i, lane, p.site, i, lane));
+                }
+            }
+        }
+    }
+
+    let (reach, const_cond) = ptx_compute_reachable(kir, checked, prog, kir.bodies[fi], p.target_sm);
+    let scratch = kir.bodies[fi].locals.len() as u32;
+    let saved_sg_uniform = p.in_sg_uniform;
+
+    for (bi in 0..kir.bodies[fi].blocks.len()) {
+        if (!reach[bi]) { continue; }
+        ptx_puts(mut p.out, fmt.str("bb{}_{}:\n", p.site, bi));
+        // Conservative subgroup uniformity: block 0 inherits caller's uniformity;
+        // other blocks may be divergent unless proven uniform.
+        p.in_sg_uniform = if (bi == 0) saved_sg_uniform else false;
+        for (st in kir.bodies[fi].blocks[bi].stmts) {
+            if (!ptx_statement(mut p, kir, checked, kir.bodies[fi], st)) { return false; }
+        }
+        match (kir.bodies[fi].blocks[bi].term) {
+            .Goto(g) => {
+                ptx_puts(mut p.out, fmt.str("  bra bb{}_{};\n", p.site, g.target));
+            },
+            .Call(cl) => {
+                if (cl.callee_extern != null) { return false; }
+                if (!ptx_call_term(mut p, kir, checked, prog, kir.bodies[fi], cl.callee_fn, cl.args_start, cl.args_len, cl.dst)) { return false; }
+                ptx_puts(mut p.out, fmt.str("  bra bb{}_{};\n", p.site, cl.next_bb));
+            },
+            .Branch(br) => {
+                if (const_cond[bi] == 1) {
+                    ptx_puts(mut p.out, fmt.str("  bra bb{}_{};\n", p.site, br.true_bb));
+                } else if (const_cond[bi] == 2) {
+                    ptx_puts(mut p.out, fmt.str("  bra bb{}_{};\n", p.site, br.false_bb));
+                } else {
+                    if (!ptx_operand(mut p, kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], kir.bodies[fi], br.cond, scratch)) { return false; }
+                    ptx_puts(mut p.out, fmt.str("  setp.ne.u32 pred, r{}, 0;\n  @pred bra bb{}_{};\n  bra bb{}_{};\n",
+                        scratch, p.site, br.true_bb, p.site, br.false_bb));
+                }
+            },
+            .Return => {
+                let rt = kir.types.underlying(kir.bodies[fi].locals[0].ty);
+                if (p.site != 0) {
+                    if (ptx_fragment_type(kir.types, rt)) {
+                        for (lane in 0..4 as u32) {
+                            ptx_puts(mut p.out, fmt.str("  mov.b32 result{}_{}, v0_{};\n", p.site, lane, lane));
+                        }
+                    } else if (rt != TY_VOID && rt != TY_NEVER) {
+                        ptx_puts(mut p.out, fmt.str("  mov.b{} result{}, {}{};\n", ptx_width(kir.types, rt), p.site, ptx_bank(kir.types, rt), 0));
+                    }
+                    ptx_puts(mut p.out, fmt.str("  bra inline_end{};\n", p.site));
+                } else if (p.helper) {
+                    ptx_puts(mut p.out, fmt.str("  st.param.b{} [retval+0], {}0;\n  st.param.b32 [retval+8], 0;\n  ret;\n",
+                        ptx_width(kir.types, rt), ptx_bank(kir.types, rt)));
+                } else {
+                    ptx_puts(mut p.out, "  ret;\n");
+                }
+            },
+            _ => {
+                ptx_puts(mut p.out, "  bra bounds_error;\n");
+            },
+        }
+    }
+    p.in_sg_uniform = saved_sg_uniform;
+    return true;
+}
+
+fn ptx_visited_get(m: Map[u32, u8], key: u32) u8 {
+    if let (v = m.get_ref(key)) { return *v; }
+    return 0;
+}
+
+fn ptx_emit_helpers(
+    kir: KirModule,
+    checked: CheckedProgram,
+    prog: Program,
+    fn_idx: u32,
+    visited: mut Map[u32, u8],
+    helpers_out: mut List[u8],
+    target_sm: u32,
+    req_sm: mut u32,
+    req_feat: mut str,
+    uses_tiles: mut bool
+) bool {
+    let fi = fn_idx as usize;
+    if (fi >= kir.bodies.len()) { return false; }
+    let (reach, _) = ptx_compute_reachable(kir, checked, prog, kir.bodies[fi], target_sm);
+    for (bi in 0..kir.bodies[fi].blocks.len()) {
+        if (!reach[bi]) { continue; }
+        for (st in kir.bodies[fi].blocks[bi].stmts) {
+            if let (.Assign(a) = st.kind) {
+                if let (top = gpu_tile_op_from_rvalue(a.rvalue)) {
+                    if (top == .TileMma) {
+                        let astart = match (a.rvalue) { .GpuOp(go) => go.args_start, _ => 0 as u32 };
+                        let rty = match (a.rvalue) { .GpuOp(go) => go.ty, _ => TY_NONE };
+                        let ta = kir.types.items[kir.types.underlying(kir.bodies[fi].call_args[astart as usize].value_type()) as usize];
+                        let tc = kir.types.items[kir.types.underlying(rty) as usize];
+                        let ea = kir.types.underlying(ta.a);
+                        let m = tc.b;
+                        let k = ta.n as u32;
+                        if (m == 16 && ((ea == TY_I8 && (k == 16 || k == 32)) || (ea == TY_F16 && k == 16))) {
+                            if (req_sm < 80) { req_sm = 80; req_feat = "16x8 tensor core mma"; }
+                        }
+                    }
+                }
+            }
+        }
+        if let (.Call(cl) = kir.bodies[fi].blocks[bi].term) {
+            if (cl.callee_extern != null) { return false; }
+            let cf = cl.callee_fn;
+            if (ptx_is_std_target_fn(kir, checked, prog, cf, "ptx_sm") || ptx_is_std_target_fn(kir, checked, prog, cf, "metal_version")) { continue; }
+            if (ptx_is_std_math_fn(kir, checked, prog, cf, "decode_e4m3x2")) {
+                if (req_sm < 89) { req_sm = 89; req_feat = "fp8 decode_e4m3x2"; }
+                continue;
+            }
+            if (ptx_is_std_math_fn(kir, checked, prog, cf, "dot_i8x4") || ptx_is_std_math_fn(kir, checked, prog, cf, "pack_s8x4")) { continue; }
+            if (ptx_math_instruction(kir, checked, prog, cf, cl.args_len, cl.dst.ty) != null) { continue; }
+            if ((cf as usize) >= kir.bodies.len()) { return false; }
+            let csid = kir.bodies[cf as usize].sym_id;
+            if (csid == SYM_NONE || (csid as usize) >= checked.syms.len() || (checked.syms[csid as usize].fn_mods & FN_MOD_KERNEL) == 0) { return false; }
+            let vst = ptx_visited_get(visited, cf);
+            if (vst != 0) {
+                if (vst == 1) { return false; }
+                continue;
+            }
+            if (kir.bodies[cf as usize].param_locals.len() > 0) { return false; }
+            _ = visited.insert(cf, 1);
+            if (!ptx_emit_helpers(kir, checked, prog, cf, mut visited, mut helpers_out, target_sm, mut req_sm, mut req_feat, mut uses_tiles)) {
+                return false;
+            }
+            let is_inl = checked.syms[csid as usize].is_inline;
+            let hrt = kir.types.underlying(kir.bodies[cf as usize].locals[0].ty);
+            var force_inline = is_inl || hrt == TY_VOID || ptx_scalar(kir.types, hrt) == null;
+            if (!force_inline) {
+                for (k in 1..(kir.bodies[cf as usize].num_params + 1)) {
+                    let pt = kir.types.underlying(kir.bodies[cf as usize].locals[k as usize].ty);
+                    if (ptx_scalar(kir.types, pt) == null || kir.bodies[cf as usize].locals[k as usize].by_pointer) {
+                        force_inline = true;
+                        break;
+                    }
+                }
+            }
+            if (force_inline) {
+                _ = visited.insert(cf, 2);
+                continue;
+            }
+            // Emit separate `.func` for scalar non-inline helper
+            let np = kir.bodies[cf as usize].num_params;
+            ptx_puts(mut helpers_out, fmt.str(".func (.param .align 8 .b8 retval[16]) helper{}(", cf));
+            for (k in 1..(np + 1)) {
+                let lt = kir.bodies[cf as usize].locals[k as usize].ty;
+                if (k > 1) { ptx_puts(mut helpers_out, ", "); }
+                ptx_puts(mut helpers_out, fmt.str(".param .b{} arg{}", ptx_width(kir.types, lt), k));
+            }
+            if (np > 0) { ptx_puts(mut helpers_out, ", "); }
+            let hn = kir.bodies[cf as usize].locals.len() + 2;
+            ptx_puts(mut helpers_out, fmt.str(
+                ".param .b32 _live_n, .param .u64 status) {{\n  .reg .b64 d<{}>, len<{}>, addr;\n  .reg .u32 saddr;\n  .reg .b32 r<{}>, live_n, limit;\n  .reg .pred pred;\n  ld.param.b32 live_n, [_live_n];\n", hn, hn, hn));
+            for (k in 1..(np + 1)) {
+                let lt = kir.bodies[cf as usize].locals[k as usize].ty;
+                ptx_puts(mut helpers_out, fmt.str("  ld.param.b{} {}{}, [arg{}];\n", ptx_width(kir.types, lt), ptx_bank(kir.types, lt), k, k));
+            }
+            var hctx = PtxCtx.new(true, target_sm, 31, 1023);
+            ptx_init_bounds_tables(mut hctx, kir.bodies[cf as usize]);
+            if (!ptx_blocks(mut hctx, kir, checked, prog, cf)) { return false; }
+            if (hctx.uses_tile_storage) { uses_tiles = true; }
+            ptx_put_bytes(mut helpers_out, hctx.out[..]);
+            ptx_puts(mut helpers_out,
+                "bounds_error:\n  st.param.b64 [retval+0], 0;\n  st.param.b32 [retval+8], 1;\n  ld.param.u64 addr, [status];\n  atom.global.or.b32 limit, [addr], 1;\n  ret;\n}\n");
+            _ = visited.insert(cf, 2);
+        }
+    }
+    return true;
+}
+
+fn ptx_body_explicit_geom(kir: KirModule, checked: CheckedProgram, prog: Program, fn_idx: u32, vis: mut List[bool]) bool {
+    let fi = fn_idx as usize;
+    if (fi >= kir.bodies.len() || fi >= vis.len() || vis[fi]) { return false; }
+    vis[fi] = true;
+    if (kir.bodies[fi].explicit_geometry) { return true; }
+    for (blk in kir.bodies[fi].blocks) {
+        for (st in blk.stmts) {
+            if let (.Assign(a) = st.kind) {
+                if let (.GpuOp(go) = a.rvalue) {
+                    if (go.op.is_geometry()) { return true; }
+                }
+                if (gpu_tile_op_from_rvalue(a.rvalue) != null) { return true; }
+            }
+        }
+        if let (.Call(cl) = blk.term) {
+            if (cl.callee_extern == null && ptx_body_explicit_geom(kir, checked, prog, cl.callee_fn, mut vis)) { return true; }
+        }
+    }
+    return false;
+}
+
+pub fn emit_ptx_kernel(job: KernelJob, kir: KirModule, checked: CheckedProgram, prog: Program) KernelPayload ! KernelFailure {
+    let fi = job.fn_idx as usize;
+    if (fi >= kir.bodies.len() || kir.bodies[fi].param_locals.len() > 0) {
+        fail .Unsupported("PTX kernel entry cannot be a closure");
+    }
+    if (kir.types.underlying(kir.bodies[fi].locals[0].ty) != TY_VOID) {
+        fail .Unsupported("PTX kernel entry must return void");
+    }
+    let np = kir.bodies[fi].num_params as usize;
+    if (np < 1) {
+        fail .Unsupported("PTX kernel entry requires at least one parameter");
+    }
+
+    var vis = List[bool].with_capacity(kir.bodies.len());
+    for (_ in 0..kir.bodies.len()) { vis.push(false); }
+    let has_explicit_geom = ptx_body_explicit_geom(kir, checked, prog, job.fn_idx, mut vis);
+
+    let grid = kir.types.underlying(kir.bodies[fi].locals[np].ty);
+    let trailing_dims = ptx_grid_dims(kir.types, grid);
+    let uses_geom = has_explicit_geom && trailing_dims <= 1;
+    let dims: u32 = if (uses_geom) 3 else trailing_dims;
+    if (!uses_geom && (np < 2 || dims == 0)) {
+        fail .Unsupported("PTX kernel requires trailing grid coordinate or explicit workgroup geometry");
+    }
+
+    let param_end: usize = if (uses_geom) np + 1 else np;
+    var buffers: u32 = 0;
+    var args_size: u32 = 0;
+    var alignment: u32 = 1;
+    for (i in 1..param_end) {
+        let l = kir.bodies[fi].locals[i];
+        if (l.by_pointer) { fail .Unsupported("PTX kernel parameter cannot be by-pointer"); }
+        let pt = kir.types.underlying(l.ty);
+        let pti = kir.types.items[pt as usize];
+        if (pti.kind == .Slice) {
+            if (ptx_element_layout(kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], pti.a) == null) {
+                fail .Unsupported("unsupported slice element type in PTX kernel");
+            }
+            buffers += 1;
+        } else if (ptx_scalar(kir.types, pt) != null && !ptx_narrow_storage(kir.types, pt) && pt != TY_BOOL && pt != TY_U8) {
+            let bytes = ptx_width(kir.types, pt) / 8;
+            args_size = ((args_size + bytes - 1) & ~(bytes - 1)) + bytes;
+            if (bytes > alignment) { alignment = bytes; }
+        } else {
+            fail .Unsupported("unsupported scalar parameter type in PTX kernel");
+        }
+    }
+    if (buffers == 0) {
+        fail .Unsupported("PTX kernel requires at least one slice buffer parameter");
+    }
+    args_size = (args_size + alignment - 1) & ~(alignment - 1);
+
+    let target_sm: u32 = if (job.target.version > 0) job.target.version else KTARGET_PTX_DEFAULT_SM;
+    var req_sm: u32 = 75;
+    var req_feat = "baseline";
+    var visited = Map[u32, u8].new();
+    var helpers = List[u8].new();
+    var uses_tiles = false;
+    if (!ptx_emit_helpers(kir, checked, prog, job.fn_idx, mut visited, mut helpers, target_sm, mut req_sm, mut req_feat, mut uses_tiles)) {
+        fail .Unsupported("unsupported PTX device helper");
+    }
+    if (req_sm > target_sm) {
+        fail .Failed(fmt.str("version:requires ptx:sm_{} ({}), but target is ptx:sm_{}", req_sm, req_feat, target_sm));
+    }
+
+    let wg_max = kir.bodies[fi].wg_max_threads;
+    let init_max_tid: u64 = if (wg_max > 0) ((wg_max - 1) as u64) else 1023;
+    let init_max_sg: u64 = if (wg_max > 0) (((wg_max + 31) / 32 - 1) as u64) else 31;
+    var p = PtxCtx.new(false, target_sm, init_max_sg, init_max_tid);
+    p.uses_tile_storage = uses_tiles;
+    ptx_init_bounds_tables(mut p, kir.bodies[fi]);
+
+    let arch_suffix = if (job.target.exact) "a" else "";
+    ptx_puts(mut p.out, fmt.str(".version {}\n.target sm_{}{}\n.address_size 64\n",
+        ptx_isa_version_for_sm(target_sm), target_sm, arch_suffix));
+    ptx_put_bytes(mut p.out, helpers[..]);
+    ptx_puts(mut p.out, fmt.str(".visible .entry bhop_{}(\n", job.name));
+    for (i in 1..param_end) {
+        if (ptx_slice_local(kir.types, kir.bodies[fi], i as u32)) {
+            ptx_puts(mut p.out, fmt.str(".param .u64 ptr{}, .param .u64 bytes{},\n", i, i));
+        }
+    }
+    if (args_size > 0) {
+        ptx_puts(mut p.out, fmt.str(".param .align {} .b8 args[{}],\n", alignment, args_size));
+    }
+    let n = kir.bodies[fi].locals.len() + 2;
+    ptx_puts(mut p.out, ".param .u32 count, .param .u64 status)");
+    if (wg_max > 0) { ptx_puts(mut p.out, fmt.str("\n.maxntid {}, 1, 1", wg_max)); }
+    if (kir.bodies[fi].wg_min_blocks > 0) { ptx_puts(mut p.out, fmt.str("\n.minnctapersm {}", kir.bodies[fi].wg_min_blocks)); }
+    ptx_puts(mut p.out, fmt.str(
+        " {{\n  .reg .b64 d<{}>, len<{}>, addr;\n  .reg .u32 saddr;\n  .reg .b32 r<{}>, tid, nt, blockid, coord<3>, limit, live_n, wmask;\n  .reg .pred pred;\n", n, n, n));
+    if (uses_geom) {
+        ptx_puts(mut p.out,
+            "  mov.u32 tid, %tid.x;\n  mov.u32 nt, %ntid.x;\n  mov.u32 blockid, %ctaid.x;\n  { .reg .u32 y, z, ly, lz, ltid, wb, wl; .reg .pred wf;\n    mov.u32 y, %ntid.y; mov.u32 z, %ntid.z; mov.u32 ly, %tid.y; mov.u32 lz, %tid.z;\n    mul.lo.u32 live_n, nt, y; mul.lo.u32 live_n, live_n, z;\n    mad.lo.u32 ltid, lz, y, ly; mad.lo.u32 ltid, ltid, nt, tid;\n    and.b32 wb, ltid, -32; sub.u32 wl, live_n, wb; setp.ge.u32 wf, wl, 32;\n    shl.b32 wmask, 1, wl; sub.u32 wmask, wmask, 1; selp.b32 wmask, 0xffffffff, wmask, wf; }\n");
+    } else {
+        ptx_puts(mut p.out,
+            "  mov.u32 tid, %tid.x;\n  mov.u32 nt, %ntid.x;\n  mov.u32 blockid, %ctaid.x;\n  mad.lo.u32 coord0, blockid, nt, tid;\n  ld.param.u32 limit, [count];\n  setp.ge.u32 pred, coord0, limit;\n  @pred ret;\n  { .reg .b32 bbase, wb, wl; .reg .pred wf; mul.lo.u32 bbase, blockid, nt; sub.u32 live_n, limit, bbase; min.u32 live_n, live_n, nt;\n    and.b32 wb, tid, -32; sub.u32 wl, live_n, wb; setp.ge.u32 wf, wl, 32;\n    shl.b32 wmask, 1, wl; sub.u32 wmask, wmask, 1; selp.b32 wmask, 0xffffffff, wmask, wf; }\n");
+    }
+
+    var offset: u32 = 0;
+    for (i in 1..param_end) {
+        let lt = kir.types.underlying(kir.bodies[fi].locals[i].ty);
+        if (ptx_slice_local(kir.types, kir.bodies[fi], i as u32)) {
+            let stride = ptx_element_layout(kir.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], kir.types.items[lt as usize].a) ?? 1;
+            ptx_puts(mut p.out, fmt.str("  ld.param.u64 d{}, [ptr{}];\n  ld.param.u64 len{}, [bytes{}];\n", i, i, i, i));
+            if (stride > 0 && (stride & (stride - 1)) == 0) {
+                var shift: u32 = 0;
+                while (((1 as u64) << (shift as u64)) < stride) { shift += 1; }
+                ptx_puts(mut p.out, fmt.str("  shr.u64 len{}, len{}, {};\n", i, i, shift));
+            } else {
+                ptx_puts(mut p.out, fmt.str("  div.u64 len{}, len{}, {};\n", i, i, stride));
+            }
+        } else {
+            let bytes = ptx_width(kir.types, lt) / 8;
+            offset = (offset + bytes - 1) & ~(bytes - 1);
+            ptx_puts(mut p.out, fmt.str("  ld.param.b{} {}{}, [args+{}];\n", ptx_width(kir.types, lt), ptx_bank(kir.types, lt), i, offset));
+            offset += bytes;
+        }
+    }
+    if (!uses_geom) {
+        if (dims == 1) {
+            if (grid == TY_USIZE) { ptx_puts(mut p.out, fmt.str("  cvt.u64.u32 d{}, coord0;\n", np)); }
+            else { ptx_puts(mut p.out, fmt.str("  mov.u32 r{}, coord0;\n", np)); }
+        }
+        if (dims >= 2) { ptx_puts(mut p.out, "  mov.u32 coord1, %ctaid.y;\n"); }
+        if (dims == 3) { ptx_puts(mut p.out, "  mov.u32 coord2, %ctaid.z;\n"); }
+    }
+
+    if (!ptx_blocks(mut p, kir, checked, prog, job.fn_idx)) {
+        fail .Unsupported("unsupported PTX kernel operation or control flow");
+    }
+    ptx_puts(mut p.out, "bounds_error:\n  ld.param.u64 addr, [status];\n  atom.global.or.b32 limit, [addr], 1;\n  ret;\n}\n");
+
+    return KernelPayload{
+        bytes = move p.out,
+        grid_dims = if (uses_geom) 0 else dims,
+        num_buffers = buffers,
+        args_size = args_size,
+        max_group_invocations = if (p.uses_tile_storage) 256 else 0,
+        map_scalar = .None,
+    };
+}
