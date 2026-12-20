@@ -1,0 +1,561 @@
+// lib/runtime: Atomic spin/futex locks, waiter lists, channels, SPSC, mutex, condvar, and semaphore.
+// Compiled in `--freestanding --allow-simd` mode.
+
+import "std/atomic";
+
+extern fn bhop_unpark(task: *u8);
+extern fn bhop_rt_lk_wake(l: *u32);
+
+const RT_GRANT_GIVEN: u8 = 1;
+
+// Waiter node offsets (verified against C bhop_wait):
+//   next=0, prev=8, task=16, list=24, grant=69
+const WAIT_NEXT_OFF: usize = 0;
+const WAIT_PREV_OFF: usize = 8;
+const WAIT_TASK_OFF: usize = 16;
+const WAIT_LIST_OFF: usize = 24;
+const WAIT_GRANT_OFF: usize = 69;
+
+// bhop_wlist: { head: *u8, tail: *u8 } (16 bytes)
+@repr(C)
+pub struct RtWList {
+    pub head: *u8;
+    pub tail: *u8;
+}
+
+pub fn rt_lk_lock(l: *u32) {
+    unsafe {
+        if (builtin.atomic_cas_raw(l, 0 as u32, 1 as u32, 2, 0) == 0) {
+            return;
+        }
+        var spins: u32 = 0;
+        while (true) {
+            let ap = ptr_cast[atomic.Atomic[u32]](l);
+            if ((*ap).load(.Relaxed) == 0) {
+                if (builtin.atomic_cas_raw(l, 0 as u32, 1 as u32, 2, 0) == 0) {
+                    return;
+                }
+            }
+            if (spins < 64) {
+                spins = spins +% 1;
+            } else {
+                _ = sched_yield();
+            }
+        }
+    }
+}
+
+pub fn rt_lk_unlock(l: *u32) {
+    unsafe {
+        let ap = ptr_cast[atomic.Atomic[u32]](l);
+        if ((*ap).swap(0, .Release) == 2) {
+            bhop_rt_lk_wake(l);
+        }
+    }
+}
+
+pub fn rt_wl_unlink(w: *u8) {
+    unsafe {
+        let wb = ptr_to_int(w);
+        let list_ptr = *int_to_ptr[*RtWList](wb +% WAIT_LIST_OFF);
+        if (ptr_to_int(list_ptr) == 0) {
+            return;
+        }
+        let next = *int_to_ptr[*u8](wb +% WAIT_NEXT_OFF);
+        let prev = *int_to_ptr[*u8](wb +% WAIT_PREV_OFF);
+        if (ptr_to_int(prev) != 0) {
+            *int_to_ptr[*u8](ptr_to_int(prev) +% WAIT_NEXT_OFF) = next;
+        } else {
+            (*list_ptr).head = next;
+        }
+        if (ptr_to_int(next) != 0) {
+            *int_to_ptr[*u8](ptr_to_int(next) +% WAIT_PREV_OFF) = prev;
+        } else {
+            (*list_ptr).tail = prev;
+        }
+        *int_to_ptr[*u8](wb +% WAIT_NEXT_OFF) = int_to_ptr[u8](0);
+        *int_to_ptr[*u8](wb +% WAIT_PREV_OFF) = int_to_ptr[u8](0);
+        *int_to_ptr[*RtWList](wb +% WAIT_LIST_OFF) = int_to_ptr[RtWList](0);
+    }
+}
+
+pub fn rt_wl_wake(q: *RtWList) {
+    unsafe {
+        var w = (*q).head;
+        while (ptr_to_int(w) != 0) {
+            let wb = ptr_to_int(w);
+            let next = *int_to_ptr[*u8](wb +% WAIT_NEXT_OFF);
+            let task = *int_to_ptr[*u8](wb +% WAIT_TASK_OFF);
+            bhop_unpark(task);
+            w = next;
+        }
+    }
+}
+
+// ---- Channels (rt_chan.c) ----
+// Verified offsets:
+//   lk=0, size=8, stride=16, align=24, cap=32, dropv=40, freev=48,
+//   slots=56, nslots=64, head=72, len=80, closed=88, recvq=96, sendq=112, total=128
+@repr(C)
+struct RtChan {
+    lk: u32;
+    pad0: u32;
+    size: usize;
+    stride: usize;
+    align: usize;
+    cap: u64;
+    dropv: *u8;
+    freev: *u8;
+    slots: *u8;
+    nslots: usize;
+    head: usize;
+    len: usize;
+    closed: bool;
+    pad1: [7]u8;
+    recvq: RtWList;
+    sendq: RtWList;
+}
+
+@export("bhop_chan_new")
+pub fn rt_chan_new(size: u64, align_in: u64, dropv: *u8, freev: *u8, cap: u64) usize {
+    unsafe {
+        let raw = calloc(1, sizeof(RtChan));
+        if (ptr_to_int(raw) == 0) {
+            rt_out_of_memory(c"making a channel");
+        }
+        var align = align_in;
+        if (align < 16) {
+            align = 16;
+        }
+        let c = ptr_cast[RtChan](raw);
+        (*c).size = size as usize;
+        (*c).align = align as usize;
+        if (size != 0) {
+            (*c).stride = (((size +% align -% 1) / align) *% align) as usize;
+        } else {
+            (*c).stride = 0;
+        }
+        (*c).cap = cap;
+        (*c).dropv = dropv;
+        (*c).freev = freev;
+        return ptr_to_int(raw);
+    }
+}
+
+@export("bhop_chan_close")
+pub fn rt_chan_close(ch: usize) {
+    unsafe {
+        let c = int_to_ptr[RtChan](ch);
+        rt_lk_lock(ptr_of(mut (*c).lk));
+        (*c).closed = true;
+        rt_wl_wake(ptr_of(mut (*c).recvq));
+        rt_wl_wake(ptr_of(mut (*c).sendq));
+        rt_lk_unlock(ptr_of(mut (*c).lk));
+    }
+}
+
+@export("bhop_chan_free")
+pub fn rt_chan_free(ch: usize) {
+    if (ch == 0) { return; }
+    unsafe {
+        let c = int_to_ptr[RtChan](ch);
+        let drop_ptr = (*c).dropv;
+        if (ptr_to_int(drop_ptr) != 0) {
+            let f = bitcast[extern fn(*u8)](drop_ptr);
+            let sbase = ptr_to_int((*c).slots);
+            let nslots = (*c).nslots;
+            let stride = (*c).stride;
+            let head = (*c).head;
+            var i: usize = 0;
+            while (i < (*c).len) {
+                let idx = (head +% i) % nslots;
+                f(int_to_ptr[u8](sbase +% (idx *% stride)));
+                i = i +% 1;
+            }
+        }
+        free((*c).slots);
+        free(int_to_ptr[u8](ch));
+    }
+}
+
+@export("bhop_chan_shtrace")
+pub fn rt_chan_shtrace(ch: usize, v: *u8, sh: *u8) {
+    if (ch == 0) { return; }
+    unsafe {
+        // bhop_visitor: { strong: *u8 (off 0), fixed: bool (off 8) }
+        if (*int_to_ptr[bool](ptr_to_int(v) +% 8)) { return; }
+        let c = int_to_ptr[RtChan](ch);
+        let f = bitcast[extern fn(*u8, *u8)](sh);
+        let sbase = ptr_to_int((*c).slots);
+        let nslots = (*c).nslots;
+        let stride = (*c).stride;
+        let head = (*c).head;
+        var i: usize = 0;
+        while (i < (*c).len) {
+            let idx = (head +% i) % nslots;
+            f(int_to_ptr[u8](sbase +% (idx *% stride)), v);
+            i = i +% 1;
+        }
+    }
+}
+
+@export("bhop_chan_reap")
+pub fn rt_chan_reap(ch: usize) {
+    if (ch == 0) { return; }
+    unsafe {
+        let c = int_to_ptr[RtChan](ch);
+        let free_ptr = (*c).freev;
+        if (ptr_to_int(free_ptr) != 0) {
+            let f = bitcast[extern fn(*u8)](free_ptr);
+            let sbase = ptr_to_int((*c).slots);
+            let nslots = (*c).nslots;
+            let stride = (*c).stride;
+            let head = (*c).head;
+            var i: usize = 0;
+            while (i < (*c).len) {
+                let idx = (head +% i) % nslots;
+                f(int_to_ptr[u8](sbase +% (idx *% stride)));
+                i = i +% 1;
+            }
+        }
+        bhop_rt_abandon((*c).slots);
+        bhop_rt_abandon(int_to_ptr[u8](ch));
+    }
+}
+
+// ---- SPSC ring lifecycle & commits (rt_spsc.c) ----
+// Verified offsets:
+//   size=256, align=64, refs=0, closed=4, cap=8, mask=16, head=64, tail=128,
+//   waiters=192, lk=196, sendq=200, recvq=216
+
+@export("bhop_spsc_new")
+pub fn rt_spsc_new(cap_in: usize) usize {
+    unsafe {
+        let raw = rt_object_alloc(256, 64);
+        if (ptr_to_int(raw) == 0) {
+            rt_out_of_memory(c"creating an SPSC pipe");
+        }
+        _ = memset(raw, 0, 256);
+        let base = ptr_to_int(raw);
+        let cap = if (cap_in != 0) cap_in else 1;
+        *int_to_ptr[u32](base) = 2;
+        *int_to_ptr[usize](base +% 8) = cap;
+        *int_to_ptr[usize](base +% 16) = cap -% 1;
+        return base;
+    }
+}
+
+@export("bhop_spsc_commit_send")
+pub fn rt_spsc_commit_send(raw: usize) {
+    unsafe {
+        let tp = ptr_cast[atomic.Atomic[usize]](int_to_ptr[u8](raw +% 128));
+        let t = (*tp).load(.Relaxed);
+        (*tp).store(t +% 1, .Release);
+        // SeqCst fence via atomic swap/cas or fence
+        let wp = ptr_cast[atomic.Atomic[u32]](int_to_ptr[u8](raw +% 192));
+        if ((*wp).load(.SeqCst) != 0) {
+            let lkp = int_to_ptr[u32](raw +% 196);
+            rt_lk_lock(lkp);
+            rt_wl_wake(int_to_ptr[RtWList](raw +% 216));
+            rt_lk_unlock(lkp);
+        }
+    }
+}
+
+@export("bhop_spsc_commit_recv")
+pub fn rt_spsc_commit_recv(raw: usize) {
+    unsafe {
+        let hp = ptr_cast[atomic.Atomic[usize]](int_to_ptr[u8](raw +% 64));
+        let h = (*hp).load(.Relaxed);
+        (*hp).store(h +% 1, .Release);
+        let wp = ptr_cast[atomic.Atomic[u32]](int_to_ptr[u8](raw +% 192));
+        if ((*wp).load(.SeqCst) != 0) {
+            let lkp = int_to_ptr[u32](raw +% 196);
+            rt_lk_lock(lkp);
+            rt_wl_wake(int_to_ptr[RtWList](raw +% 200));
+            rt_lk_unlock(lkp);
+        }
+    }
+}
+
+@export("bhop_spsc_close")
+pub fn rt_spsc_close(raw: usize) {
+    unsafe {
+        let cp = ptr_cast[atomic.Atomic[u8]](int_to_ptr[u8](raw +% 4));
+        (*cp).store(1, .Release);
+        let wp = ptr_cast[atomic.Atomic[u32]](int_to_ptr[u8](raw +% 192));
+        if ((*wp).load(.SeqCst) != 0) {
+            let lkp = int_to_ptr[u32](raw +% 196);
+            rt_lk_lock(lkp);
+            rt_wl_wake(int_to_ptr[RtWList](raw +% 200));
+            rt_wl_wake(int_to_ptr[RtWList](raw +% 216));
+            rt_lk_unlock(lkp);
+        }
+    }
+}
+
+@export("bhop_spsc_release")
+pub fn rt_spsc_release(raw: usize) bool {
+    rt_spsc_close(raw);
+    unsafe {
+        let rp = ptr_cast[atomic.Atomic[u32]](int_to_ptr[u8](raw));
+        return (*rp).fetch_sub(1, .AcqRel) == 1;
+    }
+}
+
+@export("bhop_spsc_free")
+pub fn rt_spsc_free(raw: usize) {
+    unsafe { rt_object_free(int_to_ptr[u8](raw)); }
+}
+
+// ---- Mutex (rt_sched.c) ----
+// Verified offsets:
+//   size=72, lk=0, locked=4, poisoned=5, owner=8, next_held=16,
+//   waiters=24, value=40, size_f=48, dropv=56, freev=64
+@repr(C)
+struct RtMutex {
+    lk: u32;
+    locked: bool;
+    poisoned: bool;
+    pad0: u16;
+    owner: *u8;
+    next_held: *u8;
+    waiters: RtWList;
+    value: *u8;
+    size: usize;
+    dropv: *u8;
+    freev: *u8;
+}
+
+@export("bhop_mutex_new")
+pub fn rt_mutex_new(v: *u8, size: u64, align_in: u64, dropv: *u8, freev: *u8) usize {
+    unsafe {
+        let raw = calloc(1, sizeof(RtMutex));
+        if (ptr_to_int(raw) == 0) {
+            rt_out_of_memory(c"making a mutex");
+        }
+        var sz = size as usize;
+        if (sz == 0) { sz = 1; }
+        var align = align_in as usize;
+        if (align < 16) { align = 16; }
+        let val = rt_object_alloc(sz, align);
+        if (ptr_to_int(val) == 0) {
+            rt_out_of_memory(c"making a mutex");
+        }
+        if (size != 0) {
+            _ = memcpy(val, v, size as usize);
+        }
+        let m = ptr_cast[RtMutex](raw);
+        (*m).value = val;
+        (*m).size = size as usize;
+        (*m).dropv = dropv;
+        (*m).freev = freev;
+        return ptr_to_int(raw);
+    }
+}
+
+@export("bhop_mutex_is_poisoned")
+pub fn rt_mutex_is_poisoned(mp: usize) bool {
+    unsafe {
+        let m = int_to_ptr[RtMutex](mp);
+        rt_lk_lock(ptr_of(mut (*m).lk));
+        let r = (*m).poisoned;
+        rt_lk_unlock(ptr_of(mut (*m).lk));
+        return r;
+    }
+}
+
+@export("bhop_mutex_clear_poison")
+pub fn rt_mutex_clear_poison(mp: usize) {
+    unsafe {
+        let m = int_to_ptr[RtMutex](mp);
+        rt_lk_lock(ptr_of(mut (*m).lk));
+        (*m).poisoned = false;
+        rt_lk_unlock(ptr_of(mut (*m).lk));
+    }
+}
+
+@export("bhop_mutex_free")
+pub fn rt_mutex_free(mp: usize) {
+    if (mp == 0) { return; }
+    unsafe {
+        let m = int_to_ptr[RtMutex](mp);
+        let drop_ptr = (*m).dropv;
+        if (ptr_to_int(drop_ptr) != 0) {
+            let f = bitcast[extern fn(*u8)](drop_ptr);
+            f((*m).value);
+        }
+        free((*m).value);
+        free(int_to_ptr[u8](mp));
+    }
+}
+
+@export("bhop_mutex_take")
+pub fn rt_mutex_take(mp: usize, out: *u8, size: u64) {
+    unsafe {
+        let m = int_to_ptr[RtMutex](mp);
+        if (size != 0) {
+            _ = memcpy(out, (*m).value, size as usize);
+        }
+        free((*m).value);
+        free(int_to_ptr[u8](mp));
+    }
+}
+
+@export("bhop_mutex_reap")
+pub fn rt_mutex_reap(mp: usize) {
+    if (mp == 0) { return; }
+    unsafe {
+        let m = int_to_ptr[RtMutex](mp);
+        let free_ptr = (*m).freev;
+        if (ptr_to_int(free_ptr) != 0) {
+            let f = bitcast[extern fn(*u8)](free_ptr);
+            f((*m).value);
+        }
+        bhop_rt_abandon((*m).value);
+        bhop_rt_abandon(int_to_ptr[u8](mp));
+    }
+}
+
+@export("bhop_mutex_shtrace")
+pub fn rt_mutex_shtrace(mp: usize, v: *u8, sh: *u8) {
+    if (mp == 0) { return; }
+    unsafe {
+        if (*int_to_ptr[bool](ptr_to_int(v) +% 8)) { return; }
+        let m = int_to_ptr[RtMutex](mp);
+        let f = bitcast[extern fn(*u8, *u8)](sh);
+        f((*m).value, v);
+    }
+}
+
+// ---- Condvar (rt_sched.c) ----
+// Verified offsets: size=24, lk=0, waiters=8
+@repr(C)
+struct RtCondvar {
+    lk: u32;
+    pad0: u32;
+    waiters: RtWList;
+}
+
+@export("bhop_condvar_new")
+pub fn rt_condvar_new() usize {
+    unsafe {
+        let raw = calloc(1, sizeof(RtCondvar));
+        if (ptr_to_int(raw) == 0) {
+            rt_out_of_memory(c"making a condvar");
+        }
+        return ptr_to_int(raw);
+    }
+}
+
+@export("bhop_condvar_notify")
+pub fn rt_condvar_notify(cvp: usize, all: bool) {
+    unsafe {
+        let cv = int_to_ptr[RtCondvar](cvp);
+        rt_lk_lock(ptr_of(mut (*cv).lk));
+        while (ptr_to_int((*cv).waiters.head) != 0) {
+            let w = (*cv).waiters.head;
+            rt_wl_unlink(w);
+            let wb = ptr_to_int(w);
+            *int_to_ptr[u8](wb +% WAIT_GRANT_OFF) = RT_GRANT_GIVEN;
+            let task = *int_to_ptr[*u8](wb +% WAIT_TASK_OFF);
+            bhop_unpark(task);
+            if (!all) { break; }
+        }
+        rt_lk_unlock(ptr_of(mut (*cv).lk));
+    }
+}
+
+@export("bhop_condvar_free")
+pub fn rt_condvar_free(cvp: usize) {
+    unsafe {
+        if (bhop_rt_is_reaping() != 0) {
+            bhop_rt_abandon(int_to_ptr[u8](cvp));
+        } else {
+            free(int_to_ptr[u8](cvp));
+        }
+    }
+}
+
+// ---- Semaphore (rt_sched.c) ----
+// Verified offsets: size=32, lk=0, count=8, waiters=16
+@repr(C)
+struct RtSem {
+    lk: u32;
+    pad0: u32;
+    count: u64;
+    waiters: RtWList;
+}
+
+@export("bhop_sem_new")
+pub fn rt_sem_new(permits: u64) usize {
+    unsafe {
+        let raw = calloc(1, sizeof(RtSem));
+        if (ptr_to_int(raw) == 0) {
+            rt_out_of_memory(c"making a semaphore");
+        }
+        let s = ptr_cast[RtSem](raw);
+        (*s).count = permits;
+        return ptr_to_int(raw);
+    }
+}
+
+@export("bhop_sem_try_acquire")
+pub fn rt_sem_try_acquire(sp: usize) bool {
+    unsafe {
+        let s = int_to_ptr[RtSem](sp);
+        rt_lk_lock(ptr_of(mut (*s).lk));
+        let ok = (*s).count != 0;
+        if (ok) {
+            (*s).count = (*s).count -% 1;
+        }
+        rt_lk_unlock(ptr_of(mut (*s).lk));
+        return ok;
+    }
+}
+
+@export("bhop_sem_release")
+pub fn rt_sem_release(sp: usize) {
+    unsafe {
+        let s = int_to_ptr[RtSem](sp);
+        rt_lk_lock(ptr_of(mut (*s).lk));
+        let w = (*s).waiters.head;
+        if (ptr_to_int(w) != 0) {
+            rt_wl_unlink(w);
+            let wb = ptr_to_int(w);
+            *int_to_ptr[u8](wb +% WAIT_GRANT_OFF) = RT_GRANT_GIVEN;
+            let task = *int_to_ptr[*u8](wb +% WAIT_TASK_OFF);
+            bhop_unpark(task);
+            rt_lk_unlock(ptr_of(mut (*s).lk));
+            return;
+        }
+        if ((*s).count == u64.MAX) {
+            rt_lk_unlock(ptr_of(mut (*s).lk));
+            bhop_panic(c"overflow", c"a semaphore's count overflows", c"<runtime>", 0, 0);
+        }
+        (*s).count = (*s).count +% 1;
+        rt_lk_unlock(ptr_of(mut (*s).lk));
+    }
+}
+
+@export("bhop_sem_available")
+pub fn rt_sem_available(sp: usize) u64 {
+    unsafe {
+        let s = int_to_ptr[RtSem](sp);
+        rt_lk_lock(ptr_of(mut (*s).lk));
+        let r = (*s).count;
+        rt_lk_unlock(ptr_of(mut (*s).lk));
+        return r;
+    }
+}
+
+@export("bhop_sem_free")
+pub fn rt_sem_free(sp: usize) {
+    unsafe {
+        if (bhop_rt_is_reaping() != 0) {
+            bhop_rt_abandon(int_to_ptr[u8](sp));
+        } else {
+            free(int_to_ptr[u8](sp));
+        }
+    }
+}
