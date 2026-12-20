@@ -137,7 +137,7 @@ BHOP_RT_WEAK void *bhop_ref_release_take(void *p)
     return p && release_last(p) ? p : NULL;
 }
 
-void bhop_ref_release(void *p)
+BHOP_RT_WEAK void bhop_ref_release(void *p)
 {
 #ifndef _WIN32
     /* Pure drop glue may also serve as read-only abandonment glue. */

@@ -1834,7 +1834,7 @@ uintptr_t bhop_task_spawn(bhop_thunk thunk, const void *args, size_t args_size, 
 #define join_line (rt_ts()->join_line)
 #define join_col (rt_ts()->join_col)
 
-void bhop_task_join_site(const char *file, uint32_t line, uint32_t col)
+BHOP_RT_WEAK void bhop_task_join_site(const char *file, uint32_t line, uint32_t col)
 {
     join_file = file;
     join_line = line;

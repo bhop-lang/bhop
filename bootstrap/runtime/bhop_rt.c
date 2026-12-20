@@ -108,6 +108,11 @@ static inline rt_tstate *rt_ts(void)
     return (rt_tstate *)bhop_ts();
 }
 
+void *bhop_rt_cur_ts(void)
+{
+    return (void *)rt_ts();
+}
+
 /* The limit is read from the block; rt_limit_set changes it there and in
  * the thread's slot bhop_slimit, which generated code reads. */
 #define bhop_stack_limit (bhop_ts()->stack_limit)
@@ -365,7 +370,7 @@ static void rt_abandon_bytes(const void *value, size_t size)
     rt_abandon(roots);
 }
 
-void bhop_abandon_enter(bhop_abandon_guard *g, const void *value, size_t size)
+BHOP_RT_WEAK void bhop_abandon_enter(bhop_abandon_guard *g, const void *value, size_t size)
 {
     g->value = value;
     g->size = size;
@@ -373,7 +378,7 @@ void bhop_abandon_enter(bhop_abandon_guard *g, const void *value, size_t size)
     rt_ts()->abandon_guards = g;
 }
 
-void bhop_abandon_leave(bhop_abandon_guard *g)
+BHOP_RT_WEAK void bhop_abandon_leave(bhop_abandon_guard *g)
 {
     rt_ts()->abandon_guards = g->next;
 }
@@ -395,7 +400,7 @@ static void rt_abandon_active(void)
 
 /* Neither the count nor the object changes: another task may still use
  * it, and its last normal release must not destroy an abandoned handle. */
-void bhop_ref_reap(void *p)
+BHOP_RT_WEAK void bhop_ref_reap(void *p)
 {
     rt_abandon(p);
 }
@@ -431,7 +436,7 @@ static _Noreturn void bhop_reap_misuse(void)
 /* The site bhop_lend_site gave, for bhop_mutex_lock's report. */
 #define lend_site (rt_ts()->lend_site)
 
-void bhop_lend_site(const char *file, uint32_t line, uint32_t col)
+BHOP_RT_WEAK void bhop_lend_site(const char *file, uint32_t line, uint32_t col)
 {
     lend_site.file = file;
     lend_site.line = line;

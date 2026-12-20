@@ -18,7 +18,7 @@ void bhop_rt_count_alloc(void)
     rt_count_alloc();
 }
 
-uint64_t bhop_allocations(void)
+BHOP_RT_WEAK uint64_t bhop_allocations(void)
 {
     bhop_tstate *t = bhop_ts();
     return t ? t->allocs : 0;

@@ -71,7 +71,7 @@ static void box_push(void *box, bhop_bstep step)
     rt_boxes[rt_nboxes++] = (struct box_frame){ box, step, 0 };
 }
 
-void bhop_box_drop(void **slot, bhop_bstep step)
+BHOP_RT_WEAK void bhop_box_drop(void **slot, bhop_bstep step)
 {
     void *box = *slot;
     if (!box)
