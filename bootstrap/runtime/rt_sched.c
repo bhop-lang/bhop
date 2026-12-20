@@ -2711,12 +2711,12 @@ void bhop_once_end(bhop_once *o)
 
 /* ---- Time (std.md 7) ---------------------------------------------------------------- */
 
-void bhop_clock_ns(int64_t *out)
+BHOP_RT_WEAK void bhop_clock_ns(int64_t *out)
 {
     *out = now_ns();
 }
 
-int64_t bhop_wall_ns(void)
+BHOP_RT_WEAK int64_t bhop_wall_ns(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);

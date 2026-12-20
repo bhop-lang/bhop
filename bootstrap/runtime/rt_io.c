@@ -738,7 +738,7 @@ int64_t bhop_stream_flush(int32_t fd)
 
 /* The system's message for an errno value, its first letter lowercased
  * when it is an ASCII capital before a lowercase letter (std.md 4.3). */
-bhop_str bhop_os_message(int32_t code)
+BHOP_RT_WEAK bhop_str bhop_os_message(int32_t code)
 {
     char buf[256];
     const char *m = buf;

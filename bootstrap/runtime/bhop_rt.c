@@ -864,7 +864,7 @@ __attribute__((cold, used)) void bhop_stack_pc(uintptr_t pc)
 }
 #endif
 
-_Noreturn void bhop_not_implemented(void)
+BHOP_RT_WEAK _Noreturn void bhop_not_implemented(void)
 {
     pthread_mutex_lock(&out_lock);
     fflush(stdout);
@@ -975,7 +975,7 @@ static uint32_t par_sleeping = 0;
 
 static _Thread_local int par_in_worker = 0;
 
-size_t bhop_available_parallelism(void)
+BHOP_RT_WEAK size_t bhop_available_parallelism(void)
 {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 1 ? (size_t)n : 1;
@@ -1110,7 +1110,7 @@ void bhop_par_for(size_t count, bhop_par_fn fn, void *ctx)
 
 /* ---- Runtime CPU crypto feature detection (std/target.has_sha256 / has_sha512) ---- */
 
-uint64_t bhop_cpu_has_sha256(void)
+BHOP_RT_WEAK uint64_t bhop_cpu_has_sha256(void)
 {
     static int cached = -1;
     int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
@@ -1130,7 +1130,7 @@ uint64_t bhop_cpu_has_sha256(void)
     return (uint64_t)res;
 }
 
-uint64_t bhop_cpu_has_sha512(void)
+BHOP_RT_WEAK uint64_t bhop_cpu_has_sha512(void)
 {
     static int cached = -1;
     int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
@@ -1150,7 +1150,7 @@ uint64_t bhop_cpu_has_sha512(void)
     return (uint64_t)res;
 }
 
-uint64_t bhop_cpu_has_x86_sha(void)
+BHOP_RT_WEAK uint64_t bhop_cpu_has_x86_sha(void)
 {
     static int cached = -1;
     int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
@@ -1175,7 +1175,7 @@ uint64_t bhop_cpu_has_x86_sha(void)
 
 /* ---- Unified runtime CPU feature bitmask (std/target.has) ---- */
 
-uint64_t bhop_cpu_features(void)
+BHOP_RT_WEAK uint64_t bhop_cpu_features(void)
 {
     static int cached_init = 0;
     static uint64_t cached_mask = 0;
@@ -1250,7 +1250,7 @@ uint64_t bhop_cpu_features(void)
     return mask;
 }
 
-uint64_t bhop_cpu_has_feature(uint64_t feature)
+BHOP_RT_WEAK uint64_t bhop_cpu_has_feature(uint64_t feature)
 {
     if (feature >= 64) return 0;
     return (bhop_cpu_features() >> feature) & 1ULL;
