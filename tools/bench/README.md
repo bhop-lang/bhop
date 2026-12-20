@@ -10,7 +10,16 @@ larger, use [the scaling tests](../../tests/scale/README.md) instead.
 
 ## Comparison suite
 
-From the repository root, build benchmark binaries or run comparisons with Make:
+To reproduce the full summary table in the root `README.md` across all 7 suites
+(runtime geometric means, clean build times, and disk footprints), run:
+
+```sh
+make bench-report
+# or directly:
+python3 tools/bench/report.py --compiler ./build/bhopc --json build/bench-report.json
+```
+
+From the repository root, build benchmark binaries or run individual comparisons with Make:
 
 ```sh
 make bench-build BENCH=algorithms
