@@ -11,8 +11,14 @@
 extern int bhop_argc;
 extern char **bhop_argv;
 
-int bhop_std_os_argc(void) { return bhop_argc; }
-const char *bhop_std_os_arg(int i) { return i >= 0 && i < bhop_argc ? bhop_argv[i] : NULL; }
+#ifdef _WIN32
+#define BHOP_SHIM_WEAK
+#else
+#define BHOP_SHIM_WEAK __attribute__((weak))
+#endif
+
+BHOP_SHIM_WEAK int bhop_std_os_argc(void) { return bhop_argc; }
+BHOP_SHIM_WEAK const char *bhop_std_os_arg(int i) { return i >= 0 && i < bhop_argc ? bhop_argv[i] : NULL; }
 
 #ifndef _WIN32
 #include <errno.h>
@@ -26,10 +32,10 @@ const char *bhop_std_os_arg(int i) { return i >= 0 && i < bhop_argc ? bhop_argv[
 
 extern char **environ;
 
-const char *bhop_std_os_default_temp_dir(void) { return "/tmp"; }
+BHOP_SHIM_WEAK const char *bhop_std_os_default_temp_dir(void) { return "/tmp"; }
 
 /* The environment as given at startup, entry i, or NULL past the end. */
-const char *bhop_std_os_environ_at(size_t i) { return environ[i]; }
+BHOP_SHIM_WEAK const char *bhop_std_os_environ_at(size_t i) { return environ[i]; }
 
 /* Close once: retrying could close a descriptor another thread has reused.
  * Return negative errno, like the runtime's descriptor operations. */
@@ -39,7 +45,7 @@ int bhop_std_os_close_fd(int fd)
 }
 
 /* The errno values std/os tests for, by their position here. */
-int bhop_std_os_errno(int which)
+BHOP_SHIM_WEAK int bhop_std_os_errno(int which)
 {
     switch (which) {
     case 0: return ENOSYS;
