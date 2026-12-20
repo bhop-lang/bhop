@@ -1,0 +1,338 @@
+import "std/fmt";
+
+// Compute kernel GPU operations (`workgroup.*`, `subgroup.*`, `tile.*`),
+// sema checking, AST -> KIR lowering, and CPU single-lane fallback lowering.
+// Kept separate from `check_kernel.bhop`, `kir_builtins.bhop`, and `kir_to_lir.bhop`
+// so device-facing kernel IR stays modular and clean.
+
+pub enum KirGpuOp: u8 {
+    SubgroupSum;
+    SubgroupMax;
+    SubgroupMin;
+    SubgroupBroadcast;
+    SubgroupCount;
+    SubgroupPrefixCount;
+    SubgroupBarrier;
+    WorkgroupSum;
+    WorkgroupMax;
+    WorkgroupMin;
+    WgIdX;
+    WgIdY;
+    WgIdZ;
+    WgLocalIdX;
+    WgLocalIdY;
+    WgLocalIdZ;
+    WgLocalIndex;
+    WgSizeX;
+    WgSizeY;
+    WgSizeZ;
+    SgLane;
+    SgIndex;
+    SgSize;
+    WgSubgroupCount;
+}
+
+pub pure fn KirGpuOp.eq(self, o: KirGpuOp) bool {
+    return (self as u8) == (o as u8);
+}
+
+pub pure fn KirGpuOp.is_geometry(self) bool {
+    return match (self) {
+        .WgIdX, .WgIdY, .WgIdZ,
+        .WgLocalIdX, .WgLocalIdY, .WgLocalIdZ, .WgLocalIndex,
+        .WgSizeX, .WgSizeY, .WgSizeZ,
+        .SgLane, .SgIndex, .SgSize, .WgSubgroupCount => true,
+        _ => false,
+    };
+}
+
+pub pure fn KirGpuOp.is_workgroup_reduction(self) bool {
+    return self == .WorkgroupSum || self == .WorkgroupMax || self == .WorkgroupMin;
+}
+
+pub pure fn KirGpuOp.is_subgroup_reduction(self) bool {
+    return self == .SubgroupSum || self == .SubgroupMax || self == .SubgroupMin;
+}
+
+fn gpu_is_scalar_reduce_ty(ty: TypeId) bool {
+    return ty == TY_F32 || ty == TY_U32 || ty == TY_I32;
+}
+
+fn gpu_is_subgroup_sum_ty(types: TypeStore, ty: TypeId) bool {
+    if (gpu_is_scalar_reduce_ty(ty)) { return true; }
+    let t = types.items[types.underlying(ty) as usize];
+    return t.kind == .Vector && t.a == TY_F32 && t.n == 4;
+}
+
+// Type-check `workgroup.*` and `subgroup.*` intrinsics (Spec 12.5).
+// Returns null if `call` is not a `workgroup.*` or `subgroup.*` intrinsic.
+fn Checker.check_kernel_gpu_intrinsic(mut self, ast: AstModule, call: AstExpr, diags: mut DiagBag) ?TypeId {
+    let member = ast.exprs[call.a as usize];
+    if (member.kind != .Field) { return null; }
+    let base = ast.exprs[member.a as usize];
+    if (base.kind != .Ident) { return null; }
+    if (base.name != "workgroup" && base.name != "subgroup") { return null; }
+    if (self.find_local(base.name) >= 0) { return null; }
+
+    let m = member.name;
+    let argc = call.range.len;
+
+    if (base.name == "workgroup") {
+        if (m == "barrier") {
+            if (!self.in_kernel) { diags.error("kernel-only-operation", "workgroup.barrier requires a kernel function", call.span); }
+            if (argc != 0) {
+                diags.error("type-mismatch", "workgroup.barrier takes no arguments", call.span);
+                self.recover_arguments(ast, call, mut diags);
+            }
+            return TY_VOID;
+        }
+        if (m == "id_x" || m == "id_y" || m == "id_z" ||
+            m == "local_id_x" || m == "local_id_y" || m == "local_id_z" ||
+            m == "local_index" || m == "size_x" || m == "size_y" || m == "size_z" ||
+            m == "subgroup_count") {
+            if (!self.in_kernel) { diags.error("kernel-only-operation", "workgroup geometry requires a kernel function", call.span); }
+            if (argc != 0) {
+                diags.error("type-mismatch", fmt.str("workgroup.{} takes no arguments", m), call.span);
+                self.recover_arguments(ast, call, mut diags);
+            }
+            return TY_U32;
+        }
+        if (m == "sum" || m == "max" || m == "min") {
+            if (!self.in_kernel) { diags.error("kernel-only-operation", "workgroup reductions require a kernel function", call.span); }
+            if (argc != 1) {
+                diags.error("type-mismatch", fmt.str("workgroup.{} expects 1 argument", m), call.span);
+                self.recover_arguments(ast, call, mut diags);
+                return TY_ERROR;
+            }
+            let arg = ast.args[call.range.start as usize];
+            let got = self.check_expr(ast, arg.expr, TY_NONE, mut diags);
+            let u = self.types.underlying(got);
+            if (u != TY_ERROR && !gpu_is_scalar_reduce_ty(u)) {
+                diags.error("type-mismatch", fmt.str("workgroup.{} requires f32, u32, or i32", m), arg.span);
+                return TY_ERROR;
+            }
+            return got;
+        }
+        return null;
+    }
+
+    // `subgroup.*`
+    if (m == "barrier") {
+        if (!self.in_kernel) { diags.error("kernel-only-operation", "subgroup.barrier requires a kernel function", call.span); }
+        if (argc != 0) {
+            diags.error("type-mismatch", "subgroup.barrier takes no arguments", call.span);
+            self.recover_arguments(ast, call, mut diags);
+        }
+        return TY_VOID;
+    }
+    if (m == "lane" || m == "index" || m == "size") {
+        if (!self.in_kernel) { diags.error("kernel-only-operation", "subgroup geometry requires a kernel function", call.span); }
+        if (argc != 0) {
+            diags.error("type-mismatch", fmt.str("subgroup.{} takes no arguments", m), call.span);
+            self.recover_arguments(ast, call, mut diags);
+        }
+        return TY_U32;
+    }
+    if (m == "sum" || m == "max" || m == "min") {
+        if (!self.in_kernel) { diags.error("kernel-only-operation", "subgroup reductions require a kernel function", call.span); }
+        if (argc != 1) {
+            diags.error("type-mismatch", fmt.str("subgroup.{} expects 1 argument", m), call.span);
+            self.recover_arguments(ast, call, mut diags);
+            return TY_ERROR;
+        }
+        let arg = ast.args[call.range.start as usize];
+        let got = self.check_expr(ast, arg.expr, TY_NONE, mut diags);
+        let u = self.types.underlying(got);
+        let ok_ty = if (m == "sum") gpu_is_subgroup_sum_ty(self.types, u) else gpu_is_scalar_reduce_ty(u);
+        if (u != TY_ERROR && !ok_ty) {
+            diags.error("type-mismatch", fmt.str("subgroup.{} requires f32, u32, or i32", m), arg.span);
+            return TY_ERROR;
+        }
+        return got;
+    }
+    if (m == "broadcast") {
+        if (!self.in_kernel) { diags.error("kernel-only-operation", "subgroup.broadcast requires a kernel function", call.span); }
+        if (argc != 2) {
+            diags.error("type-mismatch", "subgroup.broadcast expects 2 arguments", call.span);
+            self.recover_arguments(ast, call, mut diags);
+            return TY_ERROR;
+        }
+        let a0 = ast.args[call.range.start as usize];
+        let a1 = ast.args[(call.range.start + 1) as usize];
+        let val_ty = self.check_expr(ast, a0.expr, TY_NONE, mut diags);
+        let lane_ty = self.check_expr(ast, a1.expr, TY_U32, mut diags);
+        if (lane_ty != TY_ERROR && !self.is_assignable(TY_U32, lane_ty)) {
+            diags.error("type-mismatch", "subgroup.broadcast lane must be u32", a1.span);
+        }
+        let u = self.types.underlying(val_ty);
+        if (u != TY_ERROR && !gpu_is_scalar_reduce_ty(u)) {
+            diags.error("type-mismatch", "subgroup.broadcast requires f32, u32, or i32", a0.span);
+            return TY_ERROR;
+        }
+        return val_ty;
+    }
+    if (m == "count" || m == "prefix_count") {
+        if (!self.in_kernel) { diags.error("kernel-only-operation", "subgroup ballot requires a kernel function", call.span); }
+        if (argc != 1) {
+            diags.error("type-mismatch", fmt.str("subgroup.{} expects 1 argument", m), call.span);
+            self.recover_arguments(ast, call, mut diags);
+            return TY_ERROR;
+        }
+        let a0 = ast.args[call.range.start as usize];
+        let cond_ty = self.check_expr(ast, a0.expr, TY_BOOL, mut diags);
+        if (cond_ty != TY_ERROR && !self.is_assignable(TY_BOOL, cond_ty)) {
+            diags.error("type-mismatch", fmt.str("subgroup.{} requires bool", m), a0.span);
+        }
+        return TY_U32;
+    }
+    return null;
+}
+
+fn gpu_op_for_member(ns: str, m: str) ?KirGpuOp {
+    if (ns == "workgroup") {
+        if (m == "sum") { return .WorkgroupSum; }
+        if (m == "max") { return .WorkgroupMax; }
+        if (m == "min") { return .WorkgroupMin; }
+        if (m == "id_x") { return .WgIdX; }
+        if (m == "id_y") { return .WgIdY; }
+        if (m == "id_z") { return .WgIdZ; }
+        if (m == "local_id_x") { return .WgLocalIdX; }
+        if (m == "local_id_y") { return .WgLocalIdY; }
+        if (m == "local_id_z") { return .WgLocalIdZ; }
+        if (m == "local_index") { return .WgLocalIndex; }
+        if (m == "size_x") { return .WgSizeX; }
+        if (m == "size_y") { return .WgSizeY; }
+        if (m == "size_z") { return .WgSizeZ; }
+        if (m == "subgroup_count") { return .WgSubgroupCount; }
+        return null;
+    }
+    if (ns == "subgroup") {
+        if (m == "sum") { return .SubgroupSum; }
+        if (m == "max") { return .SubgroupMax; }
+        if (m == "min") { return .SubgroupMin; }
+        if (m == "broadcast") { return .SubgroupBroadcast; }
+        if (m == "count") { return .SubgroupCount; }
+        if (m == "prefix_count") { return .SubgroupPrefixCount; }
+        if (m == "barrier") { return .SubgroupBarrier; }
+        if (m == "lane") { return .SgLane; }
+        if (m == "index") { return .SgIndex; }
+        if (m == "size") { return .SgSize; }
+        return null;
+    }
+    return null;
+}
+
+// Lower `workgroup.*` and `subgroup.*` calls to KIR `Barrier` / `GpuOp`.
+// Preserves GPU semantics in KIR so device emitters (HLSL/MSL/PTX) see them intact;
+// CPU fallback lowering happens later in `kir_to_lir.bhop` via `lower_gpu_op_cpu`.
+fn KirLower.lower_kernel_gpu_call(
+    mut self,
+    ast: AstModule,
+    types: mut TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    expressions: []CheckedExpr,
+    stmt_locals: []u32,
+    insts: mut InstTable,
+    e: AstExpr,
+    recv_name: str,
+    mname: str,
+    ty: TypeId
+) ?KirOperand ! KirLowerError {
+    if (recv_name != "workgroup" && recv_name != "subgroup") { return null; }
+    if (recv_name == "workgroup" && mname == "barrier") {
+        self.body.blocks[self.cur_bb as usize].stmts.push(KirStmt{
+            span = e.span,
+            kind = .Barrier,
+        });
+        return KirOperand.ConstInt{ val = 0, ty = TY_VOID };
+    }
+    let gop = gpu_op_for_member(recv_name, mname) ?? return null;
+    if (gop.is_geometry()) {
+        self.body.explicit_geometry = true;
+    }
+    var lowered = List[KirOperand].new();
+    for (ai in 0..(e.range.len as usize)) {
+        let a_expr = ast.args[(e.range.start as usize) + ai].expr;
+        let op = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, a_expr);
+        if (gop == .SubgroupBroadcast && ai == 1) {
+            lowered.push(self.coerce_value(types, op, TY_U32, e.span));
+        } else if (gop == .SubgroupCount || gop == .SubgroupPrefixCount) {
+            lowered.push(self.coerce_value(types, op, TY_BOOL, e.span));
+        } else {
+            lowered.push(op);
+        }
+    }
+    let astart = self.body.call_args.len() as u32;
+    for (op in lowered) { self.body.call_args.push(op); }
+    if (gop == .SubgroupBarrier) {
+        let dst = KirPlace.local(self.new_temp(TY_VOID), TY_VOID);
+        self.emit_assign(dst, .GpuOp{ op = gop, ty = TY_VOID, args_start = astart, args_len = lowered.len() as u32 }, e.span);
+        return KirOperand.ConstInt{ val = 0, ty = TY_VOID };
+    }
+    let dst = KirPlace.local(self.new_temp(ty), ty);
+    self.emit_assign(dst, .GpuOp{ op = gop, ty = ty, args_start = astart, args_len = lowered.len() as u32 }, e.span);
+    return KirOperand.Move{ place = dst };
+}
+
+// Single-lane CPU fallback for `KirRvalue.GpuOp` (Spec 12.5).
+fn lower_gpu_op_cpu(
+    kb: KirBody,
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    local_vreg: []u32,
+    local_is_ptr: []bool,
+    local_slot: []u32,
+    dst_v: u32,
+    is_agg: bool,
+    daddr: u32,
+    op: KirGpuOp,
+    ty: TypeId,
+    args_start: u32,
+    args_len: u32,
+    lb: mut LirBlock,
+    next_vreg: mut u32
+) {
+    match (op) {
+        .SubgroupBarrier => {},
+        .WgIdX, .WgIdY, .WgIdZ,
+        .WgLocalIdX, .WgLocalIdY, .WgLocalIdZ, .WgLocalIndex,
+        .SgLane, .SgIndex, .SubgroupPrefixCount => {
+            if (!is_agg && dst_v != VREG_NONE) {
+                lb.insts.push(LirInst.make(.ConstI64, dst_v, VREG_NONE, VREG_NONE, 0));
+            }
+        },
+        .WgSizeX, .WgSizeY, .WgSizeZ, .WgSubgroupCount, .SgSize => {
+            if (!is_agg && dst_v != VREG_NONE) {
+                lb.insts.push(LirInst.make(.ConstI64, dst_v, VREG_NONE, VREG_NONE, 1));
+            }
+        },
+        .SubgroupCount => {
+            if (!is_agg && dst_v != VREG_NONE) {
+                if (args_len >= 1) {
+                    let c = kir_op_to_vreg(kb, types, syms, sym_fields, sym_variants, local_vreg, local_is_ptr, local_slot, kb.call_args[args_start as usize], mut lb, mut next_vreg);
+                    lb.insts.push(LirInst.make(.Copy, dst_v, c, VREG_NONE, 0));
+                } else {
+                    lb.insts.push(LirInst.make(.ConstI64, dst_v, VREG_NONE, VREG_NONE, 0));
+                }
+            }
+        },
+        .WorkgroupSum, .WorkgroupMax, .WorkgroupMin,
+        .SubgroupSum, .SubgroupMax, .SubgroupMin, .SubgroupBroadcast => {
+            if (args_len >= 1) {
+                let arg0 = kb.call_args[args_start as usize];
+                if (is_agg) {
+                    kir_store_operand_to_addr(kb, types, syms, sym_fields, sym_variants, local_vreg, local_is_ptr, local_slot, daddr, 0, ty, arg0, mut lb, mut next_vreg);
+                } else if (dst_v != VREG_NONE) {
+                    let v = kir_op_to_vreg(kb, types, syms, sym_fields, sym_variants, local_vreg, local_is_ptr, local_slot, arg0, mut lb, mut next_vreg);
+                    lb.insts.push(LirInst.make(.Copy, dst_v, v, VREG_NONE, 0));
+                }
+            }
+        },
+    }
+}
