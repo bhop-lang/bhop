@@ -6,6 +6,8 @@
  * The 1 MiB boundary keeps small-buffer growth on realloc's fast path. */
 static void *rt_buf_realloc(void *p, size_t old, size_t bytes)
 {
+    if (!p)
+        return malloc(bytes);
 #ifdef __APPLE__
     if (bytes >= 1024 * 1024 && bytes > old) {
         void *q = malloc(bytes);

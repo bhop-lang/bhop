@@ -46,7 +46,7 @@ make bench-build BENCH=...   Build benchmark binaries into BENCH_DIR
 make bench BENCH=...         Build and run benchmark comparisons
 
 PATTERN and BENCH accept shell globs. Quote globs on the command line.
-Benchmark families are algorithms, graph, json, regex and kv.
+Benchmark families are algorithms, bfs, digest, graph, json, regex and kv.
 See the root README for JOBS, TEST_ARGS, BENCH_BACKEND and BENCH_ARGS.
 endef
 

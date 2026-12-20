@@ -8,6 +8,7 @@ import sys
 
 RUNNERS = {
     "algorithms": "algorithm_compare.py",
+    "bfs": "bfs_compare.py",
     "digest": "digest_compare.py",
     "graph": "graph_compare.py",
     "json": "json_compare.py",
@@ -18,7 +19,7 @@ RUNNERS = {
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("family", metavar="FAMILY",
-                        help="family name or glob (algorithms, graph, json, regex, kv)")
+                        help="family name or glob (algorithms, bfs, digest, graph, json, regex, kv)")
     parser.add_argument("options", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     runners = [script for name, script in RUNNERS.items() if fnmatchcase(name, args.family)]
