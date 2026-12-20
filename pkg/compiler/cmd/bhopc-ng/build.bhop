@@ -33,11 +33,128 @@ fn build_native(prog: compiler.Program, std_dir: str, output: str, link_args: []
     if (plan.target.obj_fmt == .Elf32 && (plan.output is .Executable)) {
         return compiler.link_elf32_from_build(obj[..], output, link_args);
     }
-    return install_output(prog, obj[..], std_dir, output, link_args, plan.output, plan.target.os is .Macos, plan.debug_info, validated.has_kernel_table);
+    return install_output(prog, plan, obj[..], std_dir, output, link_args, validated.has_kernel_table);
 }
 
-fn compile_native_shim(cc_bin: str, src: str, flags: []str, obj_out: str, debug_info: bool) ?str {
+fn split_cc_command() (str, List[str]) {
+    let raw = os.env("CC") ?? "";
+    var bin = "";
+    var args = List[str].new();
+    raw.fields() do (w) {
+        if (bin.byte_len() == 0) { bin = w; }
+        else { args.push(w); }
+    };
+    if (bin.byte_len() == 0) { return ("cc", move args); }
+    return (bin, move args);
+}
+
+fn fnv1a_bytes(h_in: u64, data: []u8) u64 {
+    var h = h_in;
+    for (b in data) {
+        h ^= b as u64;
+        h *%= 0x100000001b3;
+    }
+    return h;
+}
+
+fn hash_runtime_dir(rt_dir: str, target_name: str) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    h = fnv1a_bytes(h, compiler.compiler_version().bytes());
+    h = fnv1a_bytes(h, target_name.bytes());
+    var names = List[str].new();
+    _ = fs.read_dir(rt_dir) do (e) {
+        let nm = e.name() catch "";
+        if (nm.ends_with(".bhop")) { names.push(nm); }
+    } catch { return h; };
+    // Simple insertion sort so the hash is deterministic across filesystems.
+    var i: usize = 1;
+    while (i < names.len()) {
+        var j = i;
+        while (j > 0 && names[j - 1].cmp(names[j]) == .Greater) {
+            names.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+    for (name in names) {
+        h = fnv1a_bytes(h, name.bytes());
+        let data = fs.read(path.join(rt_dir, name)) catch continue;
+        h = fnv1a_bytes(h, data[..]);
+    }
+    return h;
+}
+
+fn path_exists(p: str) bool {
+    _ = fs.metadata(p) catch { return false; };
+    return true;
+}
+
+fn resolve_target_runtime(plan: compiler.BackendPlan, std_dir: str, scratch: str) str ! str {
+    if (plan.target.same_target(compiler.TargetSpec.host())) {
+        return compiler.resolve_rt_archive(std_dir);
+    }
+    if let (env_rt = os.env("BHOPC_RT")) {
+        if (env_rt.byte_len() > 0) { return env_rt; }
+    }
+    let rt_dir = compiler.resolve_lib_runtime_dir(std_dir)
+        ?? fail fmt.str("cannot locate lib/runtime for cross-target '{}'", plan.target.name);
+    let key = hash_runtime_dir(rt_dir, plan.target.name);
+    var cache_path = "";
+    if let (cdir = compiler.bundle_default_cache_dir()) {
+        cache_path = path.join(cdir, fmt.str("bhop_rt_{}_{:x}.o", plan.target.name, key));
+        if (path_exists(cache_path)) { return cache_path; }
+    }
+    if (plan.verbose) {
+        io.eprint("[bhopc-ng] building self-hosted runtime for {}...\n", plan.target.name);
+    }
+    var rt_spec = plan.target;
+    rt_spec.no_red_zone = true;
+    rt_spec.no_simd = false;
+    let rt_plan = compiler.BackendPlan{
+        target = rt_spec,
+        output = .Object,
+        runtime = .Freestanding,
+        optimize = true,
+        advanced_lir = true,
+        verbose = plan.verbose,
+        jobs = plan.jobs,
+    };
+    var rt_diags = compiler.DiagBag.new();
+    let rt_prog = rt_plan.load_directory_program_with_deps(rt_dir, std_dir, true, [_]compiler.DepRoot{}[..], null, mut rt_diags);
+    if (rt_diags.has_errors()) {
+        fail fmt.str("failed to load lib/runtime for {}", plan.target.name);
+    }
+    let rt_checked = compiler.check_executable(rt_prog, mut rt_diags);
+    if (rt_diags.has_errors()) {
+        fail fmt.str("failed to typecheck lib/runtime for {}", plan.target.name);
+    }
+    let rt_res = rt_plan.compile_host_object(rt_prog, rt_checked, mut rt_diags)
+        catch (e) fail fmt.str("failed to compile lib/runtime for {}: {}", plan.target.name, e);
+    let rt_val = move rt_res ?? fail fmt.str("failed to finalize lib/runtime for {}", plan.target.name);
+    let rt_bytes = rt_val.emit_bytes();
+    let tmp_obj = path.join(scratch, "bhop_rt_target.o");
+    fs.write(tmp_obj, rt_bytes[..]) catch (e) fail fmt.str("writing cross runtime object: {}", e);
+    if (cache_path.byte_len() > 0) {
+        let stage = fmt.str("{}.tmp", cache_path);
+        fs.write(stage, rt_bytes[..]) catch { return tmp_obj; };
+        fs.rename(stage, cache_path) catch {
+            _ = fs.remove(stage) catch {};
+            return tmp_obj;
+        };
+        return cache_path;
+    }
+    return tmp_obj;
+}
+
+fn compile_native_shim(cc_bin: str, cc_args: []str, src: str, flags: []str, obj_out: str, debug_info: bool) ?str {
     var cmd = os.Command.new(cc_bin);
+    var skip_next = false;
+    for (a in cc_args) {
+        if (skip_next) { skip_next = false; continue; }
+        if (a == "-L" || a == "-l") { skip_next = true; continue; }
+        if (a.starts_with("-L") || a.starts_with("-l") || a.starts_with("-Wl,") || a == "-static") { continue; }
+        cmd.arg(a);
+    }
     cmd.arg("-c");
     cmd.arg("-O2");
     if (debug_info) { cmd.arg("-g"); }
@@ -57,8 +174,10 @@ fn collect_pkg_native_deps(
     prog: compiler.Program,
     runtime_dir: str,
     is_macos: bool,
+    is_cross: bool,
     scratch: str,
     cc_bin: str,
+    cc_args: []str,
     debug_info: bool,
     extra_objs: mut List[str],
     extra_link: mut List[str]
@@ -67,7 +186,9 @@ fn collect_pkg_native_deps(
     var shim_idx: usize = 0;
     let os_prefix = if (is_macos) "macos:" else "linux:";
     for (m in prog.modules) {
-        if (!m.import_path.starts_with("pkg/") || m.dir.byte_len() == 0) { continue; }
+        let is_pkg = m.import_path.starts_with("pkg/");
+        let is_cross_std = is_cross && m.import_path.starts_with("std/");
+        if ((!is_pkg && !is_cross_std) || m.dir.byte_len() == 0) { continue; }
         let canon = fs.canonical(m.dir) catch m.dir;
         if (seen_dirs.contains(canon)) { continue; }
         _ = seen_dirs.insert(canon, true);
@@ -76,7 +197,9 @@ fn collect_pkg_native_deps(
         var pkg_flags = List[str].new();
         pkg_flags.push("-I");
         pkg_flags.push(runtime_dir);
+        if (is_cross_std) { pkg_flags.push("-DBHOP_SELF_HOSTED_RT"); }
         var had_manifest_src = false;
+        if (is_pkg) {
         for (mname in [_]str{ "native.manifest", "bhop.manifest" }) {
             let mpath = path.join(m.dir, mname);
             let raw = fs.read(mpath) catch continue;
@@ -111,6 +234,7 @@ fn collect_pkg_native_deps(
             }
             if (had_manifest_src) { break; }
         }
+        }
         if (!had_manifest_src) {
             let shim_path = path.join(m.dir, "shim.c");
             let check = fs.read(shim_path) catch List[u8].new();
@@ -121,7 +245,7 @@ fn collect_pkg_native_deps(
         for (src in pkg_srcs) {
             let obj_out = path.join(scratch, fmt.str("pkg_shim_{}.o", shim_idx));
             shim_idx += 1;
-            if let (err = compile_native_shim(cc_bin, src, pkg_flags[..], obj_out, debug_info)) {
+            if let (err = compile_native_shim(cc_bin, cc_args, src, pkg_flags[..], obj_out, debug_info)) {
                 return err;
             }
             extra_objs.push(obj_out);
@@ -130,7 +254,10 @@ fn collect_pkg_native_deps(
     return null;
 }
 
-fn install_output(prog: compiler.Program, bytes: []u8, std_dir: str, output: str, link_args: []str, mode: compiler.BuildOutput, is_macos: bool, debug_info: bool, has_kernel_table: bool) ?str {
+fn install_output(prog: compiler.Program, plan: compiler.BackendPlan, bytes: []u8, std_dir: str, output: str, link_args: []str, has_kernel_table: bool) ?str {
+    let mode = plan.output;
+    let is_macos = plan.target.os is .Macos;
+    let debug_info = plan.debug_info;
     let parent = path.parent(output) ?? return "missing executable name";
     let dir = fs.canonical(if (parent.byte_len() == 0) "." else parent) catch (e) { return fmt.str("output directory: {}", e); };
     var temp = os.Command.new("mktemp");
@@ -149,20 +276,23 @@ fn install_output(prog: compiler.Program, bytes: []u8, std_dir: str, output: str
         fs.rename(obj, output) catch (e) { return fmt.str("installing native object: {}", e); };
         return null;
     }
-    let cc_bin = os.env("CC") ?? "cc";
+    let (cc_bin, cc_args) = split_cc_command();
     var extra_objs = List[str].new();
     var extra_link = List[str].new();
     let runtime_dir = compiler.resolve_runtime_headers(std_dir);
-    if let (err = collect_pkg_native_deps(prog, runtime_dir, is_macos, scratch, cc_bin, debug_info, mut extra_objs, mut extra_link)) {
+    let is_cross = !plan.target.same_target(compiler.TargetSpec.host());
+    if let (err = collect_pkg_native_deps(prog, runtime_dir, is_macos, is_cross, scratch, cc_bin, cc_args[..], debug_info, mut extra_objs, mut extra_link)) {
         return err;
     }
+    let rt_path = resolve_target_runtime(plan, std_dir, scratch) catch (e) return e;
     var cc = os.Command.new(cc_bin);
+    cc.args(cc_args[..]);
     if (debug_info) { cc.arg("-g"); }
     cc.arg(obj);
     cc.args(extra_objs[..]);
     cc.args(link_args);
     cc.args(extra_link[..]);
-    cc.arg(compiler.resolve_rt_archive(std_dir));
+    cc.arg(rt_path);
     cc.arg("-lm");
     cc.arg("-pthread");
     if (has_kernel_table) {
