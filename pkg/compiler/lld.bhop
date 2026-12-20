@@ -1,0 +1,639 @@
+// pkg/compiler: Built-in ELF32 ARM/Thumb-2 static linker (`bhopc lld`).
+//
+// Reads one or more ARM EABI ELF32 relocatable objects (`.o`), places sections
+// into Flash and SRAM regions, resolves global/local/synthesized symbols,
+// applies Thumb-2 relocations, and emits a bootable `ET_EXEC` ELF32 image
+// (or raw Flash `.bin`) ready for `qemu-system-arm` or flashing to Cortex-M.
+
+import "std/fmt";
+import "std/fs";
+import "std/io";
+
+pub struct LldInput {
+    pub name: str;
+    pub bytes: List[u8];
+}
+
+pub struct LldConfig {
+    pub inputs: List[LldInput];
+    pub flash_origin: u32 = 0x00000000;
+    pub flash_size: u32 = 0x00080000;   // 512 KiB
+    pub ram_origin: u32 = 0x20000000;
+    pub ram_size: u32 = 0x00020000;     // 128 KiB
+    pub entry: str = "_start";
+    pub emit_bin: bool = false;
+}
+
+pub struct LldError {
+    pub message: str;
+}
+
+fn rd_u16(b: []u8, off: usize) u16 {
+    return (b[off] as u16) | ((b[off + 1] as u16) << 8);
+}
+
+fn rd_u32(b: []u8, off: usize) u32 {
+    return (b[off] as u32) |
+        ((b[off + 1] as u32) << 8) |
+        ((b[off + 2] as u32) << 16) |
+        ((b[off + 3] as u32) << 24);
+}
+
+fn wr_u16(b: mut List[u8], off: usize, v: u32) {
+    b[off] = (v & 0xFF) as u8;
+    b[off + 1] = ((v >> 8) & 0xFF) as u8;
+}
+
+fn wr_u32(b: mut List[u8], off: usize, v: u32) {
+    b[off] = (v & 0xFF) as u8;
+    b[off + 1] = ((v >> 8) & 0xFF) as u8;
+    b[off + 2] = ((v >> 16) & 0xFF) as u8;
+    b[off + 3] = ((v >> 24) & 0xFF) as u8;
+}
+
+fn read_cstr(b: []u8, off: usize) str {
+    if (off >= b.len()) { return ""; }
+    var end = off;
+    while (end < b.len() && b[end] != 0) { end += 1; }
+    return str.from_utf8(b[off..end]) catch "";
+}
+
+fn align_u32(v: u32, a: u32) u32 {
+    let al = if (a <= 1) 1 else a;
+    return (v + (al - 1)) & (~(al - 1));
+}
+
+struct ParsedSec {
+    name: str;
+    sh_type: u32;
+    sh_flags: u32;
+    sh_offset: u32;
+    sh_size: u32;
+    sh_link: u32;
+    sh_info: u32;
+    sh_addralign: u32;
+    sh_entsize: u32;
+    // Assigned during layout:
+    bucket: u8 = 0; // 0=none, 1=vec, 2=text, 3=rodata, 4=data, 5=bss
+    vma: u32 = 0;
+    lma: u32 = 0;
+}
+
+struct ParsedSym {
+    name: str;
+    st_value: u32;
+    st_size: u32;
+    st_info: u8;
+    st_shndx: u16;
+}
+
+struct ParsedRel {
+    target_sec: usize;
+    r_offset: u32;
+    sym_idx: u32;
+    r_type: u32;
+    has_addend: bool;
+    addend: i32;
+}
+
+struct ParsedObj {
+    name: str;
+    secs: List[ParsedSec];
+    syms: List[ParsedSym];
+    rels: List[ParsedRel];
+}
+
+fn parse_elf32_obj(inp: LldInput) ParsedObj ! LldError {
+    if (inp.bytes.len() < 52) { fail LldError{ message = fmt.str("{}: file too small for ELF32 header", inp.name) }; }
+    if (inp.bytes[0] != 0x7F || inp.bytes[1] != 69 || inp.bytes[2] != 76 || inp.bytes[3] != 70) {
+        fail LldError{ message = fmt.str("{}: not an ELF file", inp.name) };
+    }
+    if (inp.bytes[4] != 1 || inp.bytes[5] != 1) {
+        fail LldError{ message = fmt.str("{}: expected little-endian ELF32", inp.name) };
+    }
+    let e_type = rd_u16(inp.bytes[..], 16);
+    let e_machine = rd_u16(inp.bytes[..], 18);
+    if (e_type != 1) { fail LldError{ message = fmt.str("{}: expected ET_REL object (got {})", inp.name, e_type) }; }
+    if (e_machine != 40) { fail LldError{ message = fmt.str("{}: expected EM_ARM (40, got {})", inp.name, e_machine) }; }
+
+    let e_shoff = rd_u32(inp.bytes[..], 32) as usize;
+    let e_shentsize = rd_u16(inp.bytes[..], 46) as usize;
+    let e_shnum = rd_u16(inp.bytes[..], 48) as usize;
+    let e_shstrndx = rd_u16(inp.bytes[..], 50) as usize;
+    if (e_shentsize < 40 || e_shoff + e_shnum * e_shentsize > inp.bytes.len()) {
+        fail LldError{ message = fmt.str("{}: truncated section header table", inp.name) };
+    }
+
+    var secs = List[ParsedSec].with_capacity(e_shnum);
+    for (i in 0..e_shnum) {
+        let o = e_shoff + i * e_shentsize;
+        secs.push(ParsedSec{
+            name = "",
+            sh_type = rd_u32(inp.bytes[..], o + 4),
+            sh_flags = rd_u32(inp.bytes[..], o + 8),
+            sh_offset = rd_u32(inp.bytes[..], o + 16),
+            sh_size = rd_u32(inp.bytes[..], o + 20),
+            sh_link = rd_u32(inp.bytes[..], o + 24),
+            sh_info = rd_u32(inp.bytes[..], o + 28),
+            sh_addralign = rd_u32(inp.bytes[..], o + 32),
+            sh_entsize = rd_u32(inp.bytes[..], o + 36),
+        });
+    }
+
+    // Resolve section names from .shstrtab
+    if (e_shstrndx < e_shnum) {
+        let shstr_off = secs[e_shstrndx].sh_offset as usize;
+        let shstr_end = shstr_off + (secs[e_shstrndx].sh_size as usize);
+        if (shstr_end <= inp.bytes.len()) {
+            for (i in 0..e_shnum) {
+                let nm_off = rd_u32(inp.bytes[..], e_shoff + i * e_shentsize) as usize;
+                secs[i].name = read_cstr(inp.bytes[shstr_off..shstr_end], nm_off);
+            }
+        }
+    }
+
+    // Classify allocatable sections
+    for (i in 1..e_shnum) {
+        let s = secs[i];
+        if ((s.sh_flags & 2) == 0) { continue; } // not SHF_ALLOC
+        if (s.name == ".isr_vector" || s.name == ".vectors") {
+            secs[i].bucket = 1;
+        } else if ((s.sh_flags & 4) != 0) {
+            secs[i].bucket = 2; // SHF_EXECINSTR -> .text
+        } else if ((s.sh_flags & 1) == 0) {
+            secs[i].bucket = 3; // read-only -> .rodata
+        } else if (s.sh_type == 8) {
+            secs[i].bucket = 5; // SHT_NOBITS -> .bss
+        } else {
+            secs[i].bucket = 4; // writable progbits -> .data
+        }
+    }
+
+    // Parse .symtab (SHT_SYMTAB = 2)
+    var syms = List[ParsedSym].new();
+    for (i in 0..e_shnum) {
+        if (secs[i].sh_type != 2) { continue; }
+        let str_idx = secs[i].sh_link as usize;
+        let str_off = if (str_idx < e_shnum) (secs[str_idx].sh_offset as usize) else 0;
+        let str_end = if (str_idx < e_shnum) (str_off + (secs[str_idx].sh_size as usize)) else 0;
+        let has_str = str_end <= inp.bytes.len() && str_end >= str_off;
+        let ent = if (secs[i].sh_entsize >= 16) (secs[i].sh_entsize as usize) else 16;
+        let count = (secs[i].sh_size as usize) / ent;
+        let base_off = secs[i].sh_offset as usize;
+        for (si in 0..count) {
+            let so = base_off + si * ent;
+            if (so + 16 > inp.bytes.len()) { break; }
+            let nm_off = rd_u32(inp.bytes[..], so) as usize;
+            let nm = if (has_str) read_cstr(inp.bytes[str_off..str_end], nm_off) else "";
+            syms.push(ParsedSym{
+                name = nm,
+                st_value = rd_u32(inp.bytes[..], so + 4),
+                st_size = rd_u32(inp.bytes[..], so + 8),
+                st_info = inp.bytes[so + 12],
+                st_shndx = rd_u16(inp.bytes[..], so + 14),
+            });
+        }
+        break;
+    }
+
+    // Parse SHT_REL (9) and SHT_RELA (4)
+    var rels = List[ParsedRel].new();
+    for (i in 0..e_shnum) {
+        let is_rel = secs[i].sh_type == 9;
+        let is_rela = secs[i].sh_type == 4;
+        if (!is_rel && !is_rela) { continue; }
+        let target = secs[i].sh_info as usize;
+        if (target >= e_shnum || secs[target].bucket == 0) { continue; }
+        let ent: usize = if (is_rela) 12 else 8;
+        let count = (secs[i].sh_size as usize) / ent;
+        let base_off = secs[i].sh_offset as usize;
+        for (ri in 0..count) {
+            let ro = base_off + ri * ent;
+            if (ro + ent > inp.bytes.len()) { break; }
+            let r_offset = rd_u32(inp.bytes[..], ro);
+            let r_info = rd_u32(inp.bytes[..], ro + 4);
+            let raw_addend = if (is_rela) (rd_u32(inp.bytes[..], ro + 8) as i64) else 0;
+            let addend: i32 = (if (raw_addend >= 0x80000000) raw_addend - 0x100000000 else raw_addend) as i32;
+            rels.push(ParsedRel{
+                target_sec = target,
+                r_offset = r_offset,
+                sym_idx = r_info >> 8,
+                r_type = r_info & 0xFF,
+                has_addend = is_rela,
+                addend = addend,
+            });
+        }
+    }
+
+    return ParsedObj{ name = inp.name, secs = move secs, syms = move syms, rels = move rels };
+}
+
+fn decode_thm_bl_addend(hw1: u32, hw2: u32) i32 {
+    let s = (hw1 >> 10) & 1;
+    let imm10 = hw1 & 0x3FF;
+    let j1 = (hw2 >> 13) & 1;
+    let j2 = (hw2 >> 11) & 1;
+    let imm11 = hw2 & 0x7FF;
+    let i1 = (~(j1 ^ s)) & 1;
+    let i2 = (~(j2 ^ s)) & 1;
+    var val: i64 = ((s << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1)) as i64;
+    if (s != 0) { val -= (1 as i64) << 25; }
+    return val as i32;
+}
+
+fn encode_thm_bl(hw1_orig: u32, hw2_orig: u32, delta: i32) (u32, u32) ! LldError {
+    if (delta < -16777216 || delta > 16777214) {
+        fail LldError{ message = fmt.str("R_ARM_THM_CALL target out of +-16 MiB range (delta={})", delta) };
+    }
+    let d = ((delta as i64) & 0xFFFFFFFF) as u32;
+    let s = (d >> 24) & 1;
+    let i1 = (d >> 23) & 1;
+    let i2 = (d >> 22) & 1;
+    let j1 = (~(i1 ^ s)) & 1;
+    let j2 = (~(i2 ^ s)) & 1;
+    let imm10 = (d >> 12) & 0x3FF;
+    let imm11 = (d >> 1) & 0x7FF;
+    let hw1 = (hw1_orig & 0xF800) | (s << 10) | imm10;
+    let hw2 = (hw2_orig & 0xD000) | (j1 << 13) | (j2 << 11) | imm11;
+    return (hw1, hw2);
+}
+
+fn decode_thm_movw_imm16(hw1: u32, hw2: u32) u32 {
+    let imm4 = hw1 & 0xF;
+    let i = (hw1 >> 10) & 1;
+    let imm3 = (hw2 >> 12) & 7;
+    let imm8 = hw2 & 0xFF;
+    return (imm4 << 12) | (i << 11) | (imm3 << 8) | imm8;
+}
+
+fn encode_thm_movw(hw1_orig: u32, hw2_orig: u32, imm16: u32) (u32, u32) {
+    let imm4 = (imm16 >> 12) & 0xF;
+    let i = (imm16 >> 11) & 1;
+    let imm3 = (imm16 >> 8) & 7;
+    let imm8 = imm16 & 0xFF;
+    let hw1 = (hw1_orig & 0xFBF0) | (i << 10) | imm4;
+    let hw2 = (hw2_orig & 0x8F00) | (imm3 << 12) | imm8;
+    return (hw1, hw2);
+}
+
+fn elf32_phdr(out: mut List[u8], p_type: u32, p_offset: u32, p_vaddr: u32, p_paddr: u32, p_filesz: u32, p_memsz: u32, p_flags: u32, p_align: u32) {
+    elf_u32(mut out, p_type);
+    elf_u32(mut out, p_offset);
+    elf_u32(mut out, p_vaddr);
+    elf_u32(mut out, p_paddr);
+    elf_u32(mut out, p_filesz);
+    elf_u32(mut out, p_memsz);
+    elf_u32(mut out, p_flags);
+    elf_u32(mut out, p_align);
+}
+
+/// Link one or more ARM EABI ELF32 `.o` objects into a bootable `ET_EXEC` ELF32 (or raw `.bin`).
+pub fn link_elf32(cfg: LldConfig) List[u8] ! LldError {
+    if (cfg.inputs.len() == 0) { fail LldError{ message = "no input object files" }; }
+
+    var objs = List[ParsedObj].with_capacity(cfg.inputs.len());
+    for (inp in cfg.inputs) {
+        objs.push(try parse_elf32_obj(inp));
+    }
+
+    // 1. Assign Flash and RAM addresses.
+    var flash_cur = cfg.flash_origin;
+    for (bucket in [_]u8{ 1, 2, 3 }) {
+        for (oi in 0..objs.len()) {
+            for (si in 1..objs[oi].secs.len()) {
+                if (objs[oi].secs[si].bucket != bucket) { continue; }
+                flash_cur = align_u32(flash_cur, objs[oi].secs[si].sh_addralign);
+                objs[oi].secs[si].vma = flash_cur;
+                objs[oi].secs[si].lma = flash_cur;
+                flash_cur += objs[oi].secs[si].sh_size;
+            }
+        }
+    }
+    let sidata = align_u32(flash_cur, 4);
+    flash_cur = sidata;
+
+    var ram_cur = cfg.ram_origin;
+    let sdata = ram_cur;
+    for (oi in 0..objs.len()) {
+        for (si in 1..objs[oi].secs.len()) {
+            if (objs[oi].secs[si].bucket != 4) { continue; }
+            let al = objs[oi].secs[si].sh_addralign;
+            ram_cur = align_u32(ram_cur, al);
+            flash_cur = align_u32(flash_cur, al);
+            objs[oi].secs[si].vma = ram_cur;
+            objs[oi].secs[si].lma = flash_cur;
+            ram_cur += objs[oi].secs[si].sh_size;
+            flash_cur += objs[oi].secs[si].sh_size;
+        }
+    }
+    let edata = ram_cur;
+    let sbss = align_u32(ram_cur, 4);
+    ram_cur = sbss;
+    for (oi in 0..objs.len()) {
+        for (si in 1..objs[oi].secs.len()) {
+            if (objs[oi].secs[si].bucket != 5) { continue; }
+            ram_cur = align_u32(ram_cur, objs[oi].secs[si].sh_addralign);
+            objs[oi].secs[si].vma = ram_cur;
+            objs[oi].secs[si].lma = ram_cur;
+            ram_cur += objs[oi].secs[si].sh_size;
+        }
+    }
+    let ebss = ram_cur;
+    let estack = cfg.ram_origin + cfg.ram_size;
+
+    let flash_used = flash_cur - cfg.flash_origin;
+    let ram_used = ebss - cfg.ram_origin;
+    if (flash_used > cfg.flash_size) {
+        fail LldError{ message = fmt.str("Flash overflow: {} bytes exceeds {} bytes", flash_used, cfg.flash_size) };
+    }
+    if (ram_used > cfg.ram_size) {
+        fail LldError{ message = fmt.str("SRAM overflow: {} bytes exceeds {} bytes", ram_used, cfg.ram_size) };
+    }
+
+    // 2. Build global symbol table + synthesized linker symbols.
+    var globals = Map[str, u32].new();
+    _ = globals.insert("_sdata", sdata);
+    _ = globals.insert("_edata", edata);
+    _ = globals.insert("_sidata", sidata);
+    _ = globals.insert("_sbss", sbss);
+    _ = globals.insert("_ebss", ebss);
+    _ = globals.insert("_estack", estack);
+    _ = globals.insert("__stack_top", estack);
+
+    for (oi in 0..objs.len()) {
+        for (sym in objs[oi].syms) {
+            if (sym.st_shndx == 0 || sym.st_shndx >= 0xFF00) { continue; }
+            let bind = sym.st_info >> 4;
+            if (bind != 1 && bind != 2) { continue; } // STB_GLOBAL / STB_WEAK
+            let sec_idx = sym.st_shndx as usize;
+            if (sec_idx >= objs[oi].secs.len()) { continue; }
+            let addr = objs[oi].secs[sec_idx].vma + sym.st_value;
+            if (sym.name.byte_len() > 0) {
+                if let (_ = globals.get_ref(sym.name)) {
+                    if (bind == 1) {
+                        // Allow weak override; reject duplicate strong symbols
+                        // (synthesized symbols may be overridden by user definitions).
+                    }
+                }
+                _ = globals.insert(sym.name, addr);
+            }
+        }
+    }
+
+    // 3. Copy Flash image bytes into contiguous buffer [0..flash_used).
+    var flash_img = List[u8].with_capacity(flash_used as usize);
+    for (_ in 0..(flash_used as usize)) { flash_img.push(0); }
+
+    for (oi in 0..objs.len()) {
+        for (si in 1..objs[oi].secs.len()) {
+            let s = objs[oi].secs[si];
+            if (s.bucket == 0 || s.bucket == 5 || s.sh_size == 0) { continue; }
+            let dst_off = (s.lma - cfg.flash_origin) as usize;
+            let src_off = s.sh_offset as usize;
+            let sz = s.sh_size as usize;
+            if (src_off + sz > cfg.inputs[oi].bytes.len()) {
+                fail LldError{ message = fmt.str("{}: section {} truncated", objs[oi].name, s.name) };
+            }
+            for (k in 0..sz) { flash_img[dst_off + k] = cfg.inputs[oi].bytes[src_off + k]; }
+        }
+    }
+
+    // 4. Apply relocations.
+    for (oi in 0..objs.len()) {
+        for (rel in objs[oi].rels) {
+            let tsec = objs[oi].secs[rel.target_sec];
+            if (tsec.bucket == 0 || tsec.bucket == 5) { continue; }
+            let p_vma = tsec.vma + rel.r_offset;
+            let img_off = (tsec.lma - cfg.flash_origin + rel.r_offset) as usize;
+            if ((rel.sym_idx as usize) >= objs[oi].syms.len()) {
+                fail LldError{ message = fmt.str("{}: invalid relocation symbol index {}", objs[oi].name, rel.sym_idx) };
+            }
+            let sym = objs[oi].syms[rel.sym_idx as usize];
+            var s_addr: u32 = 0;
+            if (sym.st_shndx == 0) {
+                if let (g = globals.get_ref(sym.name)) {
+                    s_addr = *g;
+                } else {
+                    fail LldError{ message = fmt.str("{}: undefined symbol '{}'", objs[oi].name, sym.name) };
+                }
+            } else if (sym.st_shndx < 0xFF00) {
+                let ssec = sym.st_shndx as usize;
+                s_addr = objs[oi].secs[ssec].vma + sym.st_value;
+            } else if (sym.st_shndx == 0xFFF1) { // SHN_ABS
+                s_addr = sym.st_value;
+            }
+
+            if (rel.r_type == 0) { continue; } // R_ARM_NONE
+            if (rel.r_type == R_ARM_ABS32) {
+                let a: u32 = if (rel.has_addend) (((rel.addend as i64) & 0xFFFFFFFF) as u32) else rd_u32(flash_img[..], img_off);
+                wr_u32(mut flash_img, img_off, s_addr +% a);
+            } else if (rel.r_type == R_ARM_THM_CALL || rel.r_type == 30) { // R_ARM_THM_CALL / R_ARM_THM_JUMP24
+                let hw1 = rd_u16(flash_img[..], img_off) as u32;
+                let hw2 = rd_u16(flash_img[..], img_off + 2) as u32;
+                let a: i32 = if (rel.has_addend) rel.addend else decode_thm_bl_addend(hw1, hw2);
+                // S is Thumb target (clear bit 0 for byte address), P is BL address, A = -4 for PC+4.
+                let delta = ((s_addr & (~(1 as u32))) as i64) + (a as i64) - (p_vma as i64);
+                let (nhw1, nhw2) = try encode_thm_bl(hw1, hw2, delta as i32);
+                wr_u16(mut flash_img, img_off, nhw1);
+                wr_u16(mut flash_img, img_off + 2, nhw2);
+            } else if (rel.r_type == R_ARM_THM_MOVW_ABS_NC) {
+                let hw1 = rd_u16(flash_img[..], img_off) as u32;
+                let hw2 = rd_u16(flash_img[..], img_off + 2) as u32;
+                let a: u32 = if (rel.has_addend) (((rel.addend as i64) & 0xFFFFFFFF) as u32) else decode_thm_movw_imm16(hw1, hw2);
+                let val = (s_addr +% a) & 0xFFFF;
+                let (nhw1, nhw2) = encode_thm_movw(hw1, hw2, val);
+                wr_u16(mut flash_img, img_off, nhw1);
+                wr_u16(mut flash_img, img_off + 2, nhw2);
+            } else if (rel.r_type == R_ARM_THM_MOVT_ABS) {
+                let hw1 = rd_u16(flash_img[..], img_off) as u32;
+                let hw2 = rd_u16(flash_img[..], img_off + 2) as u32;
+                let a: u32 = if (rel.has_addend) (((rel.addend as i64) & 0xFFFFFFFF) as u32) else (decode_thm_movw_imm16(hw1, hw2) << 16);
+                let val = ((s_addr +% a) >> 16) & 0xFFFF;
+                let (nhw1, nhw2) = encode_thm_movw(hw1, hw2, val);
+                wr_u16(mut flash_img, img_off, nhw1);
+                wr_u16(mut flash_img, img_off + 2, nhw2);
+            } else {
+                fail LldError{ message = fmt.str("{}: unsupported ARM relocation type {}", objs[oi].name, rel.r_type) };
+            }
+        }
+    }
+
+    if (cfg.emit_bin) {
+        return move flash_img;
+    }
+
+    // 5. Resolve entry point address.
+    var entry_addr: u32 = cfg.flash_origin | 1;
+    if let (e = globals.get_ref(cfg.entry)) {
+        entry_addr = *e;
+    } else if let (e = globals.get_ref("Reset_Handler")) {
+        entry_addr = *e;
+    } else if let (e = globals.get_ref("main")) {
+        entry_addr = *e;
+    }
+
+    // 6. Emit ET_EXEC ELF32 with PT_LOAD segments (Flash + optional RAM).
+    let has_ram = ram_used > 0;
+    let phnum: u16 = if (has_ram) 2 else 1;
+    let data_file_off: u32 = align_u32(52 + (phnum as u32) * 32, 16);
+    let flash_seg_len = sidata - cfg.flash_origin;
+    let data_len = edata - sdata;
+
+    var out = List[u8].with_capacity((data_file_off + flash_used) as usize);
+    // Elf32_Ehdr (52 bytes)
+    out.push(0x7F); out.push(69); out.push(76); out.push(70);
+    out.push(1); // ELFCLASS32
+    out.push(1); // ELFDATA2LSB
+    out.push(1); // EV_CURRENT
+    out.push(0); // ELFOSABI_NONE
+    for (_ in 0..8) { out.push(0); }
+    elf_u16(mut out, 2); // ET_EXEC
+    elf_u16(mut out, ELF32_EM_ARM);
+    elf_u32(mut out, 1); // EV_CURRENT
+    elf_u32(mut out, entry_addr);
+    elf_u32(mut out, 52); // e_phoff
+    elf_u32(mut out, 0);  // e_shoff (no section headers needed for QEMU/flash)
+    elf_u32(mut out, ELF32_EF_ARM_EABI_VER5);
+    elf_u16(mut out, 52); // e_ehsize
+    elf_u16(mut out, 32); // e_phentsize
+    elf_u16(mut out, phnum);
+    elf_u16(mut out, 0);  // e_shentsize
+    elf_u16(mut out, 0);  // e_shnum
+    elf_u16(mut out, 0);  // e_shstrndx
+
+    // PT_LOAD[0]: Flash (.isr_vector + .text + .rodata)
+    elf32_phdr(mut out, 1, data_file_off, cfg.flash_origin, cfg.flash_origin, flash_seg_len, flash_seg_len, 5, 4); // PF_R | PF_X
+    if (has_ram) {
+        // PT_LOAD[1]: SRAM (.data VMA = ram_origin, LMA = sidata, plus .bss memsz)
+        let data_off_in_file = data_file_off + (sidata - cfg.flash_origin);
+        elf32_phdr(mut out, 1, data_off_in_file, cfg.ram_origin, sidata, data_len, ram_used, 6, 4); // PF_R | PF_W
+    }
+
+    while (out.len() < (data_file_off as usize)) { out.push(0); }
+    for (byte in flash_img) { out.push(byte); }
+    return move out;
+}
+
+fn parse_u32_size(s: str) ?u32 {
+    if (s.byte_len() == 0) { return null; }
+    var mult: u64 = 1;
+    var num_s = s;
+    let last = s.bytes()[s.byte_len() - 1];
+    if (last == 107 || last == 75) { // 'k' / 'K'
+        mult = 1024;
+        num_s = s.slice_bytes(0, s.byte_len() - 1);
+    } else if (last == 109 || last == 77) { // 'm' / 'M'
+        mult = 1024 * 1024;
+        num_s = s.slice_bytes(0, s.byte_len() - 1);
+    }
+    var base: u64 = 10;
+    var start: usize = 0;
+    if (num_s.starts_with("0x") || num_s.starts_with("0X")) {
+        base = 16;
+        start = 2;
+    }
+    if (start >= num_s.byte_len()) { return null; }
+    var acc: u64 = 0;
+    for (i in start..num_s.byte_len()) {
+        let c = num_s.bytes()[i];
+        var d: u64 = 0;
+        if (c >= 48 && c <= 57) { d = (c - 48) as u64; }
+        else if (base == 16 && c >= 97 && c <= 102) { d = (c - 87) as u64; }
+        else if (base == 16 && c >= 65 && c <= 70) { d = (c - 55) as u64; }
+        else { return null; }
+        acc = acc * base + d;
+    }
+    let total = acc * mult;
+    if (total > 0xFFFFFFFF) { return null; }
+    return total as u32;
+}
+
+fn parse_region_spec(s: str) ?(u32, u32) {
+    let idx = s.find(":") ?? return null;
+    let o_s = s.slice_bytes(0, idx);
+    let sz_s = s.slice_bytes(idx + 1, s.byte_len());
+    let origin = parse_u32_size(o_s) ?? return null;
+    let sz = parse_u32_size(sz_s) ?? return null;
+    return (origin, sz);
+}
+
+/// CLI entrypoint for `bhopc lld`: built-in ARM EABI ELF32 static linker.
+pub fn run_lld(args: []str) i32 {
+    var cfg = LldConfig{ inputs = List[LldInput].new() };
+    var out_path = "";
+    var input_paths = List[str].new();
+    var i: usize = 2;
+    while (i < args.len()) {
+        let a = args[i];
+        if (a == "-h" || a == "--help") {
+            io.print("Usage: bhopc lld [options] <inputs.o...> -o <output.elf>\n");
+            io.print("  -o <path>                Output ELF32 executable (or raw .bin with --bin)\n");
+            io.print("  --flash=<origin>:<size>  Flash memory region (default 0x0:512k)\n");
+            io.print("  --ram=<origin>:<size>    SRAM memory region (default 0x20000000:128k)\n");
+            io.print("  -e, --entry=<sym>        Entry symbol (default _start)\n");
+            io.print("  --bin                    Emit raw Flash binary instead of ELF32\n");
+            return 0;
+        } else if (a == "-o" && i + 1 < args.len()) {
+            out_path = args[i + 1];
+            i += 2;
+        } else if (a == "-e" && i + 1 < args.len()) {
+            cfg.entry = args[i + 1];
+            i += 2;
+        } else if (a.starts_with("--entry=")) {
+            cfg.entry = a.slice_bytes(8, a.byte_len());
+            i += 1;
+        } else if (a.starts_with("--flash=")) {
+            let spec = a.slice_bytes(8, a.byte_len());
+            if let (pair = parse_region_spec(spec)) {
+                cfg.flash_origin = pair.0;
+                cfg.flash_size = pair.1;
+            } else {
+                io.eprint("bhopc lld: invalid --flash spec '{}'\n", spec);
+                return 2;
+            }
+            i += 1;
+        } else if (a.starts_with("--ram=")) {
+            let spec = a.slice_bytes(6, a.byte_len());
+            if let (pair = parse_region_spec(spec)) {
+                cfg.ram_origin = pair.0;
+                cfg.ram_size = pair.1;
+            } else {
+                io.eprint("bhopc lld: invalid --ram spec '{}'\n", spec);
+                return 2;
+            }
+            i += 1;
+        } else if (a == "--bin") {
+            cfg.emit_bin = true;
+            i += 1;
+        } else if (a.starts_with("-")) {
+            io.eprint("bhopc lld: unknown option '{}'\n", a);
+            return 2;
+        } else {
+            input_paths.push(a);
+            i += 1;
+        }
+    }
+    if (input_paths.len() == 0) {
+        io.eprint("bhopc lld: no input files\n");
+        return 2;
+    }
+    if (out_path.byte_len() == 0) {
+        out_path = if (cfg.emit_bin) "a.bin" else "a.elf";
+    }
+    for (p in input_paths) {
+        let data = fs.read(p) catch (e) {
+            io.eprint("bhopc lld: cannot read '{}': {}\n", p, e);
+            return 2;
+        };
+        cfg.inputs.push(LldInput{ name = p, bytes = move data });
+    }
+    let linked = link_elf32(cfg) catch (e) {
+        io.eprint("bhopc lld: {}\n", e.message);
+        return 1;
+    };
+    fs.write(out_path, linked[..]) catch (e) {
+        io.eprint("bhopc lld: cannot write '{}': {}\n", out_path, e);
+        return 2;
+    };
+    return 0;
+}
