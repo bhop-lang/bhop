@@ -535,6 +535,11 @@ static bool rt_blocking_cancelled(void)
     return rt_cancelled(t, NULL);
 }
 
+bool bhop_rt_blocking_cancelled(void)
+{
+    return rt_blocking_cancelled();
+}
+
 /* Waits until fd, which keeps the mode its other holders gave it, looks
  * ready for `events` (BHOP_FD_*): poll(2) first, which says so at once for
  * a regular file and for data already there. 0, or -ECANCELED or -errno. */
@@ -591,7 +596,7 @@ static int64_t fd_rw(int fd, void *p, uint64_t n, bool write_, bool owned)
     }
 }
 
-int64_t bhop_fd_read(int32_t fd, void *p, uint64_t n)
+BHOP_RT_WEAK int64_t bhop_fd_read(int32_t fd, void *p, uint64_t n)
 {
 
     rt_safe_point();
@@ -600,7 +605,7 @@ int64_t bhop_fd_read(int32_t fd, void *p, uint64_t n)
     return r;
 }
 
-int64_t bhop_fd_write(int32_t fd, const void *p, uint64_t n)
+BHOP_RT_WEAK int64_t bhop_fd_write(int32_t fd, const void *p, uint64_t n)
 {
 
     rt_safe_point();
@@ -615,7 +620,7 @@ int64_t bhop_fd_write(int32_t fd, const void *p, uint64_t n)
  * (std.md 4.3): cancelled at once in cancelled code, and while they wait
  * for the stream to be ready. The streams keep their mode, which they
  * share with other processes (fd_rw). */
-int64_t bhop_stream_read(int32_t fd, uint8_t *p, uint64_t n)
+BHOP_RT_WEAK int64_t bhop_stream_read(int32_t fd, uint8_t *p, uint64_t n)
 {
     rt_safe_point();
     if (rt_blocking_cancelled())
@@ -671,7 +676,7 @@ static int stream_way(int fd)
  * that may be full it never writes more than fits (stream_way), so it
  * does not block once it has begun, unless another process fills the
  * stream meanwhile, as a C call the monitor hands off. */
-int64_t bhop_stream_write(int32_t fd, const uint8_t *p, uint64_t n)
+BHOP_RT_WEAK int64_t bhop_stream_write(int32_t fd, const uint8_t *p, uint64_t n)
 {
     rt_safe_point();
     if (rt_blocking_cancelled())
@@ -913,7 +918,7 @@ static void child_orphan_watch(bhop_child *ch)
         child_reap_later(ch);
 }
 
-void *bhop_child_watch(intptr_t pid, int *err)
+BHOP_RT_WEAK void *bhop_child_watch(intptr_t pid, int *err)
 {
     bhop_child *ch = calloc(1, sizeof *ch);
     if (!ch)
@@ -943,7 +948,7 @@ void *bhop_child_watch(intptr_t pid, int *err)
 
 static int child_wait(bhop_child *ch, int *code, int *sig);
 
-int bhop_child_wait(void *child, int *code, int *sig)
+BHOP_RT_WEAK int bhop_child_wait(void *child, int *code, int *sig)
 {
 
     int r = child_wait(child, code, sig);
@@ -984,7 +989,7 @@ static int child_wait(bhop_child *ch, int *code, int *sig)
     }
 }
 
-int bhop_child_kill(void *child)
+BHOP_RT_WEAK int bhop_child_kill(void *child)
 {
     bhop_child *ch = child;
     int r = 0;
@@ -998,7 +1003,7 @@ int bhop_child_kill(void *child)
 /* Command.output cancelled (std.md 6): kills the child and reaps it,
  * which is not cancelled. A killed child ends soon, so the wait for it is
  * a C call, which the monitor hands off if it lasts. */
-void bhop_child_end(void *child)
+BHOP_RT_WEAK void bhop_child_end(void *child)
 {
     bhop_child *ch = child;
 
