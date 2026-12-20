@@ -340,7 +340,7 @@ static void shortest(double a, bhop_float_kind kind, Dec *out)
     *out = x;
 }
 
-int bhop_format_float(char *out, double v, bhop_float_kind kind)
+BHOP_RT_WEAK int bhop_format_float(char *out, double v, bhop_float_kind kind)
 {
     if (isnan(v) || isinf(v) || v == 0) {
         const char *text = isnan(v) ? "nan" : isinf(v) ? (v > 0 ? "inf" : "-inf")
@@ -537,7 +537,7 @@ void bhop_fmt_u128(bhop_fmt *f, bhop_u128 v)
     fmt_int(f, false, v);
 }
 
-void bhop_fmt_float(bhop_fmt *f, double v, bhop_float_kind kind)
+BHOP_RT_WEAK void bhop_fmt_float(bhop_fmt *f, double v, bhop_float_kind kind)
 {
     const bhop_spec *sp = &f->spec;
     if (isnan(v)) {
