@@ -23,14 +23,14 @@ static void *rt_buf_realloc(void *p, size_t old, size_t bytes)
     return realloc(p, bytes);
 }
 
-void bhop_kbuf_init(bhop_kbuf *b)
+BHOP_RT_WEAK void bhop_kbuf_init(bhop_kbuf *b)
 {
     b->data = b->small;
     b->len = 0;
     b->cap = sizeof b->small;
 }
 
-void bhop_kbuf_bytes(bhop_kbuf *b, const char *s, size_t n)
+BHOP_RT_WEAK void bhop_kbuf_bytes(bhop_kbuf *b, const char *s, size_t n)
 {
     if (n > b->cap - b->len) {
         size_t cap = b->cap * 2;
@@ -75,7 +75,7 @@ void bhop_kbuf_i128(bhop_kbuf *b, bhop_i128 v)
     }
 }
 
-void bhop_kbuf_u64(bhop_kbuf *b, uint64_t v)
+BHOP_RT_WEAK void bhop_kbuf_u64(bhop_kbuf *b, uint64_t v)
 {
     char buf[24];
     size_t n = sizeof buf;
@@ -86,7 +86,7 @@ void bhop_kbuf_u64(bhop_kbuf *b, uint64_t v)
     bhop_kbuf_bytes(b, buf + n, sizeof buf - n);
 }
 
-void bhop_kbuf_i64(bhop_kbuf *b, int64_t v)
+BHOP_RT_WEAK void bhop_kbuf_i64(bhop_kbuf *b, int64_t v)
 {
     if (v < 0) {
         bhop_kbuf_bytes(b, "-", 1);
@@ -96,7 +96,7 @@ void bhop_kbuf_i64(bhop_kbuf *b, int64_t v)
     }
 }
 
-void bhop_kbuf_bool(bhop_kbuf *b, bool v)
+BHOP_RT_WEAK void bhop_kbuf_bool(bhop_kbuf *b, bool v)
 {
     if (v)
         bhop_kbuf_bytes(b, "true", 4);
@@ -129,14 +129,14 @@ static size_t encode_code_point(char *u, uint32_t v)
     return n;
 }
 
-void bhop_kbuf_char(bhop_kbuf *b, uint32_t v)
+BHOP_RT_WEAK void bhop_kbuf_char(bhop_kbuf *b, uint32_t v)
 {
     char u[4];
     size_t n = encode_code_point(u, v);
     bhop_kbuf_bytes(b, u, n);
 }
 
-void bhop_kbuf_str(bhop_kbuf *b, bhop_str s) { bhop_kbuf_bytes(b, (const char *)s.ptr, (size_t)s.len); }
+BHOP_RT_WEAK void bhop_kbuf_str(bhop_kbuf *b, bhop_str s) { bhop_kbuf_bytes(b, (const char *)s.ptr, (size_t)s.len); }
 
 static void kbuf_float(bhop_kbuf *b, double v, bhop_float_kind kind)
 {
@@ -145,17 +145,17 @@ static void kbuf_float(bhop_kbuf *b, double v, bhop_float_kind kind)
     bhop_kbuf_bytes(b, buf, (size_t)n);
 }
 
-void bhop_kbuf_f16(bhop_kbuf *b, bhop_f16 v) { kbuf_float(b, bhop_f16_to_f64(v), BHOP_F16); }
-void bhop_kbuf_bf16(bhop_kbuf *b, bhop_bf16 v) { kbuf_float(b, bhop_bf16_to_f64(v), BHOP_BF16); }
+BHOP_RT_WEAK void bhop_kbuf_f16(bhop_kbuf *b, bhop_f16 v) { kbuf_float(b, bhop_f16_to_f64(v), BHOP_F16); }
+BHOP_RT_WEAK void bhop_kbuf_bf16(bhop_kbuf *b, bhop_bf16 v) { kbuf_float(b, bhop_bf16_to_f64(v), BHOP_BF16); }
 double bhop_rt_f16_to_f64(uint16_t bits) { return bhop_f16_to_f64((bhop_f16){ bits }); }
 double bhop_rt_bf16_to_f64(uint16_t bits) { return bhop_bf16_to_f64((bhop_bf16){ bits }); }
 uint16_t bhop_rt_f64_to_f16(double d) { return bhop_f64_to_f16(d).bits; }
 uint16_t bhop_rt_f64_to_bf16(double d) { return bhop_f64_to_bf16(d).bits; }
 double bhop_rt_fma_odd(double a, double b, double c) { return bhop_fma_odd(a, b, c); }
-void bhop_kbuf_f32(bhop_kbuf *b, float v) { kbuf_float(b, v, BHOP_F32); }
-void bhop_kbuf_f64(bhop_kbuf *b, double v) { kbuf_float(b, v, BHOP_F64); }
+BHOP_RT_WEAK void bhop_kbuf_f32(bhop_kbuf *b, float v) { kbuf_float(b, v, BHOP_F32); }
+BHOP_RT_WEAK void bhop_kbuf_f64(bhop_kbuf *b, double v) { kbuf_float(b, v, BHOP_F64); }
 
-void bhop_kbuf_complex(bhop_kbuf *b, double re, double im, bhop_float_kind kind)
+BHOP_RT_WEAK void bhop_kbuf_complex(bhop_kbuf *b, double re, double im, bhop_float_kind kind)
 {
     kbuf_float(b, re, kind);
     if (isnan(im)) {
@@ -425,7 +425,7 @@ static size_t utf8_count(const char *s, size_t n)
     return count;
 }
 
-void bhop_fmt_spec_part(bhop_fmt *f, uint32_t part, uint32_t *out)
+BHOP_RT_WEAK void bhop_fmt_spec_part(bhop_fmt *f, uint32_t part, uint32_t *out)
 {
     const bhop_spec *sp = &f->spec;
     switch (part) {
@@ -440,12 +440,12 @@ void bhop_fmt_spec_part(bhop_fmt *f, uint32_t part, uint32_t *out)
     }
 }
 
-void bhop_fmt_bytes(bhop_fmt *f, const char *s, size_t n)
+BHOP_RT_WEAK void bhop_fmt_bytes(bhop_fmt *f, const char *s, size_t n)
 {
     bhop_kbuf_bytes(f->out, s, n);
 }
 
-void bhop_fmt_write(bhop_fmt *f, bhop_str s)
+BHOP_RT_WEAK void bhop_fmt_write(bhop_fmt *f, bhop_str s)
 {
     bhop_kbuf_bytes(f->out, (const char *)s.ptr, (size_t)s.len);
 }
@@ -590,7 +590,7 @@ void bhop_fmt_float(bhop_fmt *f, double v, bhop_float_kind kind)
     kbuf_free(&body);
 }
 
-void bhop_fmt_bool(bhop_fmt *f, bool v)
+BHOP_RT_WEAK void bhop_fmt_bool(bhop_fmt *f, bool v)
 {
     pad_out(f, "", "", v ? "true" : "false", v ? 4 : 5, false, false);
 }
@@ -621,7 +621,7 @@ static void quote_char(bhop_kbuf *b, uint32_t v, char q)
     bhop_kbuf_char(b, v);
 }
 
-void bhop_fmt_char(bhop_fmt *f, uint32_t v)
+BHOP_RT_WEAK void bhop_fmt_char(bhop_fmt *f, uint32_t v)
 {
     bhop_kbuf body;
     bhop_kbuf_init(&body);
@@ -636,7 +636,7 @@ void bhop_fmt_char(bhop_fmt *f, uint32_t v)
     kbuf_free(&body);
 }
 
-void bhop_fmt_str(bhop_fmt *f, bhop_str s)
+BHOP_RT_WEAK void bhop_fmt_str(bhop_fmt *f, bhop_str s)
 {
     const char *p = (const char *)s.ptr;
     size_t n = (size_t)s.len;
@@ -661,7 +661,7 @@ void bhop_fmt_str(bhop_fmt *f, bhop_str s)
 /* Precision and `e` apply to each part, `+` to the real part only, and
  * width, fill, alignment and `0` to the whole value, the zeros going after
  * the real part's sign (std.md 5.2). */
-void bhop_fmt_complex(bhop_fmt *f, double re, double im, bhop_float_kind kind)
+BHOP_RT_WEAK void bhop_fmt_complex(bhop_fmt *f, double re, double im, bhop_float_kind kind)
 {
     bhop_kbuf body;
     bhop_kbuf_init(&body);
@@ -685,7 +685,7 @@ void bhop_fmt_complex(bhop_fmt *f, double re, double im, bhop_float_kind kind)
     kbuf_free(&body);
 }
 
-void bhop_fmt_null(bhop_fmt *f, bool number)
+BHOP_RT_WEAK void bhop_fmt_null(bhop_fmt *f, bool number)
 {
     pad_out(f, "", "", "null", 4, number, false);
 }
@@ -760,12 +760,12 @@ static void fmt_print_args(bhop_fmt *f, const char *s, size_t n, const bhop_dyn 
     f->spec = saved;
 }
 
-void bhop_fmt_print(bhop_fmt *f, bhop_str fmt, const bhop_dyn *args, uint64_t nargs)
+BHOP_RT_WEAK void bhop_fmt_print(bhop_fmt *f, bhop_str fmt, const bhop_dyn *args, uint64_t nargs)
 {
     fmt_print_args(f, (const char *)fmt.ptr, fmt.len, args, NULL, nargs);
 }
 
-void bhop_kprint(const char *fmt, size_t fmt_len, const bhop_karg *args, size_t nargs)
+BHOP_RT_WEAK void bhop_kprint(const char *fmt, size_t fmt_len, const bhop_karg *args, size_t nargs)
 {
     bhop_kbuf b;
     bhop_kbuf_init(&b);
@@ -774,7 +774,7 @@ void bhop_kprint(const char *fmt, size_t fmt_len, const bhop_karg *args, size_t 
     bhop_kbuf_flush(&b);
 }
 
-void bhop_kprint_fmt(bhop_str fmt, const bhop_dyn *args, uint64_t nargs)
+BHOP_RT_WEAK void bhop_kprint_fmt(bhop_str fmt, const bhop_dyn *args, uint64_t nargs)
 {
     bhop_kbuf b;
     bhop_kbuf_init(&b);
@@ -783,7 +783,7 @@ void bhop_kprint_fmt(bhop_str fmt, const bhop_dyn *args, uint64_t nargs)
     bhop_kbuf_flush(&b);
 }
 
-bhop_str bhop_format_str(bhop_str fmt, const bhop_dyn *args, uint64_t nargs)
+BHOP_RT_WEAK bhop_str bhop_format_str(bhop_str fmt, const bhop_dyn *args, uint64_t nargs)
 {
     bhop_kbuf b;
     bhop_kbuf_init(&b);
@@ -794,7 +794,7 @@ bhop_str bhop_format_str(bhop_str fmt, const bhop_dyn *args, uint64_t nargs)
     return s;
 }
 
-void bhop_format_append(uint8_t **buf, uint64_t *size, uint64_t *cap, bhop_str fmt, const bhop_dyn *args,
+BHOP_RT_WEAK void bhop_format_append(uint8_t **buf, uint64_t *size, uint64_t *cap, bhop_str fmt, const bhop_dyn *args,
                        uint64_t nargs)
 {
     /* The text is complete before the list changes: a `format` method

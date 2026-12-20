@@ -13,9 +13,6 @@ BHOP_RT_WEAK bhop_error bhop_error_clone(const bhop_error *e)
     return *e;
 }
 
-void bhop_rt_fmt_i128_ptr(bhop_fmt *f, const bhop_i128 *v) { bhop_fmt_i128(f, *v); }
-void bhop_rt_fmt_u128_ptr(bhop_fmt *f, const bhop_u128 *v) { bhop_fmt_u128(f, *v); }
-
 BHOP_RT_WEAK void bhop_fmt_error(bhop_fmt *f, const bhop_error *e)
 {
     switch (e->kind) {
