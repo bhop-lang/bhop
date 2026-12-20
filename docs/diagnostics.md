@@ -394,3 +394,5 @@ language, so they cite no spec section.
 | `parallel-mut-capture` | 11.6 | a `parallel` body mutates or moves an enclosing variable; only chunk bindings and locals declared inside the body may be mutated |
 | `parallel-capture-not-sendable` | 11.6 | an enclosing variable captured by a `parallel` body is not `Send` (read slices/views require `Send` elements) |
 | `parallel-control-flow` | 11.6 | `return`, `fail`, `try`, or a `break`/`continue` targeting an enclosing loop appears inside a `parallel` body |
+| `invalid-inline-asm` | 13.5 | an inline `asm` template failed to assemble or contains an unsupported relocation |
+| `invalid-naked-body` | 13.5 | a `@naked` function body contains non-`asm` statements or register operands |
