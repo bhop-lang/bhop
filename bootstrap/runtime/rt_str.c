@@ -13,6 +13,11 @@ static void rt_count_alloc(void)
         t->allocs++;
 }
 
+void bhop_rt_count_alloc(void)
+{
+    rt_count_alloc();
+}
+
 uint64_t bhop_allocations(void)
 {
     bhop_tstate *t = bhop_ts();
@@ -99,7 +104,7 @@ BHOP_RT_WEAK void bhop_buf_overflow(void)
 
 /* bhop_buf_realloc, once the size is checked. */
 
-void *bhop_buf_resize(void *p, uint64_t old, uint64_t new_, uint64_t size, uint64_t align)
+BHOP_RT_WEAK void *bhop_buf_resize(void *p, uint64_t old, uint64_t new_, uint64_t size, uint64_t align)
 {
     if (new_ == 0) {
         free(p);
@@ -126,7 +131,7 @@ void *bhop_buf_resize(void *p, uint64_t old, uint64_t new_, uint64_t size, uint6
     return q;
 }
 
-void bhop_buf_free(void *p)
+BHOP_RT_WEAK void bhop_buf_free(void *p)
 {
     if (__builtin_expect(bhop_reaping, 0))
         rt_abandon(p);
@@ -134,7 +139,7 @@ void bhop_buf_free(void *p)
         free(p);
 }
 
-void bhop_str_release_buf(bhop_strbuf *b)
+BHOP_RT_WEAK void bhop_str_release_buf(bhop_strbuf *b)
 {
     if (__builtin_expect(bhop_reaping, 0)) {
         rt_abandon(b);

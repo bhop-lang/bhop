@@ -16,7 +16,7 @@ struct bhop_strbuf {
     uint8_t *allocation;                /* null for inline bytes */
 };
 
-bhop_str bhop_str_from_bytes(const uint8_t *p, uint64_t n)
+BHOP_RT_WEAK bhop_str bhop_str_from_bytes(const uint8_t *p, uint64_t n)
 {
     if (n == 0)
         return (bhop_str){ (const uint8_t *)"", 0, 0 };
@@ -34,7 +34,7 @@ bhop_str bhop_str_from_bytes(const uint8_t *p, uint64_t n)
 /* The caller owns the list and has established UTF-8 validity. Detach its
  * fields only after the string owner is ready, so the list's normal drop
  * remains correct. Empty lists release even reserved storage immediately. */
-bhop_str bhop_str_take_bytes(uint8_t **bytes, uint64_t *len, uint64_t *cap)
+BHOP_RT_WEAK bhop_str bhop_str_take_bytes(uint8_t **bytes, uint64_t *len, uint64_t *cap)
 {
     bhop_str result;
     if (*len == 0) {
@@ -60,7 +60,7 @@ BHOP_RT_WEAK void bhop_str_retain_buf(bhop_strbuf *b)
     atomic_fetch_add_explicit(&b->count, 1, memory_order_relaxed);
 }
 
-uint64_t bhop_scalar_offset(bhop_str s, uint64_t i, const char *file, uint32_t line, uint32_t col)
+BHOP_RT_WEAK uint64_t bhop_scalar_offset(bhop_str s, uint64_t i, const char *file, uint32_t line, uint32_t col)
 {
     size_t off = 0;
     while (i && off < s.len) {
@@ -71,14 +71,14 @@ uint64_t bhop_scalar_offset(bhop_str s, uint64_t i, const char *file, uint32_t l
     return off;
 }
 
-uint32_t bhop_scalar_at(bhop_str s, uint64_t i, const char *file, uint32_t line, uint32_t col)
+BHOP_RT_WEAK uint32_t bhop_scalar_at(bhop_str s, uint64_t i, const char *file, uint32_t line, uint32_t col)
 {
     size_t off = bhop_scalar_offset(s, i, file, line, col);
     if (off == s.len) bhop_panic("index-out-of-bounds", "scalar index at the end", file, line, col);
     return utf8_next((const char *)s.ptr, s.len, &off);
 }
 
-bhop_str bhop_str_part(bhop_str s, const uint8_t *p, uint64_t n, const char *file, uint32_t line, uint32_t col)
+BHOP_RT_WEAK bhop_str bhop_str_part(bhop_str s, const uint8_t *p, uint64_t n, const char *file, uint32_t line, uint32_t col)
 {
     uint64_t a = (uint64_t)(p - s.ptr), b = a + n;
     if ((a < s.len && (s.ptr[a] & 0xC0) == 0x80) || (b < s.len && (s.ptr[b] & 0xC0) == 0x80))

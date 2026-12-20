@@ -323,6 +323,17 @@ static void rt_abandon(void *p)
     pthread_mutex_unlock(&rt_abandoned_lock);
 }
 
+/* Bridge hooks for self-hosted lib/runtime/ until rt_sched.c is ported. */
+int bhop_rt_is_reaping(void)
+{
+    return bhop_reaping;
+}
+
+void bhop_rt_abandon(void *p)
+{
+    rt_abandon(p);
+}
+
 /* Snapshot representations, not a stack or a partial value's graph.
  * Word windows at every byte offset also expose packed pointer fields
  * as aligned roots to LSan. Dangling pointer bits are never followed by
