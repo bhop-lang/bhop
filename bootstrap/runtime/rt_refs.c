@@ -30,7 +30,7 @@ static void ref_free(void *p)
 
 /* `unshare(p)` (7.7): whether p is the object's last handle, so that its
  * value may be moved out. An immortal object never is. */
-void bhop_unshare_last(void *p, bool *last)
+BHOP_RT_WEAK void bhop_unshare_last(void *p, bool *last)
 {
     bhop_ref_hdr *h = BHOP_REF_HDR(p);
     *last = !(__atomic_load_n(&h->flags, __ATOMIC_RELAXED) & BHOP_RF_IMMORTAL)
@@ -48,7 +48,7 @@ static bool ref_immortal(const bhop_ref_hdr *h)
     return (__atomic_load_n(&h->flags, __ATOMIC_RELAXED) & BHOP_RF_IMMORTAL) != 0;
 }
 
-void bhop_ref_retain(void *p)
+BHOP_RT_WEAK void bhop_ref_retain(void *p)
 {
     if (!p)
         return;
@@ -132,7 +132,7 @@ static bool release_last(void *p)
     return __atomic_fetch_sub(&h->count, 1, __ATOMIC_ACQ_REL) == 1;
 }
 
-void *bhop_ref_release_take(void *p)
+BHOP_RT_WEAK void *bhop_ref_release_take(void *p)
 {
     return p && release_last(p) ? p : NULL;
 }
