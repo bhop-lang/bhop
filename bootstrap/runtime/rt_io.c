@@ -1049,7 +1049,7 @@ BHOP_RT_WEAK void bhop_child_release(void *child)
 _Noreturn
 #endif
 /* The assembly trampoline also calls this without a C reference. */
-__attribute__((cold, used)) void bhop_stack_slow(uintptr_t need, const char *file, uint32_t line, uint32_t col)
+BHOP_RT_WEAK __attribute__((cold, used)) void bhop_stack_slow(uintptr_t need, const char *file, uint32_t line, uint32_t col)
 {
 #ifdef __APPLE__
     (void)need;

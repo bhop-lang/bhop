@@ -884,7 +884,7 @@ static void park_thread(bhop_task *t, int64_t until)
 
 }
 
-void bhop_park(int64_t until)
+BHOP_RT_WEAK void bhop_park(int64_t until)
 {
     bhop_task *t = rt_self;
     if (!t)
@@ -897,7 +897,7 @@ void bhop_park(int64_t until)
     park_thread(t, until);
 }
 
-void bhop_unpark(void *task)
+BHOP_RT_WEAK void bhop_unpark(void *task)
 {
     bhop_task *t = task;
     for (;;) {
@@ -1185,7 +1185,7 @@ BHOP_RT_WEAK void bhop_yield(void)
     rt_safe_point();
 }
 
-void bhop_set_pinned_limit(uint64_t n)
+BHOP_RT_WEAK void bhop_set_pinned_limit(uint64_t n)
 {
     __atomic_store_n(&rt_pinned_limit, n, __ATOMIC_RELEASE);
 }
@@ -1704,7 +1704,7 @@ static void scope_stop_workers(bhop_scope *s)
  * time and enters it again on return (bhop_c_enter), so that the monitor
  * watches C only; enter returns 2 for that. */
 
-int bhop_export_enter(void)
+BHOP_RT_WEAK int bhop_export_enter(void)
 {
     bhop_task *t = rt_self;
     int attached = 0;
@@ -1723,7 +1723,7 @@ int bhop_export_enter(void)
     return attached;
 }
 
-void bhop_export_leave(int attached)
+BHOP_RT_WEAK void bhop_export_leave(int attached)
 {
     bhop_task *t = rt_self;
     if (attached == 1)
@@ -1756,7 +1756,7 @@ static bool pin_take(void)
     return true;
 }
 
-uintptr_t bhop_task_spawn(bhop_thunk thunk, const void *args, size_t args_size, size_t args_align,
+BHOP_RT_WEAK uintptr_t bhop_task_spawn(bhop_thunk thunk, const void *args, size_t args_size, size_t args_align,
                          size_t res_size, size_t res_align, void (*res_drop)(void *),
                          void (*res_free)(void *), uint64_t stack, uintptr_t scope, uint32_t flags,
                          const char *file, uint32_t line, uint32_t col)
@@ -1861,7 +1861,7 @@ static void join_cleanup(bhop_task **held)
         bhop_task_reap((uintptr_t)*held);
 }
 
-void bhop_task_join(uintptr_t task, void *out)
+BHOP_RT_WEAK void bhop_task_join(uintptr_t task, void *out)
 {
     bhop_task *self = self_task(), *t = (bhop_task *)task;
     bhop_task *held __attribute__((cleanup(join_cleanup))) = t;
@@ -1904,7 +1904,7 @@ static bool task_let_go(bhop_task *t)
     return done;
 }
 
-void bhop_task_drop(uintptr_t task)
+BHOP_RT_WEAK void bhop_task_drop(uintptr_t task)
 {
     bhop_task *t = (bhop_task *)task;
     if (!t)
@@ -1918,7 +1918,7 @@ void bhop_task_drop(uintptr_t task)
  * already stored belongs to the stopped task that owns the handle and is
  * freed without its `drop`s; one not stored yet is the task's own, which
  * destroys it normally as it finishes (task_complete, 11.2). */
-void bhop_task_reap(uintptr_t task)
+BHOP_RT_WEAK void bhop_task_reap(uintptr_t task)
 {
     bhop_task *t = (bhop_task *)task;
     if (!t)
@@ -1942,7 +1942,7 @@ void bhop_task_reap(uintptr_t task)
         rt_abandon(t);
 }
 
-bool bhop_task_wants_error(void *task)
+BHOP_RT_WEAK bool bhop_task_wants_error(void *task)
 {
     bhop_task *t = task ? task : self_task();
     return t->home && (t->home->flags & 1);
@@ -2047,7 +2047,7 @@ static void scope_cancel(bhop_scope *s)
     scope_walk(s, wake_task, NULL);
 }
 
-void bhop_task_fail(void *task, bhop_error *e, uint32_t trace)
+BHOP_RT_WEAK void bhop_task_fail(void *task, bhop_error *e, uint32_t trace)
 {
     bhop_task *t = task ? task : self_task();
     bhop_scope *s = t->home;
@@ -2067,7 +2067,7 @@ void bhop_task_fail(void *task, bhop_error *e, uint32_t trace)
         bhop_error_drop(e);
 }
 
-void bhop_task_scope_begin(uintptr_t *h, uint32_t flags, int64_t timeout, int64_t deadline)
+BHOP_RT_WEAK void bhop_task_scope_begin(uintptr_t *h, uint32_t flags, int64_t timeout, int64_t deadline)
 {
     bhop_task *t = self_task();
     bhop_scope *s = calloc(1, sizeof *s);
@@ -2092,7 +2092,7 @@ void bhop_task_scope_begin(uintptr_t *h, uint32_t flags, int64_t timeout, int64_
     *h = (uintptr_t)s;
 }
 
-void bhop_task_scope_end(uintptr_t h, bool early, bhop_error *e, uint32_t *trace, const char *file,
+BHOP_RT_WEAK void bhop_task_scope_end(uintptr_t h, bool early, bhop_error *e, uint32_t *trace, const char *file,
                         uint32_t line, uint32_t col)
 {
     bhop_task *t = self_task();
@@ -2117,12 +2117,12 @@ void bhop_task_scope_end(uintptr_t h, bool early, bhop_error *e, uint32_t *trace
     free(s);
 }
 
-void bhop_task_scope_cancel(uintptr_t h)
+BHOP_RT_WEAK void bhop_task_scope_cancel(uintptr_t h)
 {
     scope_cancel((bhop_scope *)h);
 }
 
-bool bhop_task_scope_is_cancelled(uintptr_t h)
+BHOP_RT_WEAK bool bhop_task_scope_is_cancelled(uintptr_t h)
 {
     bhop_scope *s = (bhop_scope *)h;
     int64_t now = now_ns();
@@ -2137,7 +2137,7 @@ bool bhop_task_scope_is_cancelled(uintptr_t h)
     return r;
 }
 
-bool bhop_task_scope_first_error(uintptr_t h, bhop_error *out)
+BHOP_RT_WEAK bool bhop_task_scope_first_error(uintptr_t h, bhop_error *out)
 {
     bhop_scope *s = (bhop_scope *)h;
     lk_lock(&s->lk);
@@ -2148,7 +2148,7 @@ bool bhop_task_scope_first_error(uintptr_t h, bhop_error *out)
     return r;
 }
 
-bool bhop_task_is_cancelled(void)
+BHOP_RT_WEAK bool bhop_task_is_cancelled(void)
 {
     bhop_task *t = self_task();
     rt_safe_point();
@@ -2327,7 +2327,7 @@ static uint32_t mutex_acquire(bhop_task *t, bhop_mtx *m, bool poisoned_ok, void 
     return r;
 }
 
-uint32_t bhop_mutex_lock(uintptr_t mp, bool poisoned_ok, void **p)
+BHOP_RT_WEAK uint32_t bhop_mutex_lock(uintptr_t mp, bool poisoned_ok, void **p)
 {
     bhop_task *t = self_task();
     bhop_mtx *m = (bhop_mtx *)mp;
@@ -2357,7 +2357,7 @@ static void mutex_release(bhop_mtx *m)
     lk_unlock(&m->lk);
 }
 
-void bhop_mutex_unlock(uintptr_t mp)
+BHOP_RT_WEAK void bhop_mutex_unlock(uintptr_t mp)
 {
     self_task();
     mutex_release((bhop_mtx *)mp);
@@ -2451,7 +2451,7 @@ BHOP_RT_WEAK uintptr_t bhop_condvar_new(void)
     return (uintptr_t)cv;
 }
 
-uint32_t bhop_condvar_wait(uintptr_t cvp, uintptr_t mp)
+BHOP_RT_WEAK uint32_t bhop_condvar_wait(uintptr_t cvp, uintptr_t mp)
 {
     bhop_task *t = self_task();
     bhop_condvar *cv = (bhop_condvar *)cvp;
@@ -2544,7 +2544,7 @@ static void sem_pass(bhop_sem *s)
     s->count++;
 }
 
-uint32_t bhop_sem_acquire(uintptr_t sp)
+BHOP_RT_WEAK uint32_t bhop_sem_acquire(uintptr_t sp)
 {
     bhop_task *t = self_task();
     bhop_sem *s = (bhop_sem *)sp;
@@ -2652,7 +2652,7 @@ static bool once_cycle(bhop_task *x, bhop_task *a, bhop_scope *begun)
  * the `once let`'s own list of readers. When the reader is that task or
  * nested in it through a scope the initializer entered, waiting would
  * never end: `once-cycle`. */
-bool bhop_once_begin(bhop_once *o, const char *file, uint32_t line, uint32_t col)
+BHOP_RT_WEAK bool bhop_once_begin(bhop_once *o, const char *file, uint32_t line, uint32_t col)
 {
     bhop_task *t = self_task();
     bhop_wait w;
@@ -2701,7 +2701,7 @@ bool bhop_once_begin(bhop_once *o, const char *file, uint32_t line, uint32_t col
     }
 }
 
-void bhop_once_end(bhop_once *o)
+BHOP_RT_WEAK void bhop_once_end(bhop_once *o)
 {
     bhop_task *t = self_task();
     /* A stopped initializer's `once let` stays poisoned (rt_stop). */
@@ -2734,7 +2734,7 @@ BHOP_RT_WEAK int64_t bhop_wall_ns(void)
     return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
-bool bhop_sleep_ns(int64_t ns)
+BHOP_RT_WEAK bool bhop_sleep_ns(int64_t ns)
 {
     bhop_task *t = self_task();
     int64_t end = add_sat(now_ns(), ns < 0 ? 0 : ns);

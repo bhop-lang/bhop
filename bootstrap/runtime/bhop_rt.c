@@ -931,7 +931,7 @@ static bool leaks_on(void)
  * walked once, the first time a `once let` reaches it. A count changed
  * before the mark is left as it is: the object is never destroyed either
  * way. */
-void bhop_once_reach(void *value, void (*trace)(void *value, bhop_visitor *v))
+BHOP_RT_WEAK void bhop_once_reach(void *value, void (*trace)(void *value, bhop_visitor *v))
 {
     mark_once_value(value, trace);
     if (!leaks_on())

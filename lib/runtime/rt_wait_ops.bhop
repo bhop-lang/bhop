@@ -1,0 +1,1150 @@
+// lib/runtime: Blocking sync, channel, SPSC, once, sleep, and select operations.
+// Compiled in `--freestanding --allow-simd` mode.
+
+import "std/atomic";
+import "std/target";
+
+const ONCE_NEW: i32 = 0;
+const ONCE_RUNNING: i32 = 1;
+const ONCE_DONE: i32 = 2;
+const ONCE_POISONED: i32 = 3;
+
+const OP_RECV: u32 = 1;
+const OP_SEND: u32 = 2;
+const OP_AFTER: u32 = 4;
+
+const RF_IMMORTAL: u32 = 1;
+
+@repr(C)
+pub struct RtOnce {
+    pub state: i32;
+    pub lk: u32;
+    pub owner: *u8;
+    pub sc: *RtScope;
+    pub next: *RtOnce;
+    pub waiters: RtWList;
+}
+
+@repr(C)
+pub struct RtOp {
+    pub kind: u32;
+    pub niche: u32;
+    pub arg: i64;
+    pub obj: usize;
+    pub slot: usize;
+    pub val: usize;
+    pub status: u32;
+    pub pad: u32;
+}
+
+@repr(C)
+struct RtObjWalk {
+    strong: *u8; // extern fn(*RtObjWalk, *u8)
+    fixed: bool;
+    pad0: [3]u8;
+    flag: u32;
+    items: *u8;  // **u8
+    len: usize;
+    cap: usize;
+    reached: u64;
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_zero_wait() RtWait {
+    unsafe {
+        return RtWait {
+            next = int_to_ptr[u8](0), prev = int_to_ptr[u8](0),
+            task = int_to_ptr[u8](0), list = int_to_ptr[RtWList](0),
+            lk = int_to_ptr[u32](0), tnext = int_to_ptr[u8](0), tprev = int_to_ptr[u8](0),
+            sel = int_to_ptr[RtSel](0), idx = 0, kind = 0, grant = 0,
+            poisoned_ok = false, pad0 = 0, obj = int_to_ptr[u8](0),
+            buf = int_to_ptr[u8](0), op = int_to_ptr[u8](0),
+        };
+    }
+}
+
+// ---- Mutex (bhop_mutex_lock, bhop_mutex_unlock) ----
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_mutex_pass(m: *RtMutex) {
+    unsafe {
+        while (ptr_to_int((*m).waiters.head) != 0) {
+            let w = ptr_cast[RtWait]((*m).waiters.head);
+            rt_wl_unlink(ptr_cast[u8](w));
+            if ((*m).poisoned && !(*w).poisoned_ok) {
+                (*w).grant = RT_GRANT_REFUSED;
+                rt_unpark((*w).task);
+                continue;
+            }
+            (*w).grant = RT_GRANT_GIVEN;
+            (*m).owner = (*w).task;
+            rt_unpark((*w).task);
+            return;
+        }
+        (*m).locked = false;
+        (*m).owner = int_to_ptr[u8](0);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_mutex_held(t: *RtTask, m: *RtMutex, p: **u8) {
+    unsafe {
+        (*m).next_held = (*t).held;
+        (*t).held = ptr_cast[u8](m);
+        *p = (*m).value;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_mutex_unhold(m: *RtMutex) {
+    unsafe {
+        let owner = (*m).owner;
+        if (ptr_to_int(owner) == 0) { return; }
+        let t = ptr_cast[RtTask](owner);
+        let mp = ptr_to_int(m);
+        if (ptr_to_int((*t).held) == mp) {
+            (*t).held = (*m).next_held;
+            return;
+        }
+        var cur = (*t).held;
+        while (ptr_to_int(cur) != 0) {
+            let cm = ptr_cast[RtMutex](cur);
+            if (ptr_to_int((*cm).next_held) == mp) {
+                (*cm).next_held = (*m).next_held;
+                return;
+            }
+            cur = (*cm).next_held;
+        }
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_mutex_acquire(t: *RtTask, m: *RtMutex, poisoned_ok: bool, p: **u8) u32 {
+    unsafe {
+        var w = wo_zero_wait();
+        var waiting = false;
+        var r: u32 = 0;
+        while (true) {
+            if (waiting && w.grant != RT_GRANT_NONE) {
+                r = if (w.grant == RT_GRANT_GIVEN) 0 else 2;
+                if (r == 0) {
+                    wo_mutex_held(t, m, p);
+                }
+                break;
+            }
+            var until: i64 = i64.MAX;
+            if (rt_cancelled(t, ptr_of(mut until))) {
+                r = 1;
+                break;
+            }
+            if (!(*m).locked) {
+                if ((*m).poisoned && !poisoned_ok) {
+                    r = 2;
+                    break;
+                }
+                (*m).locked = true;
+                (*m).owner = ptr_cast[u8](t);
+                wo_mutex_held(t, m, p);
+                r = 0;
+                break;
+            }
+            if (!waiting) {
+                rt_wl_add(ptr_of(mut (*m).waiters), ptr_of(mut w), t, ptr_of(mut (*m).lk));
+                w.kind = RT_W_MUTEX;
+                w.obj = ptr_cast[u8](m);
+                w.poisoned_ok = poisoned_ok;
+                waiting = true;
+            }
+            rt_wait(t, until, ptr_of(mut (*m).lk));
+        }
+        if (waiting) {
+            rt_wl_del(ptr_of(mut w));
+        }
+        return r;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_mutex_lock")
+pub fn rt_mutex_lock(mp: usize, poisoned_ok: bool, p: **u8) u32 {
+    unsafe {
+        let t = rt_self_task();
+        let m = int_to_ptr[RtMutex](mp);
+        let tb = ptr_to_int(t);
+        let lf = *int_to_ptr[*u8](tb +% TS_LEND_FILE_OFF);
+        var file: cstr = c"<runtime>";
+        var line: u32 = 0;
+        var col: u32 = 0;
+        if (ptr_to_int(lf) != 0) {
+            file = bitcast[cstr](lf);
+            line = *int_to_ptr[u32](tb +% TS_LEND_LINE_OFF);
+            col = *int_to_ptr[u32](tb +% TS_LEND_COL_OFF);
+            *int_to_ptr[*u8](tb +% TS_LEND_FILE_OFF) = int_to_ptr[u8](0);
+        }
+        rt_lk_lock(ptr_of(mut (*m).lk));
+        if ((*m).locked && ptr_to_int((*m).owner) == ptr_to_int(t)) {
+            rt_lk_unlock(ptr_of(mut (*m).lk));
+            rt_panic(c"mutex-reentered", c"this task already holds the mutex it locks", file, line, col);
+        }
+        let r = wo_mutex_acquire(t, m, poisoned_ok, p);
+        rt_lk_unlock(ptr_of(mut (*m).lk));
+        return r;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_mutex_unlock")
+pub fn rt_mutex_unlock(mp: usize) {
+    unsafe {
+        _ = rt_self_task();
+        let m = int_to_ptr[RtMutex](mp);
+        rt_lk_lock(ptr_of(mut (*m).lk));
+        wo_mutex_unhold(m);
+        wo_mutex_pass(m);
+        rt_lk_unlock(ptr_of(mut (*m).lk));
+    }
+}
+
+// ---- Condvar (bhop_condvar_wait) ----
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_cond_pass(cv: *RtCondvar) {
+    unsafe {
+        if (ptr_to_int((*cv).waiters.head) == 0) { return; }
+        let w = ptr_cast[RtWait]((*cv).waiters.head);
+        rt_wl_unlink(ptr_cast[u8](w));
+        (*w).grant = RT_GRANT_GIVEN;
+        rt_unpark((*w).task);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_condvar_wait")
+pub fn rt_condvar_wait(cvp: usize, mp: usize) u32 {
+    unsafe {
+        let t = rt_self_task();
+        let cv = int_to_ptr[RtCondvar](cvp);
+        let m = int_to_ptr[RtMutex](mp);
+        var w = wo_zero_wait();
+        rt_lk_lock(ptr_of(mut (*cv).lk));
+        rt_wl_add(ptr_of(mut (*cv).waiters), ptr_of(mut w), t, ptr_of(mut (*cv).lk));
+        w.kind = RT_W_COND;
+        w.obj = ptr_cast[u8](cv);
+        rt_lk_unlock(ptr_of(mut (*cv).lk));
+
+        rt_lk_lock(ptr_of(mut (*m).lk));
+        wo_mutex_unhold(m);
+        wo_mutex_pass(m);
+        rt_lk_unlock(ptr_of(mut (*m).lk));
+
+        rt_lk_lock(ptr_of(mut (*cv).lk));
+        while (ptr_to_int(w.list) != 0) {
+            var until: i64 = i64.MAX;
+            if (rt_cancelled(t, ptr_of(mut until))) {
+                rt_wl_del(ptr_of(mut w));
+                rt_lk_unlock(ptr_of(mut (*cv).lk));
+                return 1;
+            }
+            rt_wait(t, until, ptr_of(mut (*cv).lk));
+        }
+        rt_lk_unlock(ptr_of(mut (*cv).lk));
+
+        var p = int_to_ptr[u8](0);
+        rt_lk_lock(ptr_of(mut (*m).lk));
+        let r = wo_mutex_acquire(t, m, false, ptr_of(mut p));
+        rt_lk_unlock(ptr_of(mut (*m).lk));
+
+        rt_lk_lock(ptr_of(mut (*cv).lk));
+        if (r != 0 && w.grant == RT_GRANT_GIVEN) {
+            wo_cond_pass(cv);
+        }
+        rt_wl_del(ptr_of(mut w));
+        rt_lk_unlock(ptr_of(mut (*cv).lk));
+        return r;
+    }
+}
+
+// ---- Semaphore (bhop_sem_acquire) ----
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_sem_acquire")
+pub fn rt_sem_acquire(sp: usize) u32 {
+    unsafe {
+        let t = rt_self_task();
+        let s = int_to_ptr[RtSem](sp);
+        var w = wo_zero_wait();
+        var waiting = false;
+        var r: u32 = 0;
+        rt_lk_lock(ptr_of(mut (*s).lk));
+        while (true) {
+            if (waiting && w.grant == RT_GRANT_GIVEN) {
+                r = 0;
+                break;
+            }
+            var until: i64 = i64.MAX;
+            if (rt_cancelled(t, ptr_of(mut until))) {
+                r = 1;
+                break;
+            }
+            if ((*s).count != 0) {
+                (*s).count = (*s).count -% 1;
+                r = 0;
+                break;
+            }
+            if (!waiting) {
+                rt_wl_add(ptr_of(mut (*s).waiters), ptr_of(mut w), t, ptr_of(mut (*s).lk));
+                w.kind = RT_W_SEM;
+                w.obj = ptr_cast[u8](s);
+                waiting = true;
+            }
+            rt_wait(t, until, ptr_of(mut (*s).lk));
+        }
+        if (waiting) {
+            rt_wl_del(ptr_of(mut w));
+        }
+        rt_lk_unlock(ptr_of(mut (*s).lk));
+        return r;
+    }
+}
+
+// ---- once let (bhop_once_begin, bhop_once_end, bhop_once_reach) ----
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_once_cycle(x_in: *RtTask, a: *RtTask, begun: *RtScope) bool {
+    unsafe {
+        var x = x_in;
+        while (ptr_to_int(x) != 0) {
+            if (ptr_to_int(x) == ptr_to_int(a)) { return true; }
+            if (ptr_to_int((*x).home) != 0 && ptr_to_int((*(*x).home).owner) == ptr_to_int(a)) {
+                var s = begun;
+                while (ptr_to_int(s) != 0) {
+                    if (ptr_to_int(s) == ptr_to_int((*x).home)) { return false; }
+                    s = (*s).parent;
+                }
+                return true;
+            }
+            if (ptr_to_int((*x).home) != 0) {
+                x = (*(*x).home).owner;
+            } else {
+                x = int_to_ptr[RtTask](0);
+            }
+        }
+        return false;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_once_begin")
+pub fn rt_once_begin(o: *RtOnce, file: cstr, line: u32, col: u32) bool {
+    unsafe {
+        let t = rt_self_task();
+        var w = wo_zero_wait();
+        var waiting = false;
+        let st_a = ptr_cast[atomic.Atomic[i32]](ptr_of(mut (*o).state));
+        let ow_a = ptr_cast[atomic.Atomic[usize]](ptr_of(mut (*o).owner));
+        rt_lk_lock(ptr_of(mut (*o).lk));
+        while (true) {
+            let st = (*st_a).load(.Acquire);
+            if (st == ONCE_DONE) {
+                if (waiting) { rt_wl_del(ptr_of(mut w)); }
+                rt_lk_unlock(ptr_of(mut (*o).lk));
+                return false;
+            }
+            if (st == ONCE_POISONED) {
+                if (waiting) { rt_wl_del(ptr_of(mut w)); }
+                rt_lk_unlock(ptr_of(mut (*o).lk));
+                rt_panic(c"once-poisoned", c"a `once let` whose initializer panicked is read", file, line, col);
+            }
+            if (st == ONCE_NEW) {
+                if (waiting) { rt_wl_del(ptr_of(mut w)); }
+                (*ow_a).store(ptr_to_int(t), .Relaxed);
+                (*o).sc = (*t).cur;
+                (*st_a).store(ONCE_RUNNING, .Release);
+                (*o).next = ptr_cast[RtOnce]((*t).onces);
+                (*t).onces = ptr_cast[u8](o);
+                rt_lk_unlock(ptr_of(mut (*o).lk));
+                return true;
+            }
+            let owner = int_to_ptr[RtTask]((*ow_a).load(.Relaxed));
+            if (wo_once_cycle(t, owner, (*o).sc)) {
+                if (waiting) { rt_wl_del(ptr_of(mut w)); }
+                rt_lk_unlock(ptr_of(mut (*o).lk));
+                rt_panic(c"once-cycle", c"a `once let` is read while its initializer is running", file, line, col);
+            }
+            if (!waiting) {
+                rt_wl_add(ptr_of(mut (*o).waiters), ptr_of(mut w), t, ptr_of(mut (*o).lk));
+                waiting = true;
+            }
+            rt_wait(t, i64.MAX, ptr_of(mut (*o).lk));
+        }
+        return false;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_once_end")
+pub fn rt_once_end(o: *RtOnce) {
+    unsafe {
+        let t = rt_self_task();
+        let op = ptr_to_int(o);
+        if (ptr_to_int((*t).onces) == op) {
+            (*t).onces = ptr_cast[u8]((*o).next);
+        } else {
+            var cur = (*t).onces;
+            while (ptr_to_int(cur) != 0) {
+                let co = ptr_cast[RtOnce](cur);
+                if (ptr_to_int((*co).next) == op) {
+                    (*co).next = (*o).next;
+                    break;
+                }
+                cur = ptr_cast[u8]((*co).next);
+            }
+        }
+        rt_lk_lock(ptr_of(mut (*o).lk));
+        (*o).next = int_to_ptr[RtOnce](0);
+        (*o).sc = int_to_ptr[RtScope](0);
+        let ow_a = ptr_cast[atomic.Atomic[usize]](ptr_of(mut (*o).owner));
+        let st_a = ptr_cast[atomic.Atomic[i32]](ptr_of(mut (*o).state));
+        (*ow_a).store(0, .Relaxed);
+        (*st_a).store(ONCE_DONE, .Release);
+        rt_wl_wake(ptr_of(mut (*o).waiters));
+        rt_lk_unlock(ptr_of(mut (*o).lk));
+    }
+}
+
+@export("bhop_rt_walk_strong")
+pub fn wo_walk_strong(w: *RtObjWalk, obj: *u8) {
+    unsafe {
+        let hdr = ptr_to_int(obj) -% 32;
+        let raw_fp = int_to_ptr[u32](hdr +% 8); // bhop_ref_hdr.flags at offset 8
+        let fp = ptr_cast[atomic.Atomic[u32]](int_to_ptr[u8](hdr +% 8));
+        var cur = (*fp).load(.Relaxed);
+        while (true) {
+            if ((cur & (*w).flag) != 0) { return; }
+            let prev = builtin.atomic_cas_raw(raw_fp, cur, cur | (*w).flag, 0, 0);
+            if (prev == cur) { break; }
+            cur = prev;
+        }
+        (*w).reached = (*w).reached +% 1;
+        if ((*w).len == (*w).cap) {
+            let ncap: usize = if ((*w).cap != 0) ((*w).cap *% 2) else 64;
+            let q = realloc((*w).items, ncap *% sizeof(usize));
+            if (ptr_to_int(q) == 0) {
+                rt_out_of_memory(c"tracing objects");
+            }
+            (*w).items = q;
+            (*w).cap = ncap;
+        }
+        *int_to_ptr[*u8](ptr_to_int((*w).items) +% (*w).len *% sizeof(usize)) = obj;
+        (*w).len = (*w).len +% 1;
+    }
+}
+
+@export("bhop_once_reach")
+pub fn rt_once_reach(value: *u8, trace: *u8) {
+    unsafe {
+        let cb: extern fn(*RtObjWalk, *u8) = wo_walk_strong;
+        var w = RtObjWalk {
+            strong = bitcast[*u8](cb),
+            fixed = true,
+            pad0 = [3]u8{},
+            flag = RF_IMMORTAL,
+            items = int_to_ptr[u8](0),
+            len = 0,
+            cap = 0,
+            reached = 0,
+        };
+        let trace_fn = bitcast[extern fn(*u8, *u8)](trace);
+        trace_fn(value, ptr_cast[u8](ptr_of(mut w)));
+        while (w.len != 0) {
+            w.len = w.len -% 1;
+            let o = *int_to_ptr[*u8](ptr_to_int(w.items) +% w.len *% sizeof(usize));
+            // bhop_ref_hdr: rc(0), wc(4), flags(8), pad(12), ti(16)
+            // bhop_type_info: drop(0), free(8), shtrace(16)
+            let ti = *int_to_ptr[usize](ptr_to_int(o) -% 16);
+            let shtrace = *int_to_ptr[*u8](ti +% 16);
+            if (ptr_to_int(shtrace) != 0) {
+                let st_fn = bitcast[extern fn(*u8, *u8)](shtrace);
+                st_fn(o, ptr_cast[u8](ptr_of(mut w)));
+            }
+        }
+        if (ptr_to_int(w.items) != 0) {
+            free(w.items);
+        }
+    }
+}
+
+// ---- Sleep (bhop_sleep_ns) ----
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_sleep_ns")
+pub fn rt_sleep_ns(ns: i64) bool {
+    unsafe {
+        let t = rt_self_task();
+        let dur: i64 = if (ns < 0) 0 else ns;
+        let end = rt_add_sat(rt_now_ns(), dur);
+        while (true) {
+            var until = end;
+            if (rt_cancelled(t, ptr_of(mut until))) {
+                return true;
+            }
+            if (rt_now_ns() >= end) {
+                return false;
+            }
+            rt_wait(t, until, int_to_ptr[u32](0));
+        }
+        return false;
+    }
+}
+
+// ---- Channels (bhop_chan_send, bhop_chan_recv) ----
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_chan_has_room(c: *RtChan) bool {
+    unsafe { return (*c).cap == u64.MAX || ((*c).len as u64) < (*c).cap; }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_chan_push(c: *RtChan, v: *u8) {
+    unsafe {
+        if ((*c).len == (*c).nslots) {
+            let n: usize = if ((*c).nslots != 0) ((*c).nslots *% 2) else 4;
+            let stride = if ((*c).stride != 0) (*c).stride else 1;
+            let s = aligned_alloc((*c).align, stride *% n);
+            if (ptr_to_int(s) == 0) {
+                rt_out_of_memory(c"growing a channel");
+            }
+            let sb = ptr_to_int(s);
+            let oldb = ptr_to_int((*c).slots);
+            var i: usize = 0;
+            while (i < (*c).len) {
+                let idx = ((*c).head +% i) % (*c).nslots;
+                _ = memcpy(int_to_ptr[u8](sb +% i *% (*c).stride), int_to_ptr[u8](oldb +% idx *% (*c).stride), (*c).size);
+                i = i +% 1;
+            }
+            if (ptr_to_int((*c).slots) != 0) { free((*c).slots); }
+            (*c).slots = s;
+            (*c).nslots = n;
+            (*c).head = 0;
+        }
+        let dst_idx = ((*c).head +% (*c).len) % (*c).nslots;
+        _ = memcpy(int_to_ptr[u8](ptr_to_int((*c).slots) +% dst_idx *% (*c).stride), v, (*c).size);
+        (*c).len = (*c).len +% 1;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_chan_pop(c: *RtChan, out: *u8) {
+    unsafe {
+        _ = memcpy(out, int_to_ptr[u8](ptr_to_int((*c).slots) +% (*c).head *% (*c).stride), (*c).size);
+        (*c).head = ((*c).head +% 1) % (*c).nslots;
+        (*c).len = (*c).len -% 1;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_chan_peer(q: *RtWList, self_t: *RtTask, claim: bool) *RtWait {
+    unsafe {
+        var cur = (*q).head;
+        let sb = ptr_to_int(self_t);
+        while (ptr_to_int(cur) != 0) {
+            let w = ptr_cast[RtWait](cur);
+            cur = (*w).next;
+            if (ptr_to_int((*w).task) == sb) { continue; }
+            let dp = ptr_of(mut (*(*w).sel).done);
+            if (claim) {
+                if (builtin.atomic_cas_raw(dp, 0 as u32, (*w).idx +% 1, 4, 2) == 0) {
+                    return w;
+                }
+            } else {
+                let da = ptr_cast[atomic.Atomic[u32]](dp);
+                if ((*da).load(.Acquire) == 0) {
+                    return w;
+                }
+            }
+        }
+        return int_to_ptr[RtWait](0);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_chan_take_from(c: *RtChan, w: *RtWait, dst: *u8) {
+    unsafe {
+        _ = memcpy(dst, (*w).buf, (*c).size);
+        if (ptr_to_int((*w).op) != 0) {
+            let o = ptr_cast[RtOp]((*w).op);
+            if ((*o).niche != 0) {
+                _ = memset(int_to_ptr[u8]((*o).slot), 0, (*c).size);
+            } else {
+                *int_to_ptr[bool]((*o).slot) = false;
+            }
+            (*o).status = 1;
+        }
+        rt_unpark((*w).task);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_chan_give_to(c: *RtChan, w: *RtWait, src: *u8) {
+    unsafe {
+        _ = memcpy((*w).buf, src, (*c).size);
+        if (ptr_to_int((*w).op) != 0) {
+            let o = ptr_cast[RtOp]((*w).op);
+            (*o).val = ptr_to_int((*w).buf);
+            (*o).status = 0;
+        }
+        rt_unpark((*w).task);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_chan_try_send(c: *RtChan, t: *RtTask, v: *u8) u32 {
+    unsafe {
+        if ((*c).closed) { return 1; }
+        let r = wo_chan_peer(ptr_of(mut (*c).recvq), t, true);
+        if (ptr_to_int(r) != 0) {
+            wo_chan_give_to(c, r, v);
+            return 0;
+        }
+        if (wo_chan_has_room(c)) {
+            wo_chan_push(c, v);
+            return 0;
+        }
+        return 3;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_chan_try_recv(c: *RtChan, t: *RtTask, out: *u8) u32 {
+    unsafe {
+        if ((*c).len != 0) {
+            wo_chan_pop(c, out);
+            if (!(*c).closed) {
+                let s = wo_chan_peer(ptr_of(mut (*c).sendq), t, true);
+                if (ptr_to_int(s) != 0) {
+                    let dst_idx = ((*c).head +% (*c).len) % (*c).nslots;
+                    let tmp = int_to_ptr[u8](ptr_to_int((*c).slots) +% dst_idx *% (*c).stride);
+                    wo_chan_take_from(c, s, tmp);
+                    (*c).len = (*c).len +% 1;
+                }
+            }
+            return 0;
+        }
+        if ((*c).closed) { return 1; }
+        let s = wo_chan_peer(ptr_of(mut (*c).sendq), t, true);
+        if (ptr_to_int(s) != 0) {
+            wo_chan_take_from(c, s, out);
+            return 0;
+        }
+        return 3;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_chan_send")
+pub fn rt_chan_send(ch: usize, v: *u8) u32 {
+    unsafe {
+        let t = rt_self_task();
+        let c = int_to_ptr[RtChan](ch);
+        var w = wo_zero_wait();
+        var sel = RtSel { done = 0 };
+        let da = ptr_cast[atomic.Atomic[u32]](ptr_of(mut sel.done));
+        var waiting = false;
+        var r: u32 = 0;
+        rt_lk_lock(ptr_of(mut (*c).lk));
+        while (true) {
+            if ((*da).load(.Acquire) != 0) {
+                r = 0;
+                break;
+            }
+            var until: i64 = i64.MAX;
+            if (rt_cancelled(t, ptr_of(mut until))) {
+                r = 2;
+                break;
+            }
+            r = wo_chan_try_send(c, t, v);
+            if (r != 3) { break; }
+            if (!waiting) {
+                w.sel = ptr_of(mut sel);
+                w.idx = 0;
+                w.buf = v;
+                w.op = int_to_ptr[u8](0);
+                rt_wl_add(ptr_of(mut (*c).sendq), ptr_of(mut w), t, ptr_of(mut (*c).lk));
+                waiting = true;
+            }
+            rt_wait(t, until, ptr_of(mut (*c).lk));
+        }
+        if (waiting) { rt_wl_del(ptr_of(mut w)); }
+        rt_lk_unlock(ptr_of(mut (*c).lk));
+        return r;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_chan_recv")
+pub fn rt_chan_recv(ch: usize, out: *u8) u32 {
+    unsafe {
+        let t = rt_self_task();
+        let c = int_to_ptr[RtChan](ch);
+        var w = wo_zero_wait();
+        var sel = RtSel { done = 0 };
+        let da = ptr_cast[atomic.Atomic[u32]](ptr_of(mut sel.done));
+        var waiting = false;
+        var r: u32 = 0;
+        rt_lk_lock(ptr_of(mut (*c).lk));
+        while (true) {
+            if ((*da).load(.Acquire) != 0) {
+                r = 0;
+                break;
+            }
+            var until: i64 = i64.MAX;
+            if (rt_cancelled(t, ptr_of(mut until))) {
+                r = 2;
+                break;
+            }
+            r = wo_chan_try_recv(c, t, out);
+            if (r != 3) { break; }
+            if (!waiting) {
+                w.sel = ptr_of(mut sel);
+                w.idx = 0;
+                w.buf = out;
+                w.op = int_to_ptr[u8](0);
+                rt_wl_add(ptr_of(mut (*c).recvq), ptr_of(mut w), t, ptr_of(mut (*c).lk));
+                waiting = true;
+            }
+            rt_wait(t, until, ptr_of(mut (*c).lk));
+        }
+        if (waiting) { rt_wl_del(ptr_of(mut w)); }
+        rt_lk_unlock(ptr_of(mut (*c).lk));
+        return r;
+    }
+}
+
+// ---- SPSC slow waits (bhop_spsc_wait_send, bhop_spsc_wait_recv) ----
+// Offsets: waiters=192, lk=196, sendq=200, recvq=216
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_spsc_wait_send")
+pub fn rt_spsc_wait_send(raw: usize) i64 {
+    var r = rt_spsc_begin_send(raw);
+    if (r != -1) { return r; }
+    unsafe {
+        let t = rt_self_task();
+        let wp = ptr_cast[atomic.Atomic[u32]](int_to_ptr[u8](raw +% 192));
+        let lkp = int_to_ptr[u32](raw +% 196);
+        let sendq = int_to_ptr[RtWList](raw +% 200);
+        while (true) {
+            rt_lk_lock(lkp);
+            _ = (*wp).fetch_add(1, .SeqCst);
+            r = rt_spsc_begin_send(raw);
+            if (r != -1) {
+                _ = (*wp).fetch_sub(1, .Release);
+                rt_lk_unlock(lkp);
+                return r;
+            }
+            var until: i64 = i64.MAX;
+            if (rt_cancelled(t, ptr_of(mut until))) {
+                _ = (*wp).fetch_sub(1, .Release);
+                rt_lk_unlock(lkp);
+                return -3;
+            }
+            var w = wo_zero_wait();
+            rt_wl_add(sendq, ptr_of(mut w), t, lkp);
+            rt_lk_unlock(lkp);
+            rt_park(until);
+            rt_lk_lock(lkp);
+            rt_wl_del(ptr_of(mut w));
+            _ = (*wp).fetch_sub(1, .Release);
+            rt_lk_unlock(lkp);
+        }
+        return -3;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_spsc_wait_recv")
+pub fn rt_spsc_wait_recv(raw: usize) i64 {
+    var r = rt_spsc_begin_recv(raw);
+    if (r != -1) { return r; }
+    unsafe {
+        let t = rt_self_task();
+        let wp = ptr_cast[atomic.Atomic[u32]](int_to_ptr[u8](raw +% 192));
+        let lkp = int_to_ptr[u32](raw +% 196);
+        let recvq = int_to_ptr[RtWList](raw +% 216);
+        while (true) {
+            rt_lk_lock(lkp);
+            _ = (*wp).fetch_add(1, .SeqCst);
+            r = rt_spsc_begin_recv(raw);
+            if (r != -1) {
+                _ = (*wp).fetch_sub(1, .Release);
+                rt_lk_unlock(lkp);
+                return r;
+            }
+            var until: i64 = i64.MAX;
+            if (rt_cancelled(t, ptr_of(mut until))) {
+                _ = (*wp).fetch_sub(1, .Release);
+                rt_lk_unlock(lkp);
+                return -3;
+            }
+            var w = wo_zero_wait();
+            rt_wl_add(recvq, ptr_of(mut w), t, lkp);
+            rt_lk_unlock(lkp);
+            rt_park(until);
+            rt_lk_lock(lkp);
+            rt_wl_del(ptr_of(mut w));
+            _ = (*wp).fetch_sub(1, .Release);
+            rt_lk_unlock(lkp);
+        }
+        return -3;
+    }
+}
+
+// ---- select (bhop_task_select, bhop_op_finish) ----
+
+var WO_SEL_SEED: u64 = 0x9e3779b97f4a7c15;
+
+fn wo_sel_next(start: i64) u64 {
+    unsafe {
+        let sp = ptr_cast[atomic.Atomic[u64]](ptr_of(mut WO_SEL_SEED));
+        var x = (*sp).fetch_add(0x9e3779b97f4a7c15, .Relaxed) ^ (start as u64);
+        x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
+        x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
+        return x ^ (x >> 31);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_op_slot_full(o: *RtOp) bool {
+    unsafe {
+        if ((*o).slot == 0) { return false; }
+        if ((*o).niche != 0) {
+            var v: usize = 0;
+            _ = memcpy(ptr_cast[u8](ptr_of(mut v)), int_to_ptr[u8]((*o).slot), sizeof(usize));
+            return v != 0;
+        }
+        return *int_to_ptr[bool]((*o).slot);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_op_send_value(o: *RtOp) *u8 {
+    unsafe {
+        let off: usize = if ((*o).niche != 0) 0 else ((*o).arg as usize);
+        return int_to_ptr[u8]((*o).slot +% off);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_op_ready(o: *RtOp, t: *RtTask, start: i64, until: *i64) bool {
+    unsafe {
+        let k = (*o).kind;
+        if (k == OP_RECV) {
+            let c = int_to_ptr[RtChan]((*o).obj);
+            return (*c).len != 0 || (*c).closed || ptr_to_int(wo_chan_peer(ptr_of(mut (*c).sendq), t, false)) != 0;
+        } else if (k == OP_SEND) {
+            let c = int_to_ptr[RtChan]((*o).obj);
+            return wo_op_slot_full(o) && ((*c).closed || wo_chan_has_room(c) || ptr_to_int(wo_chan_peer(ptr_of(mut (*c).recvq), t, false)) != 0);
+        } else if (k == OP_JOIN) {
+            let x = int_to_ptr[RtTask]((*o).obj);
+            let dp = ptr_cast[atomic.Atomic[u8]](ptr_of(mut (*x).done));
+            return (*dp).load(.Acquire) != 0;
+        } else if (k == OP_AFTER) {
+            let dur: i64 = if ((*o).arg < 0) 0 else (*o).arg;
+            let end = rt_add_sat(start, dur);
+            if (rt_now_ns() >= end) { return true; }
+            if (end < *until) { *until = end; }
+            return false;
+        } else if (k == OP_SPSC_RECV) {
+            return rt_spsc_begin_recv((*o).obj) != -1;
+        }
+        return false;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_op_perform(o: *RtOp, t: *RtTask) bool {
+    unsafe {
+        let k = (*o).kind;
+        if (k == OP_RECV) {
+            let c = int_to_ptr[RtChan]((*o).obj);
+            let v = rt_aligned_copy(int_to_ptr[u8](0), (*c).size, (*c).align);
+            let r = wo_chan_try_recv(c, t, v);
+            if (r == 0) {
+                (*o).val = ptr_to_int(v);
+                (*o).status = 0;
+                return true;
+            }
+            free(v);
+            if (r == 3) { return false; }
+            (*o).status = 2;
+            return true;
+        } else if (k == OP_SEND) {
+            let c = int_to_ptr[RtChan]((*o).obj);
+            let r = wo_chan_try_send(c, t, wo_op_send_value(o));
+            if (r == 3) { return false; }
+            if (r != 0) {
+                (*o).status = 2;
+                return true;
+            }
+            if ((*o).niche != 0) {
+                _ = memset(int_to_ptr[u8]((*o).slot), 0, (*c).size);
+            } else {
+                *int_to_ptr[bool]((*o).slot) = false;
+            }
+            (*o).status = 1;
+            return true;
+        } else if (k == OP_JOIN) {
+            let x = int_to_ptr[RtTask]((*o).obj);
+            (*o).status = 0;
+            (*o).val = ptr_to_int((*x).result);
+            return true;
+        } else if (k == OP_AFTER) {
+            (*o).status = 1;
+            return true;
+        } else if (k == OP_SPSC_RECV) {
+            let r = rt_spsc_begin_recv((*o).obj);
+            if (r >= 0) {
+                (*o).status = 0;
+                (*o).val = r as usize;
+                return true;
+            }
+            if (r == -2) {
+                (*o).status = 2;
+                return true;
+            }
+            return false;
+        }
+        return true;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_op_lock(o: *RtOp) *u32 {
+    unsafe {
+        let k = (*o).kind;
+        if (k == OP_RECV || k == OP_SEND) {
+            return ptr_of(mut (*int_to_ptr[RtChan]((*o).obj)).lk);
+        } else if (k == OP_JOIN) {
+            return ptr_of(mut (*int_to_ptr[RtTask]((*o).obj)).lk);
+        } else if (k == OP_SPSC_RECV) {
+            return int_to_ptr[u32]((*o).obj +% 196);
+        }
+        return int_to_ptr[u32](0);
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_sel_locks(ops: **RtOp, n: u32, l: **u32) u32 {
+    unsafe {
+        let ops_b = ptr_to_int(ops);
+        let l_b = ptr_to_int(l);
+        var k: u32 = 0;
+        var i: u32 = 0;
+        while (i < n) {
+            let op = *int_to_ptr[*RtOp](ops_b +% (i as usize) *% sizeof(usize));
+            let x = wo_op_lock(op);
+            let xa = ptr_to_int(x);
+            if (xa != 0) {
+                var j = k;
+                while (j > 0 && ptr_to_int(*int_to_ptr[*u32](l_b +% ((j -% 1) as usize) *% sizeof(usize))) > xa) {
+                    j = j -% 1;
+                }
+                if (!(j > 0 && ptr_to_int(*int_to_ptr[*u32](l_b +% ((j -% 1) as usize) *% sizeof(usize))) == xa)) {
+                    var m = k;
+                    while (m > j) {
+                        *int_to_ptr[*u32](l_b +% (m as usize) *% sizeof(usize)) = *int_to_ptr[*u32](l_b +% ((m -% 1) as usize) *% sizeof(usize));
+                        m = m -% 1;
+                    }
+                    *int_to_ptr[*u32](l_b +% (j as usize) *% sizeof(usize)) = x;
+                    k = k +% 1;
+                }
+            }
+            i = i +% 1;
+        }
+        return k;
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_locks_lock(l: **u32, k: u32) {
+    unsafe {
+        let l_b = ptr_to_int(l);
+        var i: u32 = 0;
+        while (i < k) {
+            rt_lk_lock(*int_to_ptr[*u32](l_b +% (i as usize) *% sizeof(usize)));
+            i = i +% 1;
+        }
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_locks_unlock(l: **u32, k: u32) {
+    unsafe {
+        let l_b = ptr_to_int(l);
+        var i = k;
+        while (i > 0) {
+            i = i -% 1;
+            rt_lk_unlock(*int_to_ptr[*u32](l_b +% (i as usize) *% sizeof(usize)));
+        }
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_sel_register(ops: **RtOp, n: u32, w: *RtWait, sel: *RtSel, t: *RtTask) {
+    unsafe {
+        let ops_b = ptr_to_int(ops);
+        let wb = ptr_to_int(w);
+        var i: u32 = 0;
+        while (i < n) {
+            let o = *int_to_ptr[*RtOp](ops_b +% (i as usize) *% sizeof(usize));
+            let wi = int_to_ptr[RtWait](wb +% (i as usize) *% sizeof(RtWait));
+            *wi = wo_zero_wait();
+            (*wi).sel = sel;
+            (*wi).idx = i;
+            (*wi).op = ptr_cast[u8](o);
+            let k = (*o).kind;
+            if (k == OP_RECV) {
+                let c = int_to_ptr[RtChan]((*o).obj);
+                (*wi).buf = rt_aligned_copy(int_to_ptr[u8](0), (*c).size, (*c).align);
+                rt_wl_add(ptr_of(mut (*c).recvq), wi, t, ptr_of(mut (*c).lk));
+            } else if (k == OP_SEND && wo_op_slot_full(o)) {
+                let c = int_to_ptr[RtChan]((*o).obj);
+                (*wi).buf = wo_op_send_value(o);
+                rt_wl_add(ptr_of(mut (*c).sendq), wi, t, ptr_of(mut (*c).lk));
+            } else if (k == OP_JOIN) {
+                let x = int_to_ptr[RtTask]((*o).obj);
+                rt_wl_add(ptr_of(mut (*x).waiters), wi, t, ptr_of(mut (*x).lk));
+            } else if (k == OP_SPSC_RECV) {
+                let wp = ptr_cast[atomic.Atomic[u32]](int_to_ptr[u8]((*o).obj +% 192));
+                _ = (*wp).fetch_add(1, .SeqCst);
+                let lkp = int_to_ptr[u32]((*o).obj +% 196);
+                let recvq = int_to_ptr[RtWList]((*o).obj +% 216);
+                rt_wl_add(recvq, wi, t, lkp);
+            }
+            i = i +% 1;
+        }
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+fn wo_sel_unregister(ops: **RtOp, n: u32, w: *RtWait, sel: *RtSel) {
+    unsafe {
+        let da = ptr_cast[atomic.Atomic[u32]](ptr_of(mut (*sel).done));
+        let done = (*da).load(.Acquire);
+        let ops_b = ptr_to_int(ops);
+        let wb = ptr_to_int(w);
+        var i: u32 = 0;
+        while (i < n) {
+            let o = *int_to_ptr[*RtOp](ops_b +% (i as usize) *% sizeof(usize));
+            let wi = int_to_ptr[RtWait](wb +% (i as usize) *% sizeof(RtWait));
+            if (ptr_to_int((*wi).task) != 0) {
+                rt_wl_del(wi);
+            }
+            if ((*o).kind == OP_RECV && done != i +% 1) {
+                free((*wi).buf);
+            }
+            if ((*o).kind == OP_SPSC_RECV) {
+                let wp = ptr_cast[atomic.Atomic[u32]](int_to_ptr[u8]((*o).obj +% 192));
+                _ = (*wp).fetch_sub(1, .Release);
+            }
+            i = i +% 1;
+        }
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_task_select")
+pub fn rt_task_select(ops: **RtOp, n: u32, flags: u32, idx: *u32, file: cstr, line: u32, col: u32) {
+    _ = file;
+    _ = line;
+    _ = col;
+    unsafe {
+        let t = rt_self_task();
+        let start = rt_now_ns();
+        var stack_w_buf: [128]u64 = [128]u64{};
+        var stack_l_buf: [8]usize = [8]usize{};
+        var w = ptr_cast[RtWait](ptr_of(mut stack_w_buf[0]));
+        var l = ptr_cast[*u32](ptr_of(mut stack_l_buf[0]));
+        if (n > 8) {
+            let wbytes = (n as usize) *% sizeof(RtWait);
+            let lbytes = (n as usize) *% sizeof(usize);
+            let raw = malloc(wbytes +% lbytes);
+            if (ptr_to_int(raw) == 0) {
+                rt_out_of_memory(c"waiting in a select");
+            }
+            w = ptr_cast[RtWait](raw);
+            l = int_to_ptr[*u32](ptr_to_int(raw) +% wbytes);
+        }
+        var sel = RtSel { done = 0 };
+        let da = ptr_cast[atomic.Atomic[u32]](ptr_of(mut sel.done));
+        var registered = false;
+        let nl = wo_sel_locks(ops, n, l);
+        let ops_b = ptr_to_int(ops);
+        wo_locks_lock(l, nl);
+        while (true) {
+            let done = (*da).load(.Acquire);
+            if (done != 0) {
+                *idx = done -% 1;
+                break;
+            }
+            var until: i64 = i64.MAX;
+            if (rt_cancelled(t, ptr_of(mut until))) {
+                *idx = n +% 1;
+                break;
+            }
+            var ready: u32 = 0;
+            var pick: u32 = n;
+            var i: u32 = 0;
+            while (i < n) {
+                let op = *int_to_ptr[*RtOp](ops_b +% (i as usize) *% sizeof(usize));
+                if (wo_op_ready(op, t, start, ptr_of(mut until))) {
+                    ready = ready +% 1;
+                    if (wo_sel_next(start) % (ready as u64) == 0) {
+                        pick = i;
+                    }
+                }
+                i = i +% 1;
+            }
+            if (ready != 0) {
+                let op = *int_to_ptr[*RtOp](ops_b +% (pick as usize) *% sizeof(usize));
+                if (wo_op_perform(op, t)) {
+                    *idx = pick;
+                    break;
+                }
+                continue;
+            }
+            if ((flags & 1) != 0) {
+                *idx = n;
+                break;
+            }
+            if (!registered) {
+                wo_sel_register(ops, n, w, ptr_of(mut sel), t);
+                registered = true;
+                continue;
+            }
+            wo_locks_unlock(l, nl);
+            rt_park(until);
+            wo_locks_lock(l, nl);
+        }
+        if (registered) {
+            wo_sel_unregister(ops, n, w, ptr_of(mut sel));
+        }
+        wo_locks_unlock(l, nl);
+        if (n > 8) {
+            free(ptr_cast[u8](w));
+        }
+    }
+}
+
+@when(target.OS == .Macos || target.OS == .Linux)
+@export("bhop_op_finish")
+pub fn rt_op_finish(o: *RtOp) {
+    unsafe {
+        if ((*o).kind == OP_RECV && (*o).val != 0) {
+            free(int_to_ptr[u8]((*o).val));
+            (*o).val = 0;
+        } else if ((*o).kind == OP_JOIN) {
+            rt_task_unref(int_to_ptr[RtTask]((*o).obj));
+        }
+    }
+}
