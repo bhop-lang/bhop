@@ -15,7 +15,7 @@ typedef struct bhop_spsc {
 #endif
 } bhop_spsc;
 
-uintptr_t bhop_spsc_new(size_t cap)
+BHOP_RT_WEAK uintptr_t bhop_spsc_new(size_t cap)
 {
     bhop_spsc *s = rt_object_alloc(sizeof *s, _Alignof(bhop_spsc));
     if (!s)
@@ -39,7 +39,7 @@ BHOP_RT_WEAK int64_t bhop_spsc_begin_send(uintptr_t raw)
     return (int64_t)(t & s->mask);
 }
 
-void bhop_spsc_commit_send(uintptr_t raw)
+BHOP_RT_WEAK void bhop_spsc_commit_send(uintptr_t raw)
 {
     bhop_spsc *s = (bhop_spsc *)raw;
     size_t t = __atomic_load_n(&s->tail, __ATOMIC_RELAXED);
@@ -73,7 +73,7 @@ BHOP_RT_WEAK int64_t bhop_spsc_begin_recv(uintptr_t raw)
     return (int64_t)(h & s->mask);
 }
 
-void bhop_spsc_commit_recv(uintptr_t raw)
+BHOP_RT_WEAK void bhop_spsc_commit_recv(uintptr_t raw)
 {
     bhop_spsc *s = (bhop_spsc *)raw;
     size_t h = __atomic_load_n(&s->head, __ATOMIC_RELAXED);
@@ -90,7 +90,7 @@ void bhop_spsc_commit_recv(uintptr_t raw)
     }
 }
 
-void bhop_spsc_close(uintptr_t raw)
+BHOP_RT_WEAK void bhop_spsc_close(uintptr_t raw)
 {
     bhop_spsc *s = (bhop_spsc *)raw;
     __atomic_store_n(&s->closed, 1, __ATOMIC_RELEASE);
@@ -107,7 +107,7 @@ void bhop_spsc_close(uintptr_t raw)
     }
 }
 
-bool bhop_spsc_release(uintptr_t raw)
+BHOP_RT_WEAK bool bhop_spsc_release(uintptr_t raw)
 {
     bhop_spsc *s = (bhop_spsc *)raw;
     bhop_spsc_close(raw);
@@ -124,7 +124,7 @@ BHOP_RT_WEAK size_t bhop_spsc_tail(uintptr_t raw)
     return __atomic_load_n(&((bhop_spsc *)raw)->tail, __ATOMIC_RELAXED);
 }
 
-void bhop_spsc_free(uintptr_t raw)
+BHOP_RT_WEAK void bhop_spsc_free(uintptr_t raw)
 {
     rt_object_free((bhop_spsc *)raw);
 }

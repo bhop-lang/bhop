@@ -19,7 +19,7 @@ typedef struct bhop_chan {
     bhop_wlist recvq, sendq;     /* waiting receivers and senders, oldest first */
 } bhop_chan;
 
-uintptr_t bhop_chan_new(uint64_t size, uint64_t align, void (*dropv)(void *), void (*freev)(void *),
+BHOP_RT_WEAK uintptr_t bhop_chan_new(uint64_t size, uint64_t align, void (*dropv)(void *), void (*freev)(void *),
                        uint64_t cap)
 {
     bhop_chan *c = calloc(1, sizeof *c);
@@ -266,7 +266,7 @@ uint32_t bhop_chan_recv(uintptr_t ch, void *out)
     return r;
 }
 
-void bhop_chan_close(uintptr_t ch)
+BHOP_RT_WEAK void bhop_chan_close(uintptr_t ch)
 {
     bhop_chan *c = (bhop_chan *)ch;
     lk_lock(&c->lk);
@@ -276,7 +276,7 @@ void bhop_chan_close(uintptr_t ch)
     lk_unlock(&c->lk);
 }
 
-void bhop_chan_free(uintptr_t ch)
+BHOP_RT_WEAK void bhop_chan_free(uintptr_t ch)
 {
     bhop_chan *c = (bhop_chan *)ch;
     if (!c)
@@ -288,7 +288,7 @@ void bhop_chan_free(uintptr_t ch)
     free(c);
 }
 
-void bhop_chan_shtrace(uintptr_t ch, bhop_visitor *v, void (*sh)(void *, bhop_visitor *))
+BHOP_RT_WEAK void bhop_chan_shtrace(uintptr_t ch, bhop_visitor *v, void (*sh)(void *, bhop_visitor *))
 {
     bhop_chan *c = (bhop_chan *)ch;
     if (!c || v->fixed)
@@ -299,7 +299,7 @@ void bhop_chan_shtrace(uintptr_t ch, bhop_visitor *v, void (*sh)(void *, bhop_vi
 
 /* An unshared Channel's free glue: nothing else can hold it, and no task
  * waits on it. */
-void bhop_chan_reap(uintptr_t ch)
+BHOP_RT_WEAK void bhop_chan_reap(uintptr_t ch)
 {
     bhop_chan *c = (bhop_chan *)ch;
     if (!c)

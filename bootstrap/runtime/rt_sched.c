@@ -46,6 +46,11 @@ static inline void lk_unlock(rt_lk *l)
         lk_wake(l);
 }
 
+void bhop_rt_lk_wake(rt_lk *l)
+{
+    lk_wake(l);
+}
+
 typedef struct bhop_scope bhop_scope;
 typedef struct bhop_mtx bhop_mtx;
 
@@ -2258,7 +2263,7 @@ static void reg_abandon(bhop_wait *w)
         cond_pass(w->obj);
 }
 
-uintptr_t bhop_mutex_new(const void *v, uint64_t size, uint64_t align, void (*dropv)(void *),
+BHOP_RT_WEAK uintptr_t bhop_mutex_new(const void *v, uint64_t size, uint64_t align, void (*dropv)(void *),
                         void (*freev)(void *))
 {
     bhop_mtx *m = calloc(1, sizeof *m);
@@ -2352,7 +2357,7 @@ void bhop_mutex_unlock(uintptr_t mp)
     mutex_release((bhop_mtx *)mp);
 }
 
-bool bhop_mutex_is_poisoned(uintptr_t mp)
+BHOP_RT_WEAK bool bhop_mutex_is_poisoned(uintptr_t mp)
 {
     bhop_mtx *m = (bhop_mtx *)mp;
     lk_lock(&m->lk);
@@ -2361,7 +2366,7 @@ bool bhop_mutex_is_poisoned(uintptr_t mp)
     return r;
 }
 
-void bhop_mutex_clear_poison(uintptr_t mp)
+BHOP_RT_WEAK void bhop_mutex_clear_poison(uintptr_t mp)
 {
     bhop_mtx *m = (bhop_mtx *)mp;
     lk_lock(&m->lk);
@@ -2369,7 +2374,7 @@ void bhop_mutex_clear_poison(uintptr_t mp)
     lk_unlock(&m->lk);
 }
 
-void bhop_mutex_free(uintptr_t mp)
+BHOP_RT_WEAK void bhop_mutex_free(uintptr_t mp)
 {
     bhop_mtx *m = (bhop_mtx *)mp;
     if (!m)
@@ -2382,7 +2387,7 @@ void bhop_mutex_free(uintptr_t mp)
 
 /* Mutex.into_inner: moves the contents to out and frees m without
  * dropping them. */
-void bhop_mutex_take(uintptr_t mp, void *out, uint64_t size)
+BHOP_RT_WEAK void bhop_mutex_take(uintptr_t mp, void *out, uint64_t size)
 {
     bhop_mtx *m = (bhop_mtx *)mp;
     memcpy(out, m->value, size);
@@ -2391,7 +2396,7 @@ void bhop_mutex_take(uintptr_t mp, void *out, uint64_t size)
 }
 
 /* An unshared Mutex's free glue: nothing else can hold it. */
-void bhop_mutex_reap(uintptr_t mp)
+BHOP_RT_WEAK void bhop_mutex_reap(uintptr_t mp)
 {
     bhop_mtx *m = (bhop_mtx *)mp;
     if (!m)
@@ -2402,7 +2407,7 @@ void bhop_mutex_reap(uintptr_t mp)
     rt_abandon(m);
 }
 
-void bhop_mutex_shtrace(uintptr_t mp, bhop_visitor *v, void (*sh)(void *, bhop_visitor *))
+BHOP_RT_WEAK void bhop_mutex_shtrace(uintptr_t mp, bhop_visitor *v, void (*sh)(void *, bhop_visitor *))
 {
     bhop_mtx *m = (bhop_mtx *)mp;
     if (m && !v->fixed)
@@ -2432,7 +2437,7 @@ static void cond_pass(bhop_condvar *cv)
     bhop_unpark(w->task);
 }
 
-uintptr_t bhop_condvar_new(void)
+BHOP_RT_WEAK uintptr_t bhop_condvar_new(void)
 {
     bhop_condvar *cv = calloc(1, sizeof *cv);
     if (!cv)
@@ -2483,7 +2488,7 @@ uint32_t bhop_condvar_wait(uintptr_t cvp, uintptr_t mp)
     return r;
 }
 
-void bhop_condvar_notify(uintptr_t cvp, bool all)
+BHOP_RT_WEAK void bhop_condvar_notify(uintptr_t cvp, bool all)
 {
     bhop_condvar *cv = (bhop_condvar *)cvp;
     lk_lock(&cv->lk);
@@ -2495,7 +2500,7 @@ void bhop_condvar_notify(uintptr_t cvp, bool all)
     lk_unlock(&cv->lk);
 }
 
-void bhop_condvar_free(uintptr_t cvp)
+BHOP_RT_WEAK void bhop_condvar_free(uintptr_t cvp)
 {
     if (bhop_reaping)
         rt_abandon((void *)cvp);
@@ -2511,7 +2516,7 @@ struct bhop_sem {
     bhop_wlist waiters;
 };
 
-uintptr_t bhop_sem_new(uint64_t permits)
+BHOP_RT_WEAK uintptr_t bhop_sem_new(uint64_t permits)
 {
     bhop_sem *s = calloc(1, sizeof *s);
     if (!s)
@@ -2573,7 +2578,7 @@ uint32_t bhop_sem_acquire(uintptr_t sp)
     return r;
 }
 
-bool bhop_sem_try_acquire(uintptr_t sp)
+BHOP_RT_WEAK bool bhop_sem_try_acquire(uintptr_t sp)
 {
     bhop_sem *s = (bhop_sem *)sp;
     lk_lock(&s->lk);
@@ -2584,7 +2589,7 @@ bool bhop_sem_try_acquire(uintptr_t sp)
     return r;
 }
 
-void bhop_sem_release(uintptr_t sp)
+BHOP_RT_WEAK void bhop_sem_release(uintptr_t sp)
 {
     bhop_sem *s = (bhop_sem *)sp;
     lk_lock(&s->lk);
@@ -2596,7 +2601,7 @@ void bhop_sem_release(uintptr_t sp)
     lk_unlock(&s->lk);
 }
 
-uint64_t bhop_sem_available(uintptr_t sp)
+BHOP_RT_WEAK uint64_t bhop_sem_available(uintptr_t sp)
 {
     bhop_sem *s = (bhop_sem *)sp;
     lk_lock(&s->lk);
@@ -2605,7 +2610,7 @@ uint64_t bhop_sem_available(uintptr_t sp)
     return r;
 }
 
-void bhop_sem_free(uintptr_t sp)
+BHOP_RT_WEAK void bhop_sem_free(uintptr_t sp)
 {
     if (bhop_reaping)
         rt_abandon((void *)sp);
