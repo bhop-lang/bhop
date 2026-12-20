@@ -38,9 +38,154 @@ struct A32Frame {
     vreg_base: u32;
     ret1_off: u32;
     frame_size: u32;
+    preg: List[u8];       // 255 = spilled to stack, else physical callee-saved GPR (6, 8, 9, 10)
+    spill_slot: List[u32]; // index into vreg stack area for spilled vregs
+}
+
+fn a32_inst_def_is_u32(inst: LirInst) bool {
+    return match (inst.op) {
+        .ConstI64 => inst.imm >= 0 && inst.imm <= 0xFFFFFFFF,
+        .SlotAddr, .ScratchAddr, .StaticAddr, .LiteralAddr, .ICmp, .FCmp, .NotBool, .GetRet1 => true,
+        .Load, .OrderedLoad => !(inst.width is .Double) && !inst.signed_load,
+        _ => false,
+    };
+}
+
+fn a32_mark_use(vr: u32, pos: u32, first: mut List[u32], last: mut List[u32], score: mut List[u32]) {
+    if (vr == VREG_NONE || (vr as usize) >= first.len()) { return; }
+    let i = vr as usize;
+    if (first[i] == VREG_NONE || pos < first[i]) { first[i] = pos; }
+    if (last[i] == VREG_NONE || pos > last[i]) { last[i] = pos; }
+    score[i] += 1;
+}
+
+/// Allocate callee-saved GPRs (`r6, r8, r9, r10`) to provably-32-bit unsigned/pointer
+/// vregs using non-overlapping linearized live intervals (extending across loop backedges).
+fn a32_allocate_gprs(f: LirFunc) List[u8] {
+    let nv = f.num_vregs as usize;
+    var preg = List[u8].with_capacity(nv);
+    for (_ in 0..nv) { preg.push(255); }
+    if (nv == 0 || f.asm_sites.len() > 0) { return move preg; }
+
+    var is_u32 = List[bool].with_capacity(nv);
+    var first = List[u32].with_capacity(nv);
+    var last = List[u32].with_capacity(nv);
+    var score = List[u32].with_capacity(nv);
+    for (i in 0..nv) {
+        is_u32.push(true);
+        first.push(VREG_NONE);
+        last.push(VREG_NONE);
+        score.push(0);
+    }
+    // Incoming parameters 1..num_params are defined at pos 0 (32-bit zero-extended).
+    for (pi in (0 as u32)..f.num_params) {
+        let vr = (pi + 1) as usize;
+        if (vr < nv) { first[vr] = 0; last[vr] = 0; score[vr] += 2; }
+    }
+
+    var bb_start = List[u32].with_capacity(f.blocks.len());
+    var bb_end = List[u32].with_capacity(f.blocks.len());
+    var pos: u32 = 1;
+    for (bb in f.blocks) {
+        bb_start.push(pos);
+        for (inst in bb.insts) {
+            if (inst.dst != VREG_NONE && (inst.dst as usize) < nv) {
+                if (!a32_inst_def_is_u32(inst)) { is_u32[inst.dst as usize] = false; }
+                a32_mark_use(inst.dst, pos, mut first, mut last, mut score);
+            }
+            a32_mark_use(inst.a, pos, mut first, mut last, mut score);
+            a32_mark_use(inst.b, pos, mut first, mut last, mut score);
+            if (inst.op == .Select) {
+                a32_mark_use(inst.extra_a, pos, mut first, mut last, mut score);
+                a32_mark_use(inst.extra_b, pos, mut first, mut last, mut score);
+            } else if (inst.op == .CallDirect || inst.op == .CallExternal || inst.op == .CallIndirect) {
+                if (inst.extra_b != VREG_NONE) {
+                    for (ai in (0 as u32)..inst.extra_b) {
+                        let av = f.call_args[(inst.extra_a + ai) as usize];
+                        a32_mark_use(av, pos, mut first, mut last, mut score);
+                    }
+                }
+            }
+            pos += 1;
+        }
+        match (bb.term) {
+            .BrCond(bc) => {
+                a32_mark_use(bc.a, pos, mut first, mut last, mut score);
+                a32_mark_use(bc.b, pos, mut first, mut last, mut score);
+            }
+            .BrZero(bz) => { a32_mark_use(bz.a, pos, mut first, mut last, mut score); }
+            .Ret(rt) => { a32_mark_use(rt.val, pos, mut first, mut last, mut score); }
+            .RetPair(rp) => {
+                a32_mark_use(rp.val0, pos, mut first, mut last, mut score);
+                a32_mark_use(rp.val1, pos, mut first, mut last, mut score);
+            }
+            _ => {}
+        }
+        bb_end.push(pos);
+        pos += 1;
+    }
+
+    // Extend live intervals across any backward CFG edge (loop backedges).
+    for (bi, bb in f.blocks) {
+        let bend = bb_end[bi];
+        var back_targets = List[usize].new();
+        match (bb.term) {
+            .Br(br) => { if ((br.target as usize) <= bi) { back_targets.push(br.target as usize); } }
+            .BrCond(bc) => {
+                if ((bc.true_bb as usize) <= bi) { back_targets.push(bc.true_bb as usize); }
+                if ((bc.false_bb as usize) <= bi) { back_targets.push(bc.false_bb as usize); }
+            }
+            .BrZero(bz) => {
+                if ((bz.zero_bb as usize) <= bi) { back_targets.push(bz.zero_bb as usize); }
+                if ((bz.nonzero_bb as usize) <= bi) { back_targets.push(bz.nonzero_bb as usize); }
+            }
+            _ => {}
+        }
+        for (hdr in back_targets) {
+            let hstart = bb_start[hdr];
+            for (v in 0..nv) {
+                if (first[v] != VREG_NONE && first[v] < hstart && last[v] >= hstart && last[v] < bend) {
+                    last[v] = bend;
+                }
+            }
+        }
+    }
+
+    // Greedy interval coloring across the 4 callee-saved GPRs [r6, r8, r9, r10], highest score first.
+    let pool = [_]u8{ 6, 8, 9, 10 };
+    var picked = List[bool].with_capacity(nv);
+    for (_ in 0..nv) { picked.push(false); }
+    for (_ in 0..nv) {
+        var best: i64 = -1;
+        var best_sc: u32 = 0;
+        for (v in 0..nv) {
+            if (picked[v] || !is_u32[v] || first[v] == VREG_NONE || score[v] < 2) { continue; }
+            if (score[v] > best_sc) { best_sc = score[v]; best = v as i64; }
+        }
+        if (best < 0) { break; }
+        let bv = best as usize;
+        picked[bv] = true;
+        let bs = first[bv];
+        let be = last[bv];
+        for (pr in pool) {
+            var conflict = false;
+            for (ov in 0..nv) {
+                if (preg[ov] == pr && first[ov] <= be && bs <= last[ov]) {
+                    conflict = true;
+                    break;
+                }
+            }
+            if (!conflict) {
+                preg[bv] = pr;
+                break;
+            }
+        }
+    }
+    return move preg;
 }
 
 fn a32_layout_frame(f: LirFunc) A32Frame {
+    let preg = a32_allocate_gprs(f);
     var max_stack_args: u32 = 0;
     for (bb in f.blocks) {
         for (inst in bb.insts) {
@@ -69,7 +214,17 @@ fn a32_layout_frame(f: LirFunc) A32Frame {
     let ret1_off = cur;
     cur += 8;
     let vreg_base = cur;
-    cur += f.num_vregs * 8;
+    var spill_slot = List[u32].with_capacity(f.num_vregs as usize);
+    var n_spilled: u32 = 0;
+    for (v in 0..(f.num_vregs as usize)) {
+        if (preg[v] != 255) {
+            spill_slot.push(VREG_NONE);
+        } else {
+            spill_slot.push(n_spilled);
+            n_spilled += 1;
+        }
+    }
+    cur += n_spilled * 8;
     let frame_size = align_u32(cur, 8);
     return A32Frame{
         out_args = out_args,
@@ -78,25 +233,43 @@ fn a32_layout_frame(f: LirFunc) A32Frame {
         vreg_base = vreg_base,
         ret1_off = ret1_off,
         frame_size = frame_size,
+        preg = move preg,
+        spill_slot = move spill_slot,
     };
 }
 
 fn a32_vreg_off(fr: A32Frame, vr: u32) i32 {
-    return (fr.vreg_base + vr * 8) as i32;
+    return (fr.vreg_base + fr.spill_slot[vr as usize] * 8) as i32;
 }
 
 fn Arm32Asm.load_vreg64(mut self, rlo: u32, rhi: u32, fr: A32Frame, vr: u32) {
+    let pr = fr.preg[vr as usize];
+    if (pr != 255) {
+        if (rlo != (pr as u32)) { self.mov_reg(rlo, pr as u32); }
+        self.movw(rhi, 0);
+        return;
+    }
     let off = a32_vreg_off(fr, vr);
     self.ldr_s(rlo, A32_SP, off);
     self.ldr_s(rhi, A32_SP, off + 4);
 }
 
 fn Arm32Asm.load_vreg32(mut self, rlo: u32, fr: A32Frame, vr: u32) {
+    let pr = fr.preg[vr as usize];
+    if (pr != 255) {
+        if (rlo != (pr as u32)) { self.mov_reg(rlo, pr as u32); }
+        return;
+    }
     self.ldr_s(rlo, A32_SP, a32_vreg_off(fr, vr));
 }
 
 fn Arm32Asm.store_vreg64(mut self, rlo: u32, rhi: u32, fr: A32Frame, vr: u32) {
     if (vr == VREG_NONE) { return; }
+    let pr = fr.preg[vr as usize];
+    if (pr != 255) {
+        if ((pr as u32) != rlo) { self.mov_reg(pr as u32, rlo); }
+        return;
+    }
     let off = a32_vreg_off(fr, vr);
     self.str_s(rlo, A32_SP, off);
     self.str_s(rhi, A32_SP, off + 4);
@@ -104,6 +277,11 @@ fn Arm32Asm.store_vreg64(mut self, rlo: u32, rhi: u32, fr: A32Frame, vr: u32) {
 
 fn Arm32Asm.store_vreg32_zext(mut self, rlo: u32, fr: A32Frame, vr: u32) {
     if (vr == VREG_NONE) { return; }
+    let pr = fr.preg[vr as usize];
+    if (pr != 255) {
+        if ((pr as u32) != rlo) { self.mov_reg(pr as u32, rlo); }
+        return;
+    }
     let off = a32_vreg_off(fr, vr);
     self.str_s(rlo, A32_SP, off);
     let z = if (rlo == 1) (2 as u32) else (1 as u32);
