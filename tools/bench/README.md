@@ -60,6 +60,19 @@ All families compare native BunnyHopper to ARM64 Rust. The JSON runner builds
 its locked Rust dependencies offline. Use
 `make bench BENCH_BACKEND=both` to include the C backend in every comparison.
 
+### Maze BFS
+
+`make bench BENCH=bfs` compares Rust and BunnyHopper on a breadth-first search
+over a fixed 11×9 maze (`tools/bench/bfs/maze.txt`, 99 cells, 30-move shortest
+path). Each sample times 250,000 full solves including parent-table allocation,
+`Deque`/`VecDeque` traversal, and path reconstruction; startup, input parsing,
+compilation and printing are excluded.
+
+The runner verifies that every implementation produces an identical BFS visit
+trace (98 cells checked) and total path length (`31 × solves`), alternates run
+order across rounds, discards two warm-ups, and reports 12 samples. Use
+`--repeats N`, `--warmups N`, `--solves N`, or `--json` to customize runs.
+
 ### Directed graph mutation
 
 `make bench BENCH=graph` compares BunnyHopper with optimized C11 and Rust.
