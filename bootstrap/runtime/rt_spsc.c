@@ -27,7 +27,7 @@ uintptr_t bhop_spsc_new(size_t cap)
     return (uintptr_t)s;
 }
 
-int64_t bhop_spsc_begin_send(uintptr_t raw)
+BHOP_RT_WEAK int64_t bhop_spsc_begin_send(uintptr_t raw)
 {
     bhop_spsc *s = (bhop_spsc *)raw;
     if (__atomic_load_n(&s->closed, __ATOMIC_ACQUIRE))
@@ -56,7 +56,7 @@ void bhop_spsc_commit_send(uintptr_t raw)
     }
 }
 
-int64_t bhop_spsc_begin_recv(uintptr_t raw)
+BHOP_RT_WEAK int64_t bhop_spsc_begin_recv(uintptr_t raw)
 {
     bhop_spsc *s = (bhop_spsc *)raw;
     size_t h = __atomic_load_n(&s->head, __ATOMIC_RELAXED);
@@ -114,12 +114,12 @@ bool bhop_spsc_release(uintptr_t raw)
     return __atomic_fetch_sub(&s->refs, 1, __ATOMIC_ACQ_REL) == 1;
 }
 
-size_t bhop_spsc_head(uintptr_t raw)
+BHOP_RT_WEAK size_t bhop_spsc_head(uintptr_t raw)
 {
     return __atomic_load_n(&((bhop_spsc *)raw)->head, __ATOMIC_RELAXED);
 }
 
-size_t bhop_spsc_tail(uintptr_t raw)
+BHOP_RT_WEAK size_t bhop_spsc_tail(uintptr_t raw)
 {
     return __atomic_load_n(&((bhop_spsc *)raw)->tail, __ATOMIC_RELAXED);
 }
@@ -147,7 +147,7 @@ static __attribute__((noinline)) uint64_t sel_next(int64_t start)
     return z ^ (z >> 31);
 }
 
-void bhop_op_init(bhop_op *o, uint32_t kind, uintptr_t obj, int64_t arg)
+BHOP_RT_WEAK void bhop_op_init(bhop_op *o, uint32_t kind, uintptr_t obj, int64_t arg)
 {
     memset(o, 0, sizeof *o);
     o->kind = kind;
@@ -158,7 +158,7 @@ void bhop_op_init(bhop_op *o, uint32_t kind, uintptr_t obj, int64_t arg)
 
 /* The native compiler supplies the layout of Op[T]'s result. A join
  * stores a result pointer, while a receive stores a ring slot index. */
-void bhop_op_take(bhop_op *o, void *dst, size_t size, size_t stride, size_t payload)
+BHOP_RT_WEAK void bhop_op_take(bhop_op *o, void *dst, size_t size, size_t stride, size_t payload)
 {
     if (o->kind == OP_JOIN) {
         memcpy(dst, (const void *)o->val, size);
