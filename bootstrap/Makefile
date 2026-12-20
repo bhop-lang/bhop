@@ -21,7 +21,7 @@ endif
 run = $(subst /,\,$1)
 OUT := build/windows-arm64
 EXE := .exe
-RT_SRC := ../runtime/rt_windows.c
+RT_SRC := runtime/rt_windows.c
 RTFLAGS := -gno-codeview-command-line -fdebug-compilation-dir=.
 RT_OBJ_NAME = -Xclang -object-file-name=$(notdir $@)
 WARN += -D_CRT_SECURE_NO_WARNINGS
@@ -35,7 +35,7 @@ touch_new = type nul > "$(subst /,\,$1)"
 else
 run = $1
 OUT := build
-RT_SRC := ../runtime/bhop_rt.c
+RT_SRC := runtime/bhop_rt.c
 RTFLAGS := -fexceptions -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer
 ifeq ($(findstring darwin,$(shell $(CC) -dumpmachine)),)
 RTFLAGS += -ffunction-sections -fdata-sections
@@ -48,8 +48,8 @@ touch_new = : > "$1"
 endif
 
 # The runtime's debug records are linked into programs built in other checkouts.
-RTFLAGS += "-ffile-prefix-map=$(CURDIR)=." "-ffile-prefix-map=$(abspath ../runtime)=bhopc-runtime" \
-           "-ffile-prefix-map=../runtime=bhopc-runtime" \
+RTFLAGS += "-ffile-prefix-map=$(CURDIR)=." "-ffile-prefix-map=$(abspath runtime)=bhopc-runtime" \
+           "-ffile-prefix-map=runtime=bhopc-runtime" \
            "-ffile-prefix-map=$(abspath ../lib/std)=bhopc-std" \
            "-ffile-prefix-map=../lib/std=bhopc-std"
 
@@ -86,7 +86,7 @@ ifeq ($(wildcard $(OUT)/asan/$(VERSION_STAMP)),)
 endif
 VERSION_DEF := "-DBHOPC_VERSION=\"$(BHOPC_VERSION)\""
 NOTICES := ../COPYRIGHT ../LICENSE ../CONTRIBUTORS ../LICENSE-MIT ../LICENSE-APACHE \
-           ../runtime/LICENSE-EXCEPTION ../runtime/LICENSE-UNICODE ../pkg/quant/LICENSE-GGML
+           runtime/LICENSE-EXCEPTION runtime/LICENSE-UNICODE ../pkg/quant/LICENSE-GGML
 
 .PHONY: all asan clean
 all: $(OUT)/bhopc$(EXE) $(ARCHIVE)
@@ -137,16 +137,16 @@ $(OUT)/asan/obj/%.o: src/%.c Makefile | $(OUT)/asan/obj
 $(RT_OBJ): $(RT_SRC) Makefile | $(OUT)/runtime
 	$(CC) $(WARN) $(CFLAGS) $(RTFLAGS) $(RT_OBJ_NAME) -MMD -MP -c -o $@ $<
 
-$(OUT)/runtime/bundle_stub.o: ../runtime/bundle_stub.c Makefile | $(OUT)/runtime
+$(OUT)/runtime/bundle_stub.o: runtime/bundle_stub.c Makefile | $(OUT)/runtime
 	$(CC) $(WARN) $(CFLAGS) $(RTFLAGS) $(RT_OBJ_NAME) -MMD -MP -c -o $@ $<
 
-$(OUT)/asan/runtime/bundle_stub.o: ../runtime/bundle_stub.c Makefile | $(OUT)/asan/runtime
+$(OUT)/asan/runtime/bundle_stub.o: runtime/bundle_stub.c Makefile | $(OUT)/asan/runtime
 	$(CC) $(WARN) $(CFLAGS) $(SAN) $(RTFLAGS) $(RT_OBJ_NAME) -MMD -MP -c -o $@ $<
 
-$(OUT)/runtime/version_stub.o: ../runtime/version_stub.c Makefile | $(OUT)/runtime
+$(OUT)/runtime/version_stub.o: runtime/version_stub.c Makefile | $(OUT)/runtime
 	$(CC) $(WARN) $(CFLAGS) $(RTFLAGS) $(RT_OBJ_NAME) -MMD -MP -c -o $@ $<
 
-$(OUT)/asan/runtime/version_stub.o: ../runtime/version_stub.c Makefile | $(OUT)/asan/runtime
+$(OUT)/asan/runtime/version_stub.o: runtime/version_stub.c Makefile | $(OUT)/asan/runtime
 	$(CC) $(WARN) $(CFLAGS) $(SAN) $(RTFLAGS) $(RT_OBJ_NAME) -MMD -MP -c -o $@ $<
 
 $(OUT)/asan/runtime/runtime.o: $(RT_SRC) Makefile | $(OUT)/asan/runtime
@@ -154,10 +154,10 @@ $(OUT)/asan/runtime/runtime.o: $(RT_SRC) Makefile | $(OUT)/asan/runtime
 
 define STD_SHIM_RULE
 $(OUT)/runtime/$(2).o: $(1) Makefile | $(OUT)/runtime
-	$$(CC) $$(WARN) -Wno-deprecated-declarations $$(CFLAGS) $$(RTFLAGS) $$(RT_OBJ_NAME) -I../runtime -MMD -MP -c -o $$@ $$<
+	$$(CC) $$(WARN) -Wno-deprecated-declarations $$(CFLAGS) $$(RTFLAGS) $$(RT_OBJ_NAME) -Iruntime -MMD -MP -c -o $$@ $$<
 
 $(OUT)/asan/runtime/$(2).o: $(1) Makefile | $(OUT)/asan/runtime
-	$$(CC) $$(WARN) -Wno-deprecated-declarations $$(CFLAGS) $$(SAN) $$(RTFLAGS) $$(RT_OBJ_NAME) -I../runtime -MMD -MP -c -o $$@ $$<
+	$$(CC) $$(WARN) -Wno-deprecated-declarations $$(CFLAGS) $$(SAN) $$(RTFLAGS) $$(RT_OBJ_NAME) -Iruntime -MMD -MP -c -o $$@ $$<
 endef
 $(foreach s,$(RT_STD_SRCS),$(eval $(call STD_SHIM_RULE,$(s),$(subst /,_,$(patsubst ../lib/std/%.c,std_%,$(s))))))
 
