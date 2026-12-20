@@ -36,7 +36,7 @@ static void rt_free_buffer_storage(void *p) { free(p); }
 
 #include "rt_boxes.c"
 
-void bhop_kbuf_flush(bhop_kbuf *b)
+BHOP_RT_WEAK void bhop_kbuf_flush(bhop_kbuf *b)
 {
     rt_safe_point();
     pthread_mutex_lock(&out_lock);
@@ -53,7 +53,7 @@ void bhop_kbuf_flush(bhop_kbuf *b)
 
 #include "rt_error_report.c"
 
-void bhop_io_print(bhop_str fmt, const bhop_dyn *args, uint64_t nargs)
+BHOP_RT_WEAK void bhop_io_print(bhop_str fmt, const bhop_dyn *args, uint64_t nargs)
 {
     bhop_kbuf b;
     bhop_kbuf_init(&b);
@@ -69,7 +69,7 @@ void bhop_io_print(bhop_str fmt, const bhop_dyn *args, uint64_t nargs)
 }
 
 /* io.flush (std.md 4.4): writes what io.print buffered. */
-void bhop_io_flush(void)
+BHOP_RT_WEAK void bhop_io_flush(void)
 {
 
     pthread_mutex_lock(&out_lock);
@@ -78,7 +78,7 @@ void bhop_io_flush(void)
 
 }
 
-void bhop_io_eprint(bhop_str fmt, const bhop_dyn *args, uint64_t nargs)
+BHOP_RT_WEAK void bhop_io_eprint(bhop_str fmt, const bhop_dyn *args, uint64_t nargs)
 {
     bhop_kbuf b;
     bhop_kbuf_init(&b);

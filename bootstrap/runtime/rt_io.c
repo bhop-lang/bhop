@@ -720,7 +720,7 @@ int64_t bhop_stream_write(int32_t fd, const uint8_t *p, uint64_t n)
     }
 }
 
-int64_t bhop_stream_flush(int32_t fd)
+BHOP_RT_WEAK int64_t bhop_stream_flush(int32_t fd)
 {
     FILE *f = fd == 2 ? stderr : stdout;
 

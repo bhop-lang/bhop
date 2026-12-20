@@ -206,7 +206,13 @@ static void rt_out_write(FILE *f, const void *p, size_t n)
         rt_out_failed(errno);
 }
 
-_Noreturn void bhop_exit(int status)
+void bhop_rt_out_lock(void) { pthread_mutex_lock(&out_lock); }
+void bhop_rt_out_unlock(void) { pthread_mutex_unlock(&out_lock); }
+void *bhop_rt_stdfile(int fd) { return fd == 2 ? stderr : stdout; }
+void bhop_rt_safe_point(void) { rt_safe_point(); }
+void bhop_rt_wait_threads(void) { rt_wait_threads(); }
+
+BHOP_RT_WEAK _Noreturn void bhop_exit(int status)
 {
     rt_wait_threads();
     pthread_mutex_lock(&out_lock);
