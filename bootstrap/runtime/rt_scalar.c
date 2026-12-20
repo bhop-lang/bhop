@@ -1,6 +1,6 @@
 #include <fenv.h>
 
-double bhop_parse_decimal(const uint8_t *p, uint64_t n, bool odd)
+BHOP_RT_WEAK double bhop_parse_decimal(const uint8_t *p, uint64_t n, bool odd)
 {
     char small[128];
     char *s = n < sizeof small ? small : malloc(n + 1);

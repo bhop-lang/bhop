@@ -147,11 +147,11 @@ static void kbuf_float(bhop_kbuf *b, double v, bhop_float_kind kind)
 
 BHOP_RT_WEAK void bhop_kbuf_f16(bhop_kbuf *b, bhop_f16 v) { kbuf_float(b, bhop_f16_to_f64(v), BHOP_F16); }
 BHOP_RT_WEAK void bhop_kbuf_bf16(bhop_kbuf *b, bhop_bf16 v) { kbuf_float(b, bhop_bf16_to_f64(v), BHOP_BF16); }
-double bhop_rt_f16_to_f64(uint16_t bits) { return bhop_f16_to_f64((bhop_f16){ bits }); }
-double bhop_rt_bf16_to_f64(uint16_t bits) { return bhop_bf16_to_f64((bhop_bf16){ bits }); }
-uint16_t bhop_rt_f64_to_f16(double d) { return bhop_f64_to_f16(d).bits; }
-uint16_t bhop_rt_f64_to_bf16(double d) { return bhop_f64_to_bf16(d).bits; }
-double bhop_rt_fma_odd(double a, double b, double c) { return bhop_fma_odd(a, b, c); }
+BHOP_RT_WEAK double bhop_rt_f16_to_f64(uint16_t bits) { return bhop_f16_to_f64((bhop_f16){ bits }); }
+BHOP_RT_WEAK double bhop_rt_bf16_to_f64(uint16_t bits) { return bhop_bf16_to_f64((bhop_bf16){ bits }); }
+BHOP_RT_WEAK uint16_t bhop_rt_f64_to_f16(double d) { return bhop_f64_to_f16(d).bits; }
+BHOP_RT_WEAK uint16_t bhop_rt_f64_to_bf16(double d) { return bhop_f64_to_bf16(d).bits; }
+BHOP_RT_WEAK double bhop_rt_fma_odd(double a, double b, double c) { return bhop_fma_odd(a, b, c); }
 BHOP_RT_WEAK void bhop_kbuf_f32(bhop_kbuf *b, float v) { kbuf_float(b, v, BHOP_F32); }
 BHOP_RT_WEAK void bhop_kbuf_f64(bhop_kbuf *b, double v) { kbuf_float(b, v, BHOP_F64); }
 

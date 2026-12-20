@@ -1,5 +1,5 @@
 /* Shared native backend helpers for 128-bit arithmetic and conversions. */
-void bhop_native_wide_arith(void *out, const void *left, const void *right,
+BHOP_RT_WEAK void bhop_native_wide_arith(void *out, const void *left, const void *right,
                            uint32_t op, bool is_signed, const char *file,
                            uint32_t line, uint32_t col)
 {
@@ -42,7 +42,7 @@ void bhop_native_wide_arith(void *out, const void *left, const void *right,
     memcpy(out, &result, sizeof result);
 }
 
-void bhop_native_wide_from_f64(void *out, double x, bool is_signed,
+BHOP_RT_WEAK void bhop_native_wide_from_f64(void *out, double x, bool is_signed,
                               const char *file, uint32_t line, uint32_t col)
 {
     if (__builtin_isnan(x))
@@ -56,14 +56,14 @@ void bhop_native_wide_from_f64(void *out, double x, bool is_signed,
     memcpy(out, &result, sizeof result);
 }
 
-double bhop_native_wide_to_f64(const void *src, bool is_signed)
+BHOP_RT_WEAK double bhop_native_wide_to_f64(const void *src, bool is_signed)
 {
     bhop_u128 a;
     memcpy(&a, src, sizeof a);
     return is_signed ? (double)(bhop_i128)a : (double)a;
 }
 
-float bhop_native_wide_to_f32(const void *src, bool is_signed)
+BHOP_RT_WEAK float bhop_native_wide_to_f32(const void *src, bool is_signed)
 {
     bhop_u128 a;
     memcpy(&a, src, sizeof a);
