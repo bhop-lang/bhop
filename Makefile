@@ -64,14 +64,14 @@ compiler: bootstrap
 	$(HOST_BUILD)/bhopc$(EXE) build --backend=c --opt=2 -o build/bhopc-s1$(EXE) pkg/compiler/cmd/bhopc-ng
 	./build/bhopc-s1$(EXE) build --freestanding --allow-simd --opt=3 --emit-obj build/runtime/bhop_rt_native.o lib/runtime
 	rm -f build/runtime/libbhop_rt.a
-	ar rcs build/runtime/libbhop_rt.a build/runtime/bhop_rt_native.o $(HOST_BUILD)/runtime/runtime.o $(HOST_BUILD)/runtime/bundle_stub.o $(HOST_BUILD)/runtime/version_stub.o
+	ar rcs build/runtime/libbhop_rt.a build/runtime/bhop_rt_native.o $(HOST_BUILD)/runtime/bundle_stub.o $(HOST_BUILD)/runtime/version_stub.o
 	cd bootstrap && ./build/gen/embed_bundle$(EXE) ../build/embedded_bundle.c ../build/bundle.d ../build/runtime/libbhop_rt.a ../COPYRIGHT ../LICENSE ../CONTRIBUTORS ../LICENSE-MIT ../LICENSE-APACHE runtime/LICENSE-EXCEPTION runtime/LICENSE-UNICODE ../pkg/quant/LICENSE-GGML
 	$(CC) -std=c11 -Wall -Wextra -Werror -O0 -Ibootstrap/src -c -o build/embedded_bundle.o build/embedded_bundle.c
 	./build/bhopc-s1$(EXE) build --opt=3 --emit-obj build/stage2.o pkg/compiler/cmd/bhopc-ng
-	$(CC) -o build/bhopc-s2$(EXE) build/stage2.o build/embedded_bundle.o $(HOST_BUILD)/obj/version.o build/runtime/bhop_rt_native.o $(HOST_BUILD)/runtime/libbhop_rt.a -lm -pthread
+	$(CC) -o build/bhopc-s2$(EXE) build/stage2.o build/embedded_bundle.o $(HOST_BUILD)/obj/version.o build/runtime/bhop_rt_native.o -lm -pthread
 	./build/bhopc-s2$(EXE) build --opt=3 --emit-obj build/stage3.o pkg/compiler/cmd/bhopc-ng
 	cmp -s build/stage2.o build/stage3.o || (echo "ERROR: Stage 2 and Stage 3 object files differ!" >&2; exit 1)
-	$(CC) -o build/bhopc$(EXE) build/stage3.o build/embedded_bundle.o $(HOST_BUILD)/obj/version.o build/runtime/bhop_rt_native.o $(HOST_BUILD)/runtime/libbhop_rt.a -lm -pthread
+	$(CC) -o build/bhopc$(EXE) build/stage3.o build/embedded_bundle.o $(HOST_BUILD)/obj/version.o build/runtime/bhop_rt_native.o -lm -pthread
 	ln -sf bhopc$(EXE) build/bhopc-ng$(EXE)
 	@echo "Stage 2 and Stage 3 object files match (bit-exact). Built build/bhopc$(EXE)"
 endif
