@@ -271,7 +271,7 @@ static _Noreturn void panic_report(const char *kind, const char *msg, size_t msg
 }
 
 
-_Noreturn void bhop_panic(const char *kind, const char *msg, const char *file,
+BHOP_RT_WEAK _Noreturn void bhop_panic(const char *kind, const char *msg, const char *file,
                          uint32_t line, uint32_t col)
 {
     panic_report(kind, msg, strlen(msg), file, line, col);
@@ -281,7 +281,7 @@ _Noreturn void bhop_panic(const char *kind, const char *msg, const char *file,
 #include "rt_native_ops.c"
 #include "rt_native_wide.c"
 
-_Noreturn void bhop_panic_str(const char *kind, bhop_str msg, const char *file,
+BHOP_RT_WEAK _Noreturn void bhop_panic_str(const char *kind, bhop_str msg, const char *file,
                              uint32_t line, uint32_t col)
 {
     panic_report(kind, (const char *)msg.ptr, (size_t)msg.len, file, line, col);
@@ -298,6 +298,7 @@ _Static_assert(sizeof(bhop_ref_hdr) == 32, "object header");
 
 /* The objects alive, for the leak report (test contract 2.5). */
 static uint64_t rt_nobjects;
+uint64_t *bhop_rt_nobjects_ptr(void) { return &rt_nobjects; }
 
 #include "rt_object_walk.c"
 
