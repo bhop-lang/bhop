@@ -21,6 +21,16 @@ pub fn opt_licm(f: mut LirFunc) {
     run_lir_function(mut f, 0, [_]LirPass{ .Licm } [..], LirPipelineOptions{}, mut stats) catch (reason) panic(reason);
 }
 
+fn licm_is_readonly_extern(f: LirFunc, inst: LirInst) bool {
+    if (inst.op != .CallExternal || (inst.imm as usize) >= f.extern_names.len()) { return false; }
+    let cn = f.extern_names[inst.imm as usize];
+    return cn == "__bhop_simd_b16_any" || cn == "__bhop_simd_b16_bitmask" ||
+        cn == "__bhop_simd_b32_any" || cn == "__bhop_simd_b32_bitmask" ||
+        cn == "bhop_popcnt64_fn" || cn == "bhop_clz64_fn" || cn == "bhop_ctz64_fn" ||
+        cn == "bhop_bswap_fn" || cn == "sqrt" ||
+        cn == "__bhop_rol32" || cn == "__bhop_ror32" || cn == "__bhop_rol64" || cn == "__bhop_ror64";
+}
+
 fn licm_with_dominance(f: mut LirFunc, preds: []List[usize], idom: []i32) {
     let nb = f.blocks.len();
     // Find natural loops via backedges `latch -> header` where `header` dominates `latch`.
@@ -76,7 +86,7 @@ fn licm_with_dominance(f: mut LirFunc, preds: []List[usize], idom: []i32) {
             for (bi in 0..nb) {
                 if (!in_loop[bi]) { continue; }
                 for (inst in f.blocks[bi].insts) {
-                    if (inst.invalidates_memory()) { loop_mutates_memory = true; }
+                    if (inst.invalidates_memory() && !licm_is_readonly_extern(f, inst)) { loop_mutates_memory = true; }
                     if (lir_op_has_dst(inst.op) && vreg_defined(inst.dst, nv)) {
                         loop_defs[inst.dst as usize] += 1;
                     }
@@ -131,13 +141,22 @@ fn licm_with_dominance(f: mut LirFunc, preds: []List[usize], idom: []i32) {
                         slot_dirty[vreg_slot[inst.b as usize] as usize] = true;
                     }
                     if (lir_op_is_call(inst.op)) {
-                        if (in_loop[bi]) { loop_writes_global = true; }
+                        let is_ro_ext = licm_is_readonly_extern(f, inst);
+                        let is_simd3 = inst.op == .CallExternal && (inst.imm as usize) < f.extern_names.len() &&
+                            inst.extra_b == 3 && f.extern_names[inst.imm as usize].starts_with("__bhop_simd_");
                         let st = inst.extra_a as usize;
                         let cnt = inst.extra_b as usize;
-                        for (ai in 0..cnt) {
-                            let ar = f.call_args[st + ai];
-                            if (vreg_defined(ar, nv) && vreg_slot[ar as usize] != VREG_NONE) {
-                                slot_dirty[vreg_slot[ar as usize] as usize] = true;
+                        if (is_ro_ext) {
+                            // Pure read-only intrinsic: writes neither slots nor global memory.
+                        } else if (is_simd3 && vreg_defined(f.call_args[st], nv) && vreg_slot[f.call_args[st] as usize] != VREG_NONE) {
+                            if (in_loop[bi]) { slot_dirty[vreg_slot[f.call_args[st] as usize] as usize] = true; }
+                        } else {
+                            if (in_loop[bi]) { loop_writes_global = true; }
+                            for (ai in 0..cnt) {
+                                let ar = f.call_args[st + ai];
+                                if (vreg_defined(ar, nv) && vreg_slot[ar as usize] != VREG_NONE) {
+                                    slot_dirty[vreg_slot[ar as usize] as usize] = true;
+                                }
                             }
                         }
                     }
@@ -183,6 +202,22 @@ fn licm_with_dominance(f: mut LirFunc, preds: []List[usize], idom: []i32) {
                 }
             }
 
+            // Track the maximum offset already loaded from each parameter pointer in a block
+            // dominating `pre`: any load in `[0, max_dom_off]` is provably non-faulting at `pre`.
+            var param_max_off = List[i64].with_capacity(nv);
+            for (_ in 0..nv) { param_max_off.push(-1); }
+            if (!loop_writes_global) {
+                for (db in 0..nb) {
+                    if (!dominates(idom, db, pre)) { continue; }
+                    for (di in f.blocks[db].insts) {
+                        if (di.op == .Load && vreg_defined(di.a, nv) && di.a >= 1 && di.a <= f.num_params &&
+                            di.imm >= 0 && di.imm > param_max_off[di.a as usize]) {
+                            param_max_off[di.a as usize] = di.imm;
+                        }
+                    }
+                }
+            }
+
             // Hoist invariant instructions from `hdr` and any loop block that dominates `latch`
             // (so it executes on every iteration that reaches the backedge) when their destination
             // is ONLY defined there (`loop_defs[d] == 1 && outside_defs[d] == 0`) and all operands
@@ -198,9 +233,11 @@ fn licm_with_dominance(f: mut LirFunc, preds: []List[usize], idom: []i32) {
                     let is_ro_static_load = pre_is_br && inst.op == .Load && !loop_writes_global && vreg_defined(inst.a, nv) &&
                         vreg_static[inst.a as usize];
                     let is_pure_hdr_load = pre_is_br && inst.op == .Load && bi == hdr && !loop_mutates_memory && vreg_defined(inst.a, nv);
+                    let is_deref_param_load = inst.op == .Load && !loop_writes_global && vreg_defined(inst.a, nv) &&
+                        inst.imm >= 0 && inst.imm <= param_max_off[inst.a as usize];
                     let shift_may_trap = (inst.op == .ShiftLeft || inst.op == .ShiftRight) && inst.imm != 0 && (inst.imm & 512) == 0;
                     let op_hoistable = is_licm_hoistable_op(inst.op, loop_mutates_memory) && (pre_is_br || (!shift_may_trap && inst.op != .ListLen && inst.op != .StrLen));
-                    if ((op_hoistable || is_ro_slot_load || is_ro_static_load || is_pure_hdr_load) && vreg_defined(inst.dst, nv)) {
+                    if ((op_hoistable || is_ro_slot_load || is_ro_static_load || is_pure_hdr_load || is_deref_param_load) && vreg_defined(inst.dst, nv)) {
                         let d = inst.dst as usize;
                         let a_lc = vreg_defined(inst.a, nv) && local_const_has[inst.a as usize];
                         let b_lc = vreg_defined(inst.b, nv) && local_const_has[inst.b as usize];
