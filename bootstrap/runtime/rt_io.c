@@ -364,8 +364,8 @@ int bhop_wait_fds(const int32_t *fds, uint32_t n, uint32_t events, int64_t until
 
 /* A kernel queue carries caller-chosen integer tokens. The runtime never
  * stores registrations, queues winners, or follows a token as a pointer. */
-void bhop_poll_close(intptr_t q) { close((int)q); }
-intptr_t bhop_poll_open(void)
+BHOP_RT_WEAK void bhop_poll_close(intptr_t q) { close((int)q); }
+BHOP_RT_WEAK intptr_t bhop_poll_open(void)
 {
 #if defined(BHOP_EPOLL)
     int fd = epoll_create1(EPOLL_CLOEXEC);
@@ -384,7 +384,7 @@ intptr_t bhop_poll_open(void)
 }
 
 /* 0 armed, 1 immediately ready, otherwise negative errno. */
-int32_t bhop_poll_arm(intptr_t q, int32_t fd, uint32_t events, uintptr_t token)
+BHOP_RT_WEAK int32_t bhop_poll_arm(intptr_t q, int32_t fd, uint32_t events, uintptr_t token)
 {
 #if defined(BHOP_EPOLL)
     uint32_t ev = EPOLLONESHOT;
@@ -410,12 +410,12 @@ int32_t bhop_poll_arm(intptr_t q, int32_t fd, uint32_t events, uintptr_t token)
 }
 
 /* 0 armed, 1 immediately readable, otherwise negative errno. */
-int32_t bhop_poll_add(intptr_t q, int32_t fd, uintptr_t token)
+BHOP_RT_WEAK int32_t bhop_poll_add(intptr_t q, int32_t fd, uintptr_t token)
 {
     return bhop_poll_arm(q, fd, BHOP_FD_READ, token);
 }
 
-int32_t bhop_poll_del(intptr_t q, int32_t fd)
+BHOP_RT_WEAK int32_t bhop_poll_del(intptr_t q, int32_t fd)
 {
 #if defined(BHOP_EPOLL)
     int n = epoll_ctl(q, EPOLL_CTL_DEL, fd, NULL);
@@ -434,7 +434,7 @@ int32_t bhop_poll_del(intptr_t q, int32_t fd)
 #endif
 }
 
-int32_t bhop_poll_fetch(intptr_t q, uintptr_t *tokens, int32_t *errors, uint32_t cap)
+BHOP_RT_WEAK int32_t bhop_poll_fetch(intptr_t q, uintptr_t *tokens, int32_t *errors, uint32_t cap)
 {
     if (cap > RT_POLL_EVENTS) cap = RT_POLL_EVENTS;
     int n;
@@ -459,7 +459,7 @@ int32_t bhop_poll_fetch(intptr_t q, uintptr_t *tokens, int32_t *errors, uint32_t
 
 /* Polling a queue fd is level-triggered: a delivery between fetch and park
  * still wakes the caller. fd_wait arbitrates task cancellation and deadline. */
-int32_t bhop_poll_park(intptr_t q, int64_t until)
+BHOP_RT_WEAK int32_t bhop_poll_park(intptr_t q, int64_t until)
 {
     int r = bhop_wait_fd(q, BHOP_FD_READ, until);
     return r == -ECANCELED ? 2 : r == -ETIMEDOUT ? 1 : r;
@@ -519,13 +519,13 @@ int32_t bhop_poll_wait(intptr_t q, uintptr_t *tokens, int32_t *errors, uint32_t 
     return bhop_poll_fetch(q, tokens, errors, cap);
 }
 
-int32_t bhop_watch_dup(int32_t fd)
+BHOP_RT_WEAK int32_t bhop_watch_dup(int32_t fd)
 {
     int r = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     return r < 0 ? -errno : r;
 }
 
-void bhop_watch_close(int32_t fd) { close(fd); }
+BHOP_RT_WEAK void bhop_watch_close(int32_t fd) { close(fd); }
 
 /* Whether a blocking operation called now is cancelled (11.3). */
 static bool rt_blocking_cancelled(void)
@@ -758,7 +758,7 @@ BHOP_RT_WEAK bhop_str bhop_os_message(int32_t code)
     return bhop_str_from_bytes((const uint8_t *)low, n);
 }
 
-_Noreturn void bhop_os_exit(int code)
+BHOP_RT_WEAK _Noreturn void bhop_os_exit(int code)
 {
     /* As a panic's report does, the streams' lock is kept: nothing
      * written after this point reaches them. */
