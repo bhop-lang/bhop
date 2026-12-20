@@ -63,7 +63,13 @@ struct bhop_std_fs_stat {
 };
 
 /* The errno values std/fs tests for, by their position here. */
-int bhop_std_fs_errno(int which)
+#ifdef _WIN32
+#define BHOP_FS_SHIM_WEAK
+#else
+#define BHOP_FS_SHIM_WEAK __attribute__((weak))
+#endif
+
+BHOP_FS_SHIM_WEAK int bhop_std_fs_errno(int which)
 {
     switch (which) {
     case 0: return ENOENT;
@@ -81,7 +87,7 @@ int bhop_std_fs_errno(int which)
 /* -1 is the current directory, AT_FDCWD. */
 static int at_of(int at) { return at == -1 ? AT_FDCWD : at; }
 
-int bhop_std_fs_open(int at, const char *path, int how)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_open(int at, const char *path, int how)
 {
     int flags = O_CLOEXEC;
     if (how & BHOP_OPEN_SEARCH) {
@@ -120,14 +126,14 @@ int bhop_std_fs_open(int at, const char *path, int how)
     }
 }
 
-int bhop_std_fs_close(int fd)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_close(int fd)
 {
     if (close(fd) != 0 && errno != EINTR)
         return -errno;
     return 0;
 }
 
-ssize_t bhop_std_fs_read(int fd, uint8_t *p, size_t n)
+BHOP_FS_SHIM_WEAK ssize_t bhop_std_fs_read(int fd, uint8_t *p, size_t n)
 {
     for (;;) {
         ssize_t r = read(fd, p, n);
@@ -140,7 +146,7 @@ ssize_t bhop_std_fs_read(int fd, uint8_t *p, size_t n)
 
 /* One writev of a prefix of `head`, then `data` repeated `splat` times
  * (std/io's Sink.drain). */
-ssize_t bhop_std_fs_writev(int fd, const uint8_t *head, size_t hn,
+BHOP_FS_SHIM_WEAK ssize_t bhop_std_fs_writev(int fd, const uint8_t *head, size_t hn,
                           const uint8_t *data, size_t dn, size_t splat)
 {
     struct iovec iov[16];
@@ -169,7 +175,7 @@ ssize_t bhop_std_fs_writev(int fd, const uint8_t *head, size_t hn,
     }
 }
 
-int bhop_std_fs_ftruncate(int fd, int64_t n)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_ftruncate(int fd, int64_t n)
 {
     while (ftruncate(fd, (off_t)n) != 0) {
         if (errno != EINTR)
@@ -179,7 +185,7 @@ int bhop_std_fs_ftruncate(int fd, int64_t n)
 }
 
 /* fsync, or on macOS F_FULLFSYNC, which reaches the device (std.md 6). */
-int bhop_std_fs_sync(int fd)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_sync(int fd)
 {
     for (;;) {
 #ifdef F_FULLFSYNC
@@ -214,7 +220,7 @@ static int fill_stat(struct bhop_std_fs_stat *out, const struct stat *s)
 
 /* The metadata of `path` in the directory `at`, following a symbolic link
  * as the last component only when `follow` is set. */
-int bhop_std_fs_stat(int at, const char *path, int follow, struct bhop_std_fs_stat *out)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_stat(int at, const char *path, int follow, struct bhop_std_fs_stat *out)
 {
     struct stat s;
     if (fstatat(at_of(at), path, &s, follow ? 0 : AT_SYMLINK_NOFOLLOW) != 0)
@@ -222,7 +228,7 @@ int bhop_std_fs_stat(int at, const char *path, int follow, struct bhop_std_fs_st
     return fill_stat(out, &s);
 }
 
-int bhop_std_fs_fstat(int fd, struct bhop_std_fs_stat *out)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_fstat(int fd, struct bhop_std_fs_stat *out)
 {
     struct stat s;
     if (fstat(fd, &s) != 0)
@@ -230,29 +236,29 @@ int bhop_std_fs_fstat(int fd, struct bhop_std_fs_stat *out)
     return fill_stat(out, &s);
 }
 
-int bhop_std_fs_mkdir(int at, const char *path, unsigned mode)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_mkdir(int at, const char *path, unsigned mode)
 {
     return mkdirat(at_of(at), path, (mode_t)mode) == 0 ? 0 : -errno;
 }
 
-int bhop_std_fs_unlink(int at, const char *path, int dir)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_unlink(int at, const char *path, int dir)
 {
     return unlinkat(at_of(at), path, dir ? AT_REMOVEDIR : 0) == 0 ? 0 : -errno;
 }
 
 /* POSIX remove(3): a file, a symbolic link or an empty directory. */
-int bhop_std_fs_remove(const char *path)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_remove(const char *path)
 {
     return remove(path) == 0 ? 0 : -errno;
 }
 
-int bhop_std_fs_rename(int at1, const char *from, int at2, const char *to)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_rename(int at1, const char *from, int at2, const char *to)
 {
     return renameat(at_of(at1), from, at_of(at2), to) == 0 ? 0 : -errno;
 }
 
 /* The canonical path of `path` into `buf`, without a NUL: its length. */
-ssize_t bhop_std_fs_realpath(const char *path, uint8_t *buf, size_t n)
+BHOP_FS_SHIM_WEAK ssize_t bhop_std_fs_realpath(const char *path, uint8_t *buf, size_t n)
 {
     char *r = realpath(path, NULL);
     if (r == NULL)
@@ -269,7 +275,7 @@ ssize_t bhop_std_fs_realpath(const char *path, uint8_t *buf, size_t n)
 
 /* The target of the symbolic link `path` in `at` into `buf`: its length,
  * n when it may not fit, or -errno (-EINVAL when it is no link). */
-ssize_t bhop_std_fs_readlink(int at, const char *path, uint8_t *buf, size_t n)
+BHOP_FS_SHIM_WEAK ssize_t bhop_std_fs_readlink(int at, const char *path, uint8_t *buf, size_t n)
 {
     ssize_t r = readlinkat(at_of(at), path, (char *)buf, n);
     return r < 0 ? -errno : r;
@@ -277,7 +283,7 @@ ssize_t bhop_std_fs_readlink(int at, const char *path, uint8_t *buf, size_t n)
 
 /* The path of the file open as `fd` into `buf`, without a NUL: its
  * length. */
-ssize_t bhop_std_fs_fd_path(int fd, uint8_t *buf, size_t n)
+BHOP_FS_SHIM_WEAK ssize_t bhop_std_fs_fd_path(int fd, uint8_t *buf, size_t n)
 {
 #ifdef F_GETPATH
     char tmp[PATH_MAX];
@@ -302,7 +308,7 @@ ssize_t bhop_std_fs_fd_path(int fd, uint8_t *buf, size_t n)
 
 /* The stream of the open directory `fd`, which it then owns; NULL with
  * *err set, after closing fd, on failure. */
-DIR *bhop_std_fs_opendir(int fd, int *err)
+BHOP_FS_SHIM_WEAK DIR *bhop_std_fs_opendir(int fd, int *err)
 {
     DIR *d = fdopendir(fd);
     if (d == NULL) {
@@ -312,14 +318,14 @@ DIR *bhop_std_fs_opendir(int fd, int *err)
     return d;
 }
 
-void bhop_std_fs_closedir(DIR *d) { closedir(d); }
+BHOP_FS_SHIM_WEAK void bhop_std_fs_closedir(DIR *d) { closedir(d); }
 
-int bhop_std_fs_dirfd(DIR *d) { return dirfd(d); }
+BHOP_FS_SHIM_WEAK int bhop_std_fs_dirfd(DIR *d) { return dirfd(d); }
 
 /* The next entry other than `.` and `..`: its name (valid until the next
  * call) and length, and its kind, the entry itself, read with fstatat when
  * the file system gives no d_type. 0 at the end. */
-int bhop_std_fs_readdir(DIR *d, const uint8_t **name, size_t *len)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_readdir(DIR *d, const uint8_t **name, size_t *len)
 {
     for (;;) {
         errno = 0;
@@ -348,7 +354,7 @@ int bhop_std_fs_readdir(DIR *d, const uint8_t **name, size_t *len)
     }
 }
 
-int bhop_std_fs_mmap_ro(int fd, size_t len, const uint8_t **out_ptr)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_mmap_ro(int fd, size_t len, const uint8_t **out_ptr)
 {
     if (len == 0) {
         *out_ptr = NULL;
@@ -361,7 +367,7 @@ int bhop_std_fs_mmap_ro(int fd, size_t len, const uint8_t **out_ptr)
     return 0;
 }
 
-int bhop_std_fs_munmap(const uint8_t *ptr, size_t len)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_munmap(const uint8_t *ptr, size_t len)
 {
     if (!ptr || len == 0)
         return 0;
@@ -492,7 +498,7 @@ static int open_resolved(int at, const char *path, int how)
     return r;
 }
 
-int bhop_std_fs_open(int at, const char *path, int how)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_open(int at, const char *path, int how)
 {
     if (at != -1 || (how & (BHOP_OPEN_DIRECTORY | BHOP_OPEN_NOFOLLOW | BHOP_OPEN_SEARCH)))
         return open_resolved(at, path, how);
@@ -522,7 +528,7 @@ int bhop_std_fs_open(int at, const char *path, int how)
     return err ? -err : fd;
 }
 
-int bhop_std_fs_close(int fd)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_close(int fd)
 {
     return _close(fd) == 0 ? 0 : -errno;
 }
@@ -557,7 +563,7 @@ static int disk_stat(HANDLE h, struct bhop_std_fs_stat *out)
     return 0;
 }
 
-int bhop_std_fs_fstat(int fd, struct bhop_std_fs_stat *out)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_fstat(int fd, struct bhop_std_fs_stat *out)
 {
     HANDLE h = (HANDLE)_get_osfhandle(fd);
     if (GetFileType(h) == FILE_TYPE_DISK)
@@ -569,7 +575,7 @@ int bhop_std_fs_fstat(int fd, struct bhop_std_fs_stat *out)
     return 0;
 }
 
-int bhop_std_fs_stat(int at, const char *path, int follow, struct bhop_std_fs_stat *out)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_stat(int at, const char *path, int follow, struct bhop_std_fs_stat *out)
 {
     HANDLE h;
     int r = open_at(at, path, FILE_READ_ATTRIBUTES, FILE_OPEN,
@@ -581,7 +587,7 @@ int bhop_std_fs_stat(int at, const char *path, int follow, struct bhop_std_fs_st
     return r;
 }
 
-int bhop_std_fs_mkdir(int at, const char *path, unsigned mode)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_mkdir(int at, const char *path, unsigned mode)
 {
     (void)mode;
     if (at != -1) {
@@ -658,7 +664,7 @@ intptr_t bhop_std_fs_readlink(int at, const char *path, uint8_t *buf, size_t n)
     return converted ? (intptr_t)((size_t)bytes > n ? n : (size_t)bytes) : -EILSEQ;
 }
 
-int bhop_std_fs_unlink(int at, const char *path, int dir)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_unlink(int at, const char *path, int dir)
 {
     HANDLE h;
     int r = open_at(at, path, DELETE | FILE_READ_ATTRIBUTES, FILE_OPEN, FILE_OPEN_REPARSE_POINT, 0, &h);
@@ -741,7 +747,7 @@ int bhop_std_fs_readdir(WinDir *d, const uint8_t **name, size_t *len)
     }
 }
 
-int bhop_std_fs_remove(const char *path)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_remove(const char *path)
 {
     wchar_t *wide;
     int r = wide_path(path, &wide);
@@ -756,7 +762,7 @@ int bhop_std_fs_remove(const char *path)
     return r;
 }
 
-int bhop_std_fs_rename(int at1, const char *from, int at2, const char *to)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_rename(int at1, const char *from, int at2, const char *to)
 {
     if (at1 != -1 || at2 != -1) {
         if (at1 == -1 || at2 == -1)
@@ -861,14 +867,14 @@ intptr_t bhop_std_fs_writev(int fd, const uint8_t *head, size_t hn,
     return written < 0 ? -errno : written;
 }
 
-int bhop_std_fs_ftruncate(int fd, int64_t n)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_ftruncate(int fd, int64_t n)
 {
     FILE_END_OF_FILE_INFO eof = { .EndOfFile.QuadPart = n };
     return SetFileInformationByHandle((HANDLE)_get_osfhandle(fd), FileEndOfFileInfo,
                                       &eof, sizeof eof) ? 0 : fs_error(GetLastError());
 }
 
-int bhop_std_fs_sync(int fd)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_sync(int fd)
 {
     HANDLE h = (HANDLE)_get_osfhandle(fd);
     if (FlushFileBuffers(h))
@@ -885,7 +891,7 @@ int bhop_std_fs_sync(int fd)
     return r;
 }
 
-int bhop_std_fs_mmap_ro(int fd, size_t len, const uint8_t **out_ptr)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_mmap_ro(int fd, size_t len, const uint8_t **out_ptr)
 {
     *out_ptr = NULL;
     if (!len)
@@ -900,7 +906,7 @@ int bhop_std_fs_mmap_ro(int fd, size_t len, const uint8_t **out_ptr)
     return r;
 }
 
-int bhop_std_fs_munmap(const uint8_t *ptr, size_t len)
+BHOP_FS_SHIM_WEAK int bhop_std_fs_munmap(const uint8_t *ptr, size_t len)
 {
     return !ptr || !len || UnmapViewOfFile(ptr) ? 0 : fs_error(GetLastError());
 }
