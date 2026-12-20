@@ -6,7 +6,7 @@ BHOP_RT_WEAK _Noreturn void bhop_aot_integer_overflow(void)
 
 /* The AOT scalar ABI uses 64-bit registers. Narrow signed results are
    sign-extended, including after a wrapping operation. */
-uint64_t bhop_aot_arithmetic(uint64_t a, uint64_t b, uint32_t mode,
+BHOP_RT_WEAK uint64_t bhop_aot_arithmetic(uint64_t a, uint64_t b, uint32_t mode,
                              const char *file, uint32_t line, uint32_t col)
 {
     unsigned width = mode & 255;
@@ -136,7 +136,7 @@ BHOP_RT_WEAK void bhop_native_tile_fill(void *dst, uint32_t cnt, uint32_t esz, u
     }
 }
 
-void bhop_native_tile_xfer(void *tile, void *ptr, uint64_t len, const uint64_t *params,
+BHOP_RT_WEAK void bhop_native_tile_xfer(void *tile, void *ptr, uint64_t len, const uint64_t *params,
                           uint32_t mode_mn, const char *file, uint32_t line, uint32_t col)
 {
     uint32_t rows = mode_mn & 0xffu;
@@ -197,7 +197,7 @@ void bhop_native_tile_xfer(void *tile, void *ptr, uint64_t len, const uint64_t *
     }
 }
 
-void bhop_native_tile_mma(void *dst, const void *a, const void *b, const void *acc, uint32_t mnk_half)
+BHOP_RT_WEAK void bhop_native_tile_mma(void *dst, const void *a, const void *b, const void *acc, uint32_t mnk_half)
 {
     uint32_t m = mnk_half & 0xffu;
     uint32_t n = (mnk_half >> 8) & 0xffu;
@@ -245,7 +245,7 @@ void bhop_native_tile_mma(void *dst, const void *a, const void *b, const void *a
     memcpy(out, tmp, (size_t)m * n * sizeof(float));
 }
 
-void bhop_native_tile_row_op(void *dst, const void *src, const void *vec, uint32_t op_mn)
+BHOP_RT_WEAK void bhop_native_tile_row_op(void *dst, const void *src, const void *vec, uint32_t op_mn)
 {
     uint32_t rows = op_mn & 0xffu;
     uint32_t cols = (op_mn >> 8) & 0xffu;
@@ -295,7 +295,7 @@ void bhop_native_tile_row_op(void *dst, const void *src, const void *vec, uint32
     }
 }
 
-void bhop_native_tile_scale_mask(void *dst, const void *src, uint64_t qr0, uint64_t kc0,
+BHOP_RT_WEAK void bhop_native_tile_scale_mask(void *dst, const void *src, uint64_t qr0, uint64_t kc0,
                                 uint64_t vcols, float scalar, uint32_t op_mn)
 {
     uint32_t rows = op_mn & 0xffu;

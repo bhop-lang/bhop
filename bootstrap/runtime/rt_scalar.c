@@ -40,7 +40,7 @@ BHOP_RT_WEAK double bhop_parse_decimal(const uint8_t *p, uint64_t n, bool odd)
 /* The Unicode case mapping of c (std.md 3), up to three chars of 21 bits,
  * the first in the lowest bits: the multi-character mappings first, then
  * the run that may hold c (binary search). */
-void bhop_case_map(uint32_t c, bool upper, uint64_t *out)
+BHOP_RT_WEAK void bhop_case_map(uint32_t c, bool upper, uint64_t *out)
 {
     const bhop_case_multi *mt = upper ? bhop_upper_multi : bhop_lower_multi;
     size_t nm = upper ? sizeof bhop_upper_multi / sizeof *mt : sizeof bhop_lower_multi / sizeof *mt;
