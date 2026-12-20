@@ -1,0 +1,1173 @@
+import "std/fmt";
+
+// Interprocedural KIR uniformity analysis for `kernel fn` bodies (Spec 12.5/12.6).
+// Verifies that workgroup barriers/reductions execute in workgroup-uniform control
+// flow, and cooperative `tile[T, M, N]` ops + `subgroup.barrier()` execute in
+// subgroup-uniform control flow with subgroup-uniform operands.
+// Also computes transitive `explicit_geometry` on kernel bodies.
+// Ported from `bootstrap/src/kir.c` (`kir_check_uniformity`).
+
+const KU_MULTI_TARGET: u32 = 0xFFFFFFFF;
+
+struct KuFnSum {
+    fn_idx: u32;
+    w: usize; // number of u64 words per bitset (bits: 0=wg, 1..np=param, np+1=lane, np+2..2*np+1=param_elem)
+    has_wg: bool = false;
+    has_tile: bool = false;
+    has_bound_fns: bool = false;
+    bound_fns: List[u32]; // param index -> bound callee fn_idx (0 = unbound)
+    req_uniform: List[u64];
+    req_sg_uniform: List[u64];
+    ret_taint: List[u64];
+    ret_elem_taint: List[u64];
+    param_out_valid: List[bool];
+    param_out: List[u64]; // flattened (np+1) * w
+    reach: List[bool];
+    ipdom: List[u32];
+    pred_off: List[u32];
+    preds: List[u32];
+}
+
+struct KuState {
+    sums: List[KuFnSum];
+    fn_to_sum: List[i32];
+    name_to_fn: Map[str, u32];
+    added_spec: bool = false;
+}
+
+fn ku_words(nbits: usize) usize {
+    return (nbits + 63) / 64;
+}
+
+fn ku_bs_set(buf: mut List[u64], off: usize, bit: usize) {
+    buf[off + (bit >> 6)] |= (1 as u64) << ((bit & 63) as u64);
+}
+
+fn ku_bs_clr(buf: mut List[u64], off: usize, bit: usize) {
+    buf[off + (bit >> 6)] &= ~((1 as u64) << ((bit & 63) as u64));
+}
+
+fn ku_bs_test(buf: []u64, off: usize, bit: usize) bool {
+    return (buf[off + (bit >> 6)] & ((1 as u64) << ((bit & 63) as u64))) != 0;
+}
+
+fn ku_bs_or(dst: mut List[u64], doff: usize, src: []u64, soff: usize, w: usize) bool {
+    var ch = false;
+    for (i in 0..w) {
+        let nv = dst[doff + i] | src[soff + i];
+        if (nv != dst[doff + i]) { dst[doff + i] = nv; ch = true; }
+    }
+    return ch;
+}
+
+fn ku_bs_copy(dst: mut List[u64], doff: usize, src: []u64, soff: usize, w: usize) {
+    for (i in 0..w) { dst[doff + i] = src[soff + i]; }
+}
+
+fn ku_bs_copy_self(buf: mut List[u64], doff: usize, soff: usize, w: usize) {
+    for (i in 0..w) { buf[doff + i] = buf[soff + i]; }
+}
+
+fn ku_bs_zero(dst: mut List[u64], doff: usize, w: usize) {
+    for (i in 0..w) { dst[doff + i] = 0; }
+}
+
+fn ku_bs_nonzero(buf: []u64, off: usize, w: usize) bool {
+    for (i in 0..w) { if (buf[off + i] != 0) { return true; } }
+    return false;
+}
+
+fn ku_param_local(b: KirBody, p: usize) usize {
+    if (p >= 1 && (p - 1) < b.param_locals.len()) { return b.param_locals[p - 1] as usize; }
+    return p;
+}
+
+fn ku_is_wg_op(op: KirGpuOp) bool {
+    return op == .WorkgroupSum || op == .WorkgroupMax || op == .WorkgroupMin;
+}
+
+fn ku_is_tile_op(op: KirGpuOp) bool {
+    return op.is_tile() || op == .SubgroupBarrier;
+}
+
+fn ku_is_lane_varying_op(op: KirGpuOp) bool {
+    return op == .SgLane || op == .SubgroupPrefixCount ||
+        op == .WgLocalIdX || op == .WgLocalIdY || op == .WgLocalIdZ || op == .WgLocalIndex;
+}
+
+fn ku_is_uniform_op(op: KirGpuOp) bool {
+    return op == .WgIdX || op == .WgIdY || op == .WgIdZ ||
+        op == .WgSizeX || op == .WgSizeY || op == .WgSizeZ ||
+        op == .SgSize || op == .WgSubgroupCount;
+}
+
+fn ku_is_slice_like(types: TypeStore, t: TypeId) bool {
+    let k = types.items[types.underlying(t) as usize].kind;
+    return k == .Slice || k == .View;
+}
+
+fn ku_is_writable_param(types: TypeStore, b: KirBody, l: usize) bool {
+    let loc = b.locals[l];
+    if (loc.by_pointer) { return true; }
+    let ti = types.items[types.underlying(loc.ty) as usize];
+    return (ti.kind == .Slice || ti.kind == .View) && ((ti.flags & TYF_MUT) != 0);
+}
+
+fn ku_is_grid_param_type(types: TypeStore, t: TypeId) bool {
+    let u = types.underlying(t);
+    if (u == TY_USIZE || u == TY_U32) { return true; }
+    let ti = types.items[u as usize];
+    if (ti.kind != .Tuple || (ti.list_len != 2 && ti.list_len != 3)) { return false; }
+    for (i in 0..(ti.list_len as usize)) {
+        let f = types.underlying(types.list_pool[(ti.list_start as usize) + i]);
+        if (f != TY_USIZE && f != TY_U32) { return false; }
+    }
+    return true;
+}
+
+fn ku_is_kernel_entry(types: TypeStore, b: KirBody) bool {
+    if (b.sym_id == SYM_NONE || b.param_locals.len() > 0 || b.num_params < 2 || b.explicit_geometry) { return false; }
+    if (types.underlying(b.locals[0].ty) != TY_VOID) { return false; }
+    if (!ku_is_grid_param_type(types, b.locals[b.num_params as usize].ty)) { return false; }
+    for (p in 1..(b.num_params as usize)) {
+        if (types.items[types.underlying(b.locals[p].ty) as usize].kind == .Slice) { return true; }
+    }
+    return false;
+}
+
+fn ku_block_succs(b: KirBody, bb: usize) (u32, u32, u32) {
+    match (b.blocks[bb].term) {
+        .Goto(g) => return (1, g.target, 0),
+        .Call(cl) => return (1, cl.next_bb, 0),
+        .CallIndirect(cl) => return (1, cl.next_bb, 0),
+        .CallDyn(cl) => return (1, cl.next_bb, 0),
+        .Branch(br) => return (2, br.true_bb, br.false_bb),
+        _ => return (0, 0, 0),
+    }
+}
+
+fn ku_compute_pdom_and_preds(b: KirBody) (List[bool], List[u32], List[u32], List[u32]) {
+    let nb = b.blocks.len();
+    let exit_node = nb as u32;
+    var reach = List[bool].with_capacity(nb);
+    var ipdom = List[u32].with_capacity(nb + 1);
+    for (_ in 0..nb) { reach.push(false); ipdom.push(exit_node); }
+    ipdom.push(exit_node);
+
+    if (nb == 0) {
+        var poff = List[u32].new();
+        poff.push(0);
+        return (move reach, move ipdom, move poff, List[u32].new());
+    }
+
+    // BFS reachability from entry block 0
+    var q = List[usize].new();
+    reach[0] = true;
+    q.push(0);
+    var qh: usize = 0;
+    while (qh < q.len()) {
+        let bb = q[qh];
+        qh += 1;
+        let (ns, s0, s1) = ku_block_succs(b, bb);
+        if (ns >= 1 && (s0 as usize) < nb && !reach[s0 as usize]) { reach[s0 as usize] = true; q.push(s0 as usize); }
+        if (ns >= 2 && (s1 as usize) < nb && !reach[s1 as usize]) { reach[s1 as usize] = true; q.push(s1 as usize); }
+    }
+
+    // Build predecessors CSR for reachable blocks
+    var pcnt = List[u32].with_capacity(nb);
+    for (_ in 0..nb) { pcnt.push(0); }
+    for (bb in 0..nb) {
+        if (!reach[bb]) { continue; }
+        let (ns, s0, s1) = ku_block_succs(b, bb);
+        if (ns >= 1 && (s0 as usize) < nb) { pcnt[s0 as usize] += 1; }
+        if (ns >= 2 && (s1 as usize) < nb && s1 != s0) { pcnt[s1 as usize] += 1; }
+    }
+    var pred_off = List[u32].with_capacity(nb + 1);
+    var total: u32 = 0;
+    for (bb in 0..nb) { pred_off.push(total); total += pcnt[bb]; pcnt[bb] = 0; }
+    pred_off.push(total);
+    var preds = List[u32].with_capacity(total as usize);
+    for (_ in 0..(total as usize)) { preds.push(0); }
+    for (bb in 0..nb) {
+        if (!reach[bb]) { continue; }
+        let (ns, s0, s1) = ku_block_succs(b, bb);
+        if (ns >= 1 && (s0 as usize) < nb) {
+            preds[(pred_off[s0 as usize] + pcnt[s0 as usize]) as usize] = bb as u32;
+            pcnt[s0 as usize] += 1;
+        }
+        if (ns >= 2 && (s1 as usize) < nb && s1 != s0) {
+            preds[(pred_off[s1 as usize] + pcnt[s1 as usize]) as usize] = bb as u32;
+            pcnt[s1 as usize] += 1;
+        }
+    }
+
+    // Iterative bitset post-dominators over M = nb + 1 nodes
+    let m = nb + 1;
+    let bw = ku_words(m);
+    var pdom = List[u64].with_capacity(m * bw);
+    for (i in 0..m) {
+        for (wi in 0..bw) {
+            if (i == nb) {
+                pdom.push(0);
+            } else {
+                pdom.push(0xFFFFFFFFFFFFFFFF);
+            }
+        }
+    }
+    ku_bs_set(mut pdom, nb * bw, nb);
+    // Mask unused high bits
+    let rem = m & 63;
+    let hi_mask: u64 = if (rem == 0) 0xFFFFFFFFFFFFFFFF else (((1 as u64) << (rem as u64)) - 1);
+    for (i in 0..nb) { pdom[i * bw + (bw - 1)] &= hi_mask; }
+
+    var tmp = List[u64].with_capacity(bw);
+    for (_ in 0..bw) { tmp.push(0); }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        var bb = nb;
+        while (bb > 0) {
+            bb -= 1;
+            if (!reach[bb]) { continue; }
+            let (ns, s0, s1) = ku_block_succs(b, bb);
+            if (ns == 0) {
+                for (wi in 0..bw) { tmp[wi] = pdom[nb * bw + wi]; }
+            } else if (ns == 1) {
+                let s = if ((s0 as usize) < nb) (s0 as usize) else nb;
+                for (wi in 0..bw) { tmp[wi] = pdom[s * bw + wi]; }
+            } else {
+                let sa = if ((s0 as usize) < nb) (s0 as usize) else nb;
+                let sb = if ((s1 as usize) < nb) (s1 as usize) else nb;
+                for (wi in 0..bw) { tmp[wi] = pdom[sa * bw + wi] & pdom[sb * bw + wi]; }
+            }
+            ku_bs_set(mut tmp, 0, bb);
+            for (wi in 0..bw) {
+                if (pdom[bb * bw + wi] != tmp[wi]) {
+                    pdom[bb * bw + wi] = tmp[wi];
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Immediate post-dominator: strict post-dominator with largest pdom set size
+    var psize = List[u32].with_capacity(m);
+    for (i in 0..m) {
+        var c: u32 = 0;
+        for (wi in 0..bw) {
+            var x = pdom[i * bw + wi];
+            while (x != 0) { x &= x - 1; c += 1; }
+        }
+        psize.push(c);
+    }
+    for (bb in 0..nb) {
+        if (!reach[bb]) { continue; }
+        var best = exit_node;
+        var best_sz: u32 = 0;
+        for (cand in 0..m) {
+            if (cand == bb) { continue; }
+            if (ku_bs_test(pdom[..], bb * bw, cand)) {
+                if (psize[cand] > best_sz) {
+                    best_sz = psize[cand];
+                    best = cand as u32;
+                }
+            }
+        }
+        ipdom[bb] = best;
+    }
+
+    return (move reach, move ipdom, move pred_off, move preds);
+}
+
+fn ku_merge_target(slot: mut u32, val: u32, changed: mut bool) {
+    if (val == 0 || slot == KU_MULTI_TARGET || slot == val) { return; }
+    if (slot == 0) { slot = val; } else { slot = KU_MULTI_TARGET; }
+    changed = true;
+}
+
+fn ku_place_taint_mode(types: TypeStore, dst: mut List[u64], doff: usize, b: KirBody, pl: KirPlace, cur: []u64, lcount: usize, w: usize, full: bool) {
+    if (pl.base_kind == .Local && (pl.base as usize) < lcount) {
+        let base = pl.base as usize;
+        _ = ku_bs_or(mut dst, doff, cur, base * w, w);
+        if ((pl.nproj > 0 || full) && ku_is_slice_like(types, b.locals[base].ty)) {
+            _ = ku_bs_or(mut dst, doff, cur, (lcount + base) * w, w);
+        }
+    }
+    for (pi in 0..(pl.nproj as usize)) {
+        let pr = b.projs[(pl.first_proj as usize) + pi];
+        if (pr.kind == .Index && (pr.a as usize) < lcount) {
+            _ = ku_bs_or(mut dst, doff, cur, (pr.a as usize) * w, w);
+        }
+    }
+}
+
+fn ku_op_taint(types: TypeStore, dst: mut List[u64], doff: usize, b: KirBody, op: KirOperand, cur: []u64, lcount: usize, w: usize, full: bool) {
+    match (op) {
+        .Copy(c) => { ku_place_taint_mode(types, mut dst, doff, b, c.place, cur, lcount, w, full); },
+        .Move(mv) => { ku_place_taint_mode(types, mut dst, doff, b, mv.place, cur, lcount, w, full); },
+        _ => {},
+    }
+}
+
+fn ku_get_or_add_spec(st: mut KuState, base_si: usize, bf: []u32) usize {
+    for (i in 0..st.sums.len()) {
+        if (st.sums[i].fn_idx == st.sums[base_si].fn_idx && st.sums[i].has_bound_fns && st.sums[i].bound_fns.len() == bf.len()) {
+            var eq = true;
+            for (k in 0..bf.len()) {
+                if (st.sums[i].bound_fns[k] != bf[k]) { eq = false; break; }
+            }
+            if (eq) { return i; }
+        }
+    }
+    let w = st.sums[base_si].w;
+    var bf_copy = List[u32].with_capacity(bf.len());
+    for (v in bf) { bf_copy.push(v); }
+    var ns = KuFnSum{
+        fn_idx = st.sums[base_si].fn_idx,
+        w = w,
+        has_wg = st.sums[base_si].has_wg,
+        has_tile = st.sums[base_si].has_tile,
+        has_bound_fns = true,
+        bound_fns = move bf_copy,
+        req_uniform = List[u64].with_capacity(w),
+        req_sg_uniform = List[u64].with_capacity(w),
+        ret_taint = List[u64].with_capacity(w),
+        ret_elem_taint = List[u64].with_capacity(w),
+        param_out_valid = List[bool].with_capacity(st.sums[base_si].param_out_valid.len()),
+        param_out = List[u64].with_capacity(st.sums[base_si].param_out.len()),
+        reach = List[bool].with_capacity(st.sums[base_si].reach.len()),
+        ipdom = List[u32].with_capacity(st.sums[base_si].ipdom.len()),
+        pred_off = List[u32].with_capacity(st.sums[base_si].pred_off.len()),
+        preds = List[u32].with_capacity(st.sums[base_si].preds.len()),
+    };
+    for (_ in 0..w) { ns.req_uniform.push(0); ns.req_sg_uniform.push(0); ns.ret_taint.push(0); ns.ret_elem_taint.push(0); }
+    for (v in st.sums[base_si].param_out_valid) { ns.param_out_valid.push(v); }
+    for (_ in 0..st.sums[base_si].param_out.len()) { ns.param_out.push(0); }
+    for (v in st.sums[base_si].reach) { ns.reach.push(v); }
+    for (v in st.sums[base_si].ipdom) { ns.ipdom.push(v); }
+    for (v in st.sums[base_si].pred_off) { ns.pred_off.push(v); }
+    for (v in st.sums[base_si].preds) { ns.preds.push(v); }
+    let idx = st.sums.len();
+    st.sums.push(move ns);
+    st.added_spec = true;
+    return idx;
+}
+
+fn ku_map_str_u32_get(m: Map[str, u32], key: str) ?u32 {
+    if let (v = m.get_ref(key)) { return *v; }
+    return null;
+}
+
+fn ku_analyze_body(
+    st: mut KuState,
+    kir: mut KirModule,
+    checked: CheckedProgram,
+    si: usize,
+    summarize: bool,
+    diags: mut DiagBag
+) bool {
+    let fi = st.sums[si].fn_idx as usize;
+    let nb = kir.bodies[fi].blocks.len();
+    let nl = kir.bodies[fi].locals.len();
+    let np = kir.bodies[fi].num_params as usize;
+    let w = st.sums[si].w;
+    if (nb == 0) { return false; }
+
+    let env_words = (2 * nl + 1) * w;
+    var entry_taint = List[u64].with_capacity(env_words);
+    var cur = List[u64].with_capacity(env_words);
+    for (_ in 0..env_words) { entry_taint.push(0); cur.push(0); }
+    var out_taint = List[u64].with_capacity(nb * env_words);
+    for (_ in 0..(nb * env_words)) { out_taint.push(0); }
+    var block_div = List[u64].with_capacity(nb * w);
+    for (_ in 0..(nb * w)) { block_div.push(0); }
+
+    var ref_target = List[u32].with_capacity(nl + 1);
+    var ref_whole = List[bool].with_capacity(nl + 1);
+    var fn_target = List[u32].with_capacity(nl + 1);
+    for (_ in 0..(nl + 1)) { ref_target.push(0); ref_whole.push(false); fn_target.push(0); }
+
+    var req_acc = List[u64].with_capacity(w);
+    var req_sg_acc = List[u64].with_capacity(w);
+    var tmp = List[u64].with_capacity(w);
+    var tmp2 = List[u64].with_capacity(w);
+    var out_t = List[u64].with_capacity(w);
+    var ret_et = List[u64].with_capacity(w);
+    for (_ in 0..w) { req_acc.push(0); req_sg_acc.push(0); tmp.push(0); tmp2.push(0); out_t.push(0); ret_et.push(0); }
+
+    let lane_bit = np + 1;
+    for (p in 1..(np + 1)) {
+        let l = ku_param_local(kir.bodies[fi], p);
+        if (l >= nl) { continue; }
+        if (ku_is_writable_param(kir.types, kir.bodies[fi], l)) {
+            ref_target[l] = l as u32;
+            ref_whole[l] = kir.bodies[fi].locals[l].by_pointer;
+        }
+        if (st.sums[si].has_bound_fns && p < st.sums[si].bound_fns.len() && st.sums[si].bound_fns[p] != 0) {
+            fn_target[l] = st.sums[si].bound_fns[p];
+        }
+        if (summarize) {
+            ku_bs_set(mut entry_taint, l * w, p);
+            if (ku_is_slice_like(kir.types, kir.bodies[fi].locals[l].ty)) {
+                ku_bs_set(mut entry_taint, (nl + l) * w, np + 1 + p);
+            }
+        }
+    }
+    if (!summarize && ku_is_kernel_entry(kir.types, kir.bodies[fi])) {
+        ku_bs_set(mut entry_taint, np * w, 0);
+        ku_bs_set(mut entry_taint, np * w, lane_bit);
+    }
+
+    var wg_discovered = false;
+    for (phase in 0..2) {
+        let report = phase == 1;
+        if (report && summarize) { break; }
+        while (true) {
+            var changed = false;
+            for (bb in 0..nb) {
+                if (!st.sums[si].reach[bb]) { continue; }
+                if (bb == 0) {
+                    ku_bs_copy(mut cur, 0, entry_taint[..], 0, env_words);
+                } else {
+                    ku_bs_zero(mut cur, 0, env_words);
+                }
+                let p0 = st.sums[si].pred_off[bb] as usize;
+                let p1 = st.sums[si].pred_off[bb + 1] as usize;
+                for (pi in p0..p1) {
+                    let pbb = st.sums[si].preds[pi] as usize;
+                    _ = ku_bs_or(mut cur, 0, out_taint[..], pbb * env_words, env_words);
+                }
+                let bdiv_off = bb * w;
+
+                // Statements
+                for (st_i in kir.bodies[fi].blocks[bb].stmts) {
+                    if (st_i.kind is .Barrier) {
+                        if (summarize) {
+                            _ = ku_bs_or(mut req_acc, 0, block_div[..], bdiv_off, w);
+                        } else if (report && ku_bs_test(block_div[..], bdiv_off, 0)) {
+                            diags.error("non-uniform-workgroup-op", "workgroup barrier or reduction must execute in uniform workgroup control flow", st_i.span);
+                        }
+                        continue;
+                    }
+                    if let (.Assign(asgn) = st_i.kind) {
+                    ku_bs_zero(mut tmp, 0, w);
+                    ku_bs_zero(mut ret_et, 0, w);
+
+                    if (gpu_tile_op_from_rvalue(asgn.rvalue) != null) {
+                        let (astart, alen) = match (asgn.rvalue) {
+                            .GpuOp(go) => (go.args_start, go.args_len),
+                            .BuiltinCall(bc) => (bc.args_start, bc.args_len),
+                            _ => (0 as u32, 0 as u32),
+                        };
+                        if (summarize) {
+                            _ = ku_bs_or(mut req_sg_acc, 0, block_div[..], bdiv_off, w);
+                            for (oi in 0..(alen as usize)) {
+                                ku_bs_zero(mut tmp2, 0, w);
+                                ku_op_taint(kir.types, mut tmp2, 0, kir.bodies[fi], kir.bodies[fi].call_args[(astart as usize) + oi], cur[..], nl, w, false);
+                                _ = ku_bs_or(mut req_sg_acc, 0, tmp2[..], 0, w);
+                            }
+                        } else if (report) {
+                            if (ku_bs_test(block_div[..], bdiv_off, lane_bit)) {
+                                diags.error("non-uniform-workgroup-op", "cooperative tile operation must execute in subgroup-uniform control flow", st_i.span);
+                            } else {
+                                for (oi in 0..(alen as usize)) {
+                                    ku_bs_zero(mut tmp2, 0, w);
+                                    ku_op_taint(kir.types, mut tmp2, 0, kir.bodies[fi], kir.bodies[fi].call_args[(astart as usize) + oi], cur[..], nl, w, false);
+                                    if (ku_bs_test(tmp2[..], 0, lane_bit)) {
+                                        diags.error("non-uniform-workgroup-op", "cooperative tile operation operands must be subgroup-uniform", st_i.span);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        ku_bs_set(mut tmp, 0, 0);
+                    } else {
+                        match (asgn.rvalue) {
+                            .Use(u) => {
+                                ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], u.op, cur[..], nl, w, false);
+                                if (asgn.dst.base_kind == .Local && asgn.dst.nproj == 0 && (asgn.dst.base as usize) < nl) {
+                                    let spl = match (u.op) { .Copy(c) => c.place, .Move(mv) => mv.place, _ => KirPlace.local(KIR_LOCAL_NONE, TY_NONE) };
+                                    if (spl.base_kind == .Local && spl.nproj == 0 && (spl.base as usize) < nl) {
+                                        let sb = spl.base as usize;
+                                        let db = asgn.dst.base as usize;
+                                        if (ref_target[sb] != 0) {
+                                            let prev = ref_target[db];
+                                            ku_merge_target(mut ref_target[db], ref_target[sb], mut changed);
+                                            let nw = ref_target[db] != KU_MULTI_TARGET && (if (prev == 0) ref_whole[sb] else (ref_whole[db] && ref_whole[sb]));
+                                            if (ref_whole[db] != nw) { ref_whole[db] = nw; changed = true; }
+                                        }
+                                        if (fn_target[sb] != 0) {
+                                            ku_merge_target(mut fn_target[db], fn_target[sb], mut changed);
+                                        }
+                                    }
+                                }
+                            },
+                            .Binary(bin) => {
+                                ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], bin.lhs, cur[..], nl, w, false);
+                                ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], bin.rhs, cur[..], nl, w, false);
+                            },
+                            .Unary(un) => { ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], un.val, cur[..], nl, w, false); },
+                            .OptIsSome(o) => { ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], o.val, cur[..], nl, w, false); },
+                            .ErrIsErr(o) => { ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], o.val, cur[..], nl, w, false); },
+                            .Len(l) => { ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], l.op, cur[..], nl, w, false); },
+                            .Cast(c) => { ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], c.val, cur[..], nl, w, true); },
+                            .OptSome(o) => { ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], o.val, cur[..], nl, w, true); },
+                            .ErrOk(o) => { if let (v = o.val) { ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], v, cur[..], nl, w, true); } },
+                            .ErrFail(o) => { ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], o.err, cur[..], nl, w, true); },
+                            .Aggregate(ag) => {
+                                for (oi in 0..(ag.fields_len as usize)) {
+                                    ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], kir.bodies[fi].call_args[(ag.fields_start as usize) + oi], cur[..], nl, w, true);
+                                }
+                            },
+                            .EnumVariant(ev) => {
+                                for (oi in 0..(ev.fields_len as usize)) {
+                                    ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], kir.bodies[fi].call_args[(ev.fields_start as usize) + oi], cur[..], nl, w, true);
+                                }
+                            },
+                            .BuiltinCall(bc) => {
+                                for (oi in 0..(bc.args_len as usize)) {
+                                    ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], kir.bodies[fi].call_args[(bc.args_start as usize) + oi], cur[..], nl, w, false);
+                                }
+                            },
+                            .OptNull(_), .ZeroValue, .StrLit(_), .CStrLit(_), .BStrLit(_) => {},
+                            .FnValue(fv) => {
+                                if let (env_op = fv.env) {
+                                    ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], env_op, cur[..], nl, w, true);
+                                }
+                                if (asgn.dst.base_kind == .Local && asgn.dst.nproj == 0 && (asgn.dst.base as usize) < nl) {
+                                    if let (cf = ku_map_str_u32_get(st.name_to_fn, fv.fn_name)) {
+                                        ku_merge_target(mut fn_target[asgn.dst.base as usize], cf + 1, mut changed);
+                                    }
+                                }
+                            },
+                            .Ref(r) => {
+                                ku_place_taint_mode(kir.types, mut tmp, 0, kir.bodies[fi], r.place, cur[..], nl, w, true);
+                                if (asgn.dst.base_kind == .Local && asgn.dst.nproj == 0 && (asgn.dst.base as usize) < nl &&
+                                    r.place.base_kind == .Local && (r.place.base as usize) < nl) {
+                                    let rbase = r.place.base as usize;
+                                    let tgt = if (ref_target[rbase] != 0) ref_target[rbase] else r.place.base;
+                                    let whole = tgt != KU_MULTI_TARGET &&
+                                        ((r.place.nproj == 0 && ref_target[rbase] == 0) ||
+                                         (r.place.nproj == 1 && kir.bodies[fi].projs[r.place.first_proj as usize].kind == .Deref && ref_whole[rbase]));
+                                    let db = asgn.dst.base as usize;
+                                    let prev = ref_target[db];
+                                    ku_merge_target(mut ref_target[db], tgt, mut changed);
+                                    let nw = ref_target[db] != KU_MULTI_TARGET && (if (prev == 0) whole else (ref_whole[db] && whole));
+                                    if (ref_whole[db] != nw) { ref_whole[db] = nw; changed = true; }
+                                }
+                            },
+                            .Slice(sl) => {
+                                let is_wg_arr = sl.place.base_kind == .Local && sl.place.nproj == 0 &&
+                                    (sl.place.base as usize) < nl && kir.bodies[fi].locals[sl.place.base as usize].is_workgroup;
+                                if (!is_wg_arr) {
+                                    ku_place_taint_mode(kir.types, mut tmp, 0, kir.bodies[fi], sl.place, cur[..], nl, w, false);
+                                }
+                                if let (lo = sl.lo) { ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], lo, cur[..], nl, w, false); }
+                                if let (hi = sl.hi) { ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], hi, cur[..], nl, w, false); }
+                                if (asgn.dst.base_kind == .Local && asgn.dst.nproj == 0 && (asgn.dst.base as usize) < nl &&
+                                    sl.place.base_kind == .Local && (sl.place.base as usize) < nl) {
+                                    let sbase = sl.place.base as usize;
+                                    let tgt = if (ref_target[sbase] != 0) ref_target[sbase] else sl.place.base;
+                                    let db = asgn.dst.base as usize;
+                                    ku_merge_target(mut ref_target[db], tgt, mut changed);
+                                    if (ref_whole[db]) { ref_whole[db] = false; changed = true; }
+                                }
+                            },
+                            .Discriminant(d) => {
+                                ku_place_taint_mode(kir.types, mut tmp, 0, kir.bodies[fi], d.place, cur[..], nl, w, false);
+                            },
+                            .GpuOp(go) => {
+                                if (ku_is_wg_op(go.op)) {
+                                    if (summarize) {
+                                        _ = ku_bs_or(mut req_acc, 0, block_div[..], bdiv_off, w);
+                                    } else if (report && ku_bs_test(block_div[..], bdiv_off, 0)) {
+                                        diags.error("non-uniform-workgroup-op", "workgroup barrier or reduction must execute in uniform workgroup control flow", st_i.span);
+                                    }
+                                } else if (go.op == .SubgroupBarrier) {
+                                    if (summarize) {
+                                        _ = ku_bs_or(mut req_sg_acc, 0, block_div[..], bdiv_off, w);
+                                    } else if (report && ku_bs_test(block_div[..], bdiv_off, lane_bit)) {
+                                        diags.error("non-uniform-workgroup-op", "subgroup barrier must execute in subgroup-uniform control flow", st_i.span);
+                                    }
+                                } else if (!ku_is_uniform_op(go.op)) {
+                                    ku_bs_set(mut tmp, 0, 0);
+                                    if (ku_is_lane_varying_op(go.op)) {
+                                        ku_bs_set(mut tmp, 0, lane_bit);
+                                    }
+                                    if (go.op == .SubgroupBroadcast && go.args_len >= 2) {
+                                        ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], kir.bodies[fi].call_args[(go.args_start as usize) + 1], cur[..], nl, w, false);
+                                    }
+                                }
+                            },
+                            _ => {
+                                ku_bs_set(mut tmp, 0, 0);
+                                ku_bs_set(mut tmp, 0, lane_bit);
+                            },
+                        }
+                    }
+
+                    // Destination index taints + enclosing control dependence
+                    for (pi in 0..(asgn.dst.nproj as usize)) {
+                        let pr = kir.bodies[fi].projs[(asgn.dst.first_proj as usize) + pi];
+                        if (pr.kind == .Index && (pr.a as usize) < nl) {
+                            _ = ku_bs_or(mut tmp, 0, cur[..], (pr.a as usize) * w, w);
+                        }
+                    }
+                    _ = ku_bs_or(mut tmp, 0, block_div[..], bdiv_off, w);
+
+                    if (asgn.dst.base_kind == .Local && (asgn.dst.base as usize) < nl) {
+                        let base = asgn.dst.base as usize;
+                        let has_single_rt = ref_target[base] != 0 && ref_target[base] != KU_MULTI_TARGET;
+                        let whole_deref = asgn.dst.nproj == 1 &&
+                            kir.bodies[fi].projs[asgn.dst.first_proj as usize].kind == .Deref &&
+                            ref_whole[base] && has_single_rt;
+                        if (asgn.dst.nproj == 0) {
+                            ku_bs_copy(mut cur, base * w, tmp[..], 0, w);
+                            if (ku_is_slice_like(kir.types, kir.bodies[fi].locals[base].ty)) {
+                                let edst_off = (nl + base) * w;
+                                var copied_elem = false;
+                                if let (.Use(u) = asgn.rvalue) {
+                                    let spl = match (u.op) { .Copy(c) => c.place, .Move(mv) => mv.place, _ => KirPlace.local(KIR_LOCAL_NONE, TY_NONE) };
+                                    if (spl.base_kind == .Local && spl.nproj == 0 && (spl.base as usize) < nl &&
+                                        ku_is_slice_like(kir.types, kir.bodies[fi].locals[spl.base as usize].ty)) {
+                                        ku_bs_copy_self(mut cur, edst_off, (nl + (spl.base as usize)) * w, w);
+                                        copied_elem = true;
+                                    }
+                                } else if let (.Slice(sl) = asgn.rvalue) {
+                                    if (sl.place.base_kind == .Local && (sl.place.base as usize) < nl) {
+                                        let sb = sl.place.base as usize;
+                                        let src_off = if (ku_is_slice_like(kir.types, kir.bodies[fi].locals[sb].ty)) (nl + sb) * w else sb * w;
+                                        ku_bs_copy_self(mut cur, edst_off, src_off, w);
+                                        copied_elem = true;
+                                    }
+                                }
+                                if (!copied_elem) {
+                                    ku_bs_copy(mut cur, edst_off, tmp[..], 0, w);
+                                }
+                            }
+                        } else if (whole_deref) {
+                            let tgt = ref_target[base] as usize;
+                            ku_bs_copy(mut cur, tgt * w, tmp[..], 0, w);
+                        } else if (ku_is_slice_like(kir.types, kir.bodies[fi].locals[base].ty)) {
+                            _ = ku_bs_or(mut cur, (nl + base) * w, tmp[..], 0, w);
+                            if (has_single_rt && (ref_target[base] as usize) != base &&
+                                ku_is_slice_like(kir.types, kir.bodies[fi].locals[ref_target[base] as usize].ty)) {
+                                _ = ku_bs_or(mut cur, (nl + (ref_target[base] as usize)) * w, tmp[..], 0, w);
+                            }
+                        } else {
+                            _ = ku_bs_or(mut cur, base * w, tmp[..], 0, w);
+                            if (has_single_rt && (ref_target[base] as usize) != base) {
+                                _ = ku_bs_or(mut cur, (ref_target[base] as usize) * w, tmp[..], 0, w);
+                            }
+                        }
+                    }
+                    }
+                }
+
+                // Call / CallIndirect terminators
+                var call_handled = false;
+                var call_is_direct = false;
+                var call_callee_fn: u32 = 0;
+                var call_callee_op = KirOperand.ConstBool{ val = false };
+                var call_args_start: u32 = 0;
+                var call_args_len: u32 = 0;
+                var call_dst = KirPlace.local(KIR_LOCAL_NONE, TY_NONE);
+                var call_span = Span{ file = 0, start = 0, len = 0 };
+                match (kir.bodies[fi].blocks[bb].term) {
+                    .Call(cl) => {
+                        call_handled = true;
+                        call_is_direct = cl.callee_extern == null;
+                        call_callee_fn = cl.callee_fn;
+                        call_args_start = cl.args_start;
+                        call_args_len = cl.args_len;
+                        call_dst = cl.dst;
+                        call_span = cl.span;
+                    },
+                    .CallIndirect(cl) => {
+                        call_handled = true;
+                        call_is_direct = false;
+                        call_callee_op = cl.callee;
+                        call_args_start = cl.args_start;
+                        call_args_len = cl.args_len;
+                        call_dst = cl.dst;
+                        call_span = cl.span;
+                    },
+                    _ => {},
+                }
+                if (call_handled) {
+                    let nargs = call_args_len as usize;
+                    var arg_t = List[u64].with_capacity(nargs * w);
+                    var arg_et = List[u64].with_capacity(nargs * w);
+                    for (_ in 0..(nargs * w)) { arg_t.push(0); arg_et.push(0); }
+                    ku_bs_zero(mut tmp, 0, w);
+                    ku_bs_zero(mut tmp2, 0, w);
+                    ku_bs_zero(mut ret_et, 0, w);
+                    var has_ret_et = false;
+
+                    for (ai in 0..nargs) {
+                        let aop = kir.bodies[fi].call_args[(call_args_start as usize) + ai];
+                        ku_op_taint(kir.types, mut arg_t, ai * w, kir.bodies[fi], aop, cur[..], nl, w, false);
+                        ku_bs_copy(mut arg_et, ai * w, arg_t[..], ai * w, w);
+                        let apl = match (aop) { .Copy(c) => c.place, .Move(mv) => mv.place, _ => KirPlace.local(KIR_LOCAL_NONE, TY_NONE) };
+                        if (apl.base_kind == .Local && apl.nproj == 0 && (apl.base as usize) < nl &&
+                            ku_is_slice_like(kir.types, kir.bodies[fi].locals[apl.base as usize].ty)) {
+                            _ = ku_bs_or(mut arg_et, ai * w, cur[..], (nl + (apl.base as usize)) * w, w);
+                        }
+                        _ = ku_bs_or(mut tmp2, 0, arg_et[..], ai * w, w);
+                    }
+
+                    var base_csi: i32 = -1;
+                    if (call_is_direct && (call_callee_fn as usize) < st.fn_to_sum.len()) {
+                        base_csi = st.fn_to_sum[call_callee_fn as usize];
+                    } else if (!call_is_direct) {
+                        let cpl = match (call_callee_op) { .Copy(c) => c.place, .Move(mv) => mv.place, _ => KirPlace.local(KIR_LOCAL_NONE, TY_NONE) };
+                        if (cpl.base_kind == .Local && (cpl.base as usize) < nl) {
+                            let ft = fn_target[cpl.base as usize];
+                            if (ft != 0 && ft != KU_MULTI_TARGET && ((ft - 1) as usize) < st.fn_to_sum.len()) {
+                                base_csi = st.fn_to_sum[(ft - 1) as usize];
+                            }
+                        }
+                    }
+
+                    var csi = base_csi;
+                    if (base_csi >= 0 && (base_csi as usize) < st.sums.len()) {
+                        let cfi = st.sums[base_csi as usize].fn_idx as usize;
+                        let cnp = kir.bodies[cfi].num_params as usize;
+                        let arg_off: usize = if (kir.bodies[cfi].param_locals.len() > 0) 1 else 0;
+                        var has_bf = false;
+                        var bf = List[u32].with_capacity(cnp + 1);
+                        for (_ in 0..(cnp + 1)) { bf.push(0); }
+                        for (ai in 0..nargs) {
+                            if (ai + 1 + arg_off > cnp) { break; }
+                            let aop = kir.bodies[fi].call_args[(call_args_start as usize) + ai];
+                            let apl = match (aop) { .Copy(c) => c.place, .Move(mv) => mv.place, _ => KirPlace.local(KIR_LOCAL_NONE, TY_NONE) };
+                            if (apl.base_kind == .Local && (apl.base as usize) < nl &&
+                                fn_target[apl.base as usize] != 0 && fn_target[apl.base as usize] != KU_MULTI_TARGET) {
+                                bf[ai + 1 + arg_off] = fn_target[apl.base as usize];
+                                has_bf = true;
+                            }
+                        }
+                        if (has_bf) {
+                            csi = ku_get_or_add_spec(mut st, base_csi as usize, bf[..]) as i32;
+                        }
+                    }
+
+                    if (csi >= 0 && (csi as usize) < st.sums.len()) {
+                        let csu = csi as usize;
+                        let cfi = st.sums[csu].fn_idx as usize;
+                        let cnp = kir.bodies[cfi].num_params as usize;
+                        let cw = st.sums[csu].w;
+                        let arg_off: usize = if (kir.bodies[cfi].param_locals.len() > 0) 1 else 0;
+                        var env_t = List[u64].with_capacity(w);
+                        for (_ in 0..w) { env_t.push(0); }
+                        if (arg_off != 0 && !call_is_direct) {
+                            ku_op_taint(kir.types, mut env_t, 0, kir.bodies[fi], call_callee_op, cur[..], nl, w, true);
+                        }
+                        let csid = kir.bodies[cfi].sym_id;
+                        let cname = if (csid != SYM_NONE && (csid as usize) < checked.syms.len()) checked.syms[csid as usize].name else "<fn>";
+
+                        if (st.sums[csu].has_wg) {
+                            if (!st.sums[si].has_wg) { st.sums[si].has_wg = true; wg_discovered = true; }
+                            if (summarize) {
+                                _ = ku_bs_or(mut req_acc, 0, block_div[..], bdiv_off, w);
+                                if (st.sums[csu].has_bound_fns && ku_bs_test(st.sums[csu].req_uniform[..], 0, 0)) {
+                                    ku_bs_set(mut req_acc, 0, 0);
+                                }
+                                if (arg_off != 0 && ku_bs_test(st.sums[csu].req_uniform[..], 0, 1)) {
+                                    _ = ku_bs_or(mut req_acc, 0, env_t[..], 0, w);
+                                }
+                                for (ai in 0..nargs) {
+                                    let cp = ai + 1 + arg_off;
+                                    if (cp > cnp) { break; }
+                                    if (ku_bs_test(st.sums[csu].req_uniform[..], 0, cp)) {
+                                        _ = ku_bs_or(mut req_acc, 0, arg_t[..], ai * w, w);
+                                    }
+                                    if (ku_bs_test(st.sums[csu].req_uniform[..], 0, cnp + 1 + cp)) {
+                                        _ = ku_bs_or(mut req_acc, 0, arg_et[..], ai * w, w);
+                                    }
+                                }
+                            } else if (report) {
+                                if (ku_bs_test(block_div[..], bdiv_off, 0)) {
+                                    diags.error("non-uniform-workgroup-op", fmt.str("call to kernel function `{}` containing a workgroup collective must be in uniform workgroup control flow", cname), call_span);
+                                } else if (st.sums[csu].has_bound_fns && ku_bs_test(st.sums[csu].req_uniform[..], 0, 0)) {
+                                    diags.error("non-uniform-workgroup-op", fmt.str("callback passed to kernel function `{}` executes a workgroup collective in non-uniform control flow", cname), call_span);
+                                } else if (arg_off != 0 && ku_bs_test(st.sums[csu].req_uniform[..], 0, 1) && ku_bs_test(env_t[..], 0, 0)) {
+                                    diags.error("non-uniform-workgroup-op", "closure capture used in workgroup collective control flow must be workgroup-uniform", call_span);
+                                } else {
+                                    for (ai in 0..nargs) {
+                                        let cp = ai + 1 + arg_off;
+                                        if (cp > cnp) { break; }
+                                        if ((ku_bs_test(st.sums[csu].req_uniform[..], 0, cp) && ku_bs_test(arg_t[..], ai * w, 0)) ||
+                                            (ku_bs_test(st.sums[csu].req_uniform[..], 0, cnp + 1 + cp) && ku_bs_test(arg_et[..], ai * w, 0))) {
+                                            diags.error("non-uniform-workgroup-op", fmt.str("argument {} to kernel function `{}` must be workgroup-uniform", ai + 1, cname), call_span);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (st.sums[csu].has_tile) {
+                            if (!st.sums[si].has_tile) { st.sums[si].has_tile = true; wg_discovered = true; }
+                            if (summarize) {
+                                _ = ku_bs_or(mut req_sg_acc, 0, block_div[..], bdiv_off, w);
+                                if (st.sums[csu].has_bound_fns && ku_bs_test(st.sums[csu].req_sg_uniform[..], 0, cnp + 1)) {
+                                    ku_bs_set(mut req_sg_acc, 0, lane_bit);
+                                }
+                                if (arg_off != 0 && ku_bs_test(st.sums[csu].req_sg_uniform[..], 0, 1)) {
+                                    _ = ku_bs_or(mut req_sg_acc, 0, env_t[..], 0, w);
+                                }
+                                for (ai in 0..nargs) {
+                                    let cp = ai + 1 + arg_off;
+                                    if (cp > cnp) { break; }
+                                    if (ku_bs_test(st.sums[csu].req_sg_uniform[..], 0, cp)) {
+                                        _ = ku_bs_or(mut req_sg_acc, 0, arg_t[..], ai * w, w);
+                                    }
+                                    if (ku_bs_test(st.sums[csu].req_sg_uniform[..], 0, cnp + 1 + cp)) {
+                                        _ = ku_bs_or(mut req_sg_acc, 0, arg_et[..], ai * w, w);
+                                    }
+                                }
+                            } else if (report) {
+                                if (ku_bs_test(block_div[..], bdiv_off, lane_bit)) {
+                                    diags.error("non-uniform-workgroup-op", fmt.str("call to kernel function `{}` containing a cooperative tile operation must be in subgroup-uniform control flow", cname), call_span);
+                                } else if (st.sums[csu].has_bound_fns && ku_bs_test(st.sums[csu].req_sg_uniform[..], 0, cnp + 1)) {
+                                    diags.error("non-uniform-workgroup-op", fmt.str("callback passed to kernel function `{}` executes a cooperative tile operation in non-uniform subgroup control flow", cname), call_span);
+                                } else if (arg_off != 0 && ku_bs_test(st.sums[csu].req_sg_uniform[..], 0, 1) && ku_bs_test(env_t[..], 0, lane_bit)) {
+                                    diags.error("non-uniform-workgroup-op", "closure capture used in cooperative tile control flow must be subgroup-uniform", call_span);
+                                } else {
+                                    for (ai in 0..nargs) {
+                                        let cp = ai + 1 + arg_off;
+                                        if (cp > cnp) { break; }
+                                        if ((ku_bs_test(st.sums[csu].req_sg_uniform[..], 0, cp) && ku_bs_test(arg_t[..], ai * w, lane_bit)) ||
+                                            (ku_bs_test(st.sums[csu].req_sg_uniform[..], 0, cnp + 1 + cp) && ku_bs_test(arg_et[..], ai * w, lane_bit))) {
+                                            diags.error("non-uniform-workgroup-op", fmt.str("argument {} to kernel function `{}` must be subgroup-uniform", ai + 1, cname), call_span);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Propagate writes through writable params
+                        for (ai in 0..nargs) {
+                            let cp = ai + 1 + arg_off;
+                            if (cp > cnp || cp >= st.sums[csu].param_out_valid.len() || !st.sums[csu].param_out_valid[cp]) { continue; }
+                            let aop = kir.bodies[fi].call_args[(call_args_start as usize) + ai];
+                            let apl = match (aop) { .Copy(c) => c.place, .Move(mv) => mv.place, _ => KirPlace.local(KIR_LOCAL_NONE, TY_NONE) };
+                            if (apl.base_kind != .Local || (apl.base as usize) >= nl) { continue; }
+                            let abase = apl.base as usize;
+                            let rt = ref_target[abase];
+                            if (rt == KU_MULTI_TARGET) { continue; }
+                            let tgt = if (rt != 0) (rt as usize) else abase;
+                            let om_off = cp * cw;
+                            let clid = ku_param_local(kir.bodies[cfi], cp);
+                            let c_by_ptr = clid < kir.bodies[cfi].locals.len() && kir.bodies[cfi].locals[clid].by_pointer;
+                            let preserves_in = ku_bs_test(st.sums[csu].param_out[..], om_off, cp);
+                            let can_kill = !preserves_in && c_by_ptr && ref_whole[abase];
+                            ku_bs_copy(mut out_t, 0, block_div[..], bdiv_off, w);
+                            if (ku_bs_test(st.sums[csu].param_out[..], om_off, 0)) { ku_bs_set(mut out_t, 0, 0); }
+                            if (ku_bs_test(st.sums[csu].param_out[..], om_off, cnp + 1)) { ku_bs_set(mut out_t, 0, lane_bit); }
+                            if (arg_off != 0 && ku_bs_test(st.sums[csu].param_out[..], om_off, 1)) { _ = ku_bs_or(mut out_t, 0, env_t[..], 0, w); }
+                            for (j in 0..nargs) {
+                                let jp = j + 1 + arg_off;
+                                if (jp > cnp) { break; }
+                                if (ku_bs_test(st.sums[csu].param_out[..], om_off, jp)) { _ = ku_bs_or(mut out_t, 0, arg_t[..], j * w, w); }
+                                if (ku_bs_test(st.sums[csu].param_out[..], om_off, cnp + 1 + jp)) { _ = ku_bs_or(mut out_t, 0, arg_et[..], j * w, w); }
+                            }
+                            let slice_out = !c_by_ptr && ku_is_slice_like(kir.types, kir.bodies[fi].locals[tgt].ty);
+                            let dst_off = (if (slice_out) (nl + tgt) else tgt) * w;
+                            if (can_kill) {
+                                ku_bs_copy(mut cur, dst_off, out_t[..], 0, w);
+                            } else {
+                                _ = ku_bs_or(mut cur, dst_off, out_t[..], 0, w);
+                                _ = ku_bs_or(mut cur, dst_off, if (slice_out) arg_et[..] else arg_t[..], ai * w, w);
+                            }
+                        }
+
+                        // Return value taint
+                        if (ku_bs_test(st.sums[csu].ret_taint[..], 0, 0)) { ku_bs_set(mut tmp, 0, 0); }
+                        if (ku_bs_test(st.sums[csu].ret_taint[..], 0, cnp + 1)) { ku_bs_set(mut tmp, 0, lane_bit); }
+                        if (arg_off != 0 && ku_bs_test(st.sums[csu].ret_taint[..], 0, 1)) { _ = ku_bs_or(mut tmp, 0, env_t[..], 0, w); }
+                        for (j in 0..nargs) {
+                            let jp = j + 1 + arg_off;
+                            if (jp > cnp) { break; }
+                            if (ku_bs_test(st.sums[csu].ret_taint[..], 0, jp)) { _ = ku_bs_or(mut tmp, 0, arg_t[..], j * w, w); }
+                            if (ku_bs_test(st.sums[csu].ret_taint[..], 0, cnp + 1 + jp)) { _ = ku_bs_or(mut tmp, 0, arg_et[..], j * w, w); }
+                        }
+                        if (kir.bodies[cfi].locals.len() > 0 && ku_is_slice_like(kir.types, kir.bodies[cfi].locals[0].ty)) {
+                            has_ret_et = true;
+                            ku_bs_copy(mut ret_et, 0, tmp[..], 0, w);
+                            if (ku_bs_test(st.sums[csu].ret_elem_taint[..], 0, 0)) { ku_bs_set(mut ret_et, 0, 0); }
+                            if (ku_bs_test(st.sums[csu].ret_elem_taint[..], 0, cnp + 1)) { ku_bs_set(mut ret_et, 0, lane_bit); }
+                            if (arg_off != 0 && ku_bs_test(st.sums[csu].ret_elem_taint[..], 0, 1)) { _ = ku_bs_or(mut ret_et, 0, env_t[..], 0, w); }
+                            for (j in 0..nargs) {
+                                let jp = j + 1 + arg_off;
+                                if (jp > cnp) { break; }
+                                if (ku_bs_test(st.sums[csu].ret_elem_taint[..], 0, jp)) { _ = ku_bs_or(mut ret_et, 0, arg_t[..], j * w, w); }
+                                if (ku_bs_test(st.sums[csu].ret_elem_taint[..], 0, cnp + 1 + jp)) { _ = ku_bs_or(mut ret_et, 0, arg_et[..], j * w, w); }
+                            }
+                        }
+                    } else {
+                        if (!call_is_direct) {
+                            ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], call_callee_op, cur[..], nl, w, true);
+                            ku_bs_set(mut tmp, 0, 0);
+                            ku_bs_set(mut tmp, 0, lane_bit);
+                        }
+                        _ = ku_bs_or(mut tmp, 0, tmp2[..], 0, w);
+                        for (ai in 0..nargs) {
+                            let aop = kir.bodies[fi].call_args[(call_args_start as usize) + ai];
+                            let apl = match (aop) { .Copy(c) => c.place, .Move(mv) => mv.place, _ => KirPlace.local(KIR_LOCAL_NONE, TY_NONE) };
+                            if (apl.base_kind == .Local && (apl.base as usize) < nl) {
+                                let rt = ref_target[apl.base as usize];
+                                if (rt != 0 && rt != KU_MULTI_TARGET) {
+                                    let slice_out = ku_is_slice_like(kir.types, kir.bodies[fi].locals[rt as usize].ty);
+                                    let dst_off = (if (slice_out) (nl + (rt as usize)) else (rt as usize)) * w;
+                                    _ = ku_bs_or(mut cur, dst_off, tmp[..], 0, w);
+                                    _ = ku_bs_or(mut cur, dst_off, block_div[..], bdiv_off, w);
+                                }
+                            }
+                        }
+                    }
+
+                    _ = ku_bs_or(mut tmp, 0, block_div[..], bdiv_off, w);
+                    if (call_dst.base_kind == .Local && call_dst.nproj == 0 && (call_dst.base as usize) < nl) {
+                        let db = call_dst.base as usize;
+                        ku_bs_copy(mut cur, db * w, tmp[..], 0, w);
+                        if (ku_is_slice_like(kir.types, kir.bodies[fi].locals[db].ty)) {
+                            let edst_off = (nl + db) * w;
+                            if (has_ret_et) {
+                                ku_bs_copy(mut cur, edst_off, ret_et[..], 0, w);
+                                _ = ku_bs_or(mut cur, edst_off, tmp[..], 0, w);
+                            } else {
+                                ku_bs_copy(mut cur, edst_off, tmp[..], 0, w);
+                            }
+                        }
+                    }
+                }
+
+                if (!report) {
+                    let bout_off = bb * env_words;
+                    var out_diff = false;
+                    for (k in 0..env_words) {
+                        if (out_taint[bout_off + k] != cur[k]) { out_taint[bout_off + k] = cur[k]; out_diff = true; }
+                    }
+                    if (out_diff) { changed = true; }
+                    if let (.Branch(br) = kir.bodies[fi].blocks[bb].term) {
+                        ku_bs_zero(mut tmp, 0, w);
+                        ku_op_taint(kir.types, mut tmp, 0, kir.bodies[fi], br.cond, cur[..], nl, w, false);
+                        _ = ku_bs_or(mut tmp, 0, block_div[..], bdiv_off, w);
+                        if (ku_bs_nonzero(tmp[..], 0, w)) {
+                            let stop = st.sums[si].ipdom[bb];
+                            let ss = [2]u32{ br.true_bb, br.false_bb };
+                            for (j in 0..2 as usize) {
+                                var cur_b = ss[j];
+                                var step: usize = 0;
+                                while ((cur_b as usize) < nb && cur_b != stop && step < nb) {
+                                    if (ku_bs_or(mut block_div, (cur_b as usize) * w, tmp[..], 0, w)) { changed = true; }
+                                    cur_b = st.sums[si].ipdom[cur_b as usize];
+                                    step += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (report || !changed) { break; }
+        }
+    }
+
+    for (bb in 0..nb) {
+        let bdiv_off = bb * w;
+        var sg_u = true;
+        if (!summarize) {
+            sg_u = !ku_bs_test(block_div[..], bdiv_off, lane_bit);
+        } else {
+            for (wi in 0..w) {
+                if (block_div[bdiv_off + wi] != 0) { sg_u = false; break; }
+            }
+        }
+        kir.bodies[fi].blocks[bb].sg_uniform = sg_u;
+    }
+
+    if (!summarize) { return false; }
+
+    var sum_changed = wg_discovered;
+    for (bb in 0..nb) {
+        if (!st.sums[si].reach[bb] || !(kir.bodies[fi].blocks[bb].term is .Return)) { continue; }
+        let bout_off = bb * env_words;
+        if (nl > 0) {
+            if (ku_bs_or(mut st.sums[si].ret_taint, 0, out_taint[..], bout_off, w)) { sum_changed = true; }
+            if (ku_is_slice_like(kir.types, kir.bodies[fi].locals[0].ty)) {
+                if (ku_bs_or(mut st.sums[si].ret_elem_taint, 0, out_taint[..], bout_off + nl * w, w)) { sum_changed = true; }
+            }
+        }
+        for (p in 1..(np + 1)) {
+            let lid = ku_param_local(kir.bodies[fi], p);
+            if (lid >= nl || p >= st.sums[si].param_out_valid.len() || !st.sums[si].param_out_valid[p]) { continue; }
+            let slice_p = !kir.bodies[fi].locals[lid].by_pointer && ku_is_slice_like(kir.types, kir.bodies[fi].locals[lid].ty);
+            let src_off = bout_off + (if (slice_p) (nl + lid) else lid) * w;
+            ku_bs_copy(mut tmp, 0, out_taint[..], src_off, w);
+            if (!kir.bodies[fi].locals[lid].by_pointer) { ku_bs_set(mut tmp, 0, p); }
+            if (ku_bs_or(mut st.sums[si].param_out, p * w, tmp[..], 0, w)) { sum_changed = true; }
+        }
+    }
+    if (st.sums[si].has_wg) {
+        if (!st.sums[si].has_bound_fns) {
+            ku_bs_clr(mut req_acc, 0, 0);
+            ku_bs_clr(mut req_acc, 0, lane_bit);
+        }
+        if (ku_bs_or(mut st.sums[si].req_uniform, 0, req_acc[..], 0, w)) { sum_changed = true; }
+    }
+    if (st.sums[si].has_tile) {
+        if (!st.sums[si].has_bound_fns) {
+            ku_bs_clr(mut req_sg_acc, 0, 0);
+            ku_bs_clr(mut req_sg_acc, 0, lane_bit);
+        }
+        if (ku_bs_or(mut st.sums[si].req_sg_uniform, 0, req_sg_acc[..], 0, w)) { sum_changed = true; }
+    }
+    return sum_changed;
+}
+
+pub fn kir_check_uniformity(kir: mut KirModule, checked: CheckedProgram, diags: mut DiagBag) {
+    let n_bodies = kir.bodies.len();
+    if (n_bodies == 0) { return; }
+
+    var st = KuState{
+        sums = List[KuFnSum].new(),
+        fn_to_sum = List[i32].with_capacity(n_bodies),
+        name_to_fn = Map[str, u32].new(),
+    };
+    for (_ in 0..n_bodies) { st.fn_to_sum.push(-1); }
+
+    for (fi in 0..n_bodies) {
+        _ = st.name_to_fn.insert(kir.bodies[fi].name, fi as u32);
+        let sid = kir.bodies[fi].sym_id;
+        let is_kern = sid != SYM_NONE && (sid as usize) < checked.syms.len() && (checked.syms[sid as usize].fn_mods & FN_MOD_KERNEL) != 0;
+        let is_closure = kir.bodies[fi].param_locals.len() > 0;
+        if (!is_kern && !is_closure) { continue; }
+        let np = kir.bodies[fi].num_params as usize;
+        let w = ku_words(2 * np + 2);
+        let (reach, ipdom, pred_off, preds) = ku_compute_pdom_and_preds(kir.bodies[fi]);
+        var has_wg = false;
+        var has_tile = false;
+        var has_geom = false;
+        for (bb in 0..kir.bodies[fi].blocks.len()) {
+            if (!reach[bb]) { continue; }
+            for (st_i in kir.bodies[fi].blocks[bb].stmts) {
+                if (st_i.kind is .Barrier) { has_wg = true; }
+                if let (.Assign(a) = st_i.kind) {
+                    if (gpu_tile_op_from_rvalue(a.rvalue) != null) {
+                        has_tile = true;
+                        has_geom = true;
+                    }
+                    if let (.GpuOp(go) = a.rvalue) {
+                        if (ku_is_wg_op(go.op)) { has_wg = true; }
+                        if (go.op == .SubgroupBarrier) { has_tile = true; }
+                        if (go.op.is_geometry()) { has_geom = true; }
+                    }
+                }
+            }
+        }
+        kir.bodies[fi].explicit_geometry = kir.bodies[fi].explicit_geometry || has_geom;
+
+        var sum = KuFnSum{
+            fn_idx = fi as u32,
+            w = w,
+            has_wg = has_wg,
+            has_tile = has_tile,
+            bound_fns = List[u32].new(),
+            req_uniform = List[u64].with_capacity(w),
+            req_sg_uniform = List[u64].with_capacity(w),
+            ret_taint = List[u64].with_capacity(w),
+            ret_elem_taint = List[u64].with_capacity(w),
+            param_out_valid = List[bool].with_capacity(np + 1),
+            param_out = List[u64].with_capacity((np + 1) * w),
+            reach = move reach,
+            ipdom = move ipdom,
+            pred_off = move pred_off,
+            preds = move preds,
+        };
+        for (_ in 0..w) { sum.req_uniform.push(0); sum.req_sg_uniform.push(0); sum.ret_taint.push(0); sum.ret_elem_taint.push(0); }
+        sum.param_out_valid.push(false);
+        for (p in 1..(np + 1)) {
+            let lid = ku_param_local(kir.bodies[fi], p);
+            let wr = lid < kir.bodies[fi].locals.len() && ku_is_writable_param(kir.types, kir.bodies[fi], lid);
+            sum.param_out_valid.push(wr);
+        }
+        for (_ in 0..((np + 1) * w)) { sum.param_out.push(0); }
+        let idx = st.sums.len() as i32;
+        st.sums.push(move sum);
+        st.fn_to_sum[fi] = idx;
+    }
+
+    if (st.sums.len() == 0) { return; }
+
+    // 0. Propagate `explicit_geometry` transitively across direct calls & closure values.
+    var gchanged = true;
+    while (gchanged) {
+        gchanged = false;
+        for (i in 0..st.sums.len()) {
+            let fi = st.sums[i].fn_idx as usize;
+            if (kir.bodies[fi].explicit_geometry) { continue; }
+            for (bb in 0..kir.bodies[fi].blocks.len()) {
+                if (kir.bodies[fi].explicit_geometry) { break; }
+                for (st_i in kir.bodies[fi].blocks[bb].stmts) {
+                    if let (.Assign(a) = st_i.kind) {
+                        if let (.FnValue(fv) = a.rvalue) {
+                            if let (cf = ku_map_str_u32_get(st.name_to_fn, fv.fn_name)) {
+                                if (kir.bodies[cf as usize].explicit_geometry) {
+                                    kir.bodies[fi].explicit_geometry = true;
+                                    gchanged = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (kir.bodies[fi].explicit_geometry) { break; }
+                if let (.Call(cl) = kir.bodies[fi].blocks[bb].term) {
+                    if (cl.callee_extern == null && (cl.callee_fn as usize) < n_bodies && kir.bodies[cl.callee_fn as usize].explicit_geometry) {
+                        kir.bodies[fi].explicit_geometry = true;
+                        gchanged = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Compute interprocedural summaries to fixpoint.
+    let base_count = st.sums.len();
+    while (true) {
+        var changed = false;
+        st.added_spec = false;
+        for (i in 0..st.sums.len()) {
+            if (ku_analyze_body(mut st, mut kir, checked, i, true, mut diags)) { changed = true; }
+        }
+        if (!changed && !st.added_spec) { break; }
+    }
+
+    // 2. Verify every base kernel body containing or calling a workgroup collective or tile op.
+    for (i in 0..base_count) {
+        let fi = st.sums[i].fn_idx as usize;
+        let sid = kir.bodies[fi].sym_id;
+        if (sid == SYM_NONE || (sid as usize) >= checked.syms.len() || (checked.syms[sid as usize].fn_mods & FN_MOD_KERNEL) == 0) { continue; }
+        if (!st.sums[i].has_wg && !st.sums[i].has_tile) { continue; }
+        _ = ku_analyze_body(mut st, mut kir, checked, i, false, mut diags);
+    }
+}
+
+pub fn check_kernel_uniformity_for_checked(prog: Program, checked: mut CheckedProgram, diags: mut DiagBag) {
+    var has_kernel = false;
+    for (s in checked.syms) {
+        if ((s.fn_mods & FN_MOD_KERNEL) != 0) { has_kernel = true; break; }
+    }
+    if (!has_kernel) { return; }
+    if (checked.body_order.len() == 0) {
+        for (si, s in checked.syms) {
+            if (s.kind == .Fn && (s.fn_mods & FN_MOD_KERNEL) != 0 && s.gen_param_len + s.method_gen_param_len == 0) {
+                checked.body_order.push(si as u32);
+            }
+        }
+        checked.host_count = checked.body_order.len();
+    }
+    var kir = lower_program_to_kir(prog, checked) catch { return; };
+    kir_check_uniformity(mut kir, checked, mut diags);
+}
