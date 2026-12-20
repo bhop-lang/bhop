@@ -527,12 +527,12 @@ static void fmt_int(bhop_fmt *f, bool neg, bhop_u128 mag)
     pad_out(f, neg ? "-" : sp->plus ? "+" : "", prefix, buf + n, sizeof buf - n, true, true);
 }
 
-void bhop_fmt_i128(bhop_fmt *f, bhop_i128 v)
+BHOP_RT_WEAK void bhop_fmt_i128(bhop_fmt *f, bhop_i128 v)
 {
     fmt_int(f, v < 0, v < 0 ? (bhop_u128)0 - (bhop_u128)v : (bhop_u128)v);
 }
 
-void bhop_fmt_u128(bhop_fmt *f, bhop_u128 v)
+BHOP_RT_WEAK void bhop_fmt_u128(bhop_fmt *f, bhop_u128 v)
 {
     fmt_int(f, false, v);
 }
