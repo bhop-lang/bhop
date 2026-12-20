@@ -240,6 +240,11 @@ BHOP_RT_WEAK _Noreturn void bhop_exit(int status)
 int bhop_argc;
 char **bhop_argv;
 
+#ifdef __linux__
+extern char **environ;
+BHOP_RT_WEAK char **bhop_rt_environ(void) { return environ; }
+#endif
+
 #ifndef BHOP_RT_NO_MAIN
 int main(int argc, char **argv)
 {
