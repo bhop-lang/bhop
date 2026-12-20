@@ -113,6 +113,16 @@ void *bhop_rt_cur_ts(void)
     return (void *)rt_ts();
 }
 
+void *bhop_rt_ensure_ts(void)
+{
+    rt_tstate *ts = rt_ts();
+    if (!ts) {
+        (void)self_task();
+        ts = rt_ts();
+    }
+    return (void *)ts;
+}
+
 /* The limit is read from the block; rt_limit_set changes it there and in
  * the thread's slot bhop_slimit, which generated code reads. */
 #define bhop_stack_limit (bhop_ts()->stack_limit)
@@ -1066,7 +1076,7 @@ static void par_pool_init(void)
     par_nworkers = started;
 }
 
-void bhop_par_for(size_t count, bhop_par_fn fn, void *ctx)
+BHOP_RT_WEAK void bhop_par_for(size_t count, bhop_par_fn fn, void *ctx)
 {
     if (count == 0)
         return;

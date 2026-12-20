@@ -997,7 +997,7 @@ static void task_unref(bhop_task *t);
 
 #include "rt_frame.c"
 
-void bhop_frec_ref(void *p)
+BHOP_RT_WEAK void bhop_frec_ref(void *p)
 {
     bhop_ref_reap(*(void **)p);
 }
@@ -1177,7 +1177,7 @@ static void rt_safe_point(void)
 /* A task on a worker goes to the end of its worker's queue; one that
  * owns its thread, or must keep it (C frames under it), gives up the CPU
  * to any ready thread. Then it checks for a stop (11.1). */
-void bhop_yield(void)
+BHOP_RT_WEAK void bhop_yield(void)
 {
     rt_safe_point();
     sched_yield();
@@ -1276,7 +1276,7 @@ static void *aligned_copy(const void *p, size_t size, size_t align)
 
 /* Linked native objects can have distinct initializer images. Keep their
  * instances on the task so a suspended task can resume on another worker. */
-void *bhop_native_task_locals(const void *image, size_t size, size_t align)
+BHOP_RT_WEAK void *bhop_native_task_locals(const void *image, size_t size, size_t align)
 {
     rt_tstate *ts = rt_ts();
     if (!ts) {
