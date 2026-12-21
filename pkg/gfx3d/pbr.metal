@@ -330,6 +330,21 @@ static float2 asphalt_micro_grad(float2 wp) {
     return float2(h0 - hx, h0 - hz) * 3.8;
 }
 
+static float concrete_height(float2 p) {
+    float coarse = sky_noise(p * 1.8) * 0.55;
+    float fine   = sky_noise(p * 9.5 + float2(3.7, 8.1)) * 0.30;
+    float pits   = smoothstep(0.68, 0.85, sky_noise(p * 19.0 + float2(1.3, 4.9))) * 0.15;
+    return coarse + fine - pits;
+}
+
+static float2 concrete_micro_grad(float2 p) {
+    float e = 0.04;
+    float h0 = concrete_height(p);
+    float hx = concrete_height(p + float2(e, 0.0));
+    float hy = concrete_height(p + float2(0.0, e));
+    return float2(h0 - hx, h0 - hy) * 4.2;
+}
+
 fragment float4 pbr_fragment(
     VertexOut in [[stage_in]],
     constant DrawUniforms &u [[buffer(1)]],
@@ -361,6 +376,7 @@ fragment float4 pbr_fragment(
     float3 V = normalize(u.cam_pos_shading.xyz - in.world_pos);
     float puddle = 0.0;
     float damp = 0.0;
+    float concrete_wet = 0.0;
     if (shading == 4) {
         // Two-stage wetness: wide soaked dark rim (`damp`) -> glass-flat standing water (`puddle`)
         float p_noise = sky_fbm(in.world_pos.xz * 0.095 + float2(3.1, 7.4));
@@ -383,6 +399,51 @@ fragment float4 pbr_fragment(
                  + rain_ripple_layer(in.world_pos.xz * 1.55 + float2(11.3, 5.7), t * 1.28 + 0.37) * 0.75) * puddle;
         }
         N = normalize(float3(micro.x * 0.26 + rip.x * 0.24, 1.0, micro.y * 0.26 + rip.y * 0.24));
+    } else if (shading == 5) {
+        // World-space triplanar worn & rain-streaked concrete (zero UV stretching across buildings/stairs/walkways)
+        bool is_top = abs(N.y) > 0.65;
+        bool is_x = abs(N.x) > 0.55;
+        float2 wp2 = is_top ? in.world_pos.xz : (is_x ? in.world_pos.zy : in.world_pos.xy);
+
+        // Concrete aggregate blotches, formwork panel joints, and pitted micro-bumps
+        float blotch = sky_fbm(wp2 * 0.38 + float2(2.1, 6.4));
+        float grain  = sky_noise(wp2 * 7.5);
+        float2 grad  = concrete_micro_grad(wp2);
+
+        // Formwork panel seams (horizontal pours every 2.4m, vertical joints every 3.6m)
+        float seam_x = smoothstep(0.035, 0.0, abs(fract(wp2.x / 3.6) - 0.5) * 2.0);
+        float seam_y = smoothstep(0.04, 0.0, abs(fract(wp2.y / 2.4) - 0.5) * 2.0);
+        float seam   = max(seam_x, seam_y);
+
+        // Fine weathered cracks
+        float crack = smoothstep(0.022, 0.0, abs(sky_fbm(wp2 * 0.75 + float2(9.2, 1.4)) - 0.5));
+
+        if (is_top) {
+            // Walkways, stairs, and rooftops: worn concrete slabs + damp rain patches
+            float wet_patch = smoothstep(0.42, 0.62, sky_fbm(wp2 * 0.24 + float2(5.7, 3.3)));
+            concrete_wet = wet_patch * 0.75;
+            float wear = 0.78 + blotch * 0.30 + (grain - 0.5) * 0.14 - seam * 0.26 - crack * 0.28;
+            base *= clamp(wear, 0.35, 1.15) * mix(0.88, 0.46, wet_patch);
+            roughness = mix(0.82, 0.18, wet_patch);
+            N = normalize(float3(grad.x * 0.22 * (1.0 - wet_patch * 0.6), N.y, grad.y * 0.22 * (1.0 - wet_patch * 0.6)));
+        } else {
+            // Vertical building walls & pillars: elongated rain-soot drips + ground-level ash splash grime
+            float streak = smoothstep(0.38, 0.72, sky_fbm(float2(wp2.x * 1.10, wp2.y * 0.15) + float2(4.2, 1.1)));
+            float base_grime = 1.0 - smoothstep(0.0, 2.6, in.world_pos.y);
+            concrete_wet = streak * 0.55;
+
+            float wear = 0.86 + (blotch - 0.5) * 0.32 + (grain - 0.5) * 0.12
+                       - seam * 0.22 - crack * 0.24 - streak * 0.28 - base_grime * 0.34;
+            base *= clamp(wear, 0.30, 1.12);
+            roughness = clamp(mix(roughness, 0.26, streak * 0.75) + base_grime * 0.12, 0.12, 0.96);
+
+            // Perturb wall normal along its local tangent plane
+            if (is_x) {
+                N = normalize(float3(N.x, grad.y * 0.20, grad.x * 0.20));
+            } else {
+                N = normalize(float3(grad.x * 0.20, grad.y * 0.20, N.z));
+            }
+        }
     }
     float3 accum = emissive + base * u.ambient_color.rgb;
     int lcount = min(int(u.ambient_color.w + 0.5), 4);
@@ -430,6 +491,14 @@ fragment float4 pbr_fragment(
         float wet_sheen = mix(0.06, 0.44, damp);
         float refl_strength = mix(wet_sheen, 0.95, puddle) * fresnel;
         accum = mix(accum, env_col, clamp(refl_strength, 0.0, 0.94));
+    } else if (shading == 5 && concrete_wet > 0.05) {
+        // Subtle rain-slicked sky sheen on wet rooftop/walkway patches & wall rain streaks
+        float ndv = max(dot(N, V), 0.001);
+        float fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 4.0);
+        float3 R = reflect(-V, N);
+        R.y = max(R.y, 0.05);
+        float3 env_col = eval_storm_sky(normalize(R), u);
+        accum = mix(accum, env_col, clamp(concrete_wet * fresnel * 0.55, 0.0, 0.48));
     }
 
     float3 mapped = accum / (1.0 + accum);
