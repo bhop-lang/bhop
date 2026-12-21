@@ -227,9 +227,12 @@ void *bhop_rt_stdfile(int fd) { return fd == 2 ? stderr : stdout; }
 void bhop_rt_safe_point(void) { rt_safe_point(); }
 void bhop_rt_wait_threads(void) { rt_wait_threads(); }
 
+static void rt_prof_flush(void);
+
 BHOP_RT_WEAK _Noreturn void bhop_exit(int status)
 {
     rt_wait_threads();
+    rt_prof_flush();
     pthread_mutex_lock(&out_lock);
     fflush(stdout);
     fflush(stderr);
@@ -901,6 +904,7 @@ BHOP_RT_WEAK _Noreturn void bhop_not_implemented(void)
 }
 
 #include "rt_chan.c"
+#include "rt_prof.c"
 
 /* ---- Leak report (test contract 2.5) ------------------------------------------- */
 
