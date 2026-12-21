@@ -33,7 +33,7 @@ if a.prepare:
     with tempfile.TemporaryDirectory(prefix="bhop-json-compare-") as directory:
         build_work = Path(directory)
         built = build_work / "bhop-json-bench"
-        command = [str(ROOT / "bootstrap/build/bhopc"), "build", str(ROOT / "tools/bench/json_codec"),
+        command = [str(ROOT / "build/bhopc"), "build", str(ROOT / "tools/bench/json_codec"),
                    "-o", str(built), f"--cache={build_work / 'bhop-cache'}", "--opt=3"]
         subprocess.run(command, cwd=ROOT, env=env, check=True, capture_output=True, timeout=600)
         shutil.copy2(built, exe)
@@ -42,7 +42,7 @@ if a.prepare:
     source.write_text(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
     manifest = {"build_command":command, "fixture_sha256":hashlib.sha256(source.read_bytes()).hexdigest(),
                 "executable_sha256":hashlib.sha256(exe.read_bytes()).hexdigest(),
-                "compiler_sha256":hashlib.sha256((ROOT / "bootstrap/build/bhopc").read_bytes()).hexdigest(),
+                "compiler_sha256":hashlib.sha256((ROOT / "build/bhopc").read_bytes()).hexdigest(),
                 "git_head":subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip(),
                 "probes":{}}
     for rep in ("typed", "dynamic"):

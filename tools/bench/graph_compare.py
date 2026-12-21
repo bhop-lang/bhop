@@ -33,10 +33,9 @@ def expected(case="ring"):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    add_build_options(parser, default="native" if os.name == "nt" else "c")
+    add_build_options(parser, default="native")
     suffix = ".exe" if os.name == "nt" else ""
-    compiler = "windows-arm64/bhopc.exe" if suffix else "bhopc"
-    parser.add_argument("--compiler", type=Path, default=ROOT / "bootstrap/build" / compiler)
+    parser.add_argument("--compiler", type=Path, default=ROOT / "build" / ("bhopc" + suffix))
     parser.add_argument("--include", action="append", choices=("cpp", "go", "swift"), default=[])
     parser.add_argument("--case", choices=("ring", "hub"), action="append")
     parser.add_argument("--repeats", type=int, default=5)

@@ -30,7 +30,7 @@ def main():
         ]
         for name, source, slug in cases:
             (probe / "probe.bhop").write_text(source)
-            result = subprocess.run([str(ROOT / "bootstrap/build/bhopc"), "check", str(app), "--diagnostics=json"],
+            result = subprocess.run([str(ROOT / "build/bhopc"), "check", str(app), "--diagnostics=json"],
                                     env=env, cwd="/", capture_output=True, text=True, timeout=120)
             diagnostics = [json.loads(line) for line in result.stderr.splitlines()]
             assert result.returncode == (1 if slug else 0), (name, result.returncode, diagnostics)

@@ -21,9 +21,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     windows = os.name == "nt"
     exe_suffix = ".exe" if windows else ""
-    bootstrap = "windows-arm64/bhopc.exe" if windows else "bhopc"
-    parser.add_argument("--compiler", type=Path, default=ROOT / "bootstrap/build" / bootstrap)
-    add_build_options(parser, default="native" if windows else "both")
+    parser.add_argument("--compiler", type=Path, default=ROOT / "build" / ("bhopc" + exe_suffix))
+    add_build_options(parser, default="native")
     parser.add_argument("--repeats", type=int, default=9)
     parser.add_argument("--seed", type=int, default=1796, help="measurement order")
     parser.add_argument("--case", action="append", help="select a workload (repeatable)")

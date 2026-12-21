@@ -47,7 +47,7 @@ def fixtures(n):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--compiler", type=Path, default=ROOT / "bootstrap/build/bhopc")
+    ap.add_argument("--compiler", type=Path, default=ROOT / "build/bhopc")
     ap.add_argument("--elements", type=int, default=4000,
                     help="record count; numbers 30x, strings 4x, long strings 256 at the default size")
     ap.add_argument("--repeats", type=int, default=5)

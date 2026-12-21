@@ -53,8 +53,8 @@ def machine_state():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     windows = os.name == "nt"
-    bootstrap = "windows-arm64/bhopc.exe" if windows else "bhopc"
-    parser.add_argument("--compiler", type=Path, default=ROOT / "bootstrap/build" / bootstrap)
+    exe = "bhopc.exe" if windows else "bhopc"
+    parser.add_argument("--compiler", type=Path, default=ROOT / "build" / exe)
     parser.add_argument("--bhop-opt", choices=("1", "2", "3"), default="3")
     parser.add_argument("--cc", default="clang" if windows else "cc", help="C compiler from PATH")
     parser.add_argument("--elements", type=int, default=4000,
@@ -63,7 +63,7 @@ def main():
     parser.add_argument("--batch-ms", type=float, default=500)
     parser.add_argument("--seed", type=int, default=1796)
     parser.add_argument("--json", action="store_true")
-    add_build_options(parser, default="native" if windows else "c")
+    add_build_options(parser, default="native")
     args = parser.parse_args()
     backends = selected_backends(parser, args.backend)
     if args.elements < 1 or args.repeats < 1 or not math.isfinite(args.batch_ms) or args.batch_ms <= 0:
