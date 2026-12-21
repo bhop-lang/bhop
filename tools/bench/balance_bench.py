@@ -189,7 +189,7 @@ def plan(flat, depth, unit):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--compiler", default=os.path.join(ROOT, "bootstrap/build/bhopc"))
+    ap.add_argument("--compiler", default=os.path.join(ROOT, "build/bhopc"))
     ap.add_argument("--flat", type=int, default=4000)
     ap.add_argument("--depth", type=int, default=6)
     ap.add_argument("--unit", type=int, default=10000)

@@ -47,11 +47,11 @@ def build_fixtures(work: Path):
 def main():
     ap = argparse.ArgumentParser()
     windows = os.name == "nt"
-    bootstrap = "windows-arm64/bhopc.exe" if windows else "bhopc"
-    ap.add_argument("--compiler", type=Path, default=ROOT / "bootstrap/build" / bootstrap)
+    exe = "bhopc.exe" if windows else "bhopc"
+    ap.add_argument("--compiler", type=Path, default=ROOT / "build" / exe)
     ap.add_argument("--repeats", type=int, default=5)
     ap.add_argument("--batch-ms", type=float, default=250)
-    add_build_options(ap, default="native" if windows else "c")
+    add_build_options(ap, default="native")
     args = ap.parse_args()
     backends = selected_backends(ap, args.backend)
 

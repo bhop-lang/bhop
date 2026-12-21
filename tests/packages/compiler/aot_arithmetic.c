@@ -22,13 +22,13 @@ extern uint8_t checked_twice(uint8_t);
 extern int16_t wrapping_signed(int16_t);
 extern uint64_t checked_unsigned(uint64_t, uint64_t);
 
-extern int bhop_argc;
-extern char **bhop_argv;
+extern int bhop_std_os_argc(void);
+extern const char *bhop_std_os_arg(int i);
 
 int32_t bhop_main(void)
 {
-    if (bhop_argc != 2) return 2;
-    const char *op = bhop_argv[1];
+    if (bhop_std_os_argc() != 2) return 2;
+    const char *op = bhop_std_os_arg(1);
     if (!strcmp(op, "boundaries"))
         return !(wrapping_twice(UINT8_MAX) == 1 && checked_twice(253) == UINT8_MAX &&
                  wrapping_signed(16384) == INT16_MIN && checked_unsigned(UINT64_MAX, 1) == UINT64_MAX &&

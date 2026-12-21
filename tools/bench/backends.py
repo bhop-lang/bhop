@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
-def add_build_options(parser, default="c"):
+def add_build_options(parser, default="native"):
     parser.add_argument("--backend", choices=("c", "native", "both"), default=default,
                         help="BunnyHopper backend(s) to compare with Rust")
     parser.add_argument("--build-only", type=Path, metavar="DIR",

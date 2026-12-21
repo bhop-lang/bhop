@@ -107,7 +107,7 @@ pub fn main() i32 {{
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--compiler", default=os.path.join(ROOT, "bootstrap/build/bhopc"))
+    ap.add_argument("--compiler", default=os.path.join(ROOT, "build/bhopc"))
     ap.add_argument("--count", type=int, default=200000)
     ap.add_argument("--workers", default="1,4,16")
     ap.add_argument("--repeats", type=int, default=3)

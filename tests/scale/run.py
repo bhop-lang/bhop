@@ -46,7 +46,7 @@ sys.dont_write_bytecode = True
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-DEFAULT_COMPILER = os.path.join(ROOT, "bootstrap", "build", "bhopc")
+DEFAULT_COMPILER = os.path.join(ROOT, "build", "bhopc")
 
 RATIO = 2.3          # the most time or memory may grow per doubling (C5)
 TIME_FLOOR = 0.05    # seconds: a time below this counts as this
@@ -587,7 +587,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Run the BunnyHopper scaling tests (tests/scale/README.md).")
     ap.add_argument("--compiler", default=DEFAULT_COMPILER,
-                    help="the compiler to test (default bootstrap/build/bhopc)")
+                    help="the compiler to test (default build/bhopc)")
     ap.add_argument("--only", action="append", default=[],
                     help="run only these generators (repeatable, or a "
                     "comma-separated list)")

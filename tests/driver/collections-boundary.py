@@ -27,7 +27,7 @@ pub fn main() {
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--compiler", type=Path, default=ROOT / "bootstrap/build/bhopc")
+    ap.add_argument("--compiler", type=Path, default=ROOT / "build/bhopc")
     ap.add_argument("--sanitize", action="store_true")
     args = ap.parse_args()
     compiler = args.compiler.resolve()

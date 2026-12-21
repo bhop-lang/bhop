@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-BHOPC = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "bootstrap/build/bhopc"
+BHOPC = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "build/bhopc"
 
 
 def run(cmd, **kw):

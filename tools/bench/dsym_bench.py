@@ -29,7 +29,7 @@ sys.exit(result.returncode)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compiler", type=Path, default=ROOT / "bootstrap/build/bhopc")
+    parser.add_argument("--compiler", type=Path, default=ROOT / "build/bhopc")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--opt", nargs="+", choices=("1", "2", "3", "debug"), default=["1"])
     parser.add_argument("--json", action="store_true", help="emit metadata and raw samples as JSON")

@@ -30,8 +30,7 @@ from fnmatch import fnmatchcase
 sys.dont_write_bytecode = True
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_COMPILER = os.path.join(ROOT, "bootstrap", "build",
-                                "windows-arm64/bhopc.exe" if os.name == "nt" else "bhopc")
+DEFAULT_COMPILER = os.path.join(ROOT, "build", "bhopc.exe" if os.name == "nt" else "bhopc")
 DEFAULT_TESTS = os.path.join(ROOT, "tests", "conformance")
 
 RUN_TIMEOUT = 20
@@ -1181,7 +1180,7 @@ def main(argv=None):
                     help="run parsing and checking cases that do not execute a compiled program")
     ap.add_argument("--backend", choices=("c", "native"), help="backend for executable conformance cases")
     ap.add_argument("--compiler", default=DEFAULT_COMPILER,
-                    help="the compiler to test (default bootstrap/build/bhopc)")
+                    help="the compiler to test (default build/bhopc)")
     ap.add_argument("--milestone", type=int,
                     help="run only tests whose Milestone is at most N")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1,

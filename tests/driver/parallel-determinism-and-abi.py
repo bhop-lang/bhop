@@ -302,7 +302,7 @@ def test_host_abi_roundtrips(compiler, rt_archive):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiler", required=True)
-    ap.add_argument("--rt", default="bootstrap/build/runtime/libbhop_rt.a")
+    ap.add_argument("--rt", default="build/runtime/libbhop_rt.a")
     args = ap.parse_args()
     compiler = Path(args.compiler).resolve()
     rt = Path(args.rt).resolve()

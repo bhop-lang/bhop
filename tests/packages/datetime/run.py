@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compiler", type=Path, default=ROOT / "bootstrap/build/bhopc")
+    parser.add_argument("--compiler", type=Path, default=ROOT / "build/bhopc")
     parser.add_argument("--sanitize", action="store_true")
     parser.add_argument("--local-copy", action="store_true", help="test an application-local package override")
     args = parser.parse_args()

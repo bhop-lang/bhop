@@ -35,7 +35,7 @@ def run_build(compiler: str, src: Path, out: Path, extra_args: list[str]) -> Non
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path,
-                        default=ROOT / "bootstrap/build/bhopc")
+                        default=ROOT / "build/bhopc")
     args = parser.parse_args()
     arm = platform.machine() in ("arm64", "aarch64") and platform.system() in ("Darwin", "Linux")
     if not arm and (platform.system(), platform.machine()) != ("Linux", "x86_64"):

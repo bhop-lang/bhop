@@ -67,7 +67,7 @@ class Suite:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--compiler', type=Path, default=ROOT / 'bootstrap/build/bhopc')
+    parser.add_argument('--compiler', type=Path, default=ROOT / 'build/bhopc')
     parser.add_argument('--check-only', action='store_true')
     parser.add_argument('--keep', action='store_true')
     parser.add_argument('--case', action='append', default=[], help='run one named case; repeatable')

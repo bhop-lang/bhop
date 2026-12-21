@@ -832,7 +832,7 @@ def main(argv=None):
     ap.add_argument("--pattern", default="*",
                     help="glob matching a scenario basename or repository-relative path")
     ap.add_argument("--compiler", default=DEFAULT_COMPILER,
-                    help="the compiler to test (default bootstrap/build/bhopc)")
+                    help="the compiler to test (default build/bhopc)")
     ap.add_argument("--milestone", type=int,
                     help="run only scenarios whose Milestone is at most N")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1,
