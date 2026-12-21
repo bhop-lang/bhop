@@ -10,6 +10,8 @@
  */
 
 #import <Cocoa/Cocoa.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreText/CoreText.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <dispatch/dispatch.h>
@@ -33,6 +35,62 @@
 
 @implementation BhopGpuMesh
 @end
+
+@interface BhopHudItem : NSObject
+@property (nonatomic, assign) int32_t kind; /* 0 = rect, 1 = text */
+@property (nonatomic, assign) float x;
+@property (nonatomic, assign) float y;
+@property (nonatomic, assign) float w;
+@property (nonatomic, assign) float h;
+@property (nonatomic, assign) float r;
+@property (nonatomic, assign) float g;
+@property (nonatomic, assign) float b;
+@property (nonatomic, assign) float a;
+@property (nonatomic, assign) float fontSize;
+@property (nonatomic, copy) NSString *text;
+@end
+
+@implementation BhopHudItem
+@end
+
+@interface BhopTextGlyphTex : NSObject
+@property (nonatomic, strong) id<MTLTexture> tex;
+@property (nonatomic, assign) float logicalW;
+@property (nonatomic, assign) float logicalH;
+@end
+
+@implementation BhopTextGlyphTex
+@end
+
+typedef struct {
+    float x, y;
+    float u, v;
+    float r, g, b, a;
+} BhopHudVertex;
+
+static const char *HUD_MSL_SRC =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct HudVertIn { float2 pos; float2 uv; float4 color; };\n"
+    "struct HudVertOut { float4 pos [[position]]; float2 uv; float4 color; };\n"
+    "vertex HudVertOut hud_vertex(const device HudVertIn *verts [[buffer(0)]],\n"
+    "                             constant float2 &screen_size [[buffer(1)]],\n"
+    "                             uint vid [[vertex_id]]) {\n"
+    "    HudVertIn v = verts[vid];\n"
+    "    HudVertOut out;\n"
+    "    float nx = (v.pos.x / max(screen_size.x, 1.0f)) * 2.0f - 1.0f;\n"
+    "    float ny = 1.0f - (v.pos.y / max(screen_size.y, 1.0f)) * 2.0f;\n"
+    "    out.pos = float4(nx, ny, 0.0f, 1.0f);\n"
+    "    out.uv = v.uv;\n"
+    "    out.color = v.color;\n"
+    "    return out;\n"
+    "}\n"
+    "fragment float4 hud_fragment(HudVertOut in [[stage_in]],\n"
+    "                             texture2d<float> tex [[texture(0)]]) {\n"
+    "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    "    float4 t = tex.sample(s, in.uv);\n"
+    "    return float4(in.color.rgb, in.color.a * t.a);\n"
+    "}\n";
 
 @interface BhopMetalWindowDelegate : NSObject <NSWindowDelegate>
 @property (nonatomic, assign) BOOL shouldClose;
@@ -65,7 +123,7 @@
     BOOL sem_acquired;
     BOOL use_ext_inst;
     dispatch_semaphore_t in_flight_sem;
-    uint8_t key_held[128];
+    uint8_t key_held[256];
 }
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) BhopMetalWindowDelegate *delegate;
@@ -76,6 +134,7 @@
 @property (nonatomic, strong) id<MTLRenderPipelineState> instancedPipeline;
 @property (nonatomic, strong) id<MTLRenderPipelineState> shadowPipeline;
 @property (nonatomic, strong) id<MTLRenderPipelineState> shadowInstancedPipeline;
+@property (nonatomic, strong) id<MTLRenderPipelineState> hudPipeline;
 @property (nonatomic, strong) id<MTLDepthStencilState> depthState;
 @property (nonatomic, strong) id<MTLTexture> msaaColorTex;
 @property (nonatomic, strong) id<MTLTexture> depthTex;
@@ -83,6 +142,8 @@
 @property (nonatomic, strong) id<MTLTexture> whiteTex;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, BhopGpuMesh *> *meshCache;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLTexture>> *texCache;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, BhopTextGlyphTex *> *textCache;
+@property (nonatomic, strong) NSMutableArray<BhopHudItem *> *hudItems;
 @property (nonatomic, strong) NSMutableArray<id<MTLBuffer>> *instPosBufs;
 @property (nonatomic, strong) NSMutableArray<id<MTLBuffer>> *instColBufs;
 @property (nonatomic, strong) id<MTLBuffer> extPosBuf;
@@ -246,12 +307,39 @@ void *bhop_gfx3d_backend_open(
         w.queue = [dev newCommandQueue];
         w.meshCache = [NSMutableDictionary dictionary];
         w.texCache = [NSMutableDictionary dictionary];
+        w.textCache = [NSMutableDictionary dictionary];
+        w.hudItems = [NSMutableArray array];
         w->in_flight_sem = dispatch_semaphore_create(BHOP_IN_FLIGHT);
         w->frame_slot = 0;
         w->sem_acquired = NO;
 
         if (compile_pipeline(w, (const char *)default_shader_src, default_shader_len) != 0) {
             return NULL;
+        }
+
+        /* Compile 2D HUD overlay pipeline (alpha-blended, post-resolve on drawable) */
+        {
+            NSError *herr = nil;
+            NSString *hsrc = [NSString stringWithUTF8String:HUD_MSL_SRC];
+            id<MTLLibrary> hlib = [dev newLibraryWithSource:hsrc options:nil error:&herr];
+            if (hlib) {
+                id<MTLFunction> hv = [hlib newFunctionWithName:@"hud_vertex"];
+                id<MTLFunction> hf = [hlib newFunctionWithName:@"hud_fragment"];
+                if (hv && hf) {
+                    MTLRenderPipelineDescriptor *hd = [[MTLRenderPipelineDescriptor alloc] init];
+                    hd.vertexFunction = hv;
+                    hd.fragmentFunction = hf;
+                    hd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+                    hd.colorAttachments[0].blendingEnabled = YES;
+                    hd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+                    hd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+                    hd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                    hd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+                    hd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+                    hd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                    w.hudPipeline = [dev newRenderPipelineStateWithDescriptor:hd error:nil];
+                }
+            }
         }
 
         MTLDepthStencilDescriptor *dsd = [[MTLDepthStencilDescriptor alloc] init];
@@ -472,8 +560,21 @@ int32_t bhop_gfx3d_backend_set_shader(void *handle, int32_t shader_lang, const u
     return compile_pipeline(w, (const char *)src, src_len);
 }
 
+static int32_t map_event_key(NSEvent *ev) {
+    NSString *chars = [ev charactersIgnoringModifiers];
+    if (!chars || [chars length] == 0) return 0;
+    unichar u = [chars characterAtIndex:0];
+    if (u == NSLeftArrowFunctionKey) return BHOP_GFX3D_KEY_LEFT;
+    if (u == NSRightArrowFunctionKey) return BHOP_GFX3D_KEY_RIGHT;
+    if (u == NSUpArrowFunctionKey) return BHOP_GFX3D_KEY_UP;
+    if (u == NSDownArrowFunctionKey) return BHOP_GFX3D_KEY_DOWN;
+    int32_t ch = (int32_t)u;
+    if (ch >= 'A' && ch <= 'Z') ch = ch - 'A' + 'a';
+    return ch;
+}
+
 int32_t bhop_gfx3d_backend_is_key_down(void *handle, int32_t ascii_key) {
-    if (!handle || ascii_key < 0 || ascii_key >= 128) return 0;
+    if (!handle || ascii_key < 0 || ascii_key >= 256) return 0;
     BhopMetalWin *w = (__bridge BhopMetalWin *)handle;
     return w->key_held[ascii_key] ? 1 : 0;
 }
@@ -500,20 +601,16 @@ int32_t bhop_gfx3d_backend_poll(void *handle, int32_t *kind_out, int32_t *key_ou
                                           dequeue:YES]) != nil) {
             NSEventType t = [ev type];
             if (t == NSEventTypeKeyDown) {
-                NSString *chars = [ev charactersIgnoringModifiers];
-                int32_t ch = (chars && [chars length] > 0) ? (int32_t)[chars characterAtIndex:0] : 0;
-                if (ch >= 'A' && ch <= 'Z') ch = ch - 'A' + 'a';
-                if (ch >= 0 && ch < 128) w->key_held[ch] = 1;
+                int32_t ch = map_event_key(ev);
+                if (ch >= 0 && ch < 256) w->key_held[ch] = 1;
                 if (![ev isARepeat]) {
                     BhopGfx3dEvent ke = { 1, ch, 0.0f, 0.0f };
                     push_event(w, ke);
                 }
                 continue;
             } else if (t == NSEventTypeKeyUp) {
-                NSString *chars = [ev charactersIgnoringModifiers];
-                int32_t ch = (chars && [chars length] > 0) ? (int32_t)[chars characterAtIndex:0] : 0;
-                if (ch >= 'A' && ch <= 'Z') ch = ch - 'A' + 'a';
-                if (ch >= 0 && ch < 128) w->key_held[ch] = 0;
+                int32_t ch = map_event_key(ev);
+                if (ch >= 0 && ch < 256) w->key_held[ch] = 0;
                 continue;
             } else if (t == NSEventTypeLeftMouseDown) {
                 if ([ev modifierFlags] & NSEventModifierFlagShift) {
@@ -584,6 +681,130 @@ void bhop_gfx3d_backend_size(void *handle, uint32_t *w_out, uint32_t *h_out) {
         if (w_out) *w_out = pw;
         if (h_out) *h_out = ph;
     }
+}
+
+void bhop_gfx3d_backend_logical_size(void *handle, float *w_out, float *h_out) {
+    if (!handle) return;
+    BhopMetalWin *w = (__bridge BhopMetalWin *)handle;
+    @autoreleasepool {
+        NSRect b = [[w.window contentView] bounds];
+        float lw = (float)b.size.width;
+        float lh = (float)b.size.height;
+        if (lw < 1.0f) lw = 1.0f;
+        if (lh < 1.0f) lh = 1.0f;
+        if (w_out) *w_out = lw;
+        if (h_out) *h_out = lh;
+    }
+}
+
+void bhop_gfx3d_backend_hud_rect(
+    void *handle,
+    float x, float y, float width, float height,
+    float r, float g, float b, float a
+) {
+    if (!handle) return;
+    BhopMetalWin *w = (__bridge BhopMetalWin *)handle;
+    @autoreleasepool {
+        BhopHudItem *item = [[BhopHudItem alloc] init];
+        item.kind = 0;
+        item.x = x; item.y = y; item.w = width; item.h = height;
+        item.r = r; item.g = g; item.b = b; item.a = a;
+        [w.hudItems addObject:item];
+    }
+}
+
+void bhop_gfx3d_backend_hud_text(
+    void *handle,
+    float x, float y, float size,
+    float r, float g, float b, float a,
+    const uint8_t *text,
+    int32_t text_len
+) {
+    if (!handle || !text || text_len <= 0) return;
+    BhopMetalWin *w = (__bridge BhopMetalWin *)handle;
+    @autoreleasepool {
+        NSString *ns = [[NSString alloc] initWithBytes:text length:(NSUInteger)text_len encoding:NSUTF8StringEncoding];
+        if (!ns || ns.length == 0) return;
+        BhopHudItem *item = [[BhopHudItem alloc] init];
+        item.kind = 1;
+        item.x = x; item.y = y; item.fontSize = size;
+        item.r = r; item.g = g; item.b = b; item.a = a;
+        item.text = ns;
+        [w.hudItems addObject:item];
+    }
+}
+
+static BhopTextGlyphTex *get_or_rasterize_text(BhopMetalWin *w, NSString *text, float logical_size, CGFloat scale) {
+    int px_size = (int)(logical_size * (float)scale + 0.5f);
+    if (px_size < 8) px_size = 8;
+    NSString *key = [NSString stringWithFormat:@"%d:%@", px_size, text];
+    BhopTextGlyphTex *cached = w.textCache[key];
+    if (cached) return cached;
+
+    if (w.textCache.count > 256) {
+        [w.textCache removeAllObjects];
+    }
+
+    CTFontRef font = CTFontCreateWithName(CFSTR("Menlo-Bold"), (CGFloat)px_size, NULL);
+    if (!font) {
+        font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, (CGFloat)px_size, NULL);
+    }
+    if (!font) return nil;
+
+    CGColorRef whiteColor = CGColorCreateGenericRGB(1.0, 1.0, 1.0, 1.0);
+    NSDictionary *attrs = @{
+        (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
+        (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)whiteColor,
+    };
+    NSAttributedString *attrStr = [[NSAttributedString alloc] initWithString:text attributes:attrs];
+    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attrStr);
+    CGFloat ascent = 0, descent = 0, leading = 0;
+    double typWidth = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+
+    int pad = 2;
+    size_t bw = (size_t)ceil(typWidth) + (size_t)(pad * 2);
+    size_t bh = (size_t)ceil(ascent + descent) + (size_t)(pad * 2);
+    if (bw < 2) bw = 2;
+    if (bh < 2) bh = 2;
+
+    uint8_t *buf = (uint8_t *)calloc(bw * bh, 4);
+    if (!buf) {
+        CFRelease(line);
+        CGColorRelease(whiteColor);
+        CFRelease(font);
+        return nil;
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        buf, bw, bh, 8, bw * 4, cs,
+        (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big)
+    );
+    CGContextSetAllowsAntialiasing(ctx, true);
+    CGContextSetShouldAntialias(ctx, true);
+    CGContextSetTextPosition(ctx, (CGFloat)pad, descent + (CGFloat)pad);
+    CTLineDraw(line, ctx);
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:bw
+                                                                                 height:bh
+                                                                              mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [w.device newTextureWithDescriptor:td];
+    [tex replaceRegion:MTLRegionMake2D(0, 0, bw, bh) mipmapLevel:0 withBytes:buf bytesPerRow:bw * 4];
+
+    CGContextRelease(ctx);
+    CGColorSpaceRelease(cs);
+    free(buf);
+    CFRelease(line);
+    CGColorRelease(whiteColor);
+    CFRelease(font);
+
+    BhopTextGlyphTex *entry = [[BhopTextGlyphTex alloc] init];
+    entry.tex = tex;
+    entry.logicalW = (float)bw / (float)scale;
+    entry.logicalH = (float)bh / (float)scale;
+    w.textCache[key] = entry;
+    return entry;
 }
 
 /* ---- Shadow pass (uses cached GPU meshes & persistent instance buffers) - */
@@ -793,6 +1014,51 @@ void bhop_gfx3d_backend_end_frame(void *handle) {
     if (!w.encoder || !w.cmdBuf || !w.drawable) return;
     @autoreleasepool {
         [w.encoder endEncoding];
+        if (w.hudItems.count > 0 && w.hudPipeline) {
+            NSRect b = [[w.window contentView] bounds];
+            CGFloat scale = [w.window backingScaleFactor];
+            if (scale < 1.0) scale = 1.0;
+            float screenSize[2] = { (float)b.size.width, (float)b.size.height };
+            if (screenSize[0] < 1.0f) screenSize[0] = 1.0f;
+            if (screenSize[1] < 1.0f) screenSize[1] = 1.0f;
+
+            MTLRenderPassDescriptor *hrpd = [MTLRenderPassDescriptor renderPassDescriptor];
+            hrpd.colorAttachments[0].texture = w.drawable.texture;
+            hrpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            hrpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> henc = [w.cmdBuf renderCommandEncoderWithDescriptor:hrpd];
+            [henc setRenderPipelineState:w.hudPipeline];
+            [henc setVertexBytes:screenSize length:sizeof(screenSize) atIndex:1];
+
+            for (BhopHudItem *item in w.hudItems) {
+                id<MTLTexture> tex = w.whiteTex;
+                float qx = item.x;
+                float qy = item.y;
+                float qw = item.w;
+                float qh = item.h;
+                if (item.kind == 1) {
+                    BhopTextGlyphTex *gt = get_or_rasterize_text(w, item.text, item.fontSize, scale);
+                    if (!gt || !gt.tex) continue;
+                    tex = gt.tex;
+                    qw = gt.logicalW;
+                    qh = gt.logicalH;
+                }
+                float r = item.r, g = item.g, bl = item.b, a = item.a;
+                BhopHudVertex verts[6] = {
+                    { qx,      qy,      0.0f, 0.0f, r, g, bl, a },
+                    { qx + qw, qy,      1.0f, 0.0f, r, g, bl, a },
+                    { qx,      qy + qh, 0.0f, 1.0f, r, g, bl, a },
+                    { qx + qw, qy,      1.0f, 0.0f, r, g, bl, a },
+                    { qx + qw, qy + qh, 1.0f, 1.0f, r, g, bl, a },
+                    { qx,      qy + qh, 0.0f, 1.0f, r, g, bl, a },
+                };
+                [henc setVertexBytes:verts length:sizeof(verts) atIndex:0];
+                [henc setFragmentTexture:tex atIndex:0];
+                [henc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            }
+            [henc endEncoding];
+        }
+        [w.hudItems removeAllObjects];
         [w.cmdBuf presentDrawable:w.drawable];
         if (w->sem_acquired) {
             dispatch_semaphore_t sem = w->in_flight_sem;
@@ -850,6 +1116,9 @@ void bhop_gfx3d_backend_close(void *handle) {
         }
         w.delegate = nil;
         w.layer = nil;
+        w.textCache = nil;
+        w.hudItems = nil;
+        w.hudPipeline = nil;
         w.meshCache = nil;
         w.texCache = nil;
         w.instPosBufs = nil;

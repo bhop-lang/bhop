@@ -920,3 +920,24 @@ fail:
     bhop_gfx3d_backend_close(w);
     return NULL;
 }
+
+void bhop_gfx3d_backend_logical_size(void *handle, float *w_out, float *h_out) {
+    uint32_t pw = 1, ph = 1;
+    bhop_gfx3d_backend_size(handle, &pw, &ph);
+    if (w_out) *w_out = (float)pw;
+    if (h_out) *h_out = (float)ph;
+}
+
+void bhop_gfx3d_backend_hud_rect(
+    void *handle, float x, float y, float w, float h, float r, float g, float b, float a
+) {
+    (void)handle; (void)x; (void)y; (void)w; (void)h; (void)r; (void)g; (void)b; (void)a;
+}
+
+void bhop_gfx3d_backend_hud_text(
+    void *handle, float x, float y, float size, float r, float g, float b, float a,
+    const uint8_t *text, int32_t text_len
+) {
+    (void)handle; (void)x; (void)y; (void)size; (void)r; (void)g; (void)b; (void)a;
+    (void)text; (void)text_len;
+}

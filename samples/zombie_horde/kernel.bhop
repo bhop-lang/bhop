@@ -1,20 +1,34 @@
-// GPU compute kernel for 100,000 flow-field zombies with Eulerian crowd pressure.
+// GPU compute kernel for 100,000 3D flow-field zombies with stairs, skybridges, jump pads, and 3D combat.
 import "std/math";
 
 const ZOMBIE_COUNT: usize = 100000;
+const MAX_BOLTS: usize = 32;
 const GRID_N: usize = 64;
 const DENS_N: usize = 128;
 const CELL_SIZE: f32 = 2.0;
 const HALF_WORLD: f32 = 64.0;
 
-// Pure BunnyHopper GPU compute kernel simulating 100,000 flow-field zombies in parallel.
+// Layout of the packed read-only `world3d` buffer:
+//   [0..4]     : n_platforms, n_stairs, n_pads, 0.0
+//   [4..100]   : up to 16 platforms x 6 floats [x, z, half_w, half_d, y, 0]
+//   [100..196] : up to 12 stairs    x 8 floats [x, z, half_w, half_d, y0, y1, dir_x, dir_z]
+//   [196..292] : up to 16 jump_pads x 6 floats [x, y, z, launch_vy, boost_speed, 0]
+const WORLD3D_FLOATS: usize = 292;
+const W3D_PLAT_OFF: usize = 4;
+const W3D_STAIR_OFF: usize = 100;
+const W3D_PAD_OFF: usize = 196;
+
+// Pure BunnyHopper GPU compute kernel simulating 100,000 3D zombies in parallel.
 // Buffers:
 //   pos_scale : [x, y, z, scale] x N
 //   vel_state : [vx, vz, hp_or_respawn, flash_or_kill_flag] x N
 //   colors    : [r, g, b, yaw] x N
 //   flow      : [fx, fz] x (64*64)
-//   walls     : [0.0 or 1.0] x (64*64)
+//   walls     : [0.0 or building_height] x (64*64)
 //   density   : [count] x (128*128) Eulerian crowd pressure grid (1m cells)
+//   bolts     : [x, y, z, hit_radius] x MAX_BOLTS (3D shotgun energy bolts)
+//   zvert     : [zy, zvy] x N (exact zombie feet altitude & vertical velocity)
+//   world3d   : packed platforms, staircases, and jump pads
 kernel fn step_zombies(
     pos_scale: []mut f32,
     vel_state: []mut f32,
@@ -22,22 +36,30 @@ kernel fn step_zombies(
     flow: []f32,
     walls: []f32,
     density: []f32,
+    bolts: []f32,
+    zvert: []mut f32,
+    world3d: []f32,
     dt: f32,
     time_s: f32,
     px: f32,
+    py: f32,
     pz: f32,
     blade_angle: f32,
     blade_count: f32,
     blade_rad: f32,
     nova_rad: f32,
     nova_active: f32,
+    bolt_dmg: f32,
     n: usize,
     id: usize
 ) {
     if (id < n) {
         let b = id * 4;
+        let vb = id * 2;
         var zx = pos_scale[b];
         var zz = pos_scale[b + 2];
+        var zy = zvert[vb];
+        var zvy = zvert[vb + 1];
         var vx = vel_state[b];
         var vz = vel_state[b + 1];
         var hp = vel_state[b + 2];
@@ -46,17 +68,21 @@ kernel fn step_zombies(
         let is_runner = kind_id >= 7 && kind_id < 25;
 
         let base_scale: f32 = if (is_brute) 1.45 else if (is_runner) 0.85 else 1.0;
-        let base_speed: f32 = if (is_brute) 1.9 else if (is_runner) 4.3 else 2.6;
+        let base_speed: f32 = if (is_brute) 0.75 else if (is_runner) 1.95 else 1.05;
         let max_hp: f32 = if (is_brute) 3.0 else 1.0;
 
-        // If dead (hp <= 0), count down respawn timer then re-enter from perimeter
+        // If dead (hp <= 0), count down respawn timer then re-enter along the outer city ring roads
         if (hp <= 0.0) {
             hp = hp + dt;
             if (hp >= 0.0) {
-                let ang = ((id as f32) * 2.39996 + time_s * 1.7);
-                let ring = 56.0 + ((id % 7) as f32);
-                zx = math.cos[f32](ang) * ring;
-                zz = math.sin[f32](ang) * ring;
+                let side = (id + ((time_s * 7.0) as usize)) % 4;
+                let t = ((((id * 37) % 1000) as f32) / 1000.0) * 104.0 - 52.0;
+                if (side == 0) { zx = t; zz = -53.0; }
+                else if (side == 1) { zx = t; zz = 53.0; }
+                else if (side == 2) { zx = -53.0; zz = t; }
+                else { zx = 53.0; zz = t; }
+                zy = 0.0;
+                zvy = 0.0;
                 vx = 0.0;
                 vz = 0.0;
                 hp = max_hp;
@@ -65,9 +91,15 @@ kernel fn step_zombies(
                 pos_scale[b + 1] = -10.0;
                 pos_scale[b + 3] = 0.0;
                 vel_state[b + 2] = hp;
+                zvert[vb] = 0.0;
+                zvert[vb + 1] = 0.0;
                 return;
             }
         }
+
+        let n_plat = world3d[0] as usize;
+        let n_stair = world3d[1] as usize;
+        let n_pad = world3d[2] as usize;
 
         // Sample 64x64 flow field
         var gx = ((zx + 64.0) * 0.5) as i32;
@@ -81,98 +113,148 @@ kernel fn step_zombies(
         var fx = flow[cidx * 2];
         var fz = flow[cidx * 2 + 1];
 
-        // Direct seek when very close to player for tight flanking
         let dxp = px - zx;
         let dzp = pz - zz;
         let dp2 = dxp * dxp + dzp * dzp;
-        if (dp2 < 16.0 && dp2 > 0.01) {
+        let dyp = math.abs[f32](py - zy);
+
+        // Direct seek when close to player OR when elevated on rooftops/skybridges
+        if ((dp2 < 16.0 || zy > 1.5) && dp2 > 0.01) {
             let inv_d = 1.0 / math.sqrt[f32](dp2);
             fx = dxp * inv_d;
             fz = dzp * inv_d;
         }
 
+        // If standing on a staircase and player is higher up, climb straight up the stairs!
+        if (py > zy + 0.5) {
+            var si: usize = 0;
+            while (si < n_stair) {
+                let so = W3D_STAIR_OFF + si * 8;
+                if (math.abs[f32](zx - world3d[so]) <= world3d[so + 2] + 0.6 &&
+                    math.abs[f32](zz - world3d[so + 1]) <= world3d[so + 3] + 0.6) {
+                    if (zy >= world3d[so + 4] - 0.8 && zy <= world3d[so + 5] + 0.8) {
+                        fx = world3d[so + 6];
+                        fz = world3d[so + 7];
+                        break;
+                    }
+                }
+                si = si + 1;
+            }
+        }
+
         // Per-zombie slight deterministic swirl so 100k zombies spread into organic rivers
         let phase = time_s * 3.4 + ((id % 97) as f32) * 0.37;
-        let wobble = math.sin[f32](phase) * 0.18;
+        let wobble = math.sin[f32](phase) * 0.16;
         let steer_x = fx - fz * wobble;
         let steer_z = fz + fx * wobble;
 
-        // Eulerian 128x128 crowd pressure gradient (prevents clumping into a single stack)
-        var dx_c = (zx + 64.0) as i32;
-        var dz_c = (zz + 64.0) as i32;
-        if (dx_c < 1) { dx_c = 1; }
-        if (dx_c > 126) { dx_c = 126; }
-        if (dz_c < 1) { dz_c = 1; }
-        if (dz_c > 126) { dz_c = 126; }
-        let d_idx = (dz_c as usize) * 128 + (dx_c as usize);
-        let d_center = density[d_idx];
-        let d_left = density[d_idx - 1];
-        let d_right = density[d_idx + 1];
-        let d_down = density[d_idx - 128];
-        let d_up = density[d_idx + 128];
+        // Eulerian 128x128 crowd pressure gradient (only on street level so airborne/rooftop zombies don't scatter weirdly)
+        var press_x: f32 = 0.0;
+        var press_z: f32 = 0.0;
+        var crowd_drag: f32 = 1.0;
+        if (zy < 1.0 && zvy == 0.0) {
+            var dx_c = (zx + 64.0) as i32;
+            var dz_c = (zz + 64.0) as i32;
+            if (dx_c < 1) { dx_c = 1; }
+            if (dx_c > 126) { dx_c = 126; }
+            if (dz_c < 1) { dz_c = 1; }
+            if (dz_c > 126) { dz_c = 126; }
+            let d_idx = (dz_c as usize) * 128 + (dx_c as usize);
+            let d_center = density[d_idx];
+            let d_left = density[d_idx - 1];
+            let d_right = density[d_idx + 1];
+            let d_down = density[d_idx - 128];
+            let d_up = density[d_idx + 128];
 
-        var press_x = (d_left - d_right) * 0.24;
-        var press_z = (d_down - d_up) * 0.24;
-
-        // Gentle personal-space dispersion when multiple zombies share the same 1x1m cell
-        if (d_center > 2.0) {
-            let spread = (d_center - 2.0) * 0.16;
-            let disp_ang = ((id as f32) * 2.39996) + time_s * 0.35;
-            press_x = press_x + math.cos[f32](disp_ang) * spread;
-            press_z = press_z + math.sin[f32](disp_ang) * spread;
+            press_x = (d_left - d_right) * 0.16;
+            press_z = (d_down - d_up) * 0.16;
+            if (d_center > 2.0) {
+                let spread = (d_center - 2.0) * 0.10;
+                let disp_ang = ((id as f32) * 2.39996) + time_s * 0.35;
+                press_x = press_x + math.cos[f32](disp_ang) * spread;
+                press_z = press_z + math.sin[f32](disp_ang) * spread;
+            }
+            let p_len2 = press_x * press_x + press_z * press_z;
+            if (p_len2 > 3.24) {
+                let p_inv = 1.8 / math.sqrt[f32](p_len2);
+                press_x = press_x * p_inv;
+                press_z = press_z * p_inv;
+            }
+            crowd_drag = 1.0 / (1.0 + d_center * 0.045);
         }
 
-        // Clamp pressure so dense choke points widen smoothly without jitter
-        let p_len2 = press_x * press_x + press_z * press_z;
-        if (p_len2 > 12.25) {
-            let p_inv = 3.5 / math.sqrt[f32](p_len2);
-            press_x = press_x * p_inv;
-            press_z = press_z * p_inv;
+        // Preserve horizontal arc momentum while flying through the air off a Jump Pad!
+        let in_air = zvy != 0.0;
+        if (!in_air) {
+            let target_vx = steer_x * base_speed * crowd_drag + press_x;
+            let target_vz = steer_z * base_speed * crowd_drag + press_z;
+            let blend = 1.0 - math.exp[f32](-3.2 * dt);
+            vx = vx + (target_vx - vx) * blend;
+            vz = vz + (target_vz - vz) * blend;
         }
 
-        // Soft congestion drag in tightly packed crowds so they naturally flank wider
-        let crowd_drag = 1.0 / (1.0 + d_center * 0.045);
-        let target_vx = steer_x * base_speed * crowd_drag + press_x;
-        let target_vz = steer_z * base_speed * crowd_drag + press_z;
-        let blend = 1.0 - math.exp[f32](-3.2 * dt);
-        vx = vx + (target_vx - vx) * blend;
-        vz = vz + (target_vz - vz) * blend;
-
-        // ---- Roguelike Weapon Hits (evaluated in parallel on GPU) ---------
+        // ---- 3D Weapon Hits (all height-checked against actual visual positions!) ----
         var flash = vel_state[b + 3];
         if (flash > 0.0) {
             flash = flash - dt * 4.0;
             if (flash < 0.0) { flash = 0.0; }
         }
 
-        // 1. Shockwave Nova blast
-        if (nova_active > 0.5 && dp2 < nova_rad * nova_rad) {
+        // 1. Shockwave Nova blast (3D height check)
+        if (nova_active > 0.5 && dp2 < nova_rad * nova_rad && dyp < 3.6) {
             let d = math.sqrt[f32](dp2) + 0.05;
             vx = (-dxp / d) * 28.0;
             vz = (-dzp / d) * 28.0;
-            hp = hp - 2.0;
+            zvy = 6.5;
+            hp = hp - 2.5;
             flash = 1.0;
         }
 
-        // 2. Orbiting Plasma Blades
-        if (hp > 0.0 && dp2 < (blade_rad + 1.8) * (blade_rad + 1.8)) {
+        // 2. 3D Shotgun Energy Bolts (hits only if the visual bolt actually touches the zombie in 3D!)
+        if (hp > 0.0) {
+            let z_mid_y = zy + 0.9;
+            var bi: usize = 0;
+            while (bi < MAX_BOLTS) {
+                let rad = bolts[bi * 4 + 3];
+                if (rad > 0.0) {
+                    let dyb = math.abs[f32](z_mid_y - bolts[bi * 4 + 1]);
+                    if (dyb < rad + 0.55) {
+                        let dbx = zx - bolts[bi * 4];
+                        let dbz = zz - bolts[bi * 4 + 2];
+                        let d2 = dbx * dbx + dbz * dbz;
+                        if (d2 < rad * rad) {
+                            let inv_d = 1.0 / (math.sqrt[f32](d2) + 0.08);
+                            vx = dbx * inv_d * 18.0;
+                            vz = dbz * inv_d * 18.0;
+                            hp = hp - bolt_dmg;
+                            flash = 1.0;
+                            if (hp <= 0.0) { break; }
+                        }
+                    }
+                }
+                bi = bi + 1;
+            }
+        }
+
+        // 3. Orbiting Electric Lightning Arcs (strictly at player altitude `py`, never hitting street zombies from a roof!)
+        if (hp > 0.0 && dyp < 1.85 && dp2 < (blade_rad + 2.0) * (blade_rad + 2.0)) {
             let nb = blade_count as i32;
-            var bi: i32 = 0;
-            while (bi < nb) {
-                let a = blade_angle + (bi as f32) * (6.283185 / blade_count);
+            var li: i32 = 0;
+            while (li < nb) {
+                let a = blade_angle + (li as f32) * (6.283185 / blade_count);
                 let bx = px + math.cos[f32](a) * blade_rad;
                 let bz = pz + math.sin[f32](a) * blade_rad;
                 let dbx = zx - bx;
                 let dbz = zz - bz;
-                if (dbx * dbx + dbz * dbz < 1.35) {
+                if (dbx * dbx + dbz * dbz < 2.25) {
                     let d = math.sqrt[f32](dp2) + 0.05;
-                    vx = (-dxp / d) * 18.0;
-                    vz = (-dzp / d) * 18.0;
-                    hp = hp - 1.5;
+                    vx = (-dxp / d) * 20.0;
+                    vz = (-dzp / d) * 20.0;
+                    hp = hp - 1.8;
                     flash = 1.0;
                     break;
                 }
-                bi = bi + 1;
+                li = li + 1;
             }
         }
 
@@ -185,46 +267,131 @@ kernel fn step_zombies(
             vel_state[b + 1] = vz;
             vel_state[b + 2] = hp;
             vel_state[b + 3] = 2.0;
+            zvert[vb] = 0.0;
+            zvert[vb + 1] = 0.0;
             return;
         }
 
-        // Integrate XZ position with wall collision sliding
+        // ---- 3D Movement: Building walls (height-aware!), Staircases, Skybridges & Jump Pads ----
         var nx = zx + vx * dt;
         var nz = zz + vz * dt;
-        if (nx < -62.5) { nx = -62.5; }
-        if (nx > 62.5) { nx = 62.5; }
-        if (nz < -62.5) { nz = -62.5; }
-        if (nz > 62.5) { nz = 62.5; }
+        if (nx < -59.5) { nx = -59.5; }
+        if (nx > 59.5) { nx = 59.5; }
+        if (nz < -59.5) { nz = -59.5; }
+        if (nz > 59.5) { nz = 59.5; }
 
         let ngx = ((nx + 64.0) * 0.5) as i32;
         let ngz = ((nz + 64.0) * 0.5) as i32;
         if (ngx >= 0 && ngx < 64 && ngz >= 0 && ngz < 64) {
-            if (walls[(ngz as usize) * 64 + (ngx as usize)] > 0.5) {
+            let bh = walls[(ngz as usize) * 64 + (ngx as usize)];
+            // Only blocked if the building is taller than the zombie's current altitude + step height!
+            if (bh > 0.5 && bh > zy + 0.85) {
                 let ogx = ((zx + 64.0) * 0.5) as i32;
                 let ogz = ((zz + 64.0) * 0.5) as i32;
-                let x_blocked = walls[(ogz as usize) * 64 + (ngx as usize)] > 0.5;
-                let z_blocked = walls[(ngz as usize) * 64 + (ogx as usize)] > 0.5;
-                if (x_blocked) { nx = zx; vx = -vx * 0.2; }
-                if (z_blocked) { nz = zz; vz = -vz * 0.2; }
+                let bh_x = walls[(ogz as usize) * 64 + (ngx as usize)];
+                let bh_z = walls[(ngz as usize) * 64 + (ogx as usize)];
+                if (bh_x > 0.5 && bh_x > zy + 0.85) { nx = zx; vx = -vx * 0.2; }
+                if (bh_z > 0.5 && bh_z > zy + 0.85) { nz = zz; vz = -vz * 0.2; }
             }
         }
 
-        // Shambling vertical hop (zombie mesh feet sit at y = 0)
-        let hop = math.abs[f32](math.sin[f32](phase)) * 0.12;
+        // Check Mega Jump Pads! Zombies that step onto a pad launch sky-high toward the player!
+        if (zvy <= 2.0) {
+            var pi: usize = 0;
+            while (pi < n_pad) {
+                let po = W3D_PAD_OFF + pi * 6;
+                let pdx = nx - world3d[po];
+                let pdz = nz - world3d[po + 2];
+                let pdy = math.abs[f32](zy - world3d[po + 1]);
+                if (pdx * pdx + pdz * pdz < 2.2 * 2.2 && pdy < 1.2) {
+                    zvy = world3d[po + 3];
+                    let boost = world3d[po + 4];
+                    if (dp2 > 0.05) {
+                        let inv_d = 1.0 / math.sqrt[f32](dp2);
+                        vx = dxp * inv_d * boost;
+                        vz = dzp * inv_d * boost;
+                    }
+                    break;
+                }
+                pi = pi + 1;
+            }
+        }
+
+        // Compute walkable 3D support surface (street, rooftop, skybridge, or staircase)
+        var sup: f32 = 0.0;
+        let sgx = ((nx + 64.0) * 0.5) as i32;
+        let sgz = ((nz + 64.0) * 0.5) as i32;
+        if (sgx >= 0 && sgx < 64 && sgz >= 0 && sgz < 64) {
+            let bh = walls[(sgz as usize) * 64 + (sgx as usize)];
+            if (bh > 0.5 && bh <= zy + 0.90 && bh > sup) {
+                sup = bh;
+            }
+        }
+        var qi: usize = 0;
+        while (qi < n_plat) {
+            let qo = W3D_PLAT_OFF + qi * 6;
+            if (math.abs[f32](nx - world3d[qo]) <= world3d[qo + 2] + 0.3 &&
+                math.abs[f32](nz - world3d[qo + 1]) <= world3d[qo + 3] + 0.3) {
+                let py_s = world3d[qo + 4];
+                if (py_s <= zy + 0.90 && py_s > sup) { sup = py_s; }
+            }
+            qi = qi + 1;
+        }
+        var sj: usize = 0;
+        while (sj < n_stair) {
+            let so = W3D_STAIR_OFF + sj * 8;
+            if (math.abs[f32](nx - world3d[so]) <= world3d[so + 2] + 0.3 &&
+                math.abs[f32](nz - world3d[so + 1]) <= world3d[so + 3] + 0.3) {
+                var st: f32 = 0.0;
+                if (world3d[so + 6] > 0.5) {
+                    st = (nx - (world3d[so] - world3d[so + 2])) / (world3d[so + 2] * 2.0);
+                } else if (world3d[so + 6] < -0.5) {
+                    st = ((world3d[so] + world3d[so + 2]) - nx) / (world3d[so + 2] * 2.0);
+                } else if (world3d[so + 7] > 0.5) {
+                    st = (nz - (world3d[so + 1] - world3d[so + 3])) / (world3d[so + 3] * 2.0);
+                } else {
+                    st = ((world3d[so + 1] + world3d[so + 3]) - nz) / (world3d[so + 3] * 2.0);
+                }
+                if (st < 0.0) { st = 0.0; }
+                if (st > 1.0) { st = 1.0; }
+                let sy = world3d[so + 4] + (world3d[so + 5] - world3d[so + 4]) * st;
+                if (sy <= zy + 1.25 && sy > sup) { sup = sy; }
+            }
+            sj = sj + 1;
+        }
+
+        // Integrate vertical physics (gravity, landing on rooftops/skybridges, climbing stairs)
+        if (zvy != 0.0 || zy > sup + 0.45) {
+            zvy = zvy - 24.0 * dt;
+            zy = zy + zvy * dt;
+            if (zvy <= 0.0 && zy <= sup) {
+                zy = sup;
+                zvy = 0.0;
+            }
+        } else {
+            zy = sup;
+            zvy = 0.0;
+        }
+        if (zy < 0.0) { zy = 0.0; zvy = 0.0; }
+
+        // Shambling vertical hop only when grounded
+        let hop = if (zvy == 0.0)(math.abs[f32](math.sin[f32](phase)) * 0.10) else 0.0;
         pos_scale[b] = nx;
-        pos_scale[b + 1] = hop;
+        pos_scale[b + 1] = zy + hop;
         pos_scale[b + 2] = nz;
         pos_scale[b + 3] = base_scale;
+
+        zvert[vb] = zy;
+        zvert[vb + 1] = zvy;
 
         vel_state[b] = vx;
         vel_state[b + 1] = vz;
         vel_state[b + 2] = hp;
         vel_state[b + 3] = flash;
 
-        // Facing yaw + shambling sway (stored in colors[b + 3])
         let yaw = math.atan2[f32](vx, vz) + math.sin[f32](phase) * 0.14;
 
-        // Archetype PBR skin/tint + blazing hit flash (multiplied by per-limb vertex colors)
+        // Archetype PBR skin/tint + blazing hit flash
         var cr: f32 = 0.44;
         var cg: f32 = 0.86;
         var cb: f32 = 0.42;

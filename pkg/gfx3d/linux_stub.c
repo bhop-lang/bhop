@@ -92,6 +92,23 @@ void bhop_gfx3d_backend_size(void *handle, uint32_t *w_out, uint32_t *h_out) {
     if (w_out) *w_out = 1;
     if (h_out) *h_out = 1;
 }
+void bhop_gfx3d_backend_logical_size(void *handle, float *w_out, float *h_out) {
+    (void)handle;
+    if (w_out) *w_out = 1.0f;
+    if (h_out) *h_out = 1.0f;
+}
+void bhop_gfx3d_backend_hud_rect(
+    void *handle, float x, float y, float w, float h, float r, float g, float b, float a
+) {
+    (void)handle; (void)x; (void)y; (void)w; (void)h; (void)r; (void)g; (void)b; (void)a;
+}
+void bhop_gfx3d_backend_hud_text(
+    void *handle, float x, float y, float size, float r, float g, float b, float a,
+    const uint8_t *text, int32_t text_len
+) {
+    (void)handle; (void)x; (void)y; (void)size; (void)r; (void)g; (void)b; (void)a;
+    (void)text; (void)text_len;
+}
 
 int32_t bhop_gfx3d_backend_begin_shadow(void *handle) { (void)handle; return -1; }
 void bhop_gfx3d_backend_draw_shadow_cached(void *handle, int32_t mesh_id, const float *uniforms_floats) {
