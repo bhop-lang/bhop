@@ -1,0 +1,400 @@
+// lib/runtime: Thread-safe call-stack profiler emitting folded stacks
+// (Speedscope / Inferno / flamegraph.pl) and Chrome Trace / Perfetto JSON.
+// Compiled in `--freestanding --allow-simd` mode.
+
+import "std/target";
+
+extern fn fopen(path: *u8, mode: cstr) *u8;
+extern fn fwrite(ptr: *u8, size: usize, nmemb: usize, stream: *u8) usize;
+extern fn fclose(stream: *u8) i32;
+extern fn pthread_self() usize;
+
+const PROF_MAX_THREADS: usize = 64;
+const PROF_MAX_DEPTH: usize = 256;
+const PROF_BUCKETS: usize = 16384;     // must be power of 2
+const PROF_STACK_ARENA: usize = 262144; // u32 entries for unique stack keys
+const PROF_MAX_EVENTS: usize = 262144;  // Chrome/Perfetto Complete events
+
+@repr(C)
+struct ProfThread {
+    tid: usize;
+    depth: usize;
+    stack_fn: [256]u32;
+    stack_start: [256]u64;
+    stack_child: [256]u64;
+}
+
+@repr(C)
+struct ProfBucket {
+    hash: u64;
+    self_ns: u64;
+    calls: u64;
+    stack_off: u32;
+    stack_len: u32;
+}
+
+@repr(C)
+struct ProfTraceEvent {
+    ts_ns: u64;
+    dur_ns: u64;
+    fn_id: u32;
+    tid_idx: u32;
+}
+
+var RT_PROF_ACTIVE: i32 = 0;
+var RT_PROF_FLUSHED: i32 = 0;
+var RT_PROF_LK: u32 = 0;
+var RT_PROF_FLAME_PATH: usize = 0; // *u8 (NUL-terminated, may be empty)
+var RT_PROF_TRACE_PATH: usize = 0; // *u8 (NUL-terminated, may be empty)
+var RT_PROF_STRINGS: usize = 0;    // *u8
+var RT_PROF_META: usize = 0;       // *u64 (2 u64s per fn: name_off, name_len)
+var RT_PROF_FN_COUNT: usize = 0;
+var RT_PROF_T0_NS: u64 = 0;
+
+var RT_PROF_THREADS: usize = 0;    // *ProfThread (PROF_MAX_THREADS)
+var RT_PROF_BUCKETS: usize = 0;    // *ProfBucket (PROF_BUCKETS)
+var RT_PROF_ARENA: usize = 0;      // *u32 (PROF_STACK_ARENA)
+var RT_PROF_ARENA_LEN: usize = 0;
+var RT_PROF_EVENTS: usize = 0;     // *ProfTraceEvent (PROF_MAX_EVENTS)
+var RT_PROF_EVENTS_LEN: usize = 0;
+
+fn prof_now_ns() u64 {
+    var t: i64 = 0;
+    rt_clock_ns(unsafe { ptr_of(mut t) });
+    return t as u64;
+}
+
+fn prof_thread_slot(tid: usize) usize {
+    unsafe {
+        let base = RT_PROF_THREADS;
+        var i: usize = 0;
+        while (i < PROF_MAX_THREADS) {
+            let p = int_to_ptr[ProfThread](base +% i *% sizeof(ProfThread));
+            if ((*p).tid == tid) { return i; }
+            i += 1;
+        }
+        rt_lk_lock(ptr_of(mut RT_PROF_LK));
+        i = 0;
+        while (i < PROF_MAX_THREADS) {
+            let p = int_to_ptr[ProfThread](base +% i *% sizeof(ProfThread));
+            if ((*p).tid == tid) {
+                rt_lk_unlock(ptr_of(mut RT_PROF_LK));
+                return i;
+            }
+            if ((*p).tid == 0) {
+                (*p).tid = tid;
+                (*p).depth = 0;
+                rt_lk_unlock(ptr_of(mut RT_PROF_LK));
+                return i;
+            }
+            i += 1;
+        }
+        rt_lk_unlock(ptr_of(mut RT_PROF_LK));
+        return PROF_MAX_THREADS;
+    }
+}
+
+@export("bhop_prof_init")
+pub fn rt_prof_init(flame_path: *u8, trace_path: *u8, strings: *u8, meta: *u64, fn_count: usize) {
+    unsafe {
+        if (RT_PROF_ACTIVE != 0 || fn_count == 0) { return; }
+        RT_PROF_FLAME_PATH = ptr_to_int(flame_path);
+        RT_PROF_TRACE_PATH = ptr_to_int(trace_path);
+        RT_PROF_STRINGS = ptr_to_int(strings);
+        RT_PROF_META = ptr_to_int(meta);
+        RT_PROF_FN_COUNT = fn_count;
+        RT_PROF_T0_NS = prof_now_ns();
+
+        let tbytes = PROF_MAX_THREADS *% sizeof(ProfThread);
+        let tmem = calloc(1, tbytes);
+        if (ptr_to_int(tmem) == 0) { return; }
+        RT_PROF_THREADS = ptr_to_int(tmem);
+
+        let has_flame = ptr_to_int(flame_path) != 0 && *flame_path != 0;
+        let has_trace = ptr_to_int(trace_path) != 0 && *trace_path != 0;
+        if (has_flame) {
+            let bmem = calloc(PROF_BUCKETS, sizeof(ProfBucket));
+            let amem = calloc(PROF_STACK_ARENA, 4);
+            if (ptr_to_int(bmem) != 0 && ptr_to_int(amem) != 0) {
+                RT_PROF_BUCKETS = ptr_to_int(bmem);
+                RT_PROF_ARENA = ptr_to_int(amem);
+            }
+        }
+        if (has_trace) {
+            let emem = calloc(PROF_MAX_EVENTS, sizeof(ProfTraceEvent));
+            if (ptr_to_int(emem) != 0) {
+                RT_PROF_EVENTS = ptr_to_int(emem);
+            }
+        }
+        RT_PROF_ACTIVE = 1;
+    }
+}
+
+@export("bhop_prof_enter")
+pub fn rt_prof_enter(fn_id: u32) {
+    unsafe {
+        if (RT_PROF_ACTIVE == 0) { return; }
+        let tid = pthread_self();
+        let slot = prof_thread_slot(tid);
+        if (slot >= PROF_MAX_THREADS) { return; }
+        let th = int_to_ptr[ProfThread](RT_PROF_THREADS +% slot *% sizeof(ProfThread));
+        let d = (*th).depth;
+        if (d < PROF_MAX_DEPTH) {
+            (*th).stack_fn[d] = fn_id;
+            (*th).stack_start[d] = prof_now_ns();
+            (*th).stack_child[d] = 0;
+        }
+        (*th).depth = d +% 1;
+    }
+}
+
+fn prof_record_folded(th: *ProfThread, depth_len: usize, self_ns: u64) {
+    unsafe {
+        if (RT_PROF_BUCKETS == 0 || depth_len == 0) { return; }
+        var h: u64 = 0xcbf29ce484222325;
+        var i: usize = 0;
+        while (i < depth_len) {
+            h ^= (*th).stack_fn[i] as u64;
+            h *%= 0x100000001b3;
+            i += 1;
+        }
+        if (h == 0) { h = 1; }
+
+        rt_lk_lock(ptr_of(mut RT_PROF_LK));
+        let mask = PROF_BUCKETS -% 1;
+        var idx = (h as usize) & mask;
+        var probes: usize = 0;
+        while (probes < PROF_BUCKETS) {
+            let b = int_to_ptr[ProfBucket](RT_PROF_BUCKETS +% idx *% sizeof(ProfBucket));
+            if ((*b).hash == 0) {
+                if (RT_PROF_ARENA_LEN +% depth_len <= PROF_STACK_ARENA) {
+                    let off = RT_PROF_ARENA_LEN;
+                    var k: usize = 0;
+                    while (k < depth_len) {
+                        *int_to_ptr[u32](RT_PROF_ARENA +% (off +% k) *% 4) = (*th).stack_fn[k];
+                        k += 1;
+                    }
+                    RT_PROF_ARENA_LEN = off +% depth_len;
+                    (*b).hash = h;
+                    (*b).self_ns = self_ns;
+                    (*b).calls = 1;
+                    (*b).stack_off = off as u32;
+                    (*b).stack_len = depth_len as u32;
+                }
+                break;
+            }
+            if ((*b).hash == h && ((*b).stack_len as usize) == depth_len) {
+                var same = true;
+                var k: usize = 0;
+                let off = (*b).stack_off as usize;
+                while (k < depth_len) {
+                    if (*int_to_ptr[u32](RT_PROF_ARENA +% (off +% k) *% 4) != (*th).stack_fn[k]) {
+                        same = false;
+                        break;
+                    }
+                    k += 1;
+                }
+                if (same) {
+                    (*b).self_ns +%= self_ns;
+                    (*b).calls +%= 1;
+                    break;
+                }
+            }
+            idx = (idx +% 1) & mask;
+            probes += 1;
+        }
+        rt_lk_unlock(ptr_of(mut RT_PROF_LK));
+    }
+}
+
+@export("bhop_prof_exit")
+pub fn rt_prof_exit(fn_id: u32) {
+    unsafe {
+        if (RT_PROF_ACTIVE == 0) { return; }
+        let now = prof_now_ns();
+        let tid = pthread_self();
+        let slot = prof_thread_slot(tid);
+        if (slot >= PROF_MAX_THREADS) { return; }
+        let th = int_to_ptr[ProfThread](RT_PROF_THREADS +% slot *% sizeof(ProfThread));
+        if ((*th).depth == 0) { return; }
+        let d = (*th).depth -% 1;
+        (*th).depth = d;
+        if (d >= PROF_MAX_DEPTH) { return; }
+        let start = (*th).stack_start[d];
+        let child = (*th).stack_child[d];
+        let dur: u64 = if (now > start) (now -% start) else 0;
+        if (d > 0) {
+            (*th).stack_child[d -% 1] +%= dur;
+        }
+        let self_ns: u64 = if (dur > child) (dur -% child) else 0;
+        if (RT_PROF_BUCKETS != 0) {
+            prof_record_folded(th, d +% 1, self_ns);
+        }
+        if (RT_PROF_EVENTS != 0) {
+            rt_lk_lock(ptr_of(mut RT_PROF_LK));
+            let ei = RT_PROF_EVENTS_LEN;
+            if (ei < PROF_MAX_EVENTS) {
+                RT_PROF_EVENTS_LEN = ei +% 1;
+                let ev = int_to_ptr[ProfTraceEvent](RT_PROF_EVENTS +% ei *% sizeof(ProfTraceEvent));
+                (*ev).ts_ns = if (start > RT_PROF_T0_NS) (start -% RT_PROF_T0_NS) else 0;
+                (*ev).dur_ns = dur;
+                (*ev).fn_id = fn_id;
+                (*ev).tid_idx = (slot +% 1) as u32;
+            }
+            rt_lk_unlock(ptr_of(mut RT_PROF_LK));
+        }
+    }
+}
+
+struct ProfOutBuf {
+    fp: *u8;
+    len: usize;
+    data: [4096]u8;
+}
+
+fn prof_flush_buf(b: *ProfOutBuf) {
+    unsafe {
+        if ((*b).len > 0) {
+            _ = fwrite(ptr_cast[u8](ptr_of(mut (*b).data[0])), 1, (*b).len, (*b).fp);
+            (*b).len = 0;
+        }
+    }
+}
+
+fn prof_put_byte(b: *ProfOutBuf, c: u8) {
+    unsafe {
+        if ((*b).len >= 4096) { prof_flush_buf(b); }
+        (*b).data[(*b).len] = c;
+        (*b).len += 1;
+    }
+}
+
+fn prof_put_bytes(b: *ProfOutBuf, src: *u8, n: usize) {
+    unsafe {
+        var i: usize = 0;
+        while (i < n) {
+            if ((*b).len >= 4096) { prof_flush_buf(b); }
+            (*b).data[(*b).len] = *int_to_ptr[u8](ptr_to_int(src) +% i);
+            (*b).len += 1;
+            i += 1;
+        }
+    }
+}
+
+fn prof_put_u64_dec(b: *ProfOutBuf, val_in: u64) {
+    if (val_in == 0) {
+        prof_put_byte(b, 48);
+        return;
+    }
+    var tmp: [24]u8 = [24]u8{};
+    var n: usize = 0;
+    var v = val_in;
+    while (v > 0) {
+        tmp[n] = (48 + (v % 10)) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while (n > 0) {
+        n -= 1;
+        prof_put_byte(b, tmp[n]);
+    }
+}
+
+fn prof_put_us_from_ns(b: *ProfOutBuf, ns: u64) {
+    let us = ns / 1000;
+    let frac = ns % 1000;
+    prof_put_u64_dec(b, us);
+    if (frac != 0) {
+        prof_put_byte(b, 46); // '.'
+        prof_put_byte(b, (48 + (frac / 100)) as u8);
+        prof_put_byte(b, (48 + ((frac / 10) % 10)) as u8);
+        prof_put_byte(b, (48 + (frac % 10)) as u8);
+    }
+}
+
+fn prof_put_fn_name(b: *ProfOutBuf, fn_id: u32) {
+    unsafe {
+        if ((fn_id as usize) >= RT_PROF_FN_COUNT) {
+            prof_put_bytes(b, bitcast[*u8](c"<unknown>"), 9);
+            return;
+        }
+        let mbase = RT_PROF_META +% (fn_id as usize) *% 16;
+        let off = *int_to_ptr[u64](mbase) as usize;
+        let nlen = *int_to_ptr[u64](mbase +% 8) as usize;
+        prof_put_bytes(b, int_to_ptr[u8](RT_PROF_STRINGS +% off), nlen);
+    }
+}
+
+fn prof_write_folded() {
+    unsafe {
+        if (RT_PROF_BUCKETS == 0 || RT_PROF_FLAME_PATH == 0) { return; }
+        let path = int_to_ptr[u8](RT_PROF_FLAME_PATH);
+        if (*path == 0) { return; }
+        let fp = fopen(path, c"wb");
+        if (ptr_to_int(fp) == 0) { return; }
+        var buf = ProfOutBuf{ fp = fp, len = 0, data = [4096]u8{} };
+        let bp = ptr_of(mut buf);
+        var i: usize = 0;
+        while (i < PROF_BUCKETS) {
+            let b = int_to_ptr[ProfBucket](RT_PROF_BUCKETS +% i *% sizeof(ProfBucket));
+            if ((*b).hash != 0 && (*b).self_ns > 0) {
+                let off = (*b).stack_off as usize;
+                let slen = (*b).stack_len as usize;
+                var k: usize = 0;
+                while (k < slen) {
+                    if (k > 0) { prof_put_byte(bp, 59); } // ';'
+                    let fid = *int_to_ptr[u32](RT_PROF_ARENA +% (off +% k) *% 4);
+                    prof_put_fn_name(bp, fid);
+                    k += 1;
+                }
+                prof_put_byte(bp, 32); // ' '
+                prof_put_u64_dec(bp, (*b).self_ns);
+                prof_put_byte(bp, 10); // '\n'
+            }
+            i += 1;
+        }
+        prof_flush_buf(bp);
+        _ = fclose(fp);
+    }
+}
+
+fn prof_write_chrome_trace() {
+    unsafe {
+        if (RT_PROF_EVENTS == 0 || RT_PROF_TRACE_PATH == 0) { return; }
+        let path = int_to_ptr[u8](RT_PROF_TRACE_PATH);
+        if (*path == 0) { return; }
+        let fp = fopen(path, c"wb");
+        if (ptr_to_int(fp) == 0) { return; }
+        var buf = ProfOutBuf{ fp = fp, len = 0, data = [4096]u8{} };
+        let bp = ptr_of(mut buf);
+        prof_put_bytes(bp, bitcast[*u8](c"{\"displayTimeUnit\":\"ns\",\"traceEvents\":[\n"), 40);
+        var i: usize = 0;
+        while (i < RT_PROF_EVENTS_LEN) {
+            let ev = int_to_ptr[ProfTraceEvent](RT_PROF_EVENTS +% i *% sizeof(ProfTraceEvent));
+            if (i > 0) { prof_put_bytes(bp, bitcast[*u8](c",\n"), 2); }
+            prof_put_bytes(bp, bitcast[*u8](c"{\"name\":\""), 9);
+            prof_put_fn_name(bp, (*ev).fn_id);
+            prof_put_bytes(bp, bitcast[*u8](c"\",\"ph\":\"X\",\"ts\":"), 16);
+            prof_put_us_from_ns(bp, (*ev).ts_ns);
+            prof_put_bytes(bp, bitcast[*u8](c",\"dur\":"), 7);
+            prof_put_us_from_ns(bp, (*ev).dur_ns);
+            prof_put_bytes(bp, bitcast[*u8](c",\"pid\":1,\"tid\":"), 15);
+            prof_put_u64_dec(bp, (*ev).tid_idx as u64);
+            prof_put_byte(bp, 125); // '}'
+            i += 1;
+        }
+        prof_put_bytes(bp, bitcast[*u8](c"\n]}\n"), 4);
+        prof_flush_buf(bp);
+        _ = fclose(fp);
+    }
+}
+
+pub fn rt_prof_flush() {
+    unsafe {
+        if (RT_PROF_ACTIVE == 0 || RT_PROF_FLUSHED != 0) { return; }
+        RT_PROF_FLUSHED = 1;
+        RT_PROF_ACTIVE = 0;
+        prof_write_folded();
+        prof_write_chrome_trace();
+    }
+}

@@ -368,6 +368,63 @@ def test_native_package_root(compiler):
         assert r.returncode == 0 and '1 passed, 0 failed' in r.stdout, (r.stdout, r.stderr)
 
 
+def test_bench_stats_and_profiler(compiler):
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "work.bhop").write_text(
+            "@noinline\n"
+            "pub fn busy_leaf(n: usize) usize {\n"
+            "    var s: usize = 0;\n"
+            "    for (i in 0..n) { s +%= i *% 3 +% 1; }\n"
+            "    return s;\n"
+            "}\n"
+            "@noinline\n"
+            "pub fn work_step(n: usize) usize {\n"
+            "    return busy_leaf(n) +% busy_leaf(n / 2);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (d / "work_bench.bhop").write_text(
+            "pub fn bench_work() {\n"
+            "    let r = work_step(4000);\n"
+            "    if (r == 0) { panic(\"zero\"); }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        # 1. Calibrated `bhopc bench --json --repeats 3`
+        r = subprocess.run([str(compiler), "bench", str(d), "--repeats", "3", "--json"],
+                           capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+        rows = json.loads(r.stdout)
+        assert len(rows) == 1 and rows[0]["name"] == "bench_work", rows
+        assert rows[0]["repeats"] == 3 and rows[0]["iters"] >= 1, rows
+
+        # 2. Static codegen stats (`--stats=json`) + flamegraph + Chrome/Perfetto trace
+        fg = d / "out.folded"
+        tr = d / "out.trace.json"
+        r = subprocess.run([
+            str(compiler), "bench", str(d), "--stats=json",
+            f"--flamegraph={fg}", f"--trace={tr}",
+        ], capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+        stats = json.loads(r.stderr)
+        assert stats["summary"]["functions"] >= 3, stats
+        names = {fn["name"] for fn in stats["functions"]}
+        assert any("work_step" in n for n in names), names
+
+        folded_lines = [l for l in fg.read_text(encoding="utf-8").splitlines() if l.strip()]
+        assert len(folded_lines) > 0, "empty folded flamegraph"
+        assert any("work_step;busy_leaf " in l for l in folded_lines), folded_lines
+
+        trace_doc = json.loads(tr.read_text(encoding="utf-8"))
+        assert trace_doc.get("displayTimeUnit") == "ns", trace_doc
+        events = trace_doc.get("traceEvents", [])
+        assert len(events) >= 3, events
+        ev_names = {e["name"] for e in events}
+        assert "work_step" in ev_names and "busy_leaf" in ev_names, ev_names
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", required=True)
@@ -379,6 +436,7 @@ def main():
     test_issue_69_lsp_module_context(compiler)
     test_issue_70_lsp_positions(compiler)
     test_issue_77_backend_selection(compiler)
+    test_bench_stats_and_profiler(compiler)
     print("bhopc-ng-regressions: all passed")
 
 
