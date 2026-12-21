@@ -50,6 +50,12 @@ extern "C" {
 #define BHOP_GFX3D_EVENT_PAN        5
 #define BHOP_GFX3D_EVENT_RESIZED    6
 
+/* Special non-ASCII key codes for bhop_gfx3d_backend_is_key_down / KeyDown */
+#define BHOP_GFX3D_KEY_LEFT         128
+#define BHOP_GFX3D_KEY_RIGHT        129
+#define BHOP_GFX3D_KEY_UP           130
+#define BHOP_GFX3D_KEY_DOWN         131
+
 /* std140-aligned 100-float uniform block shared across Metal, Vulkan, OpenGL */
 typedef struct {
     float mvp[16];
@@ -149,6 +155,21 @@ int32_t bhop_gfx3d_backend_poll(
     float *dy_out
 );
 void bhop_gfx3d_backend_size(void *handle, uint32_t *w_out, uint32_t *h_out);
+void bhop_gfx3d_backend_logical_size(void *handle, float *w_out, float *h_out);
+
+/* 2D HUD overlay primitives (logical coordinates, drawn over 3D before present) */
+void bhop_gfx3d_backend_hud_rect(
+    void *handle,
+    float x, float y, float w, float h,
+    float r, float g, float b, float a
+);
+void bhop_gfx3d_backend_hud_text(
+    void *handle,
+    float x, float y, float size,
+    float r, float g, float b, float a,
+    const uint8_t *text,
+    int32_t text_len
+);
 
 /* Two-pass frame encoding: directional shadow map + MSAA PBR color pass */
 int32_t bhop_gfx3d_backend_begin_shadow(void *handle);
