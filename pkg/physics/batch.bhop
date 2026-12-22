@@ -3,6 +3,7 @@
 // execution alongside a 1:1 CPU reference path — zero platform `@when` branches.
 
 import "std/fmt";
+import "std/time";
 
 import "pkg/compute/session" as gpu;
 import "pkg/math3d";
@@ -27,8 +28,29 @@ pub pure fn BatchBackend.is_gpu(self) bool {
     return self.eq(.Metal) || self.eq(.Ptx);
 }
 
+/// GPU dispatch strategy for `WorldBatch`.
+/// `Auto` (default) chooses the fastest eligible kernel for the current GPU
+/// and scene via hardware capability analysis + a brief on-device micro-probe
+/// when multiple kernels are eligible.
+pub enum KernelStrategy: Plain, Eq {
+    Auto;
+    ThreadPerWorld;
+    Workgroup32;
+    Workgroup64;
+}
+
+pub pure fn KernelStrategy.eq(self, o: KernelStrategy) bool {
+    match (self) {
+        Auto => { match (o) { Auto => return true, _ => return false, } },
+        ThreadPerWorld => { match (o) { ThreadPerWorld => return true, _ => return false, } },
+        Workgroup32 => { match (o) { Workgroup32 => return true, _ => return false, } },
+        Workgroup64 => { match (o) { Workgroup64 => return true, _ => return false, } },
+    }
+}
+
 pub struct BatchConfig: Plain {
     pub backend: BatchBackend = .Auto;
+    pub strategy: KernelStrategy = .Auto;
 }
 
 pub enum BatchError: Format {
@@ -61,6 +83,7 @@ struct GpuBatchState {
 /// Batched multi-world physics state executing on CPU, Metal, or CUDA PTX via `@device kernel fn`.
 pub struct WorldBatch {
     backend: BatchBackend;
+    strategy: KernelStrategy;
     world_count: usize;
     body_count: usize;
     joint_count: usize;
@@ -74,12 +97,14 @@ pub struct WorldBatch {
 }
 
 pub pure fn WorldBatch.active_backend(self) BatchBackend { return self.backend; }
+pub pure fn WorldBatch.active_strategy(self) KernelStrategy { return self.strategy; }
 pub pure fn WorldBatch.worlds(self) usize { return self.world_count; }
 pub pure fn WorldBatch.bodies_per_world(self) usize { return self.body_count; }
 pub pure fn WorldBatch.joints_per_world(self) usize { return self.joint_count; }
 
 fn gpu_ready() bool {
-    return gpu.available() && gpu.has_kernel("physics_step_world_wg32") &&
+    return gpu.available() && gpu.has_kernel("physics_step_world_small") &&
+        gpu.has_kernel("physics_step_world_wg32") &&
         gpu.has_kernel("physics_step_world_wg") && gpu.has_kernel("physics_copy_worlds");
 }
 
@@ -113,6 +138,114 @@ fn open_gpu_state(initial: []BodyState, joints_data: []JointState, controls_data
         controls = move controls,
         overflow = move overflow,
     };
+}
+
+fn probe_gpu_kernel(
+    st: mut GpuBatchState,
+    initial: []BodyState,
+    strat: KernelStrategy,
+    body_count: usize,
+    joint_count: usize,
+    world_count: usize,
+    iters: usize,
+) u64 ! BatchError {
+    let dt: f32 = 1.0 / 60.0;
+    let probe_ticks: usize = 4;
+
+    // 1-tick warmup so pipeline JIT / cache effects don't skew timing.
+    {
+        var b = gpu.Batch.new();
+        if (strat.eq(.ThreadPerWorld)) {
+            let g = [3]u32{ ((world_count + SMALL_WG_SIZE - 1) / SMALL_WG_SIZE) as u32, 1, 1 };
+            dispatch(mut b, physics_step_world_small, g, [3]u32{ SMALL_WG_SIZE as u32, 1, 1 },
+            mut st.bodies, st.joints, st.controls, mut st.overflow,
+            body_count, joint_count, world_count, iters, 1 as usize, dt);
+        } else {
+            let g = [3]u32{ world_count as u32, 1, 1 };
+            dispatch(mut b, physics_step_world_wg32, g, [3]u32{ WG32_SIZE as u32, 1, 1 },
+            mut st.bodies, st.joints, st.controls, mut st.overflow,
+            body_count, joint_count, world_count, iters, 1 as usize, dt);
+        }
+        unsafe { b.run(st.session) catch (e) fail BatchError.Device(fmt.str("{}", e)); }
+    }
+    st.bodies.upload(initial) catch (e) fail BatchError.Device(fmt.str("{}", e));
+    st.overflow.zero() catch (e) fail BatchError.Device(fmt.str("{}", e));
+
+    let t0 = time.now().monotonic_ns();
+    {
+        var b = gpu.Batch.new();
+        if (strat.eq(.ThreadPerWorld)) {
+            let g = [3]u32{ ((world_count + SMALL_WG_SIZE - 1) / SMALL_WG_SIZE) as u32, 1, 1 };
+            dispatch(mut b, physics_step_world_small, g, [3]u32{ SMALL_WG_SIZE as u32, 1, 1 },
+            mut st.bodies, st.joints, st.controls, mut st.overflow,
+            body_count, joint_count, world_count, iters, probe_ticks, dt);
+        } else {
+            let g = [3]u32{ world_count as u32, 1, 1 };
+            dispatch(mut b, physics_step_world_wg32, g, [3]u32{ WG32_SIZE as u32, 1, 1 },
+            mut st.bodies, st.joints, st.controls, mut st.overflow,
+            body_count, joint_count, world_count, iters, probe_ticks, dt);
+        }
+        unsafe { b.run(st.session) catch (e) fail BatchError.Device(fmt.str("{}", e)); }
+    }
+    let t1 = time.now().monotonic_ns();
+
+    // Check if the candidate overflowed its contact budget; if so, disqualify it.
+    var flags = List[u32].with_capacity(world_count);
+    for (_ in 0..world_count) { flags.push(0); }
+    st.overflow.download(mut flags[..]) catch (e) fail BatchError.Device(fmt.str("{}", e));
+    var overflowed = false;
+    for (f in flags) {
+        if (f != 0) { overflowed = true; }
+    }
+
+    // Restore clean initial state and overflow flags.
+    st.bodies.upload(initial) catch (e) fail BatchError.Device(fmt.str("{}", e));
+    st.overflow.zero() catch (e) fail BatchError.Device(fmt.str("{}", e));
+
+    if (overflowed) { return 0xFFFFFFFFFFFFFFFF as u64; }
+    return (t1 - t0) as u64;
+}
+
+fn select_gpu_strategy(
+    st: mut GpuBatchState,
+    initial: []BodyState,
+    requested: KernelStrategy,
+    body_count: usize,
+    joint_count: usize,
+    world_count: usize,
+    iters: usize,
+) KernelStrategy ! BatchError {
+    let can_small = body_count <= MAX_SMALL_BODIES && joint_count <= MAX_SMALL_JOINTS;
+    let can_wg32 = body_count <= MAX_WG32_BODIES;
+
+    if (!requested.eq(.Auto)) {
+        match (requested) {
+            .ThreadPerWorld => { if (!can_small) { fail .UnsupportedWorldSize; } return .ThreadPerWorld; },
+            .Workgroup32 => { if (!can_wg32) { fail .UnsupportedWorldSize; } return .Workgroup32; },
+            .Workgroup64 => return .Workgroup64,
+            .Auto => {},
+        }
+    }
+
+    if (!can_wg32) { return .Workgroup64; }
+    if (!can_small) { return .Workgroup32; }
+
+    // Analytical lower-bound filter: when `world_count <= simd_width`, `ThreadPerWorld`
+    // launches at most 1 SIMD-group and executes O(N^2) pairs serially per lane, whereas
+    // `Workgroup32` parallelizes bodies across lanes without adding wave pressure.
+    var simd_w: usize = WG32_SIZE;
+    match (st.session.capabilities()) {
+        ok(caps) => { if (caps.subgroup_min > 0) { simd_w = caps.subgroup_min as usize; } },
+        err(_) => {},
+    }
+    if (world_count <= simd_w) { return .Workgroup32; }
+
+    // Both kernels are viable and GPU concurrency varies widely across chips (8 to 80+ cores):
+    // measure both on the actual uploaded scene & device and pick the faster one.
+    let ns_small = try probe_gpu_kernel(mut st, initial, .ThreadPerWorld, body_count, joint_count, world_count, iters);
+    let ns_wg32 = try probe_gpu_kernel(mut st, initial, .Workgroup32, body_count, joint_count, world_count, iters);
+    if (ns_small < ns_wg32) { return .ThreadPerWorld; }
+    return .Workgroup32;
 }
 
 /// Creates a batched simulation from one or more worlds sharing the same body count,
@@ -165,9 +298,11 @@ pub fn WorldBatch.open(worlds: []PhysicsWorld, cfg: BatchConfig) WorldBatch ! Ba
     }
 
     if (chosen.is_gpu()) {
-        let gpu_state = try open_gpu_state(packed[..], packed_joints[..], packed_controls[..], worlds.len());
+        var gpu_state = try open_gpu_state(packed[..], packed_joints[..], packed_controls[..], worlds.len());
+        let strat = try select_gpu_strategy(mut gpu_state, packed[..], cfg.strategy, n, nj, worlds.len(), iters);
         return WorldBatch{
             backend = chosen,
+            strategy = strat,
             world_count = worlds.len(),
             body_count = n,
             joint_count = nj,
@@ -183,6 +318,7 @@ pub fn WorldBatch.open(worlds: []PhysicsWorld, cfg: BatchConfig) WorldBatch ! Ba
 
     return WorldBatch{
         backend = .Cpu,
+        strategy = .ThreadPerWorld,
         world_count = worlds.len(),
         body_count = n,
         joint_count = nj,
@@ -349,7 +485,12 @@ pub fn WorldBatch.encode_step(mut self, batch: mut gpu.Batch, dt: f32, ticks: u3
     if let (st_val = take(mut self.gpu)) {
         var st = move st_val;
         let groups = [3]u32{ self.world_count as u32, 1, 1 };
-        if (self.body_count <= MAX_WG32_BODIES) {
+        if (self.strategy.eq(.ThreadPerWorld)) {
+            let small_groups = [3]u32{ ((self.world_count + SMALL_WG_SIZE - 1) / SMALL_WG_SIZE) as u32, 1, 1 };
+            dispatch(mut batch, physics_step_world_small, small_groups, [3]u32{ SMALL_WG_SIZE as u32, 1, 1 },
+            mut st.bodies, st.joints, st.controls, mut st.overflow,
+            self.body_count, self.joint_count, self.world_count, self.solver_iterations, ticks as usize, dt);
+        } else if (self.strategy.eq(.Workgroup32)) {
             dispatch(mut batch, physics_step_world_wg32, groups, [3]u32{ WG32_SIZE as u32, 1, 1 },
             mut st.bodies, st.joints, st.controls, mut st.overflow,
             self.body_count, self.joint_count, self.world_count, self.solver_iterations, ticks as usize, dt);

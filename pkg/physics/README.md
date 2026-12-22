@@ -10,13 +10,11 @@ dispatched through the language's typed `dispatch(...)` builtin and
 [`pkg/compute/session`](../compute/session/session.bhop), with an exact CPU
 reference path sharing the same `@inline kernel fn` physics math:
 
-- **Workgroup-per-world fused kernels:**
-  - `physics_step_world_wg32` (`@workgroup_size(32, 8)`, ~9.6 KiB `@workgroup` SRAM,
-    0 barriers during contact compaction) for `body_count <= 32` (`MAX_WG32_CONTACTS = 128`).
-  - `physics_step_world_wg` (`@workgroup_size(64, 4)`, ~15.0 KiB `@workgroup` SRAM,
-    double-buffered subgroup counts) for `33 <= body_count <= 64` (`MAX_WG_CONTACTS = 192`).
-  - Both support up to `MAX_WG_JOINTS = 64` articulated joints per world and
-    execute `ticks` fixed substeps in `@workgroup` SRAM without global atomics.
+- **Three-tier fused GPU kernels (`physics_step_world_small`, `physics_step_world_wg32`, `physics_step_world_wg`) with adaptive `KernelStrategy.Auto`:**
+  - `ThreadPerWorld` (`physics_step_world_small`, 64 worlds/workgroup, 0 bytes `@workgroup` SRAM, 0 barriers, 100% SIMD lane occupancy — eligible up to `MAX_SMALL_BODIES = 8`, `MAX_SMALL_JOINTS = 8`).
+  - `Workgroup32` (`physics_step_world_wg32`, 1 SIMD-group/world, ~9.6 KiB SRAM, `MAX_WG32_CONTACTS = 128` — eligible up to `MAX_WG32_BODIES = 32`).
+  - `Workgroup64` (`physics_step_world_wg`, 2 SIMD-groups/world, ~15.0 KiB SRAM, `MAX_WG_CONTACTS = 192` — eligible up to `MAX_WG_BODIES = 64`).
+  Under `KernelStrategy.Auto` (default), when multiple kernels are eligible, `WorldBatch.open` applies an analytical SIMD-width lower bound (`world_count <= subgroup_min` → `Workgroup32`) and otherwise runs a brief on-device micro-probe on the actual scene and GPU (automatically disqualifying any candidate that overflows contacts) to pick the fastest kernel with zero hardcoded world-count thresholds. Callers can also override via `BatchConfig{ strategy = ... }`.
 - **Contact-parallel & joint-parallel solver:** Active contacts are compacted
   with `subgroup.prefix_count` / `subgroup.count`. Each solver iteration
   evaluates contact impulses (`k_contact_total_impulse`) and joint constraint
