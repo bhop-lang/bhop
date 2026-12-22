@@ -34,7 +34,7 @@ fn msl_dom_intersect(dom: []u32, rpo_idx: []u32, a_in: u32, b_in: u32) u32 {
     return a;
 }
 
-fn msl_term_succs(term: KirTerm) (u32, u32, u32) {
+fn msl_term_succs(term: KirTerm)(u32, u32, u32) {
     return match (term) {
         .Goto(g) => (1, g.target, MSL_NO_BB),
         .Call(cl) => (1, cl.next_bb, MSL_NO_BB),
@@ -309,7 +309,12 @@ fn msl_emit_structured(
                 continue;
             },
             .Return, .Unreachable => {
-                if (is_entry || kir.types.underlying(b.ret_ty) == TY_VOID) {
+                if (is_entry) {
+                    if (m.need_tile_bounds) {
+                        msl_puts(mut out, "    if (_bhop_oob) atomic_fetch_or_explicit(_bhop_status, 1u, memory_order_relaxed);\n");
+                    }
+                    msl_puts(mut out, "    return;\n");
+                } else if (kir.types.underlying(b.ret_ty) == TY_VOID) {
                     msl_puts(mut out, "    return;\n");
                 } else {
                     msl_puts(mut out, "    return _0;\n");
@@ -322,7 +327,211 @@ fn msl_emit_structured(
     return true;
 }
 
+fn msl_compute_tg_slices(kir: KirModule, b: KirBody) ?List[bool] {
+    let n = b.locals.len();
+    var is_tg = List[bool].with_capacity(n);
+    var is_dev = List[bool].with_capacity(n);
+    for (_ in 0..n) {
+        is_tg.push(false);
+        is_dev.push(false);
+    }
+    let np = b.num_params as usize;
+    for (i in 1..(np + 1)) {
+        if (i < n && kir.types.items[kir.types.underlying(b.locals[i].ty) as usize].kind == .Slice) {
+            is_dev[i] = true;
+        }
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (bi in 0..b.blocks.len()) {
+            for (st in b.blocks[bi].stmts) {
+                if let (.Assign(a) = st.kind) {
+                    if (a.dst.base_kind != .Local || a.dst.nproj != 0) { continue; }
+                    let dst_l = a.dst.base as usize;
+                    if (kir.types.items[kir.types.underlying(a.dst.ty) as usize].kind != .Slice) { continue; }
+                    if let (.Slice(sl) = a.rvalue) {
+                        if (sl.place.base_kind == .Local && sl.place.nproj == 0) {
+                            let src_l = sl.place.base as usize;
+                            let sty = kir.types.underlying(sl.place.ty);
+                            let sk = kir.types.items[sty as usize].kind;
+                            if (sk == .Array && b.locals[src_l].is_workgroup) {
+                                if (!is_tg[dst_l]) { is_tg[dst_l] = true; changed = true; }
+                            } else if (sk == .Slice) {
+                                if (is_tg[src_l] && !is_tg[dst_l]) { is_tg[dst_l] = true; changed = true; }
+                                if (is_dev[src_l] && !is_dev[dst_l]) { is_dev[dst_l] = true; changed = true; }
+                            }
+                        }
+                    } else if let (.Use(u) = a.rvalue) {
+                        let sop = match (u.op) { .Copy(c) => c.place, .Move(mv) => mv.place, _ => KirPlace.local(KIR_LOCAL_NONE, TY_NONE) };
+                        if (sop.base_kind == .Local && sop.nproj == 0 && sop.base != KIR_LOCAL_NONE) {
+                            let src_l = sop.base as usize;
+                            if (is_tg[src_l] && !is_tg[dst_l]) { is_tg[dst_l] = true; changed = true; }
+                            if (is_dev[src_l] && !is_dev[dst_l]) { is_dev[dst_l] = true; changed = true; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (l in 0..n) {
+        if (is_tg[l] && is_dev[l]) { return null; }
+    }
+    return move is_tg;
+}
+
+fn msl_op_range(ranges: []MslRange, op: KirOperand) MslRange {
+    return match (op) {
+        .ConstInt(c) => MslRange.point(c.val),
+        .Copy(c) => if (c.place.base_kind == .Local && c.place.nproj == 0 && (c.place.base as usize) < ranges.len()) ranges[c.place.base as usize] else MslRange.top(),
+        .Move(mv) => if (mv.place.base_kind == .Local && mv.place.nproj == 0 && (mv.place.base as usize) < ranges.len()) ranges[mv.place.base as usize] else MslRange.top(),
+        _ => MslRange.top(),
+    };
+}
+
+fn msl_is_unsigned_int_ty(types: TypeStore, ty: TypeId) bool {
+    let k = types.items[types.underlying(ty) as usize].kind;
+    return k == .U8 || k == .U16 || k == .U32 || k == .U64 || k == .Usize;
+}
+
+fn msl_compute_static_bounds(kir: KirModule, b: KirBody)(List[u64], List[MslRange]) {
+    let n = b.locals.len();
+    var tg_len = List[u64].with_capacity(n);
+    var ranges = List[MslRange].with_capacity(n);
+    var def_cnt = List[u32].with_capacity(n);
+    for (i in 0..n) {
+        tg_len.push(0);
+        if (msl_is_unsigned_int_ty(kir.types, b.locals[i].ty)) {
+            ranges.push(MslRange.nonneg(i64.MAX));
+        } else {
+            ranges.push(MslRange.top());
+        }
+        def_cnt.push(0);
+    }
+    for (bi in 0..b.blocks.len()) {
+        for (st in b.blocks[bi].stmts) {
+            if let (.Assign(a) = st.kind) {
+                if (a.dst.base_kind == .Local && a.dst.nproj == 0 && (a.dst.base as usize) < n) {
+                    def_cnt[a.dst.base as usize] += 1;
+                }
+            }
+        }
+    }
+    let wg_max: i64 = if (b.wg_max_threads > 0) b.wg_max_threads as i64 else 0;
+    let lim: i64 = 0x3FFFFFFF;
+    var changed = true;
+    var iter: usize = 0;
+    while (changed && iter < 8) {
+        changed = false;
+        iter += 1;
+        for (bi in 0..b.blocks.len()) {
+            for (st in b.blocks[bi].stmts) {
+                if let (.Assign(a) = st.kind) {
+                    if (a.dst.base_kind != .Local || a.dst.nproj != 0) { continue; }
+                    let dl = a.dst.base as usize;
+                    if (dl >= n || def_cnt[dl] != 1) { continue; }
+                    match (a.rvalue) {
+                        .Slice(sl) => {
+                            if (sl.place.base_kind == .Local && sl.place.nproj == 0) {
+                                let sl_i = sl.place.base as usize;
+                                let sty = kir.types.items[kir.types.underlying(sl.place.ty) as usize];
+                                let src_len: u64 = if (sty.kind == .Array && b.locals[sl_i].is_workgroup) sty.n else tg_len[sl_i];
+                                if (src_len > 0 && src_len <= (lim as u64)) {
+                                    let sl_i64 = src_len as i64;
+                                    var lo_r = MslRange.point(0);
+                                    if let (lo = sl.lo) { lo_r = msl_op_range(ranges[..], lo); }
+                                    var hi_r = MslRange.point(sl_i64);
+                                    if let (hi = sl.hi) { hi_r = msl_op_range(ranges[..], hi); }
+                                    if (sl.inclusive && hi_r.hi < lim) {
+                                        hi_r = MslRange{ lo = hi_r.lo + 1, hi = hi_r.hi + 1 };
+                                    }
+                                    if (lo_r.lo >= 0 && lo_r.hi <= hi_r.lo && hi_r.hi <= sl_i64) {
+                                        let min_len = (hi_r.lo - lo_r.hi) as u64;
+                                        if (tg_len[dl] != min_len) { tg_len[dl] = min_len; changed = true; }
+                                    }
+                                }
+                            }
+                        },
+                        .Use(u) => {
+                            let r = msl_op_range(ranges[..], u.op);
+                            if (!ranges[dl].eq(r)) { ranges[dl] = r; changed = true; }
+                        },
+                        .Cast(c) => {
+                            let r = msl_op_range(ranges[..], c.val);
+                            if (r.lo >= 0 && r.hi <= lim && !ranges[dl].eq(r)) {
+                                ranges[dl] = r; changed = true;
+                            }
+                        },
+                        .GpuOp(go) => {
+                            if (wg_max > 0) {
+                                var r = ranges[dl];
+                                if (go.op == .WgLocalIndex) { r = MslRange.nonneg(wg_max - 1); }
+                                else if (go.op == .SgIndex && wg_max >= 32) { r = MslRange.nonneg((wg_max + 31) / 32 - 1); }
+                                else if (go.op == .SgLane) { r = MslRange.nonneg(31); }
+                                if (!ranges[dl].eq(r)) { ranges[dl] = r; changed = true; }
+                            }
+                        },
+                        .Binary(bin) => {
+                            let lr = msl_op_range(ranges[..], bin.lhs);
+                            let rr = msl_op_range(ranges[..], bin.rhs);
+                            var res = ranges[dl];
+                            if (bin.op == .Plus && lr.lo >= -lim && lr.hi <= lim && rr.lo >= -lim && rr.hi <= lim) {
+                                res = MslRange{ lo = lr.lo + rr.lo, hi = lr.hi + rr.hi };
+                            } else if (bin.op == .Minus && lr.lo >= -lim && lr.hi <= lim && rr.lo >= -lim && rr.hi <= lim) {
+                                res = MslRange{ lo = lr.lo - rr.hi, hi = lr.hi - rr.lo };
+                            } else if (bin.op == .Star && lr.lo >= 0 && rr.lo >= 0 && lr.hi <= 0xFFFF && rr.hi <= 0xFFFF) {
+                                res = MslRange{ lo = lr.lo * rr.lo, hi = lr.hi * rr.hi };
+                            } else if (bin.op == .Slash && lr.lo >= 0 && rr.lo > 0 && lr.hi <= lim && rr.hi <= lim) {
+                                res = MslRange{ lo = lr.lo / rr.hi, hi = lr.hi / rr.lo };
+                            } else if (bin.op == .Percent && lr.lo >= 0 && rr.lo > 0 && rr.hi <= lim) {
+                                res = MslRange{ lo = 0, hi = rr.hi - 1 };
+                            } else if (bin.op == .Shr && lr.lo >= 0 && lr.hi <= lim && rr.lo == rr.hi && rr.lo >= 0 && rr.lo < 31) {
+                                res = MslRange{ lo = lr.lo >> (rr.lo as u64), hi = lr.hi >> (rr.lo as u64) };
+                            } else if (bin.op == .Shl && lr.lo >= 0 && lr.hi <= 0xFFFF && rr.lo == rr.hi && rr.lo >= 0 && rr.lo < 16) {
+                                res = MslRange{ lo = lr.lo << (rr.lo as u64), hi = lr.hi << (rr.lo as u64) };
+                            } else if (bin.op == .Amp) {
+                                if (lr.lo >= 0 && rr.lo >= 0) {
+                                    res = MslRange{ lo = 0, hi = if (lr.hi < rr.hi) lr.hi else rr.hi };
+                                } else if (rr.lo >= 0 && rr.hi <= lim) {
+                                    res = MslRange{ lo = 0, hi = rr.hi };
+                                } else if (lr.lo >= 0 && lr.hi <= lim) {
+                                    res = MslRange{ lo = 0, hi = lr.hi };
+                                }
+                            }
+                            if (!ranges[dl].eq(res)) { ranges[dl] = res; changed = true; }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+    return (move tg_len, move ranges);
+}
+
 fn msl_emit_body_blocks(m: mut MslCtx, kir: KirModule, checked: CheckedProgram, prog: Program, b: KirBody, is_entry: bool, out: mut List[u8]) bool {
+    let prev_in_entry = m.in_entry;
+    m.in_entry = is_entry;
+    defer { m.in_entry = prev_in_entry; }
+    let is_tg = msl_compute_tg_slices(kir, b) ?? return false;
+    var prev_is_tg = List[bool].with_capacity(m.cur_is_tg.len());
+    for (v in m.cur_is_tg) { prev_is_tg.push(v); }
+    m.cur_is_tg = move is_tg;
+    let (tg_len, ranges) = msl_compute_static_bounds(kir, b);
+    var prev_tg_len = List[u64].with_capacity(m.cur_tg_len.len());
+    for (v in m.cur_tg_len) { prev_tg_len.push(v); }
+    var prev_ranges = List[MslRange].with_capacity(m.cur_ranges.len());
+    for (v in m.cur_ranges) { prev_ranges.push(v); }
+    m.cur_tg_len = move tg_len;
+    m.cur_ranges = move ranges;
+    defer {
+        m.cur_is_tg = move prev_is_tg;
+        m.cur_tg_len = move prev_tg_len;
+        m.cur_ranges = move prev_ranges;
+    }
+    if (is_entry && m.need_tile_bounds) {
+        msl_puts(mut out, "    bool _bhop_oob = false;\n");
+    }
     let np = b.num_params as usize;
     for (l in 0..b.locals.len()) {
         if (l >= 1 && l <= np) { continue; }
@@ -337,6 +546,13 @@ fn msl_emit_body_blocks(m: mut MslCtx, kir: KirModule, checked: CheckedProgram, 
             }
         } else if (kir.types.items[lt as usize].kind == .Tile) {
             msl_puts(mut out, fmt.str("    {} _{};\n", tn, l));
+        } else if (m.cur_is_tg[l] && kir.types.items[lt as usize].kind == .Slice) {
+            let sty = kir.types.items[lt as usize];
+            let en = msl_type_name(mut m, kir.types, checked.syms[..], checked.sym_fields[..], sty.a);
+            msl_puts(mut out, fmt.str("    threadgroup {} *_{} = nullptr;\n", en, l));
+            if (m.need_tile_bounds) {
+                msl_puts(mut out, fmt.str("    ulong _len_{} = 0ul;\n", l));
+            }
         } else {
             msl_puts(mut out, fmt.str("    {} _{} = {{}};\n", tn, l));
             if (m.need_tile_bounds && kir.types.items[lt as usize].kind == .Slice) {
@@ -372,7 +588,12 @@ fn msl_emit_body_blocks(m: mut MslCtx, kir: KirModule, checked: CheckedProgram, 
                 msl_puts(mut out, fmt.str("        _bb = ({}) ? {}u : {}u; break;\n", msl_buf_str(cb[..]), br.true_bb, br.false_bb));
             },
             .Return, .Unreachable => {
-                if (is_entry || kir.types.underlying(b.ret_ty) == TY_VOID) {
+                if (is_entry) {
+                    if (m.need_tile_bounds) {
+                        msl_puts(mut out, "        if (_bhop_oob) atomic_fetch_or_explicit(_bhop_status, 1u, memory_order_relaxed);\n");
+                    }
+                    msl_puts(mut out, "        return;\n");
+                } else if (kir.types.underlying(b.ret_ty) == TY_VOID) {
                     msl_puts(mut out, "        return;\n");
                 } else {
                     msl_puts(mut out, "        return _0;\n");
@@ -598,19 +819,19 @@ pub fn emit_msl_kernel(job: KernelJob, kir: KirModule, checked: CheckedProgram, 
     msl_puts(mut full, "#include <metal_stdlib>\nusing namespace metal;\n\n");
     if (m.need_broadcast) {
         msl_puts(mut full,
-            "template<typename T> static inline T _bhop_broadcast(T value, uint src) {\n    ulong active = ulong(simd_ballot(true));\n    uint lane = src < 64 && ((active >> src) & 1ul) ? src : uint(ctz(active));\n    return simd_shuffle(value, ushort(lane));\n}\n");
+        "template<typename T> static inline T _bhop_broadcast(T value, uint src) {\n    ulong active = ulong(simd_ballot(true));\n    uint lane = src < 64 && ((active >> src) & 1ul) ? src : uint(ctz(active));\n    return simd_shuffle(value, ushort(lane));\n}\n");
     }
     if (m.need_tile_bounds) {
         msl_puts(mut full,
-            "static inline bool _bhop_tile_bounds_ok(ulong off, ulong str, ulong ar, ulong ac, ulong slen) {\n    if (ar == 0ul || ac == 0ul) return true;\n    ulong rlast = ar - 1ul;\n    ulong hi = rlast * (str >> 32);\n    if (hi >= (1ul << 32)) return false;\n    ulong lo = rlast * (str & 0xfffffffful);\n    ulong hi_sh = hi << 32;\n    if (hi_sh > (~0ul) - lo) return false;\n    ulong rspan = hi_sh + lo;\n    ulong clast = ac - 1ul;\n    if (rspan > (~0ul) - clast) return false;\n    ulong last_off = rspan + clast;\n    if (off > (~0ul) - last_off) return false;\n    return (off + last_off) < slen;\n}\n\n");
+        "static inline bool _bhop_tile_bounds_ok(ulong off, ulong str, ulong ar, ulong ac, ulong slen) {\n    if (ar == 0ul || ac == 0ul) return true;\n    ulong rlast = ar - 1ul;\n    ulong hi = rlast * (str >> 32);\n    if (hi >= (1ul << 32)) return false;\n    ulong lo = rlast * (str & 0xfffffffful);\n    ulong hi_sh = hi << 32;\n    if (hi_sh > (~0ul) - lo) return false;\n    ulong rspan = hi_sh + lo;\n    ulong clast = ac - 1ul;\n    if (rspan > (~0ul) - clast) return false;\n    ulong last_off = rspan + clast;\n    if (off > (~0ul) - last_off) return false;\n    return (off + last_off) < slen;\n}\n\n");
     }
     if (m.need_block_sum) {
         msl_puts(mut full,
-            "template<typename T>\nstatic inline T _bhop_wg_sum(T v, uint lane, uint sg, uint nsg, threadgroup uint *bsum) {\n    T ws = simd_sum(v);\n    if (lane == 0u) bsum[sg] = as_type<uint>(ws);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (sg == 0u && lane == 0u) {\n        T acc = as_type<T>(bsum[0]);\n        for (uint i = 1u; i < nsg; i++) acc += as_type<T>(bsum[i]);\n        bsum[0] = as_type<uint>(acc);\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    T res = as_type<T>(bsum[0]);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    return res;\n}\n");
+        "template<typename T>\nstatic inline T _bhop_wg_sum(T v, uint lane, uint sg, uint nsg, threadgroup uint *bsum) {\n    T ws = simd_sum(v);\n    if (lane == 0u) bsum[sg] = as_type<uint>(ws);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (sg == 0u && lane == 0u) {\n        T acc = as_type<T>(bsum[0]);\n        for (uint i = 1u; i < nsg; i++) acc += as_type<T>(bsum[i]);\n        bsum[0] = as_type<uint>(acc);\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    T res = as_type<T>(bsum[0]);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    return res;\n}\n");
         msl_puts(mut full,
-            "template<typename T>\nstatic inline T _bhop_wg_max(T v, uint lane, uint sg, uint nsg, threadgroup uint *bsum) {\n    T ws = simd_max(v);\n    if (lane == 0u) bsum[sg] = as_type<uint>(ws);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (sg == 0u && lane == 0u) {\n        T acc = as_type<T>(bsum[0]);\n        for (uint i = 1u; i < nsg; i++) { T x = as_type<T>(bsum[i]); if (x > acc) acc = x; }\n        bsum[0] = as_type<uint>(acc);\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    T res = as_type<T>(bsum[0]);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    return res;\n}\n");
+        "template<typename T>\nstatic inline T _bhop_wg_max(T v, uint lane, uint sg, uint nsg, threadgroup uint *bsum) {\n    T ws = simd_max(v);\n    if (lane == 0u) bsum[sg] = as_type<uint>(ws);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (sg == 0u && lane == 0u) {\n        T acc = as_type<T>(bsum[0]);\n        for (uint i = 1u; i < nsg; i++) { T x = as_type<T>(bsum[i]); if (x > acc) acc = x; }\n        bsum[0] = as_type<uint>(acc);\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    T res = as_type<T>(bsum[0]);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    return res;\n}\n");
         msl_puts(mut full,
-            "template<typename T>\nstatic inline T _bhop_wg_min(T v, uint lane, uint sg, uint nsg, threadgroup uint *bsum) {\n    T ws = simd_min(v);\n    if (lane == 0u) bsum[sg] = as_type<uint>(ws);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (sg == 0u && lane == 0u) {\n        T acc = as_type<T>(bsum[0]);\n        for (uint i = 1u; i < nsg; i++) { T x = as_type<T>(bsum[i]); if (x < acc) acc = x; }\n        bsum[0] = as_type<uint>(acc);\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    T res = as_type<T>(bsum[0]);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    return res;\n}\n\n");
+        "template<typename T>\nstatic inline T _bhop_wg_min(T v, uint lane, uint sg, uint nsg, threadgroup uint *bsum) {\n    T ws = simd_min(v);\n    if (lane == 0u) bsum[sg] = as_type<uint>(ws);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (sg == 0u && lane == 0u) {\n        T acc = as_type<T>(bsum[0]);\n        for (uint i = 1u; i < nsg; i++) { T x = as_type<T>(bsum[i]); if (x < acc) acc = x; }\n        bsum[0] = as_type<uint>(acc);\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    T res = as_type<T>(bsum[0]);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    return res;\n}\n\n");
     }
     if (m.defs.len() > 0) {
         msl_put_bytes(mut full, m.defs[..]);

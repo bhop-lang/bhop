@@ -1,0 +1,913 @@
+// Batched device-resident Llama-style Decoder-Only Transformer trainer over
+// portable `@device(metal) kernel fn`s (`pkg/compute/session` + typed `dispatch`).
+//
+// All weights, gradients, AdamW moments, and per-layer activations stay resident
+// on-device; each training step encodes the entire forward + cross-entropy +
+// backward pass into a single zero-sync `gpu.Batch` (with an exact 1:1 CPU path).
+
+import "std/fmt";
+import "std/math";
+
+import "pkg/compute/session" as gpu;
+
+pub enum Backend: Plain, Eq {
+    Auto;
+    Cpu;
+    Metal;
+}
+
+pub pure fn Backend.eq(self, o: Backend) bool {
+    match (self) {
+        Auto => { match (o) { Auto => return true, _ => return false, } },
+        Cpu => { match (o) { Cpu => return true, _ => return false, } },
+        Metal => { match (o) { Metal => return true, _ => return false, } },
+    }
+}
+
+pub pure fn Backend.is_gpu(self) bool {
+    return self.eq(.Metal);
+}
+
+pub enum NnError: Format {
+    InvalidConfig;
+    InvalidInput;
+    GpuUnavailable;
+    Device(str);
+}
+
+pub fn NnError.format(self, f: mut Formatter) {
+    match (self) {
+        InvalidConfig => f.write("invalid nn model or training configuration"),
+        InvalidInput => f.write("invalid nn input buffer length or token index"),
+        GpuUnavailable => f.write("GPU compute backend is unavailable on this host"),
+        Device(msg) => f.print("nn device error: {}", msg),
+    }
+}
+
+/// Model architecture configuration for `TransformerTrainer`.
+pub struct TransformerConfig: Plain {
+    pub vocab_size: usize;
+    pub d_model: usize;
+    pub n_heads: usize;
+    pub d_ff: usize;
+    pub n_layers: usize;
+    pub rope_theta: f32 = 10000.0;
+    pub rms_eps: f32 = 1e-5;
+}
+
+/// Runtime / training batch configuration.
+pub struct TrainConfig: Plain {
+    pub batch_size: usize = 1;
+    pub seq_len: usize = 16;
+    pub backend: Backend = .Auto;
+    pub adamw: AdamWConfig = AdamWConfig{};
+}
+
+struct CpuLayerActs {
+    x_in: List[f32];
+    xn_attn: List[f32];
+    inv_rms_attn: List[f32];
+    q_rot: List[f32];
+    k_rot: List[f32];
+    v_proj: List[f32];
+    attn_out: List[f32];
+    lse: List[f32];
+    x_mid: List[f32];
+    xn_ffn: List[f32];
+    inv_rms_ffn: List[f32];
+    gate: List[f32];
+    up: List[f32];
+    sw: List[f32];
+}
+
+struct GpuLayerActs {
+    x_in: gpu.Buffer[f32];
+    xn_attn: gpu.Buffer[f32];
+    inv_rms_attn: gpu.Buffer[f32];
+    q_rot: gpu.Buffer[f32];
+    k_rot: gpu.Buffer[f32];
+    v_proj: gpu.Buffer[f32];
+    attn_out: gpu.Buffer[f32];
+    lse: gpu.Buffer[f32];
+    x_mid: gpu.Buffer[f32];
+    xn_ffn: gpu.Buffer[f32];
+    inv_rms_ffn: gpu.Buffer[f32];
+    gate: gpu.Buffer[f32];
+    up: gpu.Buffer[f32];
+    sw: gpu.Buffer[f32];
+}
+
+struct CpuState {
+    params: List[List[f32]];
+    grads: List[List[f32]];
+    m: List[List[f32]];
+    v: List[List[f32]];
+    layers: List[CpuLayerActs];
+    x_final: List[f32];
+    xf_norm: List[f32];
+    inv_rms_final: List[f32];
+    logits: List[f32];
+    dlogits: List[f32];
+    losses: List[f32];
+    dx: List[f32];
+    dx_tmp: List[f32];
+    dq: List[f32];
+    dk: List[f32];
+    dv: List[f32];
+    dq_raw: List[f32];
+    dk_raw: List[f32];
+    dgate: List[f32];
+    dup: List[f32];
+    dsw: List[f32];
+    trans_buf: List[f32];
+}
+
+struct GpuState {
+    session: gpu.Session;
+    params: List[gpu.Buffer[f32]];
+    grads: List[gpu.Buffer[f32]];
+    m: List[gpu.Buffer[f32]];
+    v: List[gpu.Buffer[f32]];
+    tokens_in: gpu.Buffer[u32];
+    tokens_tgt: gpu.Buffer[u32];
+    layers: List[GpuLayerActs];
+    x_final: gpu.Buffer[f32];
+    xf_norm: gpu.Buffer[f32];
+    inv_rms_final: gpu.Buffer[f32];
+    logits: gpu.Buffer[f32];
+    dlogits: gpu.Buffer[f32];
+    losses: gpu.Buffer[f32];
+    dx: gpu.Buffer[f32];
+    dx_tmp: gpu.Buffer[f32];
+    dq: gpu.Buffer[f32];
+    dk: gpu.Buffer[f32];
+    dv: gpu.Buffer[f32];
+    dq_raw: gpu.Buffer[f32];
+    dk_raw: gpu.Buffer[f32];
+    d_buf: gpu.Buffer[f32];
+    dgate: gpu.Buffer[f32];
+    dup: gpu.Buffer[f32];
+    dsw: gpu.Buffer[f32];
+    trans_buf: gpu.Buffer[f32];
+    partial_sq: gpu.Buffer[f32];
+    norm_scale: gpu.Buffer[f32];
+    rope_cos: gpu.Buffer[f32];
+    rope_sin: gpu.Buffer[f32];
+}
+
+/// Device-resident batched Llama-style Transformer trainer (CPU + Metal).
+pub struct TransformerTrainer {
+    pub cfg: TransformerConfig;
+    pub train_cfg: TrainConfig;
+    backend: Backend;
+    step_count: usize;
+    param_lens: List[usize];
+    param_wd: List[bool];
+    cpu: ?CpuState = null;
+    gpu: ?GpuState = null;
+}
+
+pub pure fn TransformerTrainer.active_backend(self) Backend { return self.backend; }
+pub pure fn TransformerTrainer.param_count(self) usize { return self.param_lens.len(); }
+pub pure fn TransformerTrainer.param_len(self, idx: usize) usize { return self.param_lens[idx]; }
+pub pure fn TransformerTrainer.steps(self) usize { return self.step_count; }
+
+fn nn_gpu_ready() bool {
+    return gpu.available() &&
+        gpu.has_kernel("nn_gemm_nn_wg64") &&
+        gpu.has_kernel("nn_gemm_nn_general") &&
+        gpu.has_kernel("nn_transpose_2d") &&
+        gpu.has_kernel("nn_rmsnorm_fwd") &&
+        gpu.has_kernel("nn_causal_attn_fwd") &&
+        gpu.has_kernel("nn_cross_entropy_fwd_bwd") &&
+        gpu.has_kernel("nn_adamw_step");
+}
+
+fn max_usize(a: usize, b: usize) usize { return if (a > b) a else b; }
+
+fn wg1d(n: usize)[3]u32 {
+    return [3]u32{ ((n + NN_WG_SIZE - 1) / NN_WG_SIZE) as u32, 1, 1 };
+}
+
+fn encode_gemm(
+    batch: mut gpu.Batch,
+    a: gpu.Buffer[f32], b: gpu.Buffer[f32], c: mut gpu.Buffer[f32],
+    m: usize, n: usize, k: usize, accum: u32,
+) {
+    if (m >= 64 && n >= 64 && k >= 16 && (m % 64) == 0 && (n % 64) == 0 && (k % 16) == 0) {
+        let g = [3]u32{ (n / 64) as u32, (m / 64) as u32, 1 };
+        dispatch(mut batch, nn_gemm_nn_wg64, g, [3]u32{ 128, 1, 1 }, a, b, mut c, m, n, k, accum);
+    } else if (m >= 32 && n >= 32 && k >= 16 && (m % 32) == 0 && (n % 32) == 0 && (k % 16) == 0) {
+        let g = [3]u32{ ((n + 63) / 64) as u32, ((m + 63) / 64) as u32, 1 };
+        dispatch(mut batch, nn_gemm_nn_direct32, g, [3]u32{ 128, 1, 1 }, a, b, mut c, m, n, k, accum);
+    } else {
+        let g = [3]u32{ ((n + 15) / 16) as u32, ((m + 15) / 16) as u32, 1 };
+        dispatch(mut batch, nn_gemm_nn_general, g, [3]u32{ 256, 1, 1 }, a, b, mut c, m, n, k, accum);
+    }
+}
+
+fn encode_linear_bwd(
+    batch: mut gpu.Batch,
+    x: gpu.Buffer[f32], w: gpu.Buffer[f32], dy: gpu.Buffer[f32],
+    dx: mut gpu.Buffer[f32], dw: mut gpu.Buffer[f32], trans_buf: mut gpu.Buffer[f32],
+    m: usize, k: usize, n: usize, accum_dx: u32,
+) {
+    let wg_tr = [3]u32{ 256, 1, 1 };
+    // 1. dX [m, k] (+)= dY [m, n] @ W^T [n, k] (where W is [k, n])
+    if (m >= 64 && k >= 64 && n >= 16 && (m % 64) == 0 && (k % 64) == 0 && (n % 16) == 0) {
+        dispatch(mut batch, nn_gemm_nt_wg64, [3]u32{ (k / 64) as u32, (m / 64) as u32, 1 }, [3]u32{ 128, 1, 1 },
+        dy, w, mut dx, m, k, n, accum_dx);
+    } else {
+        dispatch(mut batch, nn_transpose_2d, [3]u32{ ((n + 15) / 16) as u32, ((k + 15) / 16) as u32, 1 }, wg_tr, w, mut trans_buf, k, n);
+        encode_gemm(mut batch, dy, trans_buf, mut dx, m, k, n, accum_dx);
+    }
+    // 2. dW [k, n] += X^T [k, m] @ dY [m, n] (where X is [m, k])
+    if (k >= 64 && n >= 64 && m >= 16 && (k % 64) == 0 && (n % 64) == 0 && (m % 16) == 0) {
+        dispatch(mut batch, nn_gemm_tn_wg64, [3]u32{ (n / 64) as u32, (k / 64) as u32, 1 }, [3]u32{ 128, 1, 1 },
+        x, dy, mut dw, k, n, m, 1 as u32);
+    } else {
+        dispatch(mut batch, nn_transpose_2d, [3]u32{ ((k + 15) / 16) as u32, ((m + 15) / 16) as u32, 1 }, wg_tr, x, mut trans_buf, m, k);
+        encode_gemm(mut batch, trans_buf, dy, mut dw, k, n, m, 1 as u32);
+    }
+}
+
+fn cpu_linear_bwd(
+    x: []f32, w: []f32, dy: []f32,
+    dx: []mut f32, dw: []mut f32, trans_buf: []mut f32,
+    m: usize, k: usize, n: usize, accum_dx: bool,
+) {
+    cpu_transpose_2d(w, mut trans_buf[0..(k * n)], k, n);
+    cpu_gemm_nn(dy, trans_buf[0..(k * n)], mut dx, m, k, n, accum_dx);
+    cpu_transpose_2d(x, mut trans_buf[0..(m * k)], m, k);
+    cpu_gemm_nn(trans_buf[0..(m * k)], dy, mut dw, k, n, m, true);
+}
+
+/// Opens a batched Llama-style Transformer trainer with deterministic weight initialization.
+pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: u64) TransformerTrainer ! NnError {
+    if (cfg.vocab_size == 0 || cfg.d_model == 0 || cfg.n_heads == 0 || cfg.d_ff == 0 ||
+        cfg.n_layers == 0 || (cfg.d_model % cfg.n_heads) != 0 ||
+        tcfg.batch_size == 0 || tcfg.seq_len == 0) {
+        fail .InvalidConfig;
+    }
+    let hd = cfg.d_model / cfg.n_heads;
+    if ((hd % 2) != 0 || hd > 128) {
+        fail .InvalidConfig;
+    }
+
+    var chosen = Backend.Cpu;
+    match (tcfg.backend) {
+        .Cpu => { chosen = .Cpu; },
+        .Metal => {
+            if (!gpu.active_backend().eq(.Metal) || !nn_gpu_ready()) { fail .GpuUnavailable; }
+            chosen = .Metal;
+        },
+        .Auto => {
+            if (gpu.active_backend().eq(.Metal) && nn_gpu_ready()) { chosen = .Metal; }
+        },
+    }
+
+    // Build initial host parameter tensors deterministically (identical on CPU and Metal).
+    var rng = Rng.new(seed);
+    let d = cfg.d_model;
+    let dff = cfg.d_ff;
+    let v = cfg.vocab_size;
+    let std_emb: f32 = 0.08;
+    let std_proj = 1.0 / math.sqrt[f32](d as f32);
+    let std_ff = 1.0 / math.sqrt[f32](dff as f32);
+
+    let n_params = 3 + 9 * cfg.n_layers;
+    var init_params = List[List[f32]].with_capacity(n_params);
+    var param_lens = List[usize].with_capacity(n_params);
+    var param_wd = List[bool].with_capacity(n_params);
+
+    // 0: tok_emb [v, d]
+    init_params.push(init_normal(mut rng, v * d, std_emb));
+    param_lens.push(v * d);
+    param_wd.push(true);
+
+    for (_ in 0..cfg.n_layers) {
+        init_params.push(init_ones(d)); param_lens.push(d); param_wd.push(false); // norm_attn
+        init_params.push(init_normal(mut rng, d * d, std_proj)); param_lens.push(d * d); param_wd.push(true); // wq
+        init_params.push(init_normal(mut rng, d * d, std_proj)); param_lens.push(d * d); param_wd.push(true); // wk
+        init_params.push(init_normal(mut rng, d * d, std_proj)); param_lens.push(d * d); param_wd.push(true); // wv
+        init_params.push(init_normal(mut rng, d * d, std_proj)); param_lens.push(d * d); param_wd.push(true); // wo
+        init_params.push(init_ones(d)); param_lens.push(d); param_wd.push(false); // norm_ffn
+        init_params.push(init_normal(mut rng, d * dff, std_proj)); param_lens.push(d * dff); param_wd.push(true); // w_gate
+        init_params.push(init_normal(mut rng, d * dff, std_proj)); param_lens.push(d * dff); param_wd.push(true); // w_up
+        init_params.push(init_normal(mut rng, dff * d, std_ff)); param_lens.push(dff * d); param_wd.push(true); // w_down
+    }
+    init_params.push(init_ones(d)); param_lens.push(d); param_wd.push(false); // norm_final
+    init_params.push(init_normal(mut rng, d * v, std_proj)); param_lens.push(d * v); param_wd.push(true); // lm_head
+
+    let bt = tcfg.batch_size * tcfg.seq_len;
+    let bht = tcfg.batch_size * cfg.n_heads * tcfg.seq_len;
+    let trans_cap = max_usize(max_usize(bt * max_usize(d, dff), d * max_usize(d, dff)), d * v);
+
+    if (chosen.is_gpu()) {
+        let sess = gpu.Session.open() catch (e) fail NnError.Device(fmt.str("{}", e));
+        var g_params = List[gpu.Buffer[f32]].with_capacity(n_params);
+        var g_grads = List[gpu.Buffer[f32]].with_capacity(n_params);
+        var g_m = List[gpu.Buffer[f32]].with_capacity(n_params);
+        var g_v = List[gpu.Buffer[f32]].with_capacity(n_params);
+        var max_param_len: usize = 1;
+        for (i in 0..n_params) {
+            let len = param_lens[i];
+            if (len > max_param_len) { max_param_len = len; }
+            let bp = sess.upload[f32](init_params[i][..]) catch (e) fail NnError.Device(fmt.str("{}", e));
+            let bg = sess.alloc_zeros[f32](len) catch (e) fail NnError.Device(fmt.str("{}", e));
+            let bm = sess.alloc_zeros[f32](len) catch (e) fail NnError.Device(fmt.str("{}", e));
+            let bv = sess.alloc_zeros[f32](len) catch (e) fail NnError.Device(fmt.str("{}", e));
+            g_params.push(move bp);
+            g_grads.push(move bg);
+            g_m.push(move bm);
+            g_v.push(move bv);
+        }
+
+        var g_layers = List[GpuLayerActs].with_capacity(cfg.n_layers);
+        for (_ in 0..cfg.n_layers) {
+            g_layers.push(GpuLayerActs{
+                x_in = sess.alloc_zeros[f32](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
+                xn_attn = sess.alloc_zeros[f32](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
+                inv_rms_attn = sess.alloc_zeros[f32](bt) catch (e) fail NnError.Device(fmt.str("{}", e)),
+                q_rot = sess.alloc_zeros[f32](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
+                k_rot = sess.alloc_zeros[f32](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
+                v_proj = sess.alloc_zeros[f32](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
+                attn_out = sess.alloc_zeros[f32](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
+                lse = sess.alloc_zeros[f32](bht) catch (e) fail NnError.Device(fmt.str("{}", e)),
+                x_mid = sess.alloc_zeros[f32](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
+                xn_ffn = sess.alloc_zeros[f32](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
+                inv_rms_ffn = sess.alloc_zeros[f32](bt) catch (e) fail NnError.Device(fmt.str("{}", e)),
+                gate = sess.alloc_zeros[f32](bt * dff) catch (e) fail NnError.Device(fmt.str("{}", e)),
+                up = sess.alloc_zeros[f32](bt * dff) catch (e) fail NnError.Device(fmt.str("{}", e)),
+                sw = sess.alloc_zeros[f32](bt * dff) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            });
+        }
+
+        var total_partials: usize = 0;
+        for (i in 0..n_params) {
+            total_partials += (param_lens[i] + NN_WG_SIZE - 1) / NN_WG_SIZE;
+        }
+        let half = hd / 2;
+        var h_rcos = List[f32].with_capacity(tcfg.seq_len * half);
+        var h_rsin = List[f32].with_capacity(tcfg.seq_len * half);
+        for (pos in 0..tcfg.seq_len) {
+            for (pair in 0..half) {
+                let exponent = (2.0 * (pair as f32)) / (hd as f32);
+                let angle = (pos as f32) / math.pow[f32](cfg.rope_theta, exponent);
+                h_rcos.push(math.cos[f32](angle));
+                h_rsin.push(math.sin[f32](angle));
+            }
+        }
+        let init_ns = [2]f32{ 0.0, 1.0 };
+        let gst = GpuState{
+            params = move g_params,
+            grads = move g_grads,
+            m = move g_m,
+            v = move g_v,
+            tokens_in = sess.alloc_zeros[u32](bt) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            tokens_tgt = sess.alloc_zeros[u32](bt) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            layers = move g_layers,
+            x_final = sess.alloc_zeros[f32](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            xf_norm = sess.alloc_zeros[f32](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            inv_rms_final = sess.alloc_zeros[f32](bt) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            logits = sess.alloc_zeros[f32](bt * v) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            dlogits = sess.alloc_zeros[f32](bt * v) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            losses = sess.alloc_zeros[f32](bt) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            dx = sess.alloc_zeros[f32](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            dx_tmp = sess.alloc_zeros[f32](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            dq = sess.alloc_zeros[f32](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            dk = sess.alloc_zeros[f32](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            dv = sess.alloc_zeros[f32](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            dq_raw = sess.alloc_zeros[f32](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            dk_raw = sess.alloc_zeros[f32](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            d_buf = sess.alloc_zeros[f32](bht) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            dgate = sess.alloc_zeros[f32](bt * dff) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            dup = sess.alloc_zeros[f32](bt * dff) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            dsw = sess.alloc_zeros[f32](bt * dff) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            trans_buf = sess.alloc_zeros[f32](trans_cap) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            partial_sq = sess.alloc_zeros[f32](total_partials) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            norm_scale = sess.upload[f32](init_ns[..]) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            rope_cos = sess.upload[f32](h_rcos[..]) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            rope_sin = sess.upload[f32](h_rsin[..]) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            session = move sess,
+        };
+        return TransformerTrainer{
+            cfg = cfg, train_cfg = tcfg, backend = chosen, step_count = 0,
+            param_lens = move param_lens, param_wd = move param_wd,
+            cpu = null, gpu = move gst,
+        };
+    }
+
+    // CPU state
+    var c_grads = List[List[f32]].with_capacity(n_params);
+    var c_m = List[List[f32]].with_capacity(n_params);
+    var c_v = List[List[f32]].with_capacity(n_params);
+    for (i in 0..n_params) {
+        c_grads.push(init_zeros(param_lens[i]));
+        c_m.push(init_zeros(param_lens[i]));
+        c_v.push(init_zeros(param_lens[i]));
+    }
+    var c_layers = List[CpuLayerActs].with_capacity(cfg.n_layers);
+    for (_ in 0..cfg.n_layers) {
+        c_layers.push(CpuLayerActs{
+            x_in = init_zeros(bt * d), xn_attn = init_zeros(bt * d), inv_rms_attn = init_zeros(bt),
+            q_rot = init_zeros(bt * d), k_rot = init_zeros(bt * d), v_proj = init_zeros(bt * d),
+            attn_out = init_zeros(bt * d), lse = init_zeros(bht), x_mid = init_zeros(bt * d),
+            xn_ffn = init_zeros(bt * d), inv_rms_ffn = init_zeros(bt),
+            gate = init_zeros(bt * dff), up = init_zeros(bt * dff), sw = init_zeros(bt * dff),
+        });
+    }
+    let cst = CpuState{
+        params = move init_params, grads = move c_grads, m = move c_m, v = move c_v,
+        layers = move c_layers,
+        x_final = init_zeros(bt * d), xf_norm = init_zeros(bt * d), inv_rms_final = init_zeros(bt),
+        logits = init_zeros(bt * v), dlogits = init_zeros(bt * v), losses = init_zeros(bt),
+        dx = init_zeros(bt * d), dx_tmp = init_zeros(bt * d),
+        dq = init_zeros(bt * d), dk = init_zeros(bt * d), dv = init_zeros(bt * d),
+        dq_raw = init_zeros(bt * d), dk_raw = init_zeros(bt * d),
+        dgate = init_zeros(bt * dff), dup = init_zeros(bt * dff), dsw = init_zeros(bt * dff),
+        trans_buf = init_zeros(trans_cap),
+    };
+    return TransformerTrainer{
+        cfg = cfg, train_cfg = tcfg, backend = .Cpu, step_count = 0,
+        param_lens = move param_lens, param_wd = move param_wd,
+        cpu = move cst, gpu = null,
+    };
+}
+
+/// Downloads parameter `idx` into `dst` (works identically on CPU and Metal).
+pub fn TransformerTrainer.download_param(self, idx: usize, dst: []mut f32) void ! NnError {
+    if (idx >= self.param_lens.len() || dst.len() != self.param_lens[idx]) { fail .InvalidInput; }
+    if (self.backend.is_gpu()) {
+        if let (st = self.gpu) {
+            st.params[idx].download(mut dst) catch (e) fail NnError.Device(fmt.str("{}", e));
+            return;
+        }
+        fail .GpuUnavailable;
+    }
+    if let (st = self.cpu) {
+        for (i in 0..dst.len()) { dst[i] = st.params[idx][i]; }
+        return;
+    }
+    fail .InvalidConfig;
+}
+
+/// Uploads `src` into parameter `idx` (works identically on CPU and Metal).
+pub fn TransformerTrainer.upload_param(mut self, idx: usize, src: []f32) void ! NnError {
+    if (idx >= self.param_lens.len() || src.len() != self.param_lens[idx]) { fail .InvalidInput; }
+    if (self.backend.is_gpu()) {
+        if let (st = self.gpu) {
+            st.params[idx].upload(src) catch (e) fail NnError.Device(fmt.str("{}", e));
+            return;
+        }
+        fail .GpuUnavailable;
+    }
+    if let (st_val = take(mut self.cpu)) {
+        var st = move st_val;
+        for (i in 0..src.len()) { st.params[idx][i] = src[i]; }
+        self.cpu = move st;
+        return;
+    }
+    fail .InvalidConfig;
+}
+
+/// Downloads the last computed gradient for parameter `idx` into `dst`.
+pub fn TransformerTrainer.download_grad(self, idx: usize, dst: []mut f32) void ! NnError {
+    if (idx >= self.param_lens.len() || dst.len() != self.param_lens[idx]) { fail .InvalidInput; }
+    if (self.backend.is_gpu()) {
+        if let (st = self.gpu) {
+            st.grads[idx].download(mut dst) catch (e) fail NnError.Device(fmt.str("{}", e));
+            return;
+        }
+        fail .GpuUnavailable;
+    }
+    if let (st = self.cpu) {
+        for (i in 0..dst.len()) { dst[i] = st.grads[idx][i]; }
+        return;
+    }
+    fail .InvalidConfig;
+}
+
+/// Runs forward + cross-entropy loss + exact analytical backward (without stepping optimizer).
+/// Returns mean cross-entropy loss over `B * T` tokens.
+fn encode_gpu_forward_backward(
+    batch: mut gpu.Batch, st: mut GpuState,
+    cfg: TransformerConfig, tcfg: TrainConfig, param_lens: []usize,
+) {
+    let bsz = tcfg.batch_size;
+    let seq = tcfg.seq_len;
+    let bt = bsz * seq;
+    let d = cfg.d_model;
+    let dff = cfg.d_ff;
+    let v = cfg.vocab_size;
+    let h = cfg.n_heads;
+    let hd = d / h;
+    let nl = cfg.n_layers;
+    let bht = bsz * h * seq;
+    let wg = [3]u32{ NN_WG_SIZE as u32, 1, 1 };
+
+    // 1. Forward pass (with fused Residual-Add + RMSNorm at every block boundary)
+    dispatch(mut batch, nn_embedding_fwd, wg1d(bt * d), wg,
+    st.params[0], st.tokens_in, mut st.layers[0].x_in, bt, d);
+    dispatch(mut batch, nn_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
+    st.layers[0].x_in, st.params[1], mut st.layers[0].xn_attn, mut st.layers[0].inv_rms_attn,
+    bt, d, cfg.rms_eps);
+
+    let nf_idx = 1 + 9 * nl;
+    let lm_idx = 2 + 9 * nl;
+
+    for (li in 0..nl) {
+        let pb = 1 + li * 9;
+        // Attention sub-block (xn_attn already normalized)
+        encode_gemm(mut batch, st.layers[li].xn_attn, st.params[pb + 1], mut st.dq_raw, bt, d, d, 0);
+        encode_gemm(mut batch, st.layers[li].xn_attn, st.params[pb + 2], mut st.dk_raw, bt, d, d, 0);
+        encode_gemm(mut batch, st.layers[li].xn_attn, st.params[pb + 3], mut st.layers[li].v_proj, bt, d, d, 0);
+
+        dispatch(mut batch, nn_rope_qk, wg1d(bht * (hd / 2)), wg,
+        st.dq_raw, st.dk_raw, mut st.layers[li].q_rot, mut st.layers[li].k_rot,
+        st.rope_cos, st.rope_sin, bsz, seq, h, hd, 0 as u32);
+
+        if ((seq % 8) == 0 && hd <= 64) {
+            dispatch(mut batch, nn_causal_attn_fwd_tiled, [3]u32{ (bsz * h * (seq >> 3)) as u32, 1, 1 }, wg,
+            st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
+            mut st.layers[li].attn_out, mut st.layers[li].lse, bsz, seq, h, hd);
+        } else {
+            dispatch(mut batch, nn_causal_attn_fwd, [3]u32{ bht as u32, 1, 1 }, [3]u32{ 32, 1, 1 },
+            st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
+            mut st.layers[li].attn_out, mut st.layers[li].lse, bsz, seq, h, hd);
+        }
+
+        encode_gemm(mut batch, st.layers[li].attn_out, st.params[pb + 4], mut st.dx_tmp, bt, d, d, 0);
+
+        // Fused Residual-Add + FFN RMSNorm
+        dispatch(mut batch, nn_add_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
+        st.layers[li].x_in, st.dx_tmp, st.params[pb + 5],
+        mut st.layers[li].x_mid, mut st.layers[li].xn_ffn, mut st.layers[li].inv_rms_ffn,
+        bt, d, cfg.rms_eps);
+
+        // FFN sub-block
+        encode_gemm(mut batch, st.layers[li].xn_ffn, st.params[pb + 6], mut st.layers[li].gate, bt, dff, d, 0);
+        encode_gemm(mut batch, st.layers[li].xn_ffn, st.params[pb + 7], mut st.layers[li].up, bt, dff, d, 0);
+        dispatch(mut batch, nn_swiglu_fwd, wg1d(bt * dff), wg,
+        st.layers[li].gate, st.layers[li].up, mut st.layers[li].sw, bt * dff);
+        encode_gemm(mut batch, st.layers[li].sw, st.params[pb + 8], mut st.dx_tmp, bt, d, dff, 0);
+
+        // Fused Residual-Add + next-layer (or final) RMSNorm
+        if (li + 1 < nl) {
+            let next_pb = 1 + (li + 1) * 9;
+            dispatch(mut batch, nn_add_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
+            st.layers[li].x_mid, st.dx_tmp, st.params[next_pb + 0],
+            mut st.layers[li + 1].x_in, mut st.layers[li + 1].xn_attn, mut st.layers[li + 1].inv_rms_attn,
+            bt, d, cfg.rms_eps);
+        } else {
+            dispatch(mut batch, nn_add_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
+            st.layers[li].x_mid, st.dx_tmp, st.params[nf_idx],
+            mut st.x_final, mut st.xf_norm, mut st.inv_rms_final,
+            bt, d, cfg.rms_eps);
+        }
+    }
+
+    encode_gemm(mut batch, st.xf_norm, st.params[lm_idx], mut st.logits, bt, v, d, 0);
+
+    // 2. Fused Cross-Entropy loss + dlogits
+    dispatch(mut batch, nn_cross_entropy_fwd_bwd, [3]u32{ bt as u32, 1, 1 }, wg,
+    st.logits, st.tokens_tgt, mut st.losses, mut st.dlogits, bt, v);
+
+    // 3. Zero parameter gradients
+    for (pi in 0..param_lens.len()) {
+        let n = param_lens[pi];
+        dispatch(mut batch, nn_zero, wg1d(n), wg, mut st.grads[pi], n);
+    }
+
+    // 4. Backward pass
+    encode_linear_bwd(mut batch, st.xf_norm, st.params[lm_idx], st.dlogits,
+    mut st.dx_tmp, mut st.grads[lm_idx], mut st.trans_buf, bt, d, v, 0);
+    dispatch(mut batch, nn_zero, wg1d(bt * d), wg, mut st.dx, bt * d);
+    dispatch(mut batch, nn_rmsnorm_bwd_dx, [3]u32{ bt as u32, 1, 1 }, wg,
+    st.dx_tmp, st.x_final, st.params[nf_idx], st.inv_rms_final, mut st.dx, bt, d);
+    dispatch(mut batch, nn_rmsnorm_bwd_dw, [3]u32{ ((d + 31) / 32) as u32, 1, 1 }, wg,
+    st.dx_tmp, st.x_final, st.inv_rms_final, mut st.grads[nf_idx], bt, d);
+
+    var rev: usize = 0;
+    while (rev < nl) {
+        let li = nl - 1 - rev;
+        let pb = 1 + li * 9;
+
+        // FFN backward
+        encode_linear_bwd(mut batch, st.layers[li].sw, st.params[pb + 8], st.dx,
+        mut st.dsw, mut st.grads[pb + 8], mut st.trans_buf, bt, dff, d, 0);
+        dispatch(mut batch, nn_swiglu_bwd, wg1d(bt * dff), wg,
+        st.dsw, st.layers[li].gate, st.layers[li].up, mut st.dgate, mut st.dup, bt * dff);
+        encode_linear_bwd(mut batch, st.layers[li].xn_ffn, st.params[pb + 6], st.dgate,
+        mut st.dx_tmp, mut st.grads[pb + 6], mut st.trans_buf, bt, d, dff, 0);
+        encode_linear_bwd(mut batch, st.layers[li].xn_ffn, st.params[pb + 7], st.dup,
+        mut st.dx_tmp, mut st.grads[pb + 7], mut st.trans_buf, bt, d, dff, 1);
+        dispatch(mut batch, nn_rmsnorm_bwd_dx, [3]u32{ bt as u32, 1, 1 }, wg,
+        st.dx_tmp, st.layers[li].x_mid, st.params[pb + 5], st.layers[li].inv_rms_ffn, mut st.dx, bt, d);
+        dispatch(mut batch, nn_rmsnorm_bwd_dw, [3]u32{ ((d + 31) / 32) as u32, 1, 1 }, wg,
+        st.dx_tmp, st.layers[li].x_mid, st.layers[li].inv_rms_ffn, mut st.grads[pb + 5], bt, d);
+
+        // Attention backward
+        encode_linear_bwd(mut batch, st.layers[li].attn_out, st.params[pb + 4], st.dx,
+        mut st.dx_tmp, mut st.grads[pb + 4], mut st.trans_buf, bt, d, d, 0);
+        if ((seq % 8) == 0 && hd <= 64) {
+            let g_ab = [3]u32{ (bsz * h * (seq >> 3)) as u32, 1, 1 };
+            dispatch(mut batch, nn_causal_attn_bwd_dq_tiled, g_ab, wg,
+            st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
+            st.layers[li].attn_out, st.dx_tmp, st.layers[li].lse, mut st.dq, mut st.d_buf,
+            bsz, seq, h, hd);
+            dispatch(mut batch, nn_causal_attn_bwd_dkv_tiled, g_ab, wg,
+            st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
+            st.dx_tmp, st.layers[li].lse, st.d_buf, mut st.dk, mut st.dv,
+            bsz, seq, h, hd);
+        } else {
+            dispatch(mut batch, nn_causal_attn_bwd_dq, [3]u32{ bht as u32, 1, 1 }, [3]u32{ 32, 1, 1 },
+            st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
+            st.layers[li].attn_out, st.dx_tmp, st.layers[li].lse, mut st.dq, mut st.d_buf,
+            bsz, seq, h, hd);
+            dispatch(mut batch, nn_causal_attn_bwd_dkv, [3]u32{ bht as u32, 1, 1 }, [3]u32{ 32, 1, 1 },
+            st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
+            st.dx_tmp, st.layers[li].lse, st.d_buf, mut st.dk, mut st.dv,
+            bsz, seq, h, hd);
+        }
+        dispatch(mut batch, nn_rope_qk, wg1d(bht * (hd / 2)), wg,
+        st.dq, st.dk, mut st.dq_raw, mut st.dk_raw,
+        st.rope_cos, st.rope_sin, bsz, seq, h, hd, 1 as u32);
+
+        encode_linear_bwd(mut batch, st.layers[li].xn_attn, st.params[pb + 1], st.dq_raw,
+        mut st.dx_tmp, mut st.grads[pb + 1], mut st.trans_buf, bt, d, d, 0);
+        encode_linear_bwd(mut batch, st.layers[li].xn_attn, st.params[pb + 2], st.dk_raw,
+        mut st.dx_tmp, mut st.grads[pb + 2], mut st.trans_buf, bt, d, d, 1);
+        encode_linear_bwd(mut batch, st.layers[li].xn_attn, st.params[pb + 3], st.dv,
+        mut st.dx_tmp, mut st.grads[pb + 3], mut st.trans_buf, bt, d, d, 1);
+        dispatch(mut batch, nn_rmsnorm_bwd_dx, [3]u32{ bt as u32, 1, 1 }, wg,
+        st.dx_tmp, st.layers[li].x_in, st.params[pb + 0], st.layers[li].inv_rms_attn, mut st.dx, bt, d);
+        dispatch(mut batch, nn_rmsnorm_bwd_dw, [3]u32{ ((d + 31) / 32) as u32, 1, 1 }, wg,
+        st.dx_tmp, st.layers[li].x_in, st.layers[li].inv_rms_attn, mut st.grads[pb + 0], bt, d);
+
+        rev += 1;
+    }
+
+    dispatch(mut batch, nn_embedding_bwd, [3]u32{ v as u32, 1, 1 }, wg,
+    st.dx, st.tokens_in, mut st.grads[0], bt, v, d);
+}
+
+fn encode_gpu_optimizer_step(
+    batch: mut gpu.Batch, st: mut GpuState,
+    param_lens: []usize, param_wd: []bool,
+    ac: AdamWConfig, step_count: usize, lr: f32,
+) {
+    let step_f = step_count as f32;
+    let inv_bc1 = 1.0 / (1.0 - math.pow[f32](ac.beta1, step_f));
+    let inv_bc2 = 1.0 / (1.0 - math.pow[f32](ac.beta2, step_f));
+    let wg = [3]u32{ NN_WG_SIZE as u32, 1, 1 };
+
+    var offset: usize = 0;
+    for (pi in 0..param_lens.len()) {
+        let n = param_lens[pi];
+        let ng = (n + NN_WG_SIZE - 1) / NN_WG_SIZE;
+        dispatch(mut batch, nn_sum_sq_partial, [3]u32{ ng as u32, 1, 1 }, wg,
+        st.grads[pi], mut st.partial_sq, n, offset);
+        offset += ng;
+    }
+    dispatch(mut batch, nn_grad_scale_from_partials, [3]u32{ 1, 1, 1 }, wg,
+    st.partial_sq, mut st.norm_scale, offset, ac.max_grad_norm);
+    for (pi in 0..param_lens.len()) {
+        let n = param_lens[pi];
+        let wd: f32 = if (param_wd[pi]) ac.weight_decay else 0.0;
+        dispatch(mut batch, nn_adamw_step, wg1d(n), wg,
+        mut st.params[pi], st.grads[pi], mut st.m[pi], mut st.v[pi],
+        st.norm_scale,
+        n, lr, ac.beta1, ac.beta2, inv_bc1, inv_bc2, ac.eps, wd);
+    }
+}
+
+pub fn TransformerTrainer.forward_backward(mut self, input_ids: []u32, target_ids: []u32) f32 ! NnError {
+    let bsz = self.train_cfg.batch_size;
+    let seq = self.train_cfg.seq_len;
+    let bt = bsz * seq;
+    if (input_ids.len() != bt || target_ids.len() != bt) { fail .InvalidInput; }
+    for (tok in input_ids) { if ((tok as usize) >= self.cfg.vocab_size) { fail .InvalidInput; } }
+    for (tok in target_ids) { if ((tok as usize) >= self.cfg.vocab_size) { fail .InvalidInput; } }
+
+    let d = self.cfg.d_model;
+    let dff = self.cfg.d_ff;
+    let v = self.cfg.vocab_size;
+    let h = self.cfg.n_heads;
+    let hd = d / h;
+    let nl = self.cfg.n_layers;
+
+    if (self.backend.is_gpu()) {
+        if let (st_val = take(mut self.gpu)) {
+            var st = move st_val;
+            st.tokens_in.upload(input_ids) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+            st.tokens_tgt.upload(target_ids) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+
+            var batch = gpu.Batch.new();
+            encode_gpu_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..]);
+
+            unsafe {
+                batch.run(st.session) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+            }
+
+            var h_losses = init_zeros(bt);
+            st.losses.download(mut h_losses[..]) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+            var sum_loss: f32 = 0.0;
+            for (lv in h_losses) { sum_loss += lv; }
+            self.gpu = move st;
+            return sum_loss / (bt as f32);
+        }
+        fail .GpuUnavailable;
+    }
+
+    // CPU 1:1 path
+    if let (st_val = take(mut self.cpu)) {
+        var st = move st_val;
+        cpu_embedding_fwd(st.params[0][..], input_ids, mut st.layers[0].x_in[..], bt, d);
+        for (li in 0..nl) {
+            let pb = 1 + li * 9;
+            cpu_rmsnorm_fwd(st.layers[li].x_in[..], st.params[pb + 0][..], mut st.layers[li].xn_attn[..], mut st.layers[li].inv_rms_attn[..], bt, d, self.cfg.rms_eps);
+            cpu_gemm_nn(st.layers[li].xn_attn[..], st.params[pb + 1][..], mut st.dq_raw[..], bt, d, d, false);
+            cpu_gemm_nn(st.layers[li].xn_attn[..], st.params[pb + 2][..], mut st.dk_raw[..], bt, d, d, false);
+            cpu_gemm_nn(st.layers[li].xn_attn[..], st.params[pb + 3][..], mut st.layers[li].v_proj[..], bt, d, d, false);
+            cpu_rope(st.dq_raw[..], mut st.layers[li].q_rot[..], bsz, seq, h, hd, self.cfg.rope_theta, false);
+            cpu_rope(st.dk_raw[..], mut st.layers[li].k_rot[..], bsz, seq, h, hd, self.cfg.rope_theta, false);
+            cpu_causal_attn_fwd(st.layers[li].q_rot[..], st.layers[li].k_rot[..], st.layers[li].v_proj[..], mut st.layers[li].attn_out[..], mut st.layers[li].lse[..], bsz, seq, h, hd);
+            cpu_gemm_nn(st.layers[li].attn_out[..], st.params[pb + 4][..], mut st.dx_tmp[..], bt, d, d, false);
+            cpu_add(st.layers[li].x_in[..], st.dx_tmp[..], mut st.layers[li].x_mid[..], bt * d);
+
+            cpu_rmsnorm_fwd(st.layers[li].x_mid[..], st.params[pb + 5][..], mut st.layers[li].xn_ffn[..], mut st.layers[li].inv_rms_ffn[..], bt, d, self.cfg.rms_eps);
+            cpu_gemm_nn(st.layers[li].xn_ffn[..], st.params[pb + 6][..], mut st.layers[li].gate[..], bt, dff, d, false);
+            cpu_gemm_nn(st.layers[li].xn_ffn[..], st.params[pb + 7][..], mut st.layers[li].up[..], bt, dff, d, false);
+            cpu_swiglu_fwd(st.layers[li].gate[..], st.layers[li].up[..], mut st.layers[li].sw[..], bt * dff);
+            cpu_gemm_nn(st.layers[li].sw[..], st.params[pb + 8][..], mut st.dx_tmp[..], bt, d, dff, false);
+            if (li + 1 < nl) {
+                cpu_add(st.layers[li].x_mid[..], st.dx_tmp[..], mut st.layers[li + 1].x_in[..], bt * d);
+            } else {
+                cpu_add(st.layers[li].x_mid[..], st.dx_tmp[..], mut st.x_final[..], bt * d);
+            }
+        }
+        let nf_idx = 1 + 9 * nl;
+        let lm_idx = 2 + 9 * nl;
+        cpu_rmsnorm_fwd(st.x_final[..], st.params[nf_idx][..], mut st.xf_norm[..], mut st.inv_rms_final[..], bt, d, self.cfg.rms_eps);
+        cpu_gemm_nn(st.xf_norm[..], st.params[lm_idx][..], mut st.logits[..], bt, v, d, false);
+        let mean_loss = cpu_cross_entropy_fwd_bwd(st.logits[..], target_ids, mut st.losses[..], mut st.dlogits[..], bt, v);
+
+        for (pi in 0..self.param_lens.len()) { cpu_zero(mut st.grads[pi][..], self.param_lens[pi]); }
+        cpu_linear_bwd(st.xf_norm[..], st.params[lm_idx][..], st.dlogits[..], mut st.dx_tmp[..], mut st.grads[lm_idx][..], mut st.trans_buf[..], bt, d, v, false);
+        cpu_zero(mut st.dx[..], bt * d);
+        cpu_rmsnorm_bwd(st.dx_tmp[..], st.x_final[..], st.params[nf_idx][..], st.inv_rms_final[..], mut st.dx[..], mut st.grads[nf_idx][..], bt, d);
+
+        var rev: usize = 0;
+        while (rev < nl) {
+            let li = nl - 1 - rev;
+            let pb = 1 + li * 9;
+            cpu_linear_bwd(st.layers[li].sw[..], st.params[pb + 8][..], st.dx[..], mut st.dsw[..], mut st.grads[pb + 8][..], mut st.trans_buf[..], bt, dff, d, false);
+            cpu_swiglu_bwd(st.dsw[..], st.layers[li].gate[..], st.layers[li].up[..], mut st.dgate[..], mut st.dup[..], bt * dff);
+            cpu_linear_bwd(st.layers[li].xn_ffn[..], st.params[pb + 6][..], st.dgate[..], mut st.dx_tmp[..], mut st.grads[pb + 6][..], mut st.trans_buf[..], bt, d, dff, false);
+            cpu_linear_bwd(st.layers[li].xn_ffn[..], st.params[pb + 7][..], st.dup[..], mut st.dx_tmp[..], mut st.grads[pb + 7][..], mut st.trans_buf[..], bt, d, dff, true);
+            cpu_rmsnorm_bwd(st.dx_tmp[..], st.layers[li].x_mid[..], st.params[pb + 5][..], st.layers[li].inv_rms_ffn[..], mut st.dx[..], mut st.grads[pb + 5][..], bt, d);
+
+            cpu_linear_bwd(st.layers[li].attn_out[..], st.params[pb + 4][..], st.dx[..], mut st.dx_tmp[..], mut st.grads[pb + 4][..], mut st.trans_buf[..], bt, d, d, false);
+            cpu_causal_attn_bwd(st.layers[li].q_rot[..], st.layers[li].k_rot[..], st.layers[li].v_proj[..], st.layers[li].attn_out[..], st.dx_tmp[..], st.layers[li].lse[..], mut st.dq[..], mut st.dk[..], mut st.dv[..], bsz, seq, h, hd);
+            cpu_rope(st.dq[..], mut st.dq_raw[..], bsz, seq, h, hd, self.cfg.rope_theta, true);
+            cpu_rope(st.dk[..], mut st.dk_raw[..], bsz, seq, h, hd, self.cfg.rope_theta, true);
+            cpu_linear_bwd(st.layers[li].xn_attn[..], st.params[pb + 1][..], st.dq_raw[..], mut st.dx_tmp[..], mut st.grads[pb + 1][..], mut st.trans_buf[..], bt, d, d, false);
+            cpu_linear_bwd(st.layers[li].xn_attn[..], st.params[pb + 2][..], st.dk_raw[..], mut st.dx_tmp[..], mut st.grads[pb + 2][..], mut st.trans_buf[..], bt, d, d, true);
+            cpu_linear_bwd(st.layers[li].xn_attn[..], st.params[pb + 3][..], st.dv[..], mut st.dx_tmp[..], mut st.grads[pb + 3][..], mut st.trans_buf[..], bt, d, d, true);
+            cpu_rmsnorm_bwd(st.dx_tmp[..], st.layers[li].x_in[..], st.params[pb + 0][..], st.layers[li].inv_rms_attn[..], mut st.dx[..], mut st.grads[pb + 0][..], bt, d);
+            rev += 1;
+        }
+        cpu_embedding_bwd(st.dx[..], input_ids, mut st.grads[0][..], bt, d);
+        self.cpu = move st;
+        return mean_loss;
+    }
+    fail .InvalidConfig;
+}
+
+/// Applies global L2 gradient clipping + AdamW update at learning rate `lr`.
+pub fn TransformerTrainer.optimizer_step(mut self, lr: f32) f32 ! NnError {
+    self.step_count += 1;
+    let ac = self.train_cfg.adamw;
+    let step_f = self.step_count as f32;
+    let inv_bc1 = 1.0 / (1.0 - math.pow[f32](ac.beta1, step_f));
+    let inv_bc2 = 1.0 / (1.0 - math.pow[f32](ac.beta2, step_f));
+    let wg = [3]u32{ NN_WG_SIZE as u32, 1, 1 };
+
+    if (self.backend.is_gpu()) {
+        if let (st_val = take(mut self.gpu)) {
+            var st = move st_val;
+            var batch = gpu.Batch.new();
+            encode_gpu_optimizer_step(mut batch, mut st, self.param_lens[..], self.param_wd[..], ac, self.step_count, lr);
+            unsafe {
+                batch.run(st.session) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+            }
+            var h_ns = [2]f32{ 0.0, 1.0 };
+            st.norm_scale.download(mut h_ns[..]) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+            self.gpu = move st;
+            return h_ns[0];
+        }
+        fail .GpuUnavailable;
+    }
+
+    if let (st_val = take(mut self.cpu)) {
+        var st = move st_val;
+        var sum_sq: f32 = 0.0;
+        for (pi in 0..self.param_lens.len()) { sum_sq += cpu_sum_sq(st.grads[pi][..]); }
+        let pre_norm = math.sqrt[f32](sum_sq);
+        var grad_scale: f32 = 1.0;
+        if (ac.max_grad_norm > 0.0 && pre_norm > ac.max_grad_norm && pre_norm > 0.0) {
+            grad_scale = ac.max_grad_norm / pre_norm;
+        }
+        for (pi in 0..self.param_lens.len()) {
+            let n = self.param_lens[pi];
+            let wd: f32 = if (self.param_wd[pi]) ac.weight_decay else 0.0;
+            cpu_adamw_step(mut st.params[pi][..], st.grads[pi][..], mut st.m[pi][..], mut st.v[pi][..],
+            n, lr, ac.beta1, ac.beta2, inv_bc1, inv_bc2, ac.eps, wd, grad_scale);
+        }
+        self.cpu = move st;
+        return pre_norm;
+    }
+    fail .InvalidConfig;
+}
+
+/// Runs forward + cross-entropy + backward + grad-norm + AdamW in a single GPU batch.
+pub fn TransformerTrainer.train_step(mut self, input_ids: []u32, target_ids: []u32, lr: f32) f32 ! NnError {
+    if (self.backend.is_gpu()) {
+        let bt = self.train_cfg.batch_size * self.train_cfg.seq_len;
+        if (input_ids.len() != bt || target_ids.len() != bt) { fail .InvalidInput; }
+        for (tok in input_ids) { if ((tok as usize) >= self.cfg.vocab_size) { fail .InvalidInput; } }
+        for (tok in target_ids) { if ((tok as usize) >= self.cfg.vocab_size) { fail .InvalidInput; } }
+        self.step_count += 1;
+        if let (st_val = take(mut self.gpu)) {
+            var st = move st_val;
+            st.tokens_in.upload(input_ids) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+            st.tokens_tgt.upload(target_ids) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+            var batch = gpu.Batch.new();
+            encode_gpu_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..]);
+            encode_gpu_optimizer_step(mut batch, mut st, self.param_lens[..], self.param_wd[..], self.train_cfg.adamw, self.step_count, lr);
+            unsafe {
+                batch.run(st.session) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+            }
+            var h_losses = init_zeros(bt);
+            st.losses.download(mut h_losses[..]) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+            var sum_loss: f32 = 0.0;
+            for (lv in h_losses) { sum_loss += lv; }
+            self.gpu = move st;
+            return sum_loss / (bt as f32);
+        }
+        fail .GpuUnavailable;
+    }
+    let loss = try self.forward_backward(input_ids, target_ids);
+    _ = try self.optimizer_step(lr);
+    return loss;
+}
+
+/// Evaluates forward logits for a single prompt (`1 <= prompt.len() <= seq_len`)
+/// and returns the greedy next token at `prompt.len() - 1`.
+pub fn TransformerTrainer.predict_next(mut self, prompt: []u32) usize ! NnError {
+    let seq = self.train_cfg.seq_len;
+    let bsz = self.train_cfg.batch_size;
+    if (prompt.len() == 0 || prompt.len() > seq) { fail .InvalidInput; }
+    let bt = bsz * seq;
+    var padded = List[u32].with_capacity(bt);
+    for (i in 0..bt) {
+        padded.push(if (i < prompt.len()) prompt[i] else 0 as u32);
+    }
+    _ = try self.forward_backward(padded[..], padded[..]);
+    let v = self.cfg.vocab_size;
+    var h_logits = init_zeros(bt * v);
+    if (self.backend.is_gpu()) {
+        if let (st = self.gpu) {
+            st.logits.download(mut h_logits[..]) catch (e) fail NnError.Device(fmt.str("{}", e));
+        } else { fail .GpuUnavailable; }
+    } else if let (st = self.cpu) {
+        for (i in 0..(bt * v)) { h_logits[i] = st.logits[i]; }
+    }
+    let last_base = (prompt.len() - 1) * v;
+    var best_tok: usize = 0;
+    var best_val = h_logits[last_base];
+    for (j in 1..v) {
+        let val = h_logits[last_base + j];
+        if (val > best_val) { best_val = val; best_tok = j; }
+    }
+    return best_tok;
+}
+
+/// Downloads the last forward logits `[B * T * vocab_size]` into `dst`.
+pub fn TransformerTrainer.download_logits(self, dst: []mut f32) void ! NnError {
+    let total = self.train_cfg.batch_size * self.train_cfg.seq_len * self.cfg.vocab_size;
+    if (dst.len() != total) { fail .InvalidInput; }
+    if (self.backend.is_gpu()) {
+        if let (st = self.gpu) {
+            st.logits.download(mut dst) catch (e) fail NnError.Device(fmt.str("{}", e));
+            return;
+        }
+        fail .GpuUnavailable;
+    }
+    if let (st = self.cpu) {
+        for (i in 0..total) { dst[i] = st.logits[i]; }
+        return;
+    }
+    fail .InvalidConfig;
+}
