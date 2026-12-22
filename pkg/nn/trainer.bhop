@@ -151,6 +151,8 @@ struct GpuState {
     trans_buf: gpu.Buffer[f32];
     partial_sq: gpu.Buffer[f32];
     norm_scale: gpu.Buffer[f32];
+    rope_cos: gpu.Buffer[f32];
+    rope_sin: gpu.Buffer[f32];
 }
 
 /// Device-resident batched Llama-style Transformer trainer (CPU + Metal).
@@ -345,6 +347,17 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
         for (i in 0..n_params) {
             total_partials += (param_lens[i] + NN_WG_SIZE - 1) / NN_WG_SIZE;
         }
+        let half = hd / 2;
+        var h_rcos = List[f32].with_capacity(tcfg.seq_len * half);
+        var h_rsin = List[f32].with_capacity(tcfg.seq_len * half);
+        for (pos in 0..tcfg.seq_len) {
+            for (pair in 0..half) {
+                let exponent = (2.0 * (pair as f32)) / (hd as f32);
+                let angle = (pos as f32) / math.pow[f32](cfg.rope_theta, exponent);
+                h_rcos.push(math.cos[f32](angle));
+                h_rsin.push(math.sin[f32](angle));
+            }
+        }
         let init_ns = [2]f32{ 0.0, 1.0 };
         let gst = GpuState{
             params = move g_params,
@@ -374,6 +387,8 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
             trans_buf = sess.alloc_zeros[f32](trans_cap) catch (e) fail NnError.Device(fmt.str("{}", e)),
             partial_sq = sess.alloc_zeros[f32](total_partials) catch (e) fail NnError.Device(fmt.str("{}", e)),
             norm_scale = sess.upload[f32](init_ns[..]) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            rope_cos = sess.upload[f32](h_rcos[..]) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            rope_sin = sess.upload[f32](h_rsin[..]) catch (e) fail NnError.Device(fmt.str("{}", e)),
             session = move sess,
         };
         return TransformerTrainer{
@@ -491,24 +506,26 @@ fn encode_gpu_forward_backward(
     let bht = bsz * h * seq;
     let wg = [3]u32{ NN_WG_SIZE as u32, 1, 1 };
 
-    // 1. Forward pass
+    // 1. Forward pass (with fused Residual-Add + RMSNorm at every block boundary)
     dispatch(mut batch, nn_embedding_fwd, wg1d(bt * d), wg,
     st.params[0], st.tokens_in, mut st.layers[0].x_in, bt, d);
+    dispatch(mut batch, nn_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
+    st.layers[0].x_in, st.params[1], mut st.layers[0].xn_attn, mut st.layers[0].inv_rms_attn,
+    bt, d, cfg.rms_eps);
+
+    let nf_idx = 1 + 9 * nl;
+    let lm_idx = 2 + 9 * nl;
 
     for (li in 0..nl) {
         let pb = 1 + li * 9;
-        // Attention sub-block
-        dispatch(mut batch, nn_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
-        st.layers[li].x_in, st.params[pb + 0], mut st.layers[li].xn_attn, mut st.layers[li].inv_rms_attn,
-        bt, d, cfg.rms_eps);
+        // Attention sub-block (xn_attn already normalized)
         encode_gemm(mut batch, st.layers[li].xn_attn, st.params[pb + 1], mut st.dq_raw, bt, d, d, 0);
         encode_gemm(mut batch, st.layers[li].xn_attn, st.params[pb + 2], mut st.dk_raw, bt, d, d, 0);
         encode_gemm(mut batch, st.layers[li].xn_attn, st.params[pb + 3], mut st.layers[li].v_proj, bt, d, d, 0);
 
-        dispatch(mut batch, nn_rope, wg1d(bht * (hd / 2)), wg,
-        st.dq_raw, mut st.layers[li].q_rot, bsz, seq, h, hd, cfg.rope_theta, 0 as u32);
-        dispatch(mut batch, nn_rope, wg1d(bht * (hd / 2)), wg,
-        st.dk_raw, mut st.layers[li].k_rot, bsz, seq, h, hd, cfg.rope_theta, 0 as u32);
+        dispatch(mut batch, nn_rope_qk, wg1d(bht * (hd / 2)), wg,
+        st.dq_raw, st.dk_raw, mut st.layers[li].q_rot, mut st.layers[li].k_rot,
+        st.rope_cos, st.rope_sin, bsz, seq, h, hd, 0 as u32);
 
         if ((seq % 8) == 0 && hd <= 64) {
             dispatch(mut batch, nn_causal_attn_fwd_tiled, [3]u32{ (bsz * h * (seq >> 3)) as u32, 1, 1 }, wg,
@@ -521,32 +538,35 @@ fn encode_gpu_forward_backward(
         }
 
         encode_gemm(mut batch, st.layers[li].attn_out, st.params[pb + 4], mut st.dx_tmp, bt, d, d, 0);
-        dispatch(mut batch, nn_add, wg1d(bt * d), wg,
-        st.layers[li].x_in, st.dx_tmp, mut st.layers[li].x_mid, bt * d);
+
+        // Fused Residual-Add + FFN RMSNorm
+        dispatch(mut batch, nn_add_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
+        st.layers[li].x_in, st.dx_tmp, st.params[pb + 5],
+        mut st.layers[li].x_mid, mut st.layers[li].xn_ffn, mut st.layers[li].inv_rms_ffn,
+        bt, d, cfg.rms_eps);
 
         // FFN sub-block
-        dispatch(mut batch, nn_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
-        st.layers[li].x_mid, st.params[pb + 5], mut st.layers[li].xn_ffn, mut st.layers[li].inv_rms_ffn,
-        bt, d, cfg.rms_eps);
         encode_gemm(mut batch, st.layers[li].xn_ffn, st.params[pb + 6], mut st.layers[li].gate, bt, dff, d, 0);
         encode_gemm(mut batch, st.layers[li].xn_ffn, st.params[pb + 7], mut st.layers[li].up, bt, dff, d, 0);
         dispatch(mut batch, nn_swiglu_fwd, wg1d(bt * dff), wg,
         st.layers[li].gate, st.layers[li].up, mut st.layers[li].sw, bt * dff);
         encode_gemm(mut batch, st.layers[li].sw, st.params[pb + 8], mut st.dx_tmp, bt, d, dff, 0);
 
+        // Fused Residual-Add + next-layer (or final) RMSNorm
         if (li + 1 < nl) {
-            dispatch(mut batch, nn_add, wg1d(bt * d), wg,
-            st.layers[li].x_mid, st.dx_tmp, mut st.layers[li + 1].x_in, bt * d);
+            let next_pb = 1 + (li + 1) * 9;
+            dispatch(mut batch, nn_add_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
+            st.layers[li].x_mid, st.dx_tmp, st.params[next_pb + 0],
+            mut st.layers[li + 1].x_in, mut st.layers[li + 1].xn_attn, mut st.layers[li + 1].inv_rms_attn,
+            bt, d, cfg.rms_eps);
         } else {
-            dispatch(mut batch, nn_add, wg1d(bt * d), wg,
-            st.layers[li].x_mid, st.dx_tmp, mut st.x_final, bt * d);
+            dispatch(mut batch, nn_add_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
+            st.layers[li].x_mid, st.dx_tmp, st.params[nf_idx],
+            mut st.x_final, mut st.xf_norm, mut st.inv_rms_final,
+            bt, d, cfg.rms_eps);
         }
     }
 
-    let nf_idx = 1 + 9 * nl;
-    let lm_idx = 2 + 9 * nl;
-    dispatch(mut batch, nn_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
-    st.x_final, st.params[nf_idx], mut st.xf_norm, mut st.inv_rms_final, bt, d, cfg.rms_eps);
     encode_gemm(mut batch, st.xf_norm, st.params[lm_idx], mut st.logits, bt, v, d, 0);
 
     // 2. Fused Cross-Entropy loss + dlogits
@@ -610,10 +630,9 @@ fn encode_gpu_forward_backward(
             st.dx_tmp, st.layers[li].lse, st.d_buf, mut st.dk, mut st.dv,
             bsz, seq, h, hd);
         }
-        dispatch(mut batch, nn_rope, wg1d(bht * (hd / 2)), wg,
-        st.dq, mut st.dq_raw, bsz, seq, h, hd, cfg.rope_theta, 1 as u32);
-        dispatch(mut batch, nn_rope, wg1d(bht * (hd / 2)), wg,
-        st.dk, mut st.dk_raw, bsz, seq, h, hd, cfg.rope_theta, 1 as u32);
+        dispatch(mut batch, nn_rope_qk, wg1d(bht * (hd / 2)), wg,
+        st.dq, st.dk, mut st.dq_raw, mut st.dk_raw,
+        st.rope_cos, st.rope_sin, bsz, seq, h, hd, 1 as u32);
 
         encode_linear_bwd(mut batch, st.layers[li].xn_attn, st.params[pb + 1], st.dq_raw,
         mut st.dx_tmp, mut st.grads[pb + 1], mut st.trans_buf, bt, d, d, 0);

@@ -393,8 +393,8 @@ pub kernel fn nn_embedding_fwd(
 }
 
 /// Embedding backward (zero atomics): one 128-thread workgroup per `vocab_id`.
-/// All threads scan `tokens[0..total_tokens]` uniformly and accumulate `dout[pos, j]`
-/// in parallel across `j in 0..d` only on matching positions.
+/// Scans `tokens[0..total_tokens]` in 128-token chunks in parallel (skipping non-matching
+/// chunks via `workgroup.sum`), then accumulates matching `dout` rows across `d`.
 /// Launch: groups = (vocab_size, 1, 1), workgroup = (128, 1, 1).
 @device(metal)
 @workgroup_size(128, 4)
@@ -402,26 +402,76 @@ pub kernel fn nn_embedding_bwd(
     dout: []f32, tokens: []u32, dweight: []mut f32,
     total_tokens: usize, vocab_size: usize, d: usize,
 ) {
+    @workgroup var smatch: [128]u32;
     let v = workgroup.id_x();
     if (v >= vocab_size) { return; }
     let v32 = v as u32;
     let tid = workgroup.local_index();
     let w_base = v * d;
-    for (pos in 0..total_tokens) {
-        if (tokens[pos] == v32) {
-            let d_base = pos * d;
-            var j = tid;
-            while (j < d) {
-                dweight[w_base + j] = dweight[w_base + j] + dout[d_base + j];
-                j += NN_WG_SIZE;
+
+    var p0: usize = 0;
+    while (p0 < total_tokens) {
+        let pos = p0 + tid;
+        let hit: u32 = if (pos < total_tokens && tokens[pos] == v32) 1 else 0;
+        let cnt = workgroup.sum(hit);
+        if (cnt > 0) {
+            smatch[tid] = hit;
+            workgroup.barrier();
+            let blk = if (p0 + 128 <= total_tokens) 128 as usize else (total_tokens - p0);
+            for (k in 0..blk) {
+                if (smatch[k] != 0) {
+                    let d_base = (p0 + k) * d;
+                    var j = tid;
+                    while (j < d) {
+                        dweight[w_base + j] = dweight[w_base + j] + dout[d_base + j];
+                        j += NN_WG_SIZE;
+                    }
+                }
             }
+            workgroup.barrier();
         }
+        p0 += 128;
     }
 }
 
 // ============================================================================
 // 4. RMSNorm Forward & Backward
 // ============================================================================
+
+/// Fused Residual-Add + RMSNorm forward: one 128-thread workgroup per row `r in 0..rows`.
+/// Computes `sum_out[r, j] = a[r, j] + b[r, j]`, `inv_rms_out[r]`, and `norm_out[r, j] = sum_out[r, j] * inv_rms * w[j]`
+/// in a single pass (halving residual-stream global memory traffic).
+/// Launch: groups = (rows, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_add_rmsnorm_fwd(
+    a: []f32, b: []f32, w: []f32,
+    sum_out: []mut f32, norm_out: []mut f32, inv_rms_out: []mut f32,
+    rows: usize, d: usize, eps: f32,
+) {
+    let r = workgroup.id_x();
+    if (r >= rows) { return; }
+    let tid = workgroup.local_index();
+    let base = r * d;
+
+    var ss: f32 = 0.0;
+    var j = tid;
+    while (j < d) {
+        let s = a[base + j] + b[base + j];
+        sum_out[base + j] = s;
+        ss += s * s;
+        j += NN_WG_SIZE;
+    }
+    let total_ss = workgroup.sum(ss);
+    let inv_rms = 1.0 / math.sqrt[f32](total_ss / (d as f32) + eps);
+    if (tid == 0) { inv_rms_out[r] = inv_rms; }
+
+    j = tid;
+    while (j < d) {
+        norm_out[base + j] = sum_out[base + j] * inv_rms * w[j];
+        j += NN_WG_SIZE;
+    }
+}
 
 /// RMSNorm forward: one 128-thread workgroup per row `r in 0..rows`.
 /// Saves `inv_rms[r]` for exact backward without recomputing `sqrt`.
@@ -523,15 +573,17 @@ pub kernel fn nn_rmsnorm_bwd_dw(
 // 5. RoPE Forward & Backward (directly on `[B * T, n_heads * hd]`)
 // ============================================================================
 
-/// Rotary Position Embeddings forward (`is_bwd == 0`) or inverse/backward (`is_bwd != 0`).
-/// Operates on `[B, T, n_heads, hd]` stored flat as `[B * T, n_heads * hd]`!
+/// Fused Q+K Rotary Position Embeddings forward (`is_bwd == 0`) or backward (`is_bwd != 0`)
+/// using precomputed `rope_cos`, `rope_sin` (`[seq_len * (hd / 2)]`, zero trig in hot loop!).
 /// Launch: groups = ((B * T * n_heads * (hd / 2) + 127) / 128, 1, 1), workgroup = (128, 1, 1).
 @device(metal)
 @workgroup_size(128, 4)
-pub kernel fn nn_rope(
-    src: []f32, dst: []mut f32,
+pub kernel fn nn_rope_qk(
+    q_src: []f32, k_src: []f32,
+    q_dst: []mut f32, k_dst: []mut f32,
+    rope_cos: []f32, rope_sin: []f32,
     batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
-    theta: f32, is_bwd: u32,
+    is_bwd: u32,
 ) {
     let half = hd / 2;
     let total = batch_size * seq_len * n_heads * half;
@@ -545,20 +597,25 @@ pub kernel fn nn_rope(
     let pos = tmp2 % seq_len;
     let b = tmp2 / seq_len;
 
-    let exponent = (2.0 * (pair as f32)) / (hd as f32);
-    let angle = (pos as f32) / math.pow[f32](theta, exponent);
-    let c = math.cos[f32](angle);
-    let s = math.sin[f32](angle);
+    let cs_idx = pos * half + pair;
+    let c = rope_cos[cs_idx];
+    let s = rope_sin[cs_idx];
 
     let base = ((b * seq_len + pos) * n_heads + h) * hd;
-    let x0 = src[base + pair];
-    let x1 = src[base + pair + half];
+    let q0 = q_src[base + pair];
+    let q1 = q_src[base + pair + half];
+    let k0 = k_src[base + pair];
+    let k1 = k_src[base + pair + half];
     if (is_bwd == 0) {
-        dst[base + pair] = x0 * c - x1 * s;
-        dst[base + pair + half] = x0 * s + x1 * c;
+        q_dst[base + pair] = q0 * c - q1 * s;
+        q_dst[base + pair + half] = q0 * s + q1 * c;
+        k_dst[base + pair] = k0 * c - k1 * s;
+        k_dst[base + pair + half] = k0 * s + k1 * c;
     } else {
-        dst[base + pair] = x0 * c + x1 * s;
-        dst[base + pair + half] = -x0 * s + x1 * c;
+        q_dst[base + pair] = q0 * c + q1 * s;
+        q_dst[base + pair + half] = -q0 * s + q1 * c;
+        k_dst[base + pair] = k0 * c + k1 * s;
+        k_dst[base + pair + half] = -k0 * s + k1 * c;
     }
 }
 
@@ -1206,7 +1263,9 @@ pub kernel fn nn_cross_entropy_fwd_bwd(
     var local_sum: f32 = 0.0;
     j = tid;
     while (j < vocab) {
-        local_sum += math.exp[f32](logits[base + j] - m);
+        let e = math.exp[f32](logits[base + j] - m);
+        dlogits[base + j] = e;
+        local_sum += e;
         j += NN_WG_SIZE;
     }
     let denom = workgroup.sum(local_sum);
@@ -1219,7 +1278,7 @@ pub kernel fn nn_cross_entropy_fwd_bwd(
 
     j = tid;
     while (j < vocab) {
-        let p = math.exp[f32](logits[base + j] - m) * inv_denom;
+        let p = dlogits[base + j] * inv_denom;
         let grad = (if (j == tgt)(p - 1.0) else p) * inv_rows;
         dlogits[base + j] = grad;
         j += NN_WG_SIZE;
