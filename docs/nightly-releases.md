@@ -13,7 +13,7 @@ Each nightly release is tagged `nightly-YYYY-MM-DD` (UTC) in `bhop-lang/nightlie
 - `bhopc-linux-arm64.tar.gz` — Linux ARM64 (`ubuntu-24.04-arm`)
 - `bhop-src.tar.gz` — deterministic `git archive` source snapshot of `bhop-lang/bhop`
 - `SHA256SUMS.txt` — SHA-256 checksums for all four tarballs
-- `SHA256SUMS.txt.minisig` — Minisign signature over `SHA256SUMS.txt`
+- `SHA256SUMS.txt.minisig2` — Minisign 2.0+ signature over `SHA256SUMS.txt`
 - `manifest.json` — machine-readable metadata (`tag`, `version`, `commit`, `files`)
 
 ---
@@ -54,7 +54,7 @@ This ensures pull requests and feature branches can never access signing or publ
    ```sh
    brew install minisign
    ```
-2. Generate a dedicated Ed25519 keypair in a temporary directory and enter a strong passphrase when prompted:
+2. Generate a dedicated Minisign 2.0+ keypair in a temporary directory and enter a strong passphrase when prompted:
    ```sh
    minisign -G -p bhop-nightly-public.key -s bhop-nightly.key
    ```
@@ -64,7 +64,7 @@ This ensures pull requests and feature branches can never access signing or publ
      pbcopy < bhop-nightly.key
      ```
    - **`MINISIGN_PASSWORD`**: the passphrase you entered in step 4.2.
-   - **`MINISIGN_PUBLIC_KEY`**: copy the single `RW...` line (line 2 of `bhop-nightly-public.key`):
+   - **`MINISIGN_PUBLIC_KEY`**: copy the single base64 public key line (line 2 of `bhop-nightly-public.key`):
      ```sh
      tail -n 1 bhop-nightly-public.key | tr -d '\n' | pbcopy
      ```
@@ -155,7 +155,7 @@ Once `.github/workflows/nightly.yml` is merged to `main`:
 # Download the macOS binary (or linux-x86_64 / linux-arm64), checksums, and signature
 curl -fsSLO https://github.com/bhop-lang/nightlies/releases/latest/download/bhopc-macos-arm64.tar.gz
 curl -fsSLO https://github.com/bhop-lang/nightlies/releases/latest/download/SHA256SUMS.txt
-curl -fsSLO https://github.com/bhop-lang/nightlies/releases/latest/download/SHA256SUMS.txt.minisig
+curl -fsSLO https://github.com/bhop-lang/nightlies/releases/latest/download/SHA256SUMS.txt.minisig2
 
 # 1. Verify Minisign signature on SHA256SUMS.txt
 minisign -V -P <PUBLIC_KEY> -m SHA256SUMS.txt
