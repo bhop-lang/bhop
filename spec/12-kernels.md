@@ -326,6 +326,19 @@ kernel fn reduce_tile(src: []f32, out: []mut f32, grid: (usize, usize)) {
     prove static upper bounds on `workgroup.local_index()`, `subgroup.index()`,
     and `workgroup.subgroup_count()`.
   - On CPU targets, `@workgroup_size` has no effect on execution.
+- **Explicit device compilation (`@device`)**: a non-generic `kernel fn`
+  declaration may carry `@device` or `@device(metal, ptx, ...)` (listing one or
+  more of `metal`, `ptx`, `d3d12`, `ane`) to explicitly opt into device code
+  generation without duplicating the kernel name in `bhop.manifest`.
+  - Bare `@device` selects the target OS's default GPU backend (`metal` on
+    macOS, `ptx` on Linux, `d3d12` on Windows). A backend list compiles the
+    kernel when any listed backend matches the target OS's default or an
+    explicit `--kernel-target` flag; unlisted backends are not emitted.
+  - A `kernel fn` without `@device` (and without a manifest `kernel` entry)
+    compiles for CPU only.
+  - Placing `@device` on a non-kernel `fn`, a `kernel? fn`, or a generic
+    `kernel fn` is rejected with `misplaced-attribute`; unknown target names
+    are rejected with `invalid-attribute-argument`.
 - **Loop unrolling (`@unroll`)**: a `for` or `while` statement inside a
   `kernel fn` may carry `@unroll` or `@unroll(N)` where `N` is an integer
   literal in `1..64`:

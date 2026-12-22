@@ -1,17 +1,18 @@
-// Batched device-resident rigid-body simulation over portable `kernel fn`s.
-// Supports CPU (direct kernel math) and Apple Silicon Metal (`pkg/metal`).
+// Batched device-resident rigid-body simulation over portable `@device kernel fn`s.
+// Uses `pkg/compute/session` for backend-agnostic Metal (macOS) and PTX (Linux)
+// execution alongside a 1:1 CPU reference path — zero platform `@when` branches.
 
 import "std/fmt";
 
 import "pkg/compute";
+import "pkg/compute/session" as gpu;
 import "pkg/math3d";
-@when(target.OS == .Macos)
-import "pkg/metal";
 
 pub enum BatchBackend: Plain, Eq {
     Auto;
     Cpu;
     Metal;
+    Ptx;
 }
 
 pub pure fn BatchBackend.eq(self, o: BatchBackend) bool {
@@ -19,7 +20,12 @@ pub pure fn BatchBackend.eq(self, o: BatchBackend) bool {
         Auto => { match (o) { Auto => return true, _ => return false, } },
         Cpu => { match (o) { Cpu => return true, _ => return false, } },
         Metal => { match (o) { Metal => return true, _ => return false, } },
+        Ptx => { match (o) { Ptx => return true, _ => return false, } },
     }
+}
+
+pub pure fn BatchBackend.is_gpu(self) bool {
+    return self.eq(.Metal) || self.eq(.Ptx);
 }
 
 pub struct BatchConfig: Plain {
@@ -29,7 +35,7 @@ pub struct BatchConfig: Plain {
 pub enum BatchError: Format {
     InvalidLayout;
     UnsupportedWorldSize;
-    MetalUnavailable;
+    GpuUnavailable;
     ContactOverflow;
     Device(str);
 }
@@ -38,7 +44,7 @@ pub fn BatchError.format(self, f: mut Formatter) {
     match (self) {
         InvalidLayout => f.write("invalid physics batch layout"),
         UnsupportedWorldSize => f.print("world body count exceeds workgroup limit ({})", MAX_WG_BODIES),
-        MetalUnavailable => f.write("Metal GPU backend is unavailable on this host"),
+        GpuUnavailable => f.write("GPU compute backend is unavailable on this host"),
         ContactOverflow => f.print("per-world contact capacity ({}) exceeded", MAX_WG_CONTACTS),
         Device(msg) => f.print("physics device error: {}", msg),
     }
@@ -57,18 +63,14 @@ struct CopyKernelArgs: Plain {
     count: usize;
 }
 
-@when(target.OS == .Macos)
-struct MetalBatchState {
-    session: metal.Session;
-    bodies: metal.DeviceBuffer;
-    overflow: metal.DeviceBuffer;
-    checkpoint: ?metal.DeviceBuffer = null;
+struct GpuBatchState {
+    session: gpu.Session;
+    bodies: gpu.Buffer[BodyState];
+    overflow: gpu.Buffer[u32];
+    checkpoint: ?gpu.Buffer[BodyState] = null;
 }
 
-@when(target.OS != .Macos)
-struct MetalBatchState {}
-
-/// Batched multi-world physics state executing on CPU or Metal via `kernel fn`.
+/// Batched multi-world physics state executing on CPU, Metal, or CUDA PTX via `@device kernel fn`.
 pub struct WorldBatch {
     backend: BatchBackend;
     world_count: usize;
@@ -77,42 +79,36 @@ pub struct WorldBatch {
     cpu_bodies: List[BodyState];
     cpu_checkpoint: List[BodyState];
     has_checkpoint: bool;
-    gpu: ?MetalBatchState = null;
+    gpu: ?GpuBatchState = null;
 }
 
 pub pure fn WorldBatch.active_backend(self) BatchBackend { return self.backend; }
 pub pure fn WorldBatch.worlds(self) usize { return self.world_count; }
 pub pure fn WorldBatch.bodies_per_world(self) usize { return self.body_count; }
 
-@when(target.OS == .Macos)
-fn metal_ready() bool {
-    return metal.available() && metal.has_kernel("physics_step_world_wg32") &&
-        metal.has_kernel("physics_step_world_wg") && metal.has_kernel("physics_copy_worlds");
+fn gpu_ready() bool {
+    return gpu.available() && gpu.has_kernel("physics_step_world_wg32") &&
+        gpu.has_kernel("physics_step_world_wg") && gpu.has_kernel("physics_copy_worlds");
 }
 
-@when(target.OS != .Macos)
-fn metal_ready() bool {
-    return false;
+fn host_gpu_backend() ?BatchBackend {
+    return match (gpu.active_backend()) {
+        .Metal => BatchBackend.Metal,
+        .Ptx => BatchBackend.Ptx,
+        .None => null,
+    };
 }
 
-@when(target.OS == .Macos)
-fn open_metal_state(initial: []BodyState, world_count: usize) MetalBatchState ! BatchError {
-    if (!metal_ready()) { fail .MetalUnavailable; }
-    let session = metal.Session.open() catch (e) fail BatchError.Device(fmt.str("{}", e));
-    let bodies = session.upload_static[BodyState](initial) catch (e) fail BatchError.Device(fmt.str("{}", e));
-    let overflow = session.zeros(world_count * sizeof(u32)) catch (e) fail BatchError.Device(fmt.str("{}", e));
-    return MetalBatchState{
+fn open_gpu_state(initial: []BodyState, world_count: usize) GpuBatchState ! BatchError {
+    if (!gpu_ready()) { fail .GpuUnavailable; }
+    let session = gpu.Session.open() catch (e) fail BatchError.Device(fmt.str("{}", e));
+    let bodies = session.upload[BodyState](initial) catch (e) fail BatchError.Device(fmt.str("{}", e));
+    let overflow = session.alloc_zeros[u32](world_count) catch (e) fail BatchError.Device(fmt.str("{}", e));
+    return GpuBatchState{
         session = move session,
         bodies = move bodies,
         overflow = move overflow,
     };
-}
-
-@when(target.OS != .Macos)
-fn open_metal_state(initial: []BodyState, world_count: usize) MetalBatchState ! BatchError {
-    _ = initial;
-    _ = world_count;
-    fail .MetalUnavailable;
 }
 
 /// Creates a batched simulation from one or more worlds sharing the same body count
@@ -134,16 +130,28 @@ pub fn WorldBatch.open(worlds: []PhysicsWorld, cfg: BatchConfig) WorldBatch ! Ba
         }
     }
 
-    let chosen = match (cfg.backend) {
-        .Cpu => BatchBackend.Cpu,
-        .Metal => BatchBackend.Metal,
-        .Auto => if (metal_ready()) BatchBackend.Metal else BatchBackend.Cpu,
-    };
+    var chosen = BatchBackend.Cpu;
+    match (cfg.backend) {
+        .Cpu => { chosen = .Cpu; },
+        .Metal => {
+            if (!gpu.active_backend().eq(.Metal)) { fail .GpuUnavailable; }
+            chosen = .Metal;
+        },
+        .Ptx => {
+            if (!gpu.active_backend().eq(.Ptx)) { fail .GpuUnavailable; }
+            chosen = .Ptx;
+        },
+        .Auto => {
+            if (gpu_ready()) {
+                chosen = host_gpu_backend() ?? BatchBackend.Cpu;
+            }
+        },
+    }
 
-    if (chosen.eq(.Metal)) {
-        let gpu_state = try open_metal_state(packed[..], worlds.len());
+    if (chosen.is_gpu()) {
+        let gpu_state = try open_gpu_state(packed[..], worlds.len());
         return WorldBatch{
-            backend = .Metal,
+            backend = chosen,
             world_count = worlds.len(),
             body_count = n,
             solver_iterations = iters,
@@ -166,63 +174,16 @@ pub fn WorldBatch.open(worlds: []PhysicsWorld, cfg: BatchConfig) WorldBatch ! Ba
     };
 }
 
-@when(target.OS == .Macos)
-fn metal_step_batch(st: mut MetalBatchState, body_count: usize, world_count: usize,
-iterations: usize, dt: f32, ticks: u32) void ! BatchError {
-    let args = [1]StepKernelArgs{
-        StepKernelArgs{
-            body_count = body_count,
-            worlds = world_count,
-            iterations = iterations,
-            ticks = ticks as usize,
-            dt = dt,
-        },
-    };
-    let bufs = [2]metal.Transfer{ st.bodies.bind(), st.overflow.bind() };
-    let use_wg32 = body_count <= MAX_WG32_BODIES;
-    let kname = if (use_wg32) "physics_step_world_wg32" else "physics_step_world_wg";
-    let wg_w: u32 = if (use_wg32) WG32_SIZE as u32 else WG_SIZE as u32;
-    let cfg = compute.KernelConfig{ workgroup = [3]u32{ wg_w, 1, 1 } };
-    var batch = metal.Batch.new();
-    unsafe {
-        batch.add_groups[StepKernelArgs](
-            kname,
-            bufs[..],
-            args[..],
-            [3]u32{ world_count as u32, 1, 1 },
-            cfg,
-        );
-        batch.run(st.session) catch (e) fail BatchError.Device(fmt.str("{}", e));
-    }
-
-    // Check per-world overflow flags (unified shared memory on Apple Silicon).
-    var flags = List[u8].with_capacity(world_count * sizeof(u32));
-    for (_ in 0..(world_count * sizeof(u32))) { flags.push(0); }
-    st.overflow.download(0, mut flags[..]) catch (e) fail BatchError.Device(fmt.str("{}", e));
-    for (i in 0..flags.len()) {
-        if (flags[i] != 0) { fail .ContactOverflow; }
-    }
-}
-
-@when(target.OS != .Macos)
-fn metal_step_batch(st: mut MetalBatchState, body_count: usize, world_count: usize,
-iterations: usize, dt: f32, ticks: u32) void ! BatchError {
-    _ = st; _ = body_count; _ = world_count; _ = iterations; _ = dt; _ = ticks;
-    fail .MetalUnavailable;
-}
-
 /// Advances every world in the batch by `ticks` fixed timesteps of `dt` seconds.
-/// On Metal, all `ticks` execute inside a single fused workgroup-per-world launch.
+/// On GPU, all `ticks` execute inside a single fused workgroup-per-world launch.
 pub fn WorldBatch.step(mut self, dt: f32, ticks: u32) void ! BatchError {
     if (ticks == 0 || dt <= 0.0) { return; }
-    if (self.backend.eq(.Metal)) {
-        if let (st_val = take(mut self.gpu)) {
-            var st = move st_val;
-            let res = metal_step_batch(mut st, self.body_count, self.world_count, self.solver_iterations, dt, ticks);
-            self.gpu = move st;
-            return res;
-        }
-        fail .MetalUnavailable;
+    if (self.backend.is_gpu()) {
+        var batch = gpu.Batch.new();
+        try self.encode_step(mut batch, dt, ticks);
+        try self.run_batch(batch);
+        try self.check_overflow();
+        return;
     }
 
     var overflowed = false;
@@ -235,83 +196,19 @@ pub fn WorldBatch.step(mut self, dt: f32, ticks: u32) void ! BatchError {
     if (overflowed) { fail .ContactOverflow; }
 }
 
-@when(target.OS == .Macos)
-fn metal_save_checkpoint(st: mut MetalBatchState, total_bodies: usize) void ! BatchError {
-    let bytes = total_bodies * sizeof(BodyState);
-    if (st.checkpoint == null) {
-        let buf = st.session.zeros(bytes) catch (e) fail BatchError.Device(fmt.str("{}", e));
-        st.checkpoint = move buf;
-    }
-    if let (ckpt_val = take(mut st.checkpoint)) {
-        let ckpt = move ckpt_val;
-        let args = [1]CopyKernelArgs{ CopyKernelArgs{ start_body = 0, count = total_bodies } };
-        let bufs = [2]metal.Transfer{ st.bodies.bind(), ckpt.bind() };
-        let groups = ((total_bodies + WG_SIZE - 1) / WG_SIZE) as u32;
-        let cfg = compute.KernelConfig{ workgroup = [3]u32{ WG_SIZE as u32, 1, 1 } };
-        var batch = metal.Batch.new();
-        var err_msg: ?str = null;
-        unsafe {
-            batch.add_groups[CopyKernelArgs]("physics_copy_worlds", bufs[..], args[..], [3]u32{ groups, 1, 1 }, cfg);
-            batch.run(st.session) catch (e) { err_msg = fmt.str("{}", e); };
-        }
-        st.checkpoint = move ckpt;
-        if let (msg = err_msg) { fail BatchError.Device(msg); }
-        return;
-    }
-    fail .MetalUnavailable;
-}
-
-@when(target.OS != .Macos)
-fn metal_save_checkpoint(st: mut MetalBatchState, total_bodies: usize) void ! BatchError {
-    _ = st; _ = total_bodies;
-    fail .MetalUnavailable;
-}
-
-/// Saves a full snapshot of all worlds (in GPU memory on Metal, RAM on CPU).
+/// Saves a full snapshot of all worlds (in GPU memory on GPU, RAM on CPU).
 pub fn WorldBatch.save_checkpoint(mut self) void ! BatchError {
     let total = self.world_count * self.body_count;
-    if (self.backend.eq(.Metal)) {
-        if let (st_val = take(mut self.gpu)) {
-            var st = move st_val;
-            let res = metal_save_checkpoint(mut st, total);
-            self.gpu = move st;
-            try res;
-            self.has_checkpoint = true;
-            return;
-        }
-        fail .MetalUnavailable;
+    if (self.backend.is_gpu()) {
+        var batch = gpu.Batch.new();
+        try self.encode_save_checkpoint(mut batch);
+        try self.run_batch(batch);
+        return;
     }
 
     self.cpu_checkpoint = List[BodyState].with_capacity(total);
     for (b in self.cpu_bodies) { self.cpu_checkpoint.push(b); }
     self.has_checkpoint = true;
-}
-
-@when(target.OS == .Macos)
-fn metal_restore_worlds(st: mut MetalBatchState, start_body: usize, count: usize) void ! BatchError {
-    if let (ckpt_val = take(mut st.checkpoint)) {
-        let ckpt = move ckpt_val;
-        let args = [1]CopyKernelArgs{ CopyKernelArgs{ start_body = start_body, count = count } };
-        let bufs = [2]metal.Transfer{ ckpt.bind(), st.bodies.bind() };
-        let groups = ((count + WG_SIZE - 1) / WG_SIZE) as u32;
-        let cfg = compute.KernelConfig{ workgroup = [3]u32{ WG_SIZE as u32, 1, 1 } };
-        var batch = metal.Batch.new();
-        var err_msg: ?str = null;
-        unsafe {
-            batch.add_groups[CopyKernelArgs]("physics_copy_worlds", bufs[..], args[..], [3]u32{ groups, 1, 1 }, cfg);
-            batch.run(st.session) catch (e) { err_msg = fmt.str("{}", e); };
-        }
-        st.checkpoint = move ckpt;
-        if let (msg = err_msg) { fail BatchError.Device(msg); }
-        return;
-    }
-    fail .InvalidLayout;
-}
-
-@when(target.OS != .Macos)
-fn metal_restore_worlds(st: mut MetalBatchState, start_body: usize, count: usize) void ! BatchError {
-    _ = st; _ = start_body; _ = count;
-    fail .MetalUnavailable;
 }
 
 /// Resets worlds `[first, first + count)` to the last saved checkpoint on-device.
@@ -320,37 +217,19 @@ pub fn WorldBatch.restore_worlds(mut self, first: usize, count: usize) void ! Ba
         fail .InvalidLayout;
     }
     if (count == 0) { return; }
-    let start_body = first * self.body_count;
-    let body_total = count * self.body_count;
 
-    if (self.backend.eq(.Metal)) {
-        if let (st_val = take(mut self.gpu)) {
-            var st = move st_val;
-            let res = metal_restore_worlds(mut st, start_body, body_total);
-            self.gpu = move st;
-            return res;
-        }
-        fail .MetalUnavailable;
+    if (self.backend.is_gpu()) {
+        var batch = gpu.Batch.new();
+        try self.encode_restore_worlds(mut batch, first, count);
+        try self.run_batch(batch);
+        return;
     }
 
+    let start_body = first * self.body_count;
+    let body_total = count * self.body_count;
     for (i in 0..body_total) {
         self.cpu_bodies[start_body + i] = self.cpu_checkpoint[start_body + i];
     }
-}
-
-@when(target.OS == .Macos)
-fn metal_download_states(st: MetalBatchState, dst: []mut BodyState) void ! BatchError {
-    let bytes = dst.len() * sizeof(BodyState);
-    unsafe {
-        st.bodies.download(0, mut raw_slice_mut(ptr_cast[u8](ptr_of(mut dst[0])), bytes))
-            catch (e) fail BatchError.Device(fmt.str("{}", e));
-    }
-}
-
-@when(target.OS != .Macos)
-fn metal_download_states(st: MetalBatchState, dst: []mut BodyState) void ! BatchError {
-    _ = st; _ = dst;
-    fail .MetalUnavailable;
 }
 
 /// Copies pose and velocity observations (world-major, then body-major) into `dst`.
@@ -358,16 +237,16 @@ pub fn WorldBatch.observe(self, dst: []mut BodyMotion) void ! BatchError {
     let total = self.world_count * self.body_count;
     if (dst.len() != total) { fail .InvalidLayout; }
 
-    if (self.backend.eq(.Metal)) {
+    if (self.backend.is_gpu()) {
         if let (st = self.gpu) {
             var states = List[BodyState].with_capacity(total);
             let zero = [1]BodyState{};
             for (_ in 0..total) { states.push(zero[0]); }
-            try metal_download_states(st, mut states[..]);
+            st.bodies.download(mut states[..]) catch (e) fail BatchError.Device(fmt.str("{}", e));
             for (i in 0..total) { dst[i] = states[i].to_motion(); }
             return;
         }
-        fail .MetalUnavailable;
+        fail .GpuUnavailable;
     }
 
     for (i in 0..total) {
@@ -398,22 +277,20 @@ pub fn WorldBatch.sync_to_worlds(self, worlds: []mut PhysicsWorld) void ! BatchE
     }
 }
 
-/// On Metal, returns a `metal.Transfer` binding to the resident `BodyState` buffer
-/// so external policy/observation `kernel fn`s can run in the same `metal.Batch`.
-@when(target.OS == .Macos)
-pub fn WorldBatch.metal_body_binding(self) ?metal.Transfer {
+// --- Backend-agnostic GPU batch composition (zero intermediate CPU sync) ---
+
+/// Returns a `gpu.Binding` to the resident `BodyState` buffer so external
+/// policy/observation `kernel fn`s can compose in the same `gpu.Batch`.
+pub fn WorldBatch.body_binding(self) ?gpu.Binding {
     if let (st = self.gpu) {
         return st.bodies.bind();
     }
     return null;
 }
 
-/// On Metal, records a fused `physics_step_world_wg32` / `physics_step_world_wg`
-/// dispatch into a caller-owned `metal.Batch` without synchronizing or reading
-/// back overflow flags, so physics, policy, and observation kernels execute in
-/// one submission. Call `check_overflow()` at episode boundaries.
-@when(target.OS == .Macos)
-pub fn WorldBatch.encode_metal_step(self, batch: mut metal.Batch, dt: f32, ticks: u32) void ! BatchError {
+/// Records a fused `physics_step_world_wg32` / `physics_step_world_wg` dispatch
+/// into `batch` without host synchronization. Call `check_overflow()` at episode boundaries.
+pub fn WorldBatch.encode_step(self, batch: mut gpu.Batch, dt: f32, ticks: u32) void ! BatchError {
     if (ticks == 0 || dt <= 0.0) { return; }
     if let (st = self.gpu) {
         let args = [1]StepKernelArgs{
@@ -425,7 +302,7 @@ pub fn WorldBatch.encode_metal_step(self, batch: mut metal.Batch, dt: f32, ticks
                 dt = dt,
             },
         };
-        let bufs = [2]metal.Transfer{ st.bodies.bind(), st.overflow.bind() };
+        let bufs = [2]gpu.Binding{ st.bodies.bind(), st.overflow.bind() };
         let use_wg32 = self.body_count <= MAX_WG32_BODIES;
         let kname = if (use_wg32) "physics_step_world_wg32" else "physics_step_world_wg";
         let wg_w: u32 = if (use_wg32) WG32_SIZE as u32 else WG_SIZE as u32;
@@ -441,18 +318,17 @@ pub fn WorldBatch.encode_metal_step(self, batch: mut metal.Batch, dt: f32, ticks
         }
         return;
     }
-    fail .MetalUnavailable;
+    fail .GpuUnavailable;
 }
 
-/// On Metal, allocates the GPU checkpoint buffer if needed and records a
-/// `physics_copy_worlds` save into `batch` without host synchronization.
-@when(target.OS == .Macos)
-pub fn WorldBatch.encode_metal_save_checkpoint(mut self, batch: mut metal.Batch) void ! BatchError {
+/// Allocates the GPU checkpoint buffer if needed and records a `physics_copy_worlds`
+/// save into `batch` without host synchronization.
+pub fn WorldBatch.encode_save_checkpoint(mut self, batch: mut gpu.Batch) void ! BatchError {
     let total = self.world_count * self.body_count;
     if let (st_val = take(mut self.gpu)) {
         var st = move st_val;
         if (st.checkpoint == null) {
-            let buf = st.session.zeros(total * sizeof(BodyState)) catch (e) {
+            let buf = st.session.alloc_zeros[BodyState](total) catch (e) {
                 self.gpu = move st;
                 fail BatchError.Device(fmt.str("{}", e));
             };
@@ -461,7 +337,7 @@ pub fn WorldBatch.encode_metal_save_checkpoint(mut self, batch: mut metal.Batch)
         var encoded = false;
         if let (ckpt = st.checkpoint) {
             let args = [1]CopyKernelArgs{ CopyKernelArgs{ start_body = 0, count = total } };
-            let bufs = [2]metal.Transfer{ st.bodies.bind(), ckpt.bind() };
+            let bufs = [2]gpu.Binding{ st.bodies.bind(), ckpt.bind() };
             let groups = ((total + WG_SIZE - 1) / WG_SIZE) as u32;
             let cfg = compute.KernelConfig{ workgroup = [3]u32{ WG_SIZE as u32, 1, 1 } };
             unsafe {
@@ -475,13 +351,12 @@ pub fn WorldBatch.encode_metal_save_checkpoint(mut self, batch: mut metal.Batch)
             return;
         }
     }
-    fail .MetalUnavailable;
+    fail .GpuUnavailable;
 }
 
-/// On Metal, records a GPU-side partial world reset `[first, first + count)`
-/// into `batch` without host synchronization.
-@when(target.OS == .Macos)
-pub fn WorldBatch.encode_metal_restore_worlds(self, batch: mut metal.Batch, first: usize, count: usize) void ! BatchError {
+/// Records a GPU-side partial world reset `[first, first + count)` into `batch`
+/// without host synchronization.
+pub fn WorldBatch.encode_restore_worlds(self, batch: mut gpu.Batch, first: usize, count: usize) void ! BatchError {
     if (!self.has_checkpoint || first > self.world_count || count > self.world_count - first) {
         fail .InvalidLayout;
     }
@@ -491,7 +366,7 @@ pub fn WorldBatch.encode_metal_restore_worlds(self, batch: mut metal.Batch, firs
             let start_body = first * self.body_count;
             let body_total = count * self.body_count;
             let args = [1]CopyKernelArgs{ CopyKernelArgs{ start_body = start_body, count = body_total } };
-            let bufs = [2]metal.Transfer{ ckpt.bind(), st.bodies.bind() };
+            let bufs = [2]gpu.Binding{ ckpt.bind(), st.bodies.bind() };
             let groups = ((body_total + WG_SIZE - 1) / WG_SIZE) as u32;
             let cfg = compute.KernelConfig{ workgroup = [3]u32{ WG_SIZE as u32, 1, 1 } };
             unsafe {
@@ -501,47 +376,43 @@ pub fn WorldBatch.encode_metal_restore_worlds(self, batch: mut metal.Batch, firs
         }
         fail .InvalidLayout;
     }
-    fail .MetalUnavailable;
+    fail .GpuUnavailable;
 }
 
-/// Executes a caller-composed `metal.Batch` on this `WorldBatch`'s Metal session
+/// Executes a caller-composed `gpu.Batch` on this `WorldBatch`'s GPU session
 /// without reading back overflow flags.
-@when(target.OS == .Macos)
-pub fn WorldBatch.run_metal_batch(self, batch: metal.Batch) void ! BatchError {
+pub fn WorldBatch.run_batch(self, batch: gpu.Batch) void ! BatchError {
     if let (st = self.gpu) {
         unsafe {
             batch.run(st.session) catch (e) fail BatchError.Device(fmt.str("{}", e));
         }
         return;
     }
-    fail .MetalUnavailable;
+    fail .GpuUnavailable;
 }
 
 /// Checks whether any world overflowed its contact capacity since the last
-/// `clear_overflow()` call. Use at episode boundaries after composed Metal batches.
-@when(target.OS == .Macos)
+/// `clear_overflow()` call.
 pub fn WorldBatch.check_overflow(self) void ! BatchError {
-    if (!self.backend.eq(.Metal)) { return; }
+    if (!self.backend.is_gpu()) { return; }
     if let (st = self.gpu) {
-        var flags = List[u8].with_capacity(self.world_count * sizeof(u32));
-        for (_ in 0..(self.world_count * sizeof(u32))) { flags.push(0); }
-        st.overflow.download(0, mut flags[..]) catch (e) fail BatchError.Device(fmt.str("{}", e));
-        for (i in 0..flags.len()) {
-            if (flags[i] != 0) { fail .ContactOverflow; }
+        var flags = List[u32].with_capacity(self.world_count);
+        for (_ in 0..self.world_count) { flags.push(0); }
+        st.overflow.download(mut flags[..]) catch (e) fail BatchError.Device(fmt.str("{}", e));
+        for (f in flags) {
+            if (f != 0) { fail .ContactOverflow; }
         }
         return;
     }
-    fail .MetalUnavailable;
+    fail .GpuUnavailable;
 }
 
 /// Resets per-world contact overflow flags on-device.
-@when(target.OS == .Macos)
 pub fn WorldBatch.clear_overflow(self) void ! BatchError {
-    if (!self.backend.eq(.Metal)) { return; }
+    if (!self.backend.is_gpu()) { return; }
     if let (st = self.gpu) {
-        st.overflow.zero_range(0, self.world_count * sizeof(u32))
-            catch (e) fail BatchError.Device(fmt.str("{}", e));
+        st.overflow.zero() catch (e) fail BatchError.Device(fmt.str("{}", e));
         return;
     }
-    fail .MetalUnavailable;
+    fail .GpuUnavailable;
 }
