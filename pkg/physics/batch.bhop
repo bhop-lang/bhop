@@ -52,6 +52,8 @@ pub fn BatchError.format(self, f: mut Formatter) {
 struct GpuBatchState {
     session: gpu.Session;
     bodies: gpu.Buffer[BodyState];
+    joints: gpu.Buffer[JointState];
+    controls: gpu.Buffer[f32];
     overflow: gpu.Buffer[u32];
     checkpoint: ?gpu.Buffer[BodyState] = null;
 }
@@ -61,8 +63,11 @@ pub struct WorldBatch {
     backend: BatchBackend;
     world_count: usize;
     body_count: usize;
+    joint_count: usize;
     solver_iterations: usize;
     cpu_bodies: List[BodyState];
+    cpu_joints: List[JointState];
+    cpu_controls: List[f32];
     cpu_checkpoint: List[BodyState];
     has_checkpoint: bool;
     gpu: ?GpuBatchState = null;
@@ -71,6 +76,7 @@ pub struct WorldBatch {
 pub pure fn WorldBatch.active_backend(self) BatchBackend { return self.backend; }
 pub pure fn WorldBatch.worlds(self) usize { return self.world_count; }
 pub pure fn WorldBatch.bodies_per_world(self) usize { return self.body_count; }
+pub pure fn WorldBatch.joints_per_world(self) usize { return self.joint_count; }
 
 fn gpu_ready() bool {
     return gpu.available() && gpu.has_kernel("physics_step_world_wg32") &&
@@ -85,34 +91,58 @@ fn host_gpu_backend() ?BatchBackend {
     };
 }
 
-fn open_gpu_state(initial: []BodyState, world_count: usize) GpuBatchState ! BatchError {
+fn open_gpu_state(initial: []BodyState, joints_data: []JointState, controls_data: []f32, world_count: usize) GpuBatchState ! BatchError {
     if (!gpu_ready()) { fail .GpuUnavailable; }
     let session = gpu.Session.open() catch (e) fail BatchError.Device(fmt.str("{}", e));
     let bodies = session.upload[BodyState](initial) catch (e) fail BatchError.Device(fmt.str("{}", e));
+    let joints = if (joints_data.len() > 0)(
+        session.upload[JointState](joints_data) catch (e) fail BatchError.Device(fmt.str("{}", e))
+    ) else (
+        session.alloc_zeros[JointState](1) catch (e) fail BatchError.Device(fmt.str("{}", e))
+    );
+    let controls = if (controls_data.len() > 0)(
+        session.upload[f32](controls_data) catch (e) fail BatchError.Device(fmt.str("{}", e))
+    ) else (
+        session.alloc_zeros[f32](1) catch (e) fail BatchError.Device(fmt.str("{}", e))
+    );
     let overflow = session.alloc_zeros[u32](world_count) catch (e) fail BatchError.Device(fmt.str("{}", e));
     return GpuBatchState{
         session = move session,
         bodies = move bodies,
+        joints = move joints,
+        controls = move controls,
         overflow = move overflow,
     };
 }
 
-/// Creates a batched simulation from one or more worlds sharing the same body count
-/// and solver iteration count. Shapes, poses, gravity, and materials may differ.
+/// Creates a batched simulation from one or more worlds sharing the same body count,
+/// joint count, and solver iteration count. Shapes, poses, gravity, and materials may differ.
 pub fn WorldBatch.open(worlds: []PhysicsWorld, cfg: BatchConfig) WorldBatch ! BatchError {
     if (worlds.len() == 0) { fail .InvalidLayout; }
     let n = worlds[0].bodies.len();
+    let nj = worlds[0].joints.len();
     let iters = worlds[0].solver_iterations as usize;
     if (n == 0 || iters == 0) { fail .InvalidLayout; }
-    if (n > MAX_WG_BODIES) { fail .UnsupportedWorldSize; }
+    if (n > MAX_WG_BODIES || nj > MAX_WG_JOINTS) { fail .UnsupportedWorldSize; }
 
     var packed = List[BodyState].with_capacity(worlds.len() * n);
+    var packed_joints = List[JointState].with_capacity(worlds.len() * nj);
+    var packed_controls = List[f32].with_capacity(worlds.len() * nj);
     for (w in worlds) {
-        if (w.bodies.len() != n || (w.solver_iterations as usize) != iters) {
+        if (w.bodies.len() != n || w.joints.len() != nj || (w.solver_iterations as usize) != iters) {
             fail .InvalidLayout;
         }
         for (b in w.bodies) {
             packed.push(BodyState.from_rigid_body(b, w.gravity));
+        }
+        for (ji in 0..nj) {
+            let j = w.joints[ji];
+            if (j.body_a >= n || j.body_b >= n || j.body_a == j.body_b) {
+                fail .InvalidLayout;
+            }
+            packed_joints.push(JointState.from_joint(j));
+            let c: f32 = if (ji < w.controls.len()) w.controls[ji] else 0.0;
+            packed_controls.push(c);
         }
     }
 
@@ -135,13 +165,16 @@ pub fn WorldBatch.open(worlds: []PhysicsWorld, cfg: BatchConfig) WorldBatch ! Ba
     }
 
     if (chosen.is_gpu()) {
-        let gpu_state = try open_gpu_state(packed[..], worlds.len());
+        let gpu_state = try open_gpu_state(packed[..], packed_joints[..], packed_controls[..], worlds.len());
         return WorldBatch{
             backend = chosen,
             world_count = worlds.len(),
             body_count = n,
+            joint_count = nj,
             solver_iterations = iters,
             cpu_bodies = List[BodyState].new(),
+            cpu_joints = List[JointState].new(),
+            cpu_controls = List[f32].new(),
             cpu_checkpoint = List[BodyState].new(),
             has_checkpoint = false,
             gpu = move gpu_state,
@@ -152,12 +185,33 @@ pub fn WorldBatch.open(worlds: []PhysicsWorld, cfg: BatchConfig) WorldBatch ! Ba
         backend = .Cpu,
         world_count = worlds.len(),
         body_count = n,
+        joint_count = nj,
         solver_iterations = iters,
         cpu_bodies = move packed,
+        cpu_joints = move packed_joints,
+        cpu_controls = move packed_controls,
         cpu_checkpoint = List[BodyState].new(),
         has_checkpoint = false,
         gpu = null,
     };
+}
+
+/// Updates per-joint actuator controls (world-major, then joint-major).
+/// Length must equal `worlds() * joints_per_world()`.
+pub fn WorldBatch.set_controls(mut self, ctrl: []f32) void ! BatchError {
+    let total = self.world_count * self.joint_count;
+    if (ctrl.len() != total) { fail .InvalidLayout; }
+    if (total == 0) { return; }
+    if (self.backend.is_gpu()) {
+        if let (st = self.gpu) {
+            st.controls.upload(ctrl) catch (e) fail BatchError.Device(fmt.str("{}", e));
+            return;
+        }
+        fail .GpuUnavailable;
+    }
+    for (i in 0..total) {
+        self.cpu_controls[i] = ctrl[i];
+    }
 }
 
 /// Advances every world in the batch by `ticks` fixed timesteps of `dt` seconds.
@@ -175,7 +229,11 @@ pub fn WorldBatch.step(mut self, dt: f32, ticks: u32) void ! BatchError {
     var overflowed = false;
     for (w in 0..self.world_count) {
         let base = w * self.body_count;
-        if (cpu_step_world(mut self.cpu_bodies[..], base, self.body_count, self.solver_iterations, ticks as usize, dt)) {
+        let jbase = w * self.joint_count;
+        if (cpu_step_world(
+            mut self.cpu_bodies[..], self.cpu_joints[..], self.cpu_controls[..],
+            base, jbase, self.body_count, self.joint_count, self.solver_iterations, ticks as usize, dt,
+        )) {
             overflowed = true;
         }
     }
@@ -274,6 +332,16 @@ pub fn WorldBatch.body_binding(self) ?gpu.Binding {
     return null;
 }
 
+/// Returns a `gpu.Binding` to the resident per-joint control buffer (`[]f32`,
+/// world-major then joint-major) so GPU RL policy kernels can write actions
+/// directly into `WorldBatch` in a composed `gpu.Batch` with zero CPU sync.
+pub fn WorldBatch.control_binding(self) ?gpu.Binding {
+    if let (st = self.gpu) {
+        return st.controls.bind();
+    }
+    return null;
+}
+
 /// Records a fused `physics_step_world_wg32` / `physics_step_world_wg` dispatch
 /// into `batch` without host synchronization. Call `check_overflow()` at episode boundaries.
 pub fn WorldBatch.encode_step(mut self, batch: mut gpu.Batch, dt: f32, ticks: u32) void ! BatchError {
@@ -283,12 +351,12 @@ pub fn WorldBatch.encode_step(mut self, batch: mut gpu.Batch, dt: f32, ticks: u3
         let groups = [3]u32{ self.world_count as u32, 1, 1 };
         if (self.body_count <= MAX_WG32_BODIES) {
             dispatch(mut batch, physics_step_world_wg32, groups, [3]u32{ WG32_SIZE as u32, 1, 1 },
-            mut st.bodies, mut st.overflow,
-            self.body_count, self.world_count, self.solver_iterations, ticks as usize, dt);
+            mut st.bodies, st.joints, st.controls, mut st.overflow,
+            self.body_count, self.joint_count, self.world_count, self.solver_iterations, ticks as usize, dt);
         } else {
             dispatch(mut batch, physics_step_world_wg, groups, [3]u32{ WG_SIZE as u32, 1, 1 },
-            mut st.bodies, mut st.overflow,
-            self.body_count, self.world_count, self.solver_iterations, ticks as usize, dt);
+            mut st.bodies, st.joints, st.controls, mut st.overflow,
+            self.body_count, self.joint_count, self.world_count, self.solver_iterations, ticks as usize, dt);
         }
         self.gpu = move st;
         return;
