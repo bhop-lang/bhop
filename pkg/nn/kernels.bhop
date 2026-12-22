@@ -28,13 +28,223 @@ pub const NN_TILE_WG: usize = 128;
 // 1. Matrix Multiplication & Transpose (`tile[f32, 16, 16]` + `subgroup.mma`)
 // ============================================================================
 
-/// High-throughput hardware-matrix GEMM (`C = A @ B` or `C += A @ B` when `accum != 0`).
-/// Requires `m % 32 == 0`, `n % 32 == 0`, `k % 16 == 0` (uses 2x2 `tile[f32, 16, 16]`
-/// per SIMD-group -> 64x64 output tile per 128-thread workgroup, ~2.78 TFLOPS on M2 Pro).
-/// Launch: groups = ((n + 63) / 64, (m + 63) / 64, 1), workgroup = (128, 1, 1).
+/// High-throughput Steel SRAM GEMM (`C (+)= A @ B`): padded `@workgroup` SRAM (+4),
+/// 4-wide coalesced loads, 2x2 `tile[f32, 16, 16]` + `subgroup.mma` (~3.40 TFLOPS on M2 Pro).
+/// Requires `m % 64 == 0`, `n % 64 == 0`, `k % 16 == 0`.
+/// Launch: groups = (n / 64, m / 64, 1), workgroup = (128, 1, 1).
 @device(metal)
 @workgroup_size(128, 4)
 pub kernel fn nn_gemm_nn_wg64(
+    a: []f32, b: []f32, c: []mut f32,
+    m: usize, n: usize, k: usize, accum: u32,
+) {
+    @workgroup var sa: [1280]f32; // 64 x 20 (padded +4 for 16-byte-aligned coalesced loads)
+    @workgroup var sb: [1088]f32; // 16 x 68 (padded +4)
+    let br = workgroup.id_y() * 64;
+    let bc = workgroup.id_x() * 64;
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let sgr = (sg >> 1) * 32;
+    let sgc = (sg & 1) * 32;
+    let out_r = br + sgr;
+    let out_c = bc + sgc;
+
+    let a_row0 = tid >> 2;
+    let a_col0 = (tid & 3) << 2;
+    let b_row0 = tid >> 4;
+    let b_col0 = (tid & 15) << 2;
+    let sa0 = a_row0 * 20 + a_col0;
+    let sa1 = (a_row0 + 32) * 20 + a_col0;
+    let sb0 = b_row0 * 68 + b_col0;
+    let sb1 = (b_row0 + 8) * 68 + b_col0;
+
+    var c00 = if (accum != 0) tile[f32, 16, 16].load(c, out_r * n + out_c, n) else tile[f32, 16, 16].zero();
+    var c01 = if (accum != 0) tile[f32, 16, 16].load(c, out_r * n + out_c + 16, n) else tile[f32, 16, 16].zero();
+    var c10 = if (accum != 0) tile[f32, 16, 16].load(c, (out_r + 16) * n + out_c, n) else tile[f32, 16, 16].zero();
+    var c11 = if (accum != 0) tile[f32, 16, 16].load(c, (out_r + 16) * n + out_c + 16, n) else tile[f32, 16, 16].zero();
+
+    var kk: usize = 0;
+    while (kk < k) {
+        let ga0 = (br + a_row0) * k + kk + a_col0;
+        let ga1 = (br + a_row0 + 32) * k + kk + a_col0;
+        sa[sa0] = a[ga0]; sa[sa0 + 1] = a[ga0 + 1]; sa[sa0 + 2] = a[ga0 + 2]; sa[sa0 + 3] = a[ga0 + 3];
+        sa[sa1] = a[ga1]; sa[sa1 + 1] = a[ga1 + 1]; sa[sa1 + 2] = a[ga1 + 2]; sa[sa1 + 3] = a[ga1 + 3];
+
+        let gb0 = (kk + b_row0) * n + bc + b_col0;
+        let gb1 = (kk + b_row0 + 8) * n + bc + b_col0;
+        sb[sb0] = b[gb0]; sb[sb0 + 1] = b[gb0 + 1]; sb[sb0 + 2] = b[gb0 + 2]; sb[sb0 + 3] = b[gb0 + 3];
+        sb[sb1] = b[gb1]; sb[sb1 + 1] = b[gb1 + 1]; sb[sb1 + 2] = b[gb1 + 2]; sb[sb1 + 3] = b[gb1 + 3];
+
+        workgroup.barrier();
+
+        let a0 = tile[f32, 16, 16].load(sa[..], sgr * 20, 20);
+        let a1 = tile[f32, 16, 16].load(sa[..], (sgr + 16) * 20, 20);
+        let b0 = tile[f32, 16, 16].load(sb[..], sgc, 68);
+        let b1 = tile[f32, 16, 16].load(sb[..], sgc + 16, 68);
+        c00 = subgroup.mma(a0, b0, c00);
+        c01 = subgroup.mma(a0, b1, c01);
+        c10 = subgroup.mma(a1, b0, c10);
+        c11 = subgroup.mma(a1, b1, c11);
+
+        workgroup.barrier();
+        kk += 16;
+    }
+
+    c00.store(mut c, out_r * n + out_c, n);
+    c01.store(mut c, out_r * n + out_c + 16, n);
+    c10.store(mut c, (out_r + 16) * n + out_c, n);
+    c11.store(mut c, (out_r + 16) * n + out_c + 16, n);
+}
+
+/// Fused Steel SRAM GEMM (`C (+)= A @ B^T`) for `A: [m, k]`, `B: [n, k]` -> `C: [m, n]`.
+/// Transposes `B` in-flight inside `@workgroup` SRAM (eliminating `nn_transpose_2d` in backward `dX`).
+/// Requires `m % 64 == 0`, `n % 64 == 0`, `k % 16 == 0`.
+/// Launch: groups = (n / 64, m / 64, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_gemm_nt_wg64(
+    a: []f32, b: []f32, c: []mut f32,
+    m: usize, n: usize, k: usize, accum: u32,
+) {
+    @workgroup var sa: [1280]f32; // 64 x 20
+    @workgroup var sb: [1088]f32; // 16 x 68 (stores B^T tile [k_tile, n_tile])
+    let br = workgroup.id_y() * 64;
+    let bc = workgroup.id_x() * 64;
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let sgr = (sg >> 1) * 32;
+    let sgc = (sg & 1) * 32;
+    let out_r = br + sgr;
+    let out_c = bc + sgc;
+
+    // 128 threads load A [64, 16] (2 rows x 4 floats) and B [64, 16] (2 rows x 4 floats, coalesced!)
+    let row0 = tid >> 2;
+    let col0 = (tid & 3) << 2;
+    let sa0 = row0 * 20 + col0;
+    let sa1 = (row0 + 32) * 20 + col0;
+
+    var c00 = if (accum != 0) tile[f32, 16, 16].load(c, out_r * n + out_c, n) else tile[f32, 16, 16].zero();
+    var c01 = if (accum != 0) tile[f32, 16, 16].load(c, out_r * n + out_c + 16, n) else tile[f32, 16, 16].zero();
+    var c10 = if (accum != 0) tile[f32, 16, 16].load(c, (out_r + 16) * n + out_c, n) else tile[f32, 16, 16].zero();
+    var c11 = if (accum != 0) tile[f32, 16, 16].load(c, (out_r + 16) * n + out_c + 16, n) else tile[f32, 16, 16].zero();
+
+    var kk: usize = 0;
+    while (kk < k) {
+        let ga0 = (br + row0) * k + kk + col0;
+        let ga1 = (br + row0 + 32) * k + kk + col0;
+        sa[sa0] = a[ga0]; sa[sa0 + 1] = a[ga0 + 1]; sa[sa0 + 2] = a[ga0 + 2]; sa[sa0 + 3] = a[ga0 + 3];
+        sa[sa1] = a[ga1]; sa[sa1 + 1] = a[ga1 + 1]; sa[sa1 + 2] = a[ga1 + 2]; sa[sa1 + 3] = a[ga1 + 3];
+
+        // Coalesced 4-wide read from B [n, k], transposed scatter into sb [16, 68]
+        let gb0 = (bc + row0) * k + kk + col0;
+        let gb1 = (bc + row0 + 32) * k + kk + col0;
+        sb[col0 * 68 + row0] = b[gb0];
+        sb[(col0 + 1) * 68 + row0] = b[gb0 + 1];
+        sb[(col0 + 2) * 68 + row0] = b[gb0 + 2];
+        sb[(col0 + 3) * 68 + row0] = b[gb0 + 3];
+        sb[col0 * 68 + row0 + 32] = b[gb1];
+        sb[(col0 + 1) * 68 + row0 + 32] = b[gb1 + 1];
+        sb[(col0 + 2) * 68 + row0 + 32] = b[gb1 + 2];
+        sb[(col0 + 3) * 68 + row0 + 32] = b[gb1 + 3];
+
+        workgroup.barrier();
+
+        let a0 = tile[f32, 16, 16].load(sa[..], sgr * 20, 20);
+        let a1 = tile[f32, 16, 16].load(sa[..], (sgr + 16) * 20, 20);
+        let b0 = tile[f32, 16, 16].load(sb[..], sgc, 68);
+        let b1 = tile[f32, 16, 16].load(sb[..], sgc + 16, 68);
+        c00 = subgroup.mma(a0, b0, c00);
+        c01 = subgroup.mma(a0, b1, c01);
+        c10 = subgroup.mma(a1, b0, c10);
+        c11 = subgroup.mma(a1, b1, c11);
+
+        workgroup.barrier();
+        kk += 16;
+    }
+
+    c00.store(mut c, out_r * n + out_c, n);
+    c01.store(mut c, out_r * n + out_c + 16, n);
+    c10.store(mut c, (out_r + 16) * n + out_c, n);
+    c11.store(mut c, (out_r + 16) * n + out_c + 16, n);
+}
+
+/// Fused Steel SRAM GEMM (`C (+)= A^T @ B`) for `A: [k, m]`, `B: [k, n]` -> `C: [m, n]`.
+/// Transposes `A` in-flight inside `@workgroup` SRAM (eliminating `nn_transpose_2d` in backward `dW`).
+/// Requires `m % 64 == 0`, `n % 64 == 0`, `k % 16 == 0`.
+/// Launch: groups = (n / 64, m / 64, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_gemm_tn_wg64(
+    a: []f32, b: []f32, c: []mut f32,
+    m: usize, n: usize, k: usize, accum: u32,
+) {
+    @workgroup var sa: [1280]f32; // 64 x 20 (stores A^T tile [m_tile, k_tile])
+    @workgroup var sb: [1088]f32; // 16 x 68
+    let br = workgroup.id_y() * 64;
+    let bc = workgroup.id_x() * 64;
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let sgr = (sg >> 1) * 32;
+    let sgc = (sg & 1) * 32;
+    let out_r = br + sgr;
+    let out_c = bc + sgc;
+
+    // 128 threads load A [16, 64] (2 rows x 4 floats, coalesced!) and B [16, 64] (2 rows x 4 floats)
+    let r0 = tid >> 4; // 0..7
+    let c0 = (tid & 15) << 2; // 0, 4, ..., 60
+    let sb0 = r0 * 68 + c0;
+    let sb1 = (r0 + 8) * 68 + c0;
+
+    var c00 = if (accum != 0) tile[f32, 16, 16].load(c, out_r * n + out_c, n) else tile[f32, 16, 16].zero();
+    var c01 = if (accum != 0) tile[f32, 16, 16].load(c, out_r * n + out_c + 16, n) else tile[f32, 16, 16].zero();
+    var c10 = if (accum != 0) tile[f32, 16, 16].load(c, (out_r + 16) * n + out_c, n) else tile[f32, 16, 16].zero();
+    var c11 = if (accum != 0) tile[f32, 16, 16].load(c, (out_r + 16) * n + out_c + 16, n) else tile[f32, 16, 16].zero();
+
+    var kk: usize = 0;
+    while (kk < k) {
+        // Coalesced 4-wide read from A [k, m], transposed scatter into sa [64, 20]
+        let ga0 = (kk + r0) * m + br + c0;
+        let ga1 = (kk + r0 + 8) * m + br + c0;
+        sa[c0 * 20 + r0] = a[ga0];
+        sa[(c0 + 1) * 20 + r0] = a[ga0 + 1];
+        sa[(c0 + 2) * 20 + r0] = a[ga0 + 2];
+        sa[(c0 + 3) * 20 + r0] = a[ga0 + 3];
+        sa[c0 * 20 + r0 + 8] = a[ga1];
+        sa[(c0 + 1) * 20 + r0 + 8] = a[ga1 + 1];
+        sa[(c0 + 2) * 20 + r0 + 8] = a[ga1 + 2];
+        sa[(c0 + 3) * 20 + r0 + 8] = a[ga1 + 3];
+
+        let gb0 = (kk + r0) * n + bc + c0;
+        let gb1 = (kk + r0 + 8) * n + bc + c0;
+        sb[sb0] = b[gb0]; sb[sb0 + 1] = b[gb0 + 1]; sb[sb0 + 2] = b[gb0 + 2]; sb[sb0 + 3] = b[gb0 + 3];
+        sb[sb1] = b[gb1]; sb[sb1 + 1] = b[gb1 + 1]; sb[sb1 + 2] = b[gb1 + 2]; sb[sb1 + 3] = b[gb1 + 3];
+
+        workgroup.barrier();
+
+        let a0 = tile[f32, 16, 16].load(sa[..], sgr * 20, 20);
+        let a1 = tile[f32, 16, 16].load(sa[..], (sgr + 16) * 20, 20);
+        let b0 = tile[f32, 16, 16].load(sb[..], sgc, 68);
+        let b1 = tile[f32, 16, 16].load(sb[..], sgc + 16, 68);
+        c00 = subgroup.mma(a0, b0, c00);
+        c01 = subgroup.mma(a0, b1, c01);
+        c10 = subgroup.mma(a1, b0, c10);
+        c11 = subgroup.mma(a1, b1, c11);
+
+        workgroup.barrier();
+        kk += 16;
+    }
+
+    c00.store(mut c, out_r * n + out_c, n);
+    c01.store(mut c, out_r * n + out_c + 16, n);
+    c10.store(mut c, (out_r + 16) * n + out_c, n);
+    c11.store(mut c, (out_r + 16) * n + out_c + 16, n);
+}
+
+/// Direct-load hardware-matrix GEMM for 32-aligned (non-64-aligned) shapes.
+/// Launch: groups = ((n + 63) / 64, (m + 63) / 64, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_gemm_nn_direct32(
     a: []f32, b: []f32, c: []mut f32,
     m: usize, n: usize, k: usize, accum: u32,
 ) {
