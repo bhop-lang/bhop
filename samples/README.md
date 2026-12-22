@@ -41,9 +41,8 @@ north: completed
 south: completed
 ```
 
-The sample has no channels, mutexes or atomics. It demonstrates the implemented
-worker-input boundary and controller-owned `pkg/log` backend, not completion of the broader
-[concurrency migration](../docs/hierarchical-concurrency-design.md).
+The sample has no channels, mutexes or atomics. It demonstrates the
+worker-input boundary and controller-owned `pkg/log` backend.
 
 The commands leave executables in `/tmp`; remove them when finished. Samples
 that import C libraries need extra dependencies, described below.

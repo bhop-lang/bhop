@@ -335,7 +335,7 @@ and the Apple Neural Engine on Apple Silicon via
 | Check the exact language rules | [Specification](spec/README.md) and [Grammar](spec/A-grammar.md) |
 | Learn compiler options and backends | [Bootstrap compiler guide](bootstrap/README.md) |
 | Understand the runtime | [Runtime guide](runtime/README.md) |
-| Read about design goals and plans | [Rationale](docs/rationale.md) and [Roadmap](docs/roadmap.md) |
+| Read about design rationale | [Rationale](docs/rationale.md) |
 
 ## Developing BunnyHopper
 

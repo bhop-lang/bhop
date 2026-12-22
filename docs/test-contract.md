@@ -6,7 +6,6 @@ panics, and how test files state their expectations. Tests and compilers are
 written by different people (and agents), each from this document and the
 specification, never from each other's code.
 
-It extends section 4 of the [bootstrap plan](bootstrap-plan.md#4-the-test-suite).
 Both the bootstrap compiler (`bhopc`, in C) and the self-hosted compiler
 implement it unchanged.
 

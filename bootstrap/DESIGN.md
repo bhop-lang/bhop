@@ -3,8 +3,7 @@
 This document describes how bhopc goes from parsed files to an executable:
 modules and names, types, the checker, KIR, C emission, the runtime and the
 driver. The lexer, the parser and the syntax tree are described in
-[README.md](README.md). The plan these follow is
-[docs/bootstrap-plan.md](../docs/bootstrap-plan.md), sections 2.1 to 2.5.
+[README.md](README.md).
 
 Each section says what exists and what is still to be written. The core
 redesign (bootstrap/REDESIGN-STATUS.md) removed loans, the borrow checker,
@@ -32,8 +31,6 @@ are not storage edges. Writable parallel loops, their compiler paths and runtime
 chunk executor are removed. `pkg/par` uses bounded ordinary tasks returning private
 results. Sections 7.10–7.12 describe that implementation; scattered older mentions
 of parallel-loop scheduling elsewhere are historical, not available behavior.
-Lean rules and execution/publication proofs remain pending; see
-[the checkpoint](../docs/hierarchical-parallel-results-contract.md).
 
 ## 1. Pipeline
 
