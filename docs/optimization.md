@@ -187,8 +187,8 @@ together. It includes returning error unions in separate registers (spec 9.1).
 ## 7. Testing the optimizer
 
 An optimizer bug is a miscompilation: a correct program that does the wrong
-thing. The test strategy follows the principles in
-[bootstrap-plan.md](bootstrap-plan.md#41-principles), with oracles suited to
+thing. The test strategy follows the contract in
+[test-contract.md](test-contract.md), with oracles suited to
 optimization:
 
 - **Every conformance and oracle test runs in every mode.** The same program

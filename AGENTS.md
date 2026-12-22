@@ -112,12 +112,10 @@ guide](bootstrap/README.md) for compiler options.
 
 ## Compiler changes
 
-The bootstrap compiler follows the milestones in
-[`docs/bootstrap-plan.md`](docs/bootstrap-plan.md). Tests come before the code:
-conformance tests are written from the spec, following
-[`docs/test-contract.md`](docs/test-contract.md), which fixes the compiler's
-command line, its diagnostic and panic output, and the test file format.
-Diagnostic slugs are registered in [`docs/diagnostics.md`](docs/diagnostics.md).
+Tests come before the code: conformance tests are written from the spec,
+following [`docs/test-contract.md`](docs/test-contract.md), which fixes the
+compiler's command line, its diagnostic and panic output, and the test file
+format. Diagnostic slugs are registered in [`docs/diagnostics.md`](docs/diagnostics.md).
 Never change a test to match what a compiler does. A test changes only when it
 contradicts the spec.
 

@@ -306,8 +306,7 @@ python3 tests/run.py --jobs 4
 ```
 
 You can also pass a single test file or another test directory. The optional
-`--milestone N` selects tests up to a numbered stage of the
-[bootstrap development plan](../docs/bootstrap-plan.md); it is not a
+`--milestone N` selects tests up to a numbered development stage; it is not a
 language version or a test-suite size.
 
 Other suites answer different questions:
@@ -439,5 +438,3 @@ Instead of relying on a milestone-by-milestone feature list, use:
   for intended behavior.
 - [DESIGN.md](DESIGN.md) for the implementation, its constraints, and known
   limitations alongside the affected subsystem.
-- [The bootstrap plan](../docs/bootstrap-plan.md) for development stages,
-  not a current release checklist.

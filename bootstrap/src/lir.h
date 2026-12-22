@@ -1,5 +1,4 @@
-/* Target-independent Low IR (LIR) between KIR and native machine-code emitters.
- * See docs/native-backend.md. */
+/* Target-independent Low IR (LIR) between KIR and native machine-code emitters. */
 #ifndef BHOPC_LIR_H
 #define BHOPC_LIR_H
 
