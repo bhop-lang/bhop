@@ -13,8 +13,8 @@ those operations using their native pipelines. The software renderer also
 consumes the scene and materials, with its own supported shading features.
 
 Simulation has a separate owner. [PhysicsWorld](../physics/README.md) advances
-rigid bodies on the CPU, and [pkg/physics/gpu](../physics/README.md#device-resident-rollouts-on-windows)
-steps batches of rigid-body worlds on D3D12. The [GPU particle sample](../../samples/gfx3d/particles/)
+rigid bodies on the CPU, and [WorldBatch](../physics/README.md#batched-device-kernel-fn-simulation-cpu--metal)
+steps batches of rigid-body worlds via portable `@device kernel fn`s. The [GPU particle sample](../../samples/gfx3d/particles/)
 advances its own simulation in a compute kernel. An application can copy body
 transforms to scene nodes, or pass live instance buffers from the same GPU
 device to the hardware renderer after the producer finishes writing them.
