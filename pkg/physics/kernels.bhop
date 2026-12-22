@@ -1,0 +1,1296 @@
+// Portable BunnyHopper `kernel fn` rigid-body physics math, state layout, and
+// fused 1-workgroup-per-world GPU solvers (CPU + Metal, zero global atomics).
+
+import "std/math";
+
+import "pkg/math3d";
+
+pub const SHAPE_SPHERE: u32 = 0;
+pub const SHAPE_BOX: u32 = 1;
+pub const SHAPE_PLANE: u32 = 2;
+
+/// Maximum bodies per world for the 32-thread (1 SIMD-group) fast-path kernel.
+pub const MAX_WG32_BODIES: usize = 32;
+pub const MAX_WG32_CONTACTS: usize = 128;
+pub const WG32_SIZE: usize = 32;
+
+/// Maximum bodies per world for the 64-thread (2 SIMD-group) workgroup kernel.
+pub const MAX_WG_BODIES: usize = 64;
+pub const MAX_WG_CONTACTS: usize = 256;
+pub const WG_SIZE: usize = 64;
+
+/// Flat, GPU-friendly rigid-body state (144 bytes, natural 4-byte alignment).
+pub struct BodyState: Plain {
+    pub px: f32; pub py: f32; pub pz: f32; pub inv_mass: f32;
+    pub qx: f32; pub qy: f32; pub qz: f32; pub qw: f32;
+    pub vx: f32; pub vy: f32; pub vz: f32; pub restitution: f32;
+    pub wx: f32; pub wy: f32; pub wz: f32; pub friction: f32;
+    pub fx: f32; pub fy: f32; pub fz: f32; pub linear_damping: f32;
+    pub tx: f32; pub ty: f32; pub tz: f32; pub angular_damping: f32;
+    pub iix: f32; pub iiy: f32; pub iiz: f32; pub is_dynamic: u32;
+    pub sx: f32; pub sy: f32; pub sz: f32; pub shape_tag: u32;
+    pub plane_offset: f32; pub gx: f32; pub gy: f32; pub gz: f32;
+}
+
+/// Compact pose and velocity snapshot returned by `WorldBatch.observe`.
+pub struct BodyMotion: Plain {
+    pub position: math3d.Vec3;
+    pub rotation: math3d.Quat;
+    pub velocity: math3d.Vec3;
+    pub angular_velocity: math3d.Vec3;
+}
+
+pub fn BodyState.from_rigid_body(b: RigidBody, gravity: math3d.Vec3) BodyState {
+    var sx: f32 = 0.0;
+    var sy: f32 = 0.0;
+    var sz: f32 = 0.0;
+    var tag: u32 = SHAPE_SPHERE;
+    var offset: f32 = 0.0;
+    match (b.shape) {
+        Sphere(s) => {
+            sx = s.radius; sy = s.radius; sz = s.radius; tag = SHAPE_SPHERE;
+        },
+        BoxShape(bx) => {
+            sx = bx.half_extents.x; sy = bx.half_extents.y; sz = bx.half_extents.z; tag = SHAPE_BOX;
+        },
+        Plane(p) => {
+            sx = p.normal.x; sy = p.normal.y; sz = p.normal.z; tag = SHAPE_PLANE; offset = p.offset;
+        },
+    }
+    return BodyState{
+        px = b.position.x, py = b.position.y, pz = b.position.z, inv_mass = b.inv_mass,
+        qx = b.rotation.x, qy = b.rotation.y, qz = b.rotation.z, qw = b.rotation.w,
+        vx = b.velocity.x, vy = b.velocity.y, vz = b.velocity.z, restitution = b.restitution,
+        wx = b.angular_velocity.x, wy = b.angular_velocity.y, wz = b.angular_velocity.z, friction = b.friction,
+        fx = b.force.x, fy = b.force.y, fz = b.force.z, linear_damping = b.linear_damping,
+        tx = b.torque.x, ty = b.torque.y, tz = b.torque.z, angular_damping = b.angular_damping,
+        iix = b.inv_inertia.x, iiy = b.inv_inertia.y, iiz = b.inv_inertia.z,
+        is_dynamic = if (b.is_dynamic()) 1 else 0,
+        sx = sx, sy = sy, sz = sz, shape_tag = tag,
+        plane_offset = offset, gx = gravity.x, gy = gravity.y, gz = gravity.z,
+    };
+}
+
+pub fn BodyState.to_motion(self) BodyMotion {
+    return BodyMotion{
+        position = math3d.Vec3.new(self.px, self.py, self.pz),
+        rotation = math3d.Quat{ x = self.qx, y = self.qy, z = self.qz, w = self.qw },
+        velocity = math3d.Vec3.new(self.vx, self.vy, self.vz),
+        angular_velocity = math3d.Vec3.new(self.wx, self.wy, self.wz),
+    };
+}
+
+// --- Portable kernel math primitives ---
+
+struct KVec3: Plain { x: f32; y: f32; z: f32; }
+struct KQuat: Plain { x: f32; y: f32; z: f32; w: f32; }
+
+struct KContact: Plain {
+    hit: bool;
+    a: u32;
+    b: u32;
+    px: f32; py: f32; pz: f32;
+    nx: f32; ny: f32; nz: f32;
+    pen: f32;
+}
+
+@inline kernel fn kv_zero() KVec3 { return KVec3{ x = 0.0, y = 0.0, z = 0.0 }; }
+@inline kernel fn kv_new(x: f32, y: f32, z: f32) KVec3 { return KVec3{ x = x, y = y, z = z }; }
+@inline kernel fn kv_add(a: KVec3, b: KVec3) KVec3 { return KVec3{ x = a.x + b.x, y = a.y + b.y, z = a.z + b.z }; }
+@inline kernel fn kv_sub(a: KVec3, b: KVec3) KVec3 { return KVec3{ x = a.x - b.x, y = a.y - b.y, z = a.z - b.z }; }
+@inline kernel fn kv_scale(v: KVec3, s: f32) KVec3 { return KVec3{ x = v.x * s, y = v.y * s, z = v.z * s }; }
+@inline kernel fn kv_mul(a: KVec3, b: KVec3) KVec3 { return KVec3{ x = a.x * b.x, y = a.y * b.y, z = a.z * b.z }; }
+@inline kernel fn kv_dot(a: KVec3, b: KVec3) f32 { return a.x * b.x + a.y * b.y + a.z * b.z; }
+@inline kernel fn kv_cross(a: KVec3, b: KVec3) KVec3 {
+    return KVec3{
+        x = a.y * b.z - a.z * b.y,
+        y = a.z * b.x - a.x * b.z,
+        z = a.x * b.y - a.y * b.x,
+    };
+}
+@inline kernel fn kv_norm(v: KVec3) KVec3 {
+    let l2 = kv_dot(v, v);
+    if (l2 > 1.0e-12) {
+        let inv = 1.0 / math.sqrt[f32](l2);
+        return kv_scale(v, inv);
+    }
+    return kv_new(0.0, 1.0, 0.0);
+}
+
+@inline kernel fn kclamp(v: f32, lo: f32, hi: f32) f32 {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+@inline kernel fn kabs(v: f32) f32 { return if (v < 0.0) - v else v; }
+@inline kernel fn kmin(a: f32, b: f32) f32 { return if (a < b) a else b; }
+@inline kernel fn kmax(a: f32, b: f32) f32 { return if (a > b) a else b; }
+
+@inline kernel fn kq_rotate(q: KQuat, v: KVec3) KVec3 {
+    let qv = kv_new(q.x, q.y, q.z);
+    let t = kv_scale(kv_cross(qv, v), 2.0);
+    return kv_add(kv_add(v, kv_scale(t, q.w)), kv_cross(qv, t));
+}
+
+@inline kernel fn kq_inv_rotate(q: KQuat, v: KVec3) KVec3 {
+    return kq_rotate(KQuat{ x = -q.x, y = -q.y, z = -q.z, w = q.w }, v);
+}
+
+@inline kernel fn k_inv_inertia(q: KQuat, ii: KVec3, is_dyn: u32, v: KVec3) KVec3 {
+    if (is_dyn == 0) { return kv_zero(); }
+    return kq_rotate(q, kv_mul(kq_inv_rotate(q, v), ii));
+}
+
+@inline kernel fn k_half_bounds(q: KQuat, sx: f32, sy: f32, sz: f32, tag: u32) KVec3 {
+    if (tag == SHAPE_SPHERE) { return kv_new(sx, sx, sx); }
+    let ex = kq_rotate(q, kv_new(sx, 0.0, 0.0));
+    let ey = kq_rotate(q, kv_new(0.0, sy, 0.0));
+    let ez = kq_rotate(q, kv_new(0.0, 0.0, sz));
+    return kv_new(
+        kabs(ex.x) + kabs(ey.x) + kabs(ez.x),
+        kabs(ex.y) + kabs(ey.y) + kabs(ez.y),
+        kabs(ex.z) + kabs(ey.z) + kabs(ez.z),
+    );
+}
+
+@inline kernel fn k_no_contact() KContact {
+    return KContact{ hit = false, a = 0, b = 0, px = 0.0, py = 0.0, pz = 0.0, nx = 0.0, ny = 1.0, nz = 0.0, pen = 0.0 };
+}
+
+@inline kernel fn k_detect_plane_corner(
+    ia: u32, pa: KVec3, qa: KQuat, sa: KVec3, tag_a: u32,
+    ip: u32, pn: KVec3, poff: f32, corner: u32
+) KContact {
+    if (tag_a == SHAPE_SPHERE) {
+        if (corner != 0) { return k_no_contact(); }
+        let rad = sa.x;
+        let dist = kv_dot(pn, pa) - poff;
+        if (dist >= rad) { return k_no_contact(); }
+        let pen = rad - dist;
+        let pt = kv_sub(pa, kv_scale(pn, rad - pen * 0.5));
+        return KContact{ hit = true, a = ia, b = ip, px = pt.x, py = pt.y, pz = pt.z, nx = -pn.x, ny = -pn.y, nz = -pn.z, pen = pen };
+    }
+    if (tag_a == SHAPE_BOX) {
+        let sx: f32 = if ((corner & 4) != 0) 1.0 else -1.0;
+        let sy: f32 = if ((corner & 2) != 0) 1.0 else -1.0;
+        let sz: f32 = if ((corner & 1) != 0) 1.0 else -1.0;
+        let local_c = kv_new(sx * sa.x, sy * sa.y, sz * sa.z);
+        let world_c = kv_add(pa, kq_rotate(qa, local_c));
+        let dist = kv_dot(pn, world_c) - poff;
+        if (dist >= 0.0) { return k_no_contact(); }
+        return KContact{ hit = true, a = ia, b = ip, px = world_c.x, py = world_c.y, pz = world_c.z, nx = -pn.x, ny = -pn.y, nz = -pn.z, pen = -dist };
+    }
+    return k_no_contact();
+}
+
+@inline kernel fn k_detect_sphere_sphere(ia: u32, pa: KVec3, ra: f32, ib: u32, pb: KVec3, rb: f32) KContact {
+    let delta = kv_sub(pb, pa);
+    let dist_sq = kv_dot(delta, delta);
+    let r_sum = ra + rb;
+    if (dist_sq >= r_sum * r_sum) { return k_no_contact(); }
+    let dist = math.sqrt[f32](dist_sq);
+    let n = if (dist > 1.0e-5) kv_scale(delta, 1.0 / dist) else kv_new(0.0, 1.0, 0.0);
+    let pen = r_sum - dist;
+    let pt = kv_add(pa, kv_scale(n, ra - pen * 0.5));
+    return KContact{ hit = true, a = ia, b = ib, px = pt.x, py = pt.y, pz = pt.z, nx = n.x, ny = n.y, nz = n.z, pen = pen };
+}
+
+@inline kernel fn k_detect_sphere_box(idx_s: u32, ps: KVec3, rad: f32, ib: u32, pb: KVec3, qb: KQuat, half: KVec3) KContact {
+    let local_s = kq_inv_rotate(qb, kv_sub(ps, pb));
+    let clamped = kv_new(
+        kclamp(local_s.x, -half.x, half.x),
+        kclamp(local_s.y, -half.y, half.y),
+        kclamp(local_s.z, -half.z, half.z),
+    );
+    let local_delta = kv_sub(local_s, clamped);
+    let dist_sq = kv_dot(local_delta, local_delta);
+    if (dist_sq >= rad * rad) { return k_no_contact(); }
+    let dist = math.sqrt[f32](dist_sq);
+    var local_n = kv_new(0.0, 1.0, 0.0);
+    var pen = rad - dist;
+    if (dist > 1.0e-5) {
+        local_n = kv_scale(local_delta, -1.0 / dist);
+    } else {
+        let dx = half.x - kabs(local_s.x);
+        let dy = half.y - kabs(local_s.y);
+        let dz = half.z - kabs(local_s.z);
+        if (dx <= dy && dx <= dz) {
+            local_n = kv_new(if (local_s.x >= 0.0) - 1.0 else 1.0, 0.0, 0.0);
+            pen = rad + dx;
+        } else if (dy <= dz) {
+            local_n = kv_new(0.0, if (local_s.y >= 0.0) - 1.0 else 1.0, 0.0);
+            pen = rad + dy;
+        } else {
+            local_n = kv_new(0.0, 0.0, if (local_s.z >= 0.0) - 1.0 else 1.0);
+            pen = rad + dz;
+        }
+    }
+    let wn = kv_norm(kq_rotate(qb, local_n));
+    let wp = kv_add(pb, kq_rotate(qb, clamped));
+    return KContact{ hit = true, a = idx_s, b = ib, px = wp.x, py = wp.y, pz = wp.z, nx = wn.x, ny = wn.y, nz = wn.z, pen = pen };
+}
+
+@inline kernel fn k_detect_box_box(
+    ia: u32, pa: KVec3, lo_a: KVec3, hi_a: KVec3,
+    ib: u32, pb: KVec3, lo_b: KVec3, hi_b: KVec3
+) KContact {
+    let lo_x = kmax(lo_a.x, lo_b.x); let hi_x = kmin(hi_a.x, hi_b.x);
+    let lo_y = kmax(lo_a.y, lo_b.y); let hi_y = kmin(hi_a.y, hi_b.y);
+    let lo_z = kmax(lo_a.z, lo_b.z); let hi_z = kmin(hi_a.z, hi_b.z);
+    let ox = hi_x - lo_x;
+    let oy = hi_y - lo_y;
+    let oz = hi_z - lo_z;
+    if (ox <= 0.0 || oy <= 0.0 || oz <= 0.0) { return k_no_contact(); }
+    let delta = kv_sub(pb, pa);
+    var n = kv_new(0.0, 1.0, 0.0);
+    var pen = oy;
+    if (ox <= oy && ox <= oz) {
+        pen = ox;
+        n = kv_new(if (delta.x >= 0.0) 1.0 else -1.0, 0.0, 0.0);
+    } else if (oy <= oz) {
+        pen = oy;
+        n = kv_new(0.0, if (delta.y >= 0.0) 1.0 else -1.0, 0.0);
+    } else {
+        pen = oz;
+        n = kv_new(0.0, 0.0, if (delta.z >= 0.0) 1.0 else -1.0);
+    }
+    let pt = kv_new((lo_x + hi_x) * 0.5, (lo_y + hi_y) * 0.5, (lo_z + hi_z) * 0.5);
+    return KContact{ hit = true, a = ia, b = ib, px = pt.x, py = pt.y, pz = pt.z, nx = n.x, ny = n.y, nz = n.z, pen = pen };
+}
+
+@inline kernel fn k_detect_finite_pair(
+    ia: u32, pa: KVec3, qa: KQuat, sa: KVec3, tag_a: u32, lo_a: KVec3, hi_a: KVec3,
+    ib: u32, pb: KVec3, qb: KQuat, sb: KVec3, tag_b: u32, lo_b: KVec3, hi_b: KVec3
+) KContact {
+    if (hi_a.x < lo_b.x || hi_b.x < lo_a.x ||
+        hi_a.y < lo_b.y || hi_b.y < lo_a.y ||
+        hi_a.z < lo_b.z || hi_b.z < lo_a.z) {
+        return k_no_contact();
+    }
+    if (tag_a == SHAPE_SPHERE && tag_b == SHAPE_SPHERE) {
+        return k_detect_sphere_sphere(ia, pa, sa.x, ib, pb, sb.x);
+    }
+    if (tag_a == SHAPE_SPHERE && tag_b == SHAPE_BOX) {
+        return k_detect_sphere_box(ia, pa, sa.x, ib, pb, qb, sb);
+    }
+    if (tag_a == SHAPE_BOX && tag_b == SHAPE_SPHERE) {
+        return k_detect_sphere_box(ib, pb, sb.x, ia, pa, qa, sa);
+    }
+    if (tag_a == SHAPE_BOX && tag_b == SHAPE_BOX) {
+        return k_detect_box_box(ia, pa, lo_a, hi_a, ib, pb, lo_b, hi_b);
+    }
+    return k_no_contact();
+}
+
+@inline kernel fn k_angular_denom(q: KQuat, ii: KVec3, is_dyn: u32, r: KVec3, axis: KVec3) f32 {
+    if (is_dyn == 0) { return 0.0; }
+    let rxn = kv_cross(r, axis);
+    let term = kv_cross(k_inv_inertia(q, ii, is_dyn, rxn), r);
+    return kv_dot(term, axis);
+}
+
+// Computes the single 3D world-space total impulse (normal + Coulomb friction)
+// applied to body B (and negated for body A). Evaluated ONCE per contact in parallel.
+@inline kernel fn k_contact_total_impulse(
+    pa: KVec3, qa: KQuat, va: KVec3, wa: KVec3, im_a: f32, ii_a: KVec3, dyn_a: u32, rest_a: f32, fric_a: f32,
+    pb: KVec3, qb: KQuat, vb: KVec3, wb: KVec3, im_b: f32, ii_b: KVec3, dyn_b: u32, rest_b: f32, fric_b: f32,
+    pt: KVec3, n: KVec3
+) KVec3 {
+    let inv_sum = im_a + im_b;
+    if (inv_sum <= 0.0) { return kv_zero(); }
+    let ra = kv_sub(pt, pa);
+    let rb = kv_sub(pt, pb);
+    let v_at_a = kv_add(va, kv_cross(wa, ra));
+    let v_at_b = kv_add(vb, kv_cross(wb, rb));
+    let rv = kv_sub(v_at_b, v_at_a);
+    let vn = kv_dot(rv, n);
+    if (vn > 0.0) { return kv_zero(); }
+
+    let e = if (kabs(vn) < 1.0) 0.0 as f32 else kmin(rest_a, rest_b);
+    let d_norm = inv_sum + k_angular_denom(qa, ii_a, dyn_a, ra, n) + k_angular_denom(qb, ii_b, dyn_b, rb, n);
+    if (d_norm <= 1.0e-7) { return kv_zero(); }
+    let j = -(1.0 + e) * vn / d_norm;
+    let j_imp = kv_scale(n, j);
+
+    // Post-normal relative velocity for Coulomb friction
+    var va2 = va;
+    var wa2 = wa;
+    if (dyn_a != 0) {
+        let neg_j = kv_scale(j_imp, -1.0);
+        va2 = kv_add(va2, kv_scale(neg_j, im_a));
+        wa2 = kv_add(wa2, k_inv_inertia(qa, ii_a, dyn_a, kv_cross(ra, neg_j)));
+    }
+    var vb2 = vb;
+    var wb2 = wb;
+    if (dyn_b != 0) {
+        vb2 = kv_add(vb2, kv_scale(j_imp, im_b));
+        wb2 = kv_add(wb2, k_inv_inertia(qb, ii_b, dyn_b, kv_cross(rb, j_imp)));
+    }
+
+    let rv2 = kv_sub(kv_add(vb2, kv_cross(wb2, rb)), kv_add(va2, kv_cross(wa2, ra)));
+    let tang_raw = kv_sub(rv2, kv_scale(n, kv_dot(rv2, n)));
+    let tang_sq = kv_dot(tang_raw, tang_raw);
+    if (tang_sq > 1.0e-8) {
+        let tang = kv_scale(tang_raw, 1.0 / math.sqrt[f32](tang_sq));
+        let d_t = inv_sum + k_angular_denom(qa, ii_a, dyn_a, ra, tang) + k_angular_denom(qb, ii_b, dyn_b, rb, tang);
+        if (d_t > 1.0e-7) {
+            let mu = math.sqrt[f32](fric_a * fric_b);
+            let max_jt = j * mu;
+            let jt = kclamp(-kv_dot(rv2, tang) / d_t, -max_jt, max_jt);
+            return kv_add(j_imp, kv_scale(tang, jt));
+        }
+    }
+    return j_imp;
+}
+
+@inline kernel fn k_position_corr(im_a: f32, im_b: f32, n: KVec3, pen: f32, for_a: bool) KVec3 {
+    let inv_sum = im_a + im_b;
+    if (inv_sum <= 0.0) { return kv_zero(); }
+    let slop: f32 = 0.005;
+    let percent: f32 = 0.6;
+    let corr_mag = kmax(pen - slop, 0.0) / inv_sum * percent;
+    if (for_a) {
+        return kv_scale(n, -corr_mag * im_a);
+    }
+    return kv_scale(n, corr_mag * im_b);
+}
+
+// --- Fused 32-thread (1 SIMD-group) per-world kernel for `body_count <= 32` ---
+// Launch geometry: groups = (worlds, 1, 1), workgroup = (32, 1, 1).
+// Uses ~9.9 KiB `@workgroup` SRAM (up to 3 concurrent workgroups per 32 KiB slice),
+// zero cross-subgroup barriers in contact compaction, and contact-parallel impulse solving.
+@workgroup_size(32, 8)
+pub kernel fn physics_step_world_wg32(
+    bodies: []mut BodyState,
+    overflow: []mut u32,
+    body_count: usize,
+    worlds: usize,
+    iterations: usize,
+    ticks: usize,
+    dt: f32,
+) {
+    let world_id = workgroup.id_x();
+    if (world_id >= worlds) { return; }
+
+    let tid = workgroup.local_index();
+    let base = world_id * body_count;
+
+    // Cross-body state in `@workgroup` SRAM (~3.8 KiB for 32 bodies).
+    // Thread-private fields (force, damping, gravity) stay in registers.
+    @workgroup var s_px: [32]f32;
+    @workgroup var s_py: [32]f32;
+    @workgroup var s_pz: [32]f32;
+    @workgroup var s_im: [32]f32;
+    @workgroup var s_qx: [32]f32;
+    @workgroup var s_qy: [32]f32;
+    @workgroup var s_qz: [32]f32;
+    @workgroup var s_qw: [32]f32;
+    @workgroup var s_vx: [32]f32;
+    @workgroup var s_vy: [32]f32;
+    @workgroup var s_vz: [32]f32;
+    @workgroup var s_rest: [32]f32;
+    @workgroup var s_wx: [32]f32;
+    @workgroup var s_wy: [32]f32;
+    @workgroup var s_wz: [32]f32;
+    @workgroup var s_fric: [32]f32;
+    @workgroup var s_iix: [32]f32;
+    @workgroup var s_iiy: [32]f32;
+    @workgroup var s_iiz: [32]f32;
+    @workgroup var s_dyn: [32]u32;
+    @workgroup var s_sx: [32]f32;
+    @workgroup var s_sy: [32]f32;
+    @workgroup var s_sz: [32]f32;
+    @workgroup var s_tag: [32]u32;
+    @workgroup var s_poff: [32]f32;
+    @workgroup var s_min_x: [32]f32;
+    @workgroup var s_min_y: [32]f32;
+    @workgroup var s_min_z: [32]f32;
+    @workgroup var s_max_x: [32]f32;
+    @workgroup var s_max_y: [32]f32;
+    @workgroup var s_max_z: [32]f32;
+
+    // Active contacts + per-contact total impulse vector (6.0 KiB for 128 contacts).
+    @workgroup var c_a: [128]u32;
+    @workgroup var c_b: [128]u32;
+    @workgroup var c_px: [128]f32;
+    @workgroup var c_py: [128]f32;
+    @workgroup var c_pz: [128]f32;
+    @workgroup var c_nx: [128]f32;
+    @workgroup var c_ny: [128]f32;
+    @workgroup var c_nz: [128]f32;
+    @workgroup var c_pen: [128]f32;
+    @workgroup var c_ix: [128]f32;
+    @workgroup var c_iy: [128]f32;
+    @workgroup var c_iz: [128]f32;
+
+    // Thread-private registers (never shared across lanes).
+    var my_fx: f32 = 0.0; var my_fy: f32 = 0.0; var my_fz: f32 = 0.0;
+    var my_ldamp: f32 = 0.0; var my_adamp: f32 = 0.0;
+    var my_gx: f32 = 0.0; var my_gy: f32 = 0.0; var my_gz: f32 = 0.0;
+    var my_im: f32 = 0.0;
+    var my_iix: f32 = 0.0; var my_iiy: f32 = 0.0; var my_iiz: f32 = 0.0;
+    var my_dyn: u32 = 0;
+    var my_tag: u32 = SHAPE_SPHERE;
+    var my_sx: f32 = 0.0; var my_sy: f32 = 0.0; var my_sz: f32 = 0.0;
+
+    if (tid < body_count) {
+        let b = bodies[base + tid];
+        s_px[tid] = b.px; s_py[tid] = b.py; s_pz[tid] = b.pz; s_im[tid] = b.inv_mass;
+        s_qx[tid] = b.qx; s_qy[tid] = b.qy; s_qz[tid] = b.qz; s_qw[tid] = b.qw;
+        s_vx[tid] = b.vx; s_vy[tid] = b.vy; s_vz[tid] = b.vz; s_rest[tid] = b.restitution;
+        s_wx[tid] = b.wx; s_wy[tid] = b.wy; s_wz[tid] = b.wz; s_fric[tid] = b.friction;
+        s_iix[tid] = b.iix; s_iiy[tid] = b.iiy; s_iiz[tid] = b.iiz; s_dyn[tid] = b.is_dynamic;
+        s_sx[tid] = b.sx; s_sy[tid] = b.sy; s_sz[tid] = b.sz; s_tag[tid] = b.shape_tag;
+        s_poff[tid] = b.plane_offset;
+        my_fx = b.fx; my_fy = b.fy; my_fz = b.fz;
+        my_ldamp = b.linear_damping; my_adamp = b.angular_damping;
+        my_gx = b.gx; my_gy = b.gy; my_gz = b.gz;
+        my_im = b.inv_mass;
+        my_iix = b.iix; my_iiy = b.iiy; my_iiz = b.iiz;
+        my_dyn = b.is_dynamic;
+        my_tag = b.shape_tag;
+        my_sx = b.sx; my_sy = b.sy; my_sz = b.sz;
+    }
+
+    // Precompute uniform plane bitmask ONCE before the tick loop (0 barriers in loop!).
+    let my_plane_bit: u32 = if (tid < body_count && my_tag == SHAPE_PLANE) ((1 as u32) << (tid as u32)) else 0 as u32;
+    let plane_mask: u32 = subgroup.sum(my_plane_bit);
+    subgroup.barrier();
+
+    var hit_overflow: u32 = 0;
+
+    for (_ in 0..ticks) {
+        // 1. Velocity integration + AABB build.
+        if (tid < body_count) {
+            if (my_dyn != 0) {
+                let ld = kclamp(1.0 - my_ldamp * dt, 0.0, 1.0);
+                let ad = kclamp(1.0 - my_adamp * dt, 0.0, 1.0);
+                s_vx[tid] = (s_vx[tid] + (my_gx + my_fx * my_im) * dt) * ld;
+                s_vy[tid] = (s_vy[tid] + (my_gy + my_fy * my_im) * dt) * ld;
+                s_vz[tid] = (s_vz[tid] + (my_gz + my_fz * my_im) * dt) * ld;
+                s_wx[tid] = s_wx[tid] * ad;
+                s_wy[tid] = s_wy[tid] * ad;
+                s_wz[tid] = s_wz[tid] * ad;
+            }
+            if (my_tag == SHAPE_PLANE) {
+                s_min_x[tid] = -1.0e9; s_min_y[tid] = -1.0e9; s_min_z[tid] = -1.0e9;
+                s_max_x[tid] = 1.0e9; s_max_y[tid] = 1.0e9; s_max_z[tid] = 1.0e9;
+            } else {
+                let q = KQuat{ x = s_qx[tid], y = s_qy[tid], z = s_qz[tid], w = s_qw[tid] };
+                let h = k_half_bounds(q, my_sx, my_sy, my_sz, my_tag);
+                s_min_x[tid] = s_px[tid] - h.x; s_min_y[tid] = s_py[tid] - h.y; s_min_z[tid] = s_pz[tid] - h.z;
+                s_max_x[tid] = s_px[tid] + h.x; s_max_y[tid] = s_py[tid] + h.y; s_max_z[tid] = s_pz[tid] + h.z;
+            }
+        }
+        subgroup.barrier();
+
+        // 2. Single-SIMD-group lock-free contact compaction (ZERO barriers inside loop!).
+        var contact_count: usize = 0;
+        let pa_reg = if (tid < body_count) kv_new(s_px[tid], s_py[tid], s_pz[tid]) else kv_zero();
+        let qa_reg = if (tid < body_count) KQuat{ x = s_qx[tid], y = s_qy[tid], z = s_qz[tid], w = s_qw[tid] } else KQuat{ x = 0.0, y = 0.0, z = 0.0, w = 1.0 };
+        let sa_reg = kv_new(my_sx, my_sy, my_sz);
+        let lo_a_reg = if (tid < body_count) kv_new(s_min_x[tid], s_min_y[tid], s_min_z[tid]) else kv_zero();
+        let hi_a_reg = if (tid < body_count) kv_new(s_max_x[tid], s_max_y[tid], s_max_z[tid]) else kv_zero();
+
+        for (j in 0..body_count) {
+            let is_plane_j = ((plane_mask >> (j as u32)) & 1) != 0;
+            if (is_plane_j) {
+                let pn = kv_new(s_sx[j], s_sy[j], s_sz[j]);
+                let poff = s_poff[j];
+                for (corner in 0..8 as u32) {
+                    var c = k_no_contact();
+                    if (tid < body_count && my_tag != SHAPE_PLANE && my_dyn != 0) {
+                        c = k_detect_plane_corner(tid as u32, pa_reg, qa_reg, sa_reg, my_tag, j as u32, pn, poff, corner);
+                    }
+                    let sg_tot = subgroup.count(c.hit) as usize;
+                    if (sg_tot > 0) {
+                        let sg_off = subgroup.prefix_count(c.hit) as usize;
+                        if (c.hit) {
+                            let slot = contact_count + sg_off;
+                            if (slot < MAX_WG32_CONTACTS) {
+                                c_a[slot] = c.a; c_b[slot] = c.b;
+                                c_px[slot] = c.px; c_py[slot] = c.py; c_pz[slot] = c.pz;
+                                c_nx[slot] = c.nx; c_ny[slot] = c.ny; c_nz[slot] = c.nz;
+                                c_pen[slot] = c.pen;
+                            }
+                        }
+                        if (contact_count + sg_tot > MAX_WG32_CONTACTS) {
+                            hit_overflow = 1;
+                            contact_count = MAX_WG32_CONTACTS;
+                        } else {
+                            contact_count += sg_tot;
+                        }
+                    }
+                }
+            } else {
+                var c = k_no_contact();
+                if (tid < j && my_tag != SHAPE_PLANE && (my_dyn != 0 || s_dyn[j] != 0)) {
+                    let pb = kv_new(s_px[j], s_py[j], s_pz[j]);
+                    let qb = KQuat{ x = s_qx[j], y = s_qy[j], z = s_qz[j], w = s_qw[j] };
+                    let sb = kv_new(s_sx[j], s_sy[j], s_sz[j]);
+                    let lo_b = kv_new(s_min_x[j], s_min_y[j], s_min_z[j]);
+                    let hi_b = kv_new(s_max_x[j], s_max_y[j], s_max_z[j]);
+                    c = k_detect_finite_pair(
+                        tid as u32, pa_reg, qa_reg, sa_reg, my_tag, lo_a_reg, hi_a_reg,
+                        j as u32, pb, qb, sb, s_tag[j], lo_b, hi_b,
+                    );
+                }
+                let sg_tot = subgroup.count(c.hit) as usize;
+                if (sg_tot > 0) {
+                    let sg_off = subgroup.prefix_count(c.hit) as usize;
+                    if (c.hit) {
+                        let slot = contact_count + sg_off;
+                        if (slot < MAX_WG32_CONTACTS) {
+                            c_a[slot] = c.a; c_b[slot] = c.b;
+                            c_px[slot] = c.px; c_py[slot] = c.py; c_pz[slot] = c.pz;
+                            c_nx[slot] = c.nx; c_ny[slot] = c.ny; c_nz[slot] = c.nz;
+                            c_pen[slot] = c.pen;
+                        }
+                    }
+                    if (contact_count + sg_tot > MAX_WG32_CONTACTS) {
+                        hit_overflow = 1;
+                        contact_count = MAX_WG32_CONTACTS;
+                    } else {
+                        contact_count += sg_tot;
+                    }
+                }
+            }
+        }
+        subgroup.barrier();
+
+        // Precompute per-body contact count once per tick.
+        var my_touches: u32 = 0;
+        if (tid < body_count && my_dyn != 0) {
+            let me = tid as u32;
+            for (ci in 0..contact_count) {
+                if (c_a[ci] == me || c_b[ci] == me) { my_touches += 1; }
+            }
+        }
+
+        // 3. Contact-parallel impulse evaluation + lightweight body gather.
+        if (workgroup.max(contact_count as u32) > 0) {
+            let my_ii = kv_new(my_iix, my_iiy, my_iiz);
+            for (_ in 0..iterations) {
+                // Phase 3a: all active contacts evaluate impulses in parallel (100% SIMD utilization).
+                var ci = tid;
+                while (ci < contact_count) {
+                    let a = c_a[ci] as usize;
+                    let b = c_b[ci] as usize;
+                    let imp = k_contact_total_impulse(
+                        kv_new(s_px[a], s_py[a], s_pz[a]),
+                        KQuat{ x = s_qx[a], y = s_qy[a], z = s_qz[a], w = s_qw[a] },
+                        kv_new(s_vx[a], s_vy[a], s_vz[a]),
+                        kv_new(s_wx[a], s_wy[a], s_wz[a]),
+                        s_im[a], kv_new(s_iix[a], s_iiy[a], s_iiz[a]), s_dyn[a], s_rest[a], s_fric[a],
+                        kv_new(s_px[b], s_py[b], s_pz[b]),
+                        KQuat{ x = s_qx[b], y = s_qy[b], z = s_qz[b], w = s_qw[b] },
+                        kv_new(s_vx[b], s_vy[b], s_vz[b]),
+                        kv_new(s_wx[b], s_wy[b], s_wz[b]),
+                        s_im[b], kv_new(s_iix[b], s_iiy[b], s_iiz[b]), s_dyn[b], s_rest[b], s_fric[b],
+                        kv_new(c_px[ci], c_py[ci], c_pz[ci]),
+                        kv_new(c_nx[ci], c_ny[ci], c_nz[ci]),
+                    );
+                    c_ix[ci] = imp.x; c_iy[ci] = imp.y; c_iz[ci] = imp.z;
+                    ci += WG32_SIZE;
+                }
+                subgroup.barrier();
+
+                // Phase 3b: body-owned FMA gather; inv_inertia runs ONCE per body.
+                if (tid < body_count && my_dyn != 0 && my_touches > 0) {
+                    let me = tid as u32;
+                    var sum_ix: f32 = 0.0; var sum_iy: f32 = 0.0; var sum_iz: f32 = 0.0;
+                    var sum_tx: f32 = 0.0; var sum_ty: f32 = 0.0; var sum_tz: f32 = 0.0;
+                    for (k in 0..contact_count) {
+                        let ia = c_a[k];
+                        let ib = c_b[k];
+                        if (ia == me || ib == me) {
+                            let sgn: f32 = if (ia == me) - 1.0 else 1.0;
+                            let ix = c_ix[k] * sgn;
+                            let iy = c_iy[k] * sgn;
+                            let iz = c_iz[k] * sgn;
+                            sum_ix += ix; sum_iy += iy; sum_iz += iz;
+                            let rx = c_px[k] - pa_reg.x;
+                            let ry = c_py[k] - pa_reg.y;
+                            let rz = c_pz[k] - pa_reg.z;
+                            sum_tx += ry * iz - rz * iy;
+                            sum_ty += rz * ix - rx * iz;
+                            sum_tz += rx * iy - ry * ix;
+                        }
+                    }
+                    let inv_t = 1.0 / (my_touches as f32);
+                    let lin_s = my_im * inv_t;
+                    s_vx[tid] += sum_ix * lin_s;
+                    s_vy[tid] += sum_iy * lin_s;
+                    s_vz[tid] += sum_iz * lin_s;
+                    let dw = k_inv_inertia(qa_reg, my_ii, my_dyn, kv_new(sum_tx * inv_t, sum_ty * inv_t, sum_tz * inv_t));
+                    s_wx[tid] += dw.x;
+                    s_wy[tid] += dw.y;
+                    s_wz[tid] += dw.z;
+                }
+                subgroup.barrier();
+            }
+        }
+
+        // 4. Integrate positions & quaternion orientations + positional correction.
+        if (tid < body_count && my_dyn != 0) {
+            var npx = pa_reg.x + s_vx[tid] * dt;
+            var npy = pa_reg.y + s_vy[tid] * dt;
+            var npz = pa_reg.z + s_vz[tid] * dt;
+            if (my_touches > 0) {
+                let me = tid as u32;
+                var dpx: f32 = 0.0; var dpy: f32 = 0.0; var dpz: f32 = 0.0;
+                for (ci in 0..contact_count) {
+                    let ia = c_a[ci];
+                    let ib = c_b[ci];
+                    if (ia == me || ib == me) {
+                        let corr = k_position_corr(
+                            s_im[ia as usize], s_im[ib as usize],
+                            kv_new(c_nx[ci], c_ny[ci], c_nz[ci]), c_pen[ci],
+                            ia == me,
+                        );
+                        dpx += corr.x; dpy += corr.y; dpz += corr.z;
+                    }
+                }
+                let inv_t = 1.0 / (my_touches as f32);
+                npx += dpx * inv_t; npy += dpy * inv_t; npz += dpz * inv_t;
+            }
+            s_px[tid] = npx; s_py[tid] = npy; s_pz[tid] = npz;
+
+            let wx = s_wx[tid]; let wy = s_wy[tid]; let wz = s_wz[tid];
+            let qx = qa_reg.x; let qy = qa_reg.y; let qz = qa_reg.z; let qw = qa_reg.w;
+            let dqx = qw * wx + (wy * qz - wz * qy);
+            let dqy = qw * wy + (wz * qx - wx * qz);
+            let dqz = qw * wz + (wx * qy - wy * qx);
+            let dqw = -(wx * qx + wy * qy + wz * qz);
+            let half_dt = 0.5 * dt;
+            let nx = qx + dqx * half_dt;
+            let ny = qy + dqy * half_dt;
+            let nz = qz + dqz * half_dt;
+            let nw = qw + dqw * half_dt;
+            let ql2 = nx * nx + ny * ny + nz * nz + nw * nw;
+            if (ql2 > 1.0e-12) {
+                let inv_ql = 1.0 / math.sqrt[f32](ql2);
+                s_qx[tid] = nx * inv_ql;
+                s_qy[tid] = ny * inv_ql;
+                s_qz[tid] = nz * inv_ql;
+                s_qw[tid] = nw * inv_ql;
+            } else {
+                s_qx[tid] = 0.0; s_qy[tid] = 0.0; s_qz[tid] = 0.0; s_qw[tid] = 1.0;
+            }
+            my_fx = 0.0; my_fy = 0.0; my_fz = 0.0;
+        }
+        subgroup.barrier();
+    }
+
+    if (tid < body_count) {
+        var b = bodies[base + tid];
+        b.px = s_px[tid]; b.py = s_py[tid]; b.pz = s_pz[tid];
+        b.qx = s_qx[tid]; b.qy = s_qy[tid]; b.qz = s_qz[tid]; b.qw = s_qw[tid];
+        b.vx = s_vx[tid]; b.vy = s_vy[tid]; b.vz = s_vz[tid];
+        b.wx = s_wx[tid]; b.wy = s_wy[tid]; b.wz = s_wz[tid];
+        b.fx = 0.0; b.fy = 0.0; b.fz = 0.0;
+        b.tx = 0.0; b.ty = 0.0; b.tz = 0.0;
+        bodies[base + tid] = b;
+    }
+    if (tid == 0 && hit_overflow != 0) {
+        overflow[world_id] = 1;
+    }
+}
+
+// --- Fused 64-thread (2 SIMD-groups) per-world kernel for `body_count <= 64` ---
+// Launch geometry: groups = (worlds, 1, 1), workgroup = (64, 1, 1).
+@workgroup_size(64, 4)
+pub kernel fn physics_step_world_wg(
+    bodies: []mut BodyState,
+    overflow: []mut u32,
+    body_count: usize,
+    worlds: usize,
+    iterations: usize,
+    ticks: usize,
+    dt: f32,
+) {
+    let world_id = workgroup.id_x();
+    if (world_id >= worlds) { return; }
+
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane();
+    let nsg = workgroup.subgroup_count() as usize;
+    let base = world_id * body_count;
+
+    @workgroup var s_px: [64]f32;
+    @workgroup var s_py: [64]f32;
+    @workgroup var s_pz: [64]f32;
+    @workgroup var s_im: [64]f32;
+    @workgroup var s_qx: [64]f32;
+    @workgroup var s_qy: [64]f32;
+    @workgroup var s_qz: [64]f32;
+    @workgroup var s_qw: [64]f32;
+    @workgroup var s_vx: [64]f32;
+    @workgroup var s_vy: [64]f32;
+    @workgroup var s_vz: [64]f32;
+    @workgroup var s_rest: [64]f32;
+    @workgroup var s_wx: [64]f32;
+    @workgroup var s_wy: [64]f32;
+    @workgroup var s_wz: [64]f32;
+    @workgroup var s_fric: [64]f32;
+    @workgroup var s_iix: [64]f32;
+    @workgroup var s_iiy: [64]f32;
+    @workgroup var s_iiz: [64]f32;
+    @workgroup var s_dyn: [64]u32;
+    @workgroup var s_sx: [64]f32;
+    @workgroup var s_sy: [64]f32;
+    @workgroup var s_sz: [64]f32;
+    @workgroup var s_tag: [64]u32;
+    @workgroup var s_poff: [64]f32;
+    @workgroup var s_min_x: [64]f32;
+    @workgroup var s_min_y: [64]f32;
+    @workgroup var s_min_z: [64]f32;
+    @workgroup var s_max_x: [64]f32;
+    @workgroup var s_max_y: [64]f32;
+    @workgroup var s_max_z: [64]f32;
+
+    @workgroup var c_a: [256]u32;
+    @workgroup var c_b: [256]u32;
+    @workgroup var c_px: [256]f32;
+    @workgroup var c_py: [256]f32;
+    @workgroup var c_pz: [256]f32;
+    @workgroup var c_nx: [256]f32;
+    @workgroup var c_ny: [256]f32;
+    @workgroup var c_nz: [256]f32;
+    @workgroup var c_pen: [256]f32;
+    @workgroup var c_ix: [256]f32;
+    @workgroup var c_iy: [256]f32;
+    @workgroup var c_iz: [256]f32;
+
+    @workgroup var sg_counts: [8]u32;
+
+    var my_fx: f32 = 0.0; var my_fy: f32 = 0.0; var my_fz: f32 = 0.0;
+    var my_ldamp: f32 = 0.0; var my_adamp: f32 = 0.0;
+    var my_gx: f32 = 0.0; var my_gy: f32 = 0.0; var my_gz: f32 = 0.0;
+    var my_im: f32 = 0.0;
+    var my_iix: f32 = 0.0; var my_iiy: f32 = 0.0; var my_iiz: f32 = 0.0;
+    var my_dyn: u32 = 0;
+    var my_tag: u32 = SHAPE_SPHERE;
+    var my_sx: f32 = 0.0; var my_sy: f32 = 0.0; var my_sz: f32 = 0.0;
+
+    if (tid < body_count) {
+        let b = bodies[base + tid];
+        s_px[tid] = b.px; s_py[tid] = b.py; s_pz[tid] = b.pz; s_im[tid] = b.inv_mass;
+        s_qx[tid] = b.qx; s_qy[tid] = b.qy; s_qz[tid] = b.qz; s_qw[tid] = b.qw;
+        s_vx[tid] = b.vx; s_vy[tid] = b.vy; s_vz[tid] = b.vz; s_rest[tid] = b.restitution;
+        s_wx[tid] = b.wx; s_wy[tid] = b.wy; s_wz[tid] = b.wz; s_fric[tid] = b.friction;
+        s_iix[tid] = b.iix; s_iiy[tid] = b.iiy; s_iiz[tid] = b.iiz; s_dyn[tid] = b.is_dynamic;
+        s_sx[tid] = b.sx; s_sy[tid] = b.sy; s_sz[tid] = b.sz; s_tag[tid] = b.shape_tag;
+        s_poff[tid] = b.plane_offset;
+        my_fx = b.fx; my_fy = b.fy; my_fz = b.fz;
+        my_ldamp = b.linear_damping; my_adamp = b.angular_damping;
+        my_gx = b.gx; my_gy = b.gy; my_gz = b.gz;
+        my_im = b.inv_mass;
+        my_iix = b.iix; my_iiy = b.iiy; my_iiz = b.iiz;
+        my_dyn = b.is_dynamic;
+        my_tag = b.shape_tag;
+        my_sx = b.sx; my_sy = b.sy; my_sz = b.sz;
+    }
+
+    // Precompute uniform 64-bit plane bitmask (as two u32s) ONCE before ticks.
+    let pbit_lo: u32 = if (tid < 32 && tid < body_count && my_tag == SHAPE_PLANE) ((1 as u32) << (tid as u32)) else 0 as u32;
+    let pbit_hi: u32 = if (tid >= 32 && tid < body_count && my_tag == SHAPE_PLANE) ((1 as u32) << ((tid - 32) as u32)) else 0 as u32;
+    let plane_mask_lo: u32 = workgroup.sum(pbit_lo);
+    let plane_mask_hi: u32 = workgroup.sum(pbit_hi);
+    workgroup.barrier();
+
+    var hit_overflow: u32 = 0;
+
+    for (_ in 0..ticks) {
+        // 1. Velocity integration + AABB build.
+        if (tid < body_count) {
+            if (my_dyn != 0) {
+                let ld = kclamp(1.0 - my_ldamp * dt, 0.0, 1.0);
+                let ad = kclamp(1.0 - my_adamp * dt, 0.0, 1.0);
+                s_vx[tid] = (s_vx[tid] + (my_gx + my_fx * my_im) * dt) * ld;
+                s_vy[tid] = (s_vy[tid] + (my_gy + my_fy * my_im) * dt) * ld;
+                s_vz[tid] = (s_vz[tid] + (my_gz + my_fz * my_im) * dt) * ld;
+                s_wx[tid] = s_wx[tid] * ad;
+                s_wy[tid] = s_wy[tid] * ad;
+                s_wz[tid] = s_wz[tid] * ad;
+            }
+            if (my_tag == SHAPE_PLANE) {
+                s_min_x[tid] = -1.0e9; s_min_y[tid] = -1.0e9; s_min_z[tid] = -1.0e9;
+                s_max_x[tid] = 1.0e9; s_max_y[tid] = 1.0e9; s_max_z[tid] = 1.0e9;
+            } else {
+                let q = KQuat{ x = s_qx[tid], y = s_qy[tid], z = s_qz[tid], w = s_qw[tid] };
+                let h = k_half_bounds(q, my_sx, my_sy, my_sz, my_tag);
+                s_min_x[tid] = s_px[tid] - h.x; s_min_y[tid] = s_py[tid] - h.y; s_min_z[tid] = s_pz[tid] - h.z;
+                s_max_x[tid] = s_px[tid] + h.x; s_max_y[tid] = s_py[tid] + h.y; s_max_z[tid] = s_pz[tid] + h.z;
+            }
+        }
+        workgroup.barrier();
+
+        // 2. Deterministic lock-free contact compaction (0 `workgroup.max` calls).
+        var contact_count: usize = 0;
+        let pa_reg = if (tid < body_count) kv_new(s_px[tid], s_py[tid], s_pz[tid]) else kv_zero();
+        let qa_reg = if (tid < body_count) KQuat{ x = s_qx[tid], y = s_qy[tid], z = s_qz[tid], w = s_qw[tid] } else KQuat{ x = 0.0, y = 0.0, z = 0.0, w = 1.0 };
+        let sa_reg = kv_new(my_sx, my_sy, my_sz);
+        let lo_a_reg = if (tid < body_count) kv_new(s_min_x[tid], s_min_y[tid], s_min_z[tid]) else kv_zero();
+        let hi_a_reg = if (tid < body_count) kv_new(s_max_x[tid], s_max_y[tid], s_max_z[tid]) else kv_zero();
+
+        for (j in 0..body_count) {
+            let is_plane_j = if (j < 32) (((plane_mask_lo >> (j as u32)) & 1) != 0) else (((plane_mask_hi >> ((j - 32) as u32)) & 1) != 0);
+            if (is_plane_j) {
+                let pn = kv_new(s_sx[j], s_sy[j], s_sz[j]);
+                let poff = s_poff[j];
+                for (corner in 0..8 as u32) {
+                    var c = k_no_contact();
+                    if (tid < body_count && my_tag != SHAPE_PLANE && my_dyn != 0) {
+                        c = k_detect_plane_corner(tid as u32, pa_reg, qa_reg, sa_reg, my_tag, j as u32, pn, poff, corner);
+                    }
+                    let sg_tot = subgroup.count(c.hit);
+                    let sg_off = subgroup.prefix_count(c.hit) as usize;
+                    if (lane == 0) { sg_counts[sg] = sg_tot; }
+                    workgroup.barrier();
+                    var wg_base: usize = 0;
+                    var wg_total: usize = 0;
+                    for (s in 0..nsg) {
+                        let cnt = sg_counts[s] as usize;
+                        if (s < sg) { wg_base += cnt; }
+                        wg_total += cnt;
+                    }
+                    if (wg_total > 0) {
+                        if (c.hit) {
+                            let slot = contact_count + wg_base + sg_off;
+                            if (slot < MAX_WG_CONTACTS) {
+                                c_a[slot] = c.a; c_b[slot] = c.b;
+                                c_px[slot] = c.px; c_py[slot] = c.py; c_pz[slot] = c.pz;
+                                c_nx[slot] = c.nx; c_ny[slot] = c.ny; c_nz[slot] = c.nz;
+                                c_pen[slot] = c.pen;
+                            }
+                        }
+                        if (contact_count + wg_total > MAX_WG_CONTACTS) {
+                            hit_overflow = 1;
+                            contact_count = MAX_WG_CONTACTS;
+                        } else {
+                            contact_count += wg_total;
+                        }
+                    }
+                    workgroup.barrier();
+                }
+            } else {
+                var c = k_no_contact();
+                if (tid < j && my_tag != SHAPE_PLANE && (my_dyn != 0 || s_dyn[j] != 0)) {
+                    let pb = kv_new(s_px[j], s_py[j], s_pz[j]);
+                    let qb = KQuat{ x = s_qx[j], y = s_qy[j], z = s_qz[j], w = s_qw[j] };
+                    let sb = kv_new(s_sx[j], s_sy[j], s_sz[j]);
+                    let lo_b = kv_new(s_min_x[j], s_min_y[j], s_min_z[j]);
+                    let hi_b = kv_new(s_max_x[j], s_max_y[j], s_max_z[j]);
+                    c = k_detect_finite_pair(
+                        tid as u32, pa_reg, qa_reg, sa_reg, my_tag, lo_a_reg, hi_a_reg,
+                        j as u32, pb, qb, sb, s_tag[j], lo_b, hi_b,
+                    );
+                }
+                let sg_tot = subgroup.count(c.hit);
+                let sg_off = subgroup.prefix_count(c.hit) as usize;
+                if (lane == 0) { sg_counts[sg] = sg_tot; }
+                workgroup.barrier();
+                var wg_base: usize = 0;
+                var wg_total: usize = 0;
+                for (s in 0..nsg) {
+                    let cnt = sg_counts[s] as usize;
+                    if (s < sg) { wg_base += cnt; }
+                    wg_total += cnt;
+                }
+                if (wg_total > 0) {
+                    if (c.hit) {
+                        let slot = contact_count + wg_base + sg_off;
+                        if (slot < MAX_WG_CONTACTS) {
+                            c_a[slot] = c.a; c_b[slot] = c.b;
+                            c_px[slot] = c.px; c_py[slot] = c.py; c_pz[slot] = c.pz;
+                            c_nx[slot] = c.nx; c_ny[slot] = c.ny; c_nz[slot] = c.nz;
+                            c_pen[slot] = c.pen;
+                        }
+                    }
+                    if (contact_count + wg_total > MAX_WG_CONTACTS) {
+                        hit_overflow = 1;
+                        contact_count = MAX_WG_CONTACTS;
+                    } else {
+                        contact_count += wg_total;
+                    }
+                }
+                workgroup.barrier();
+            }
+        }
+
+        // Precompute per-body contact count once per tick.
+        var my_touches: u32 = 0;
+        if (tid < body_count && my_dyn != 0) {
+            let me = tid as u32;
+            for (ci in 0..contact_count) {
+                if (c_a[ci] == me || c_b[ci] == me) { my_touches += 1; }
+            }
+        }
+
+        // 3. Contact-parallel impulse evaluation + lightweight body gather.
+        if (workgroup.max(contact_count as u32) > 0) {
+            let my_ii = kv_new(my_iix, my_iiy, my_iiz);
+            for (_ in 0..iterations) {
+                var ci = tid;
+                while (ci < contact_count) {
+                    let a = c_a[ci] as usize;
+                    let b = c_b[ci] as usize;
+                    let imp = k_contact_total_impulse(
+                        kv_new(s_px[a], s_py[a], s_pz[a]),
+                        KQuat{ x = s_qx[a], y = s_qy[a], z = s_qz[a], w = s_qw[a] },
+                        kv_new(s_vx[a], s_vy[a], s_vz[a]),
+                        kv_new(s_wx[a], s_wy[a], s_wz[a]),
+                        s_im[a], kv_new(s_iix[a], s_iiy[a], s_iiz[a]), s_dyn[a], s_rest[a], s_fric[a],
+                        kv_new(s_px[b], s_py[b], s_pz[b]),
+                        KQuat{ x = s_qx[b], y = s_qy[b], z = s_qz[b], w = s_qw[b] },
+                        kv_new(s_vx[b], s_vy[b], s_vz[b]),
+                        kv_new(s_wx[b], s_wy[b], s_wz[b]),
+                        s_im[b], kv_new(s_iix[b], s_iiy[b], s_iiz[b]), s_dyn[b], s_rest[b], s_fric[b],
+                        kv_new(c_px[ci], c_py[ci], c_pz[ci]),
+                        kv_new(c_nx[ci], c_ny[ci], c_nz[ci]),
+                    );
+                    c_ix[ci] = imp.x; c_iy[ci] = imp.y; c_iz[ci] = imp.z;
+                    ci += WG_SIZE;
+                }
+                workgroup.barrier();
+
+                if (tid < body_count && my_dyn != 0 && my_touches > 0) {
+                    let me = tid as u32;
+                    var sum_ix: f32 = 0.0; var sum_iy: f32 = 0.0; var sum_iz: f32 = 0.0;
+                    var sum_tx: f32 = 0.0; var sum_ty: f32 = 0.0; var sum_tz: f32 = 0.0;
+                    for (k in 0..contact_count) {
+                        let ia = c_a[k];
+                        let ib = c_b[k];
+                        if (ia == me || ib == me) {
+                            let sgn: f32 = if (ia == me) - 1.0 else 1.0;
+                            let ix = c_ix[k] * sgn;
+                            let iy = c_iy[k] * sgn;
+                            let iz = c_iz[k] * sgn;
+                            sum_ix += ix; sum_iy += iy; sum_iz += iz;
+                            let rx = c_px[k] - pa_reg.x;
+                            let ry = c_py[k] - pa_reg.y;
+                            let rz = c_pz[k] - pa_reg.z;
+                            sum_tx += ry * iz - rz * iy;
+                            sum_ty += rz * ix - rx * iz;
+                            sum_tz += rx * iy - ry * ix;
+                        }
+                    }
+                    let inv_t = 1.0 / (my_touches as f32);
+                    let lin_s = my_im * inv_t;
+                    s_vx[tid] += sum_ix * lin_s;
+                    s_vy[tid] += sum_iy * lin_s;
+                    s_vz[tid] += sum_iz * lin_s;
+                    let dw = k_inv_inertia(qa_reg, my_ii, my_dyn, kv_new(sum_tx * inv_t, sum_ty * inv_t, sum_tz * inv_t));
+                    s_wx[tid] += dw.x;
+                    s_wy[tid] += dw.y;
+                    s_wz[tid] += dw.z;
+                }
+                workgroup.barrier();
+            }
+        }
+
+        // 4. Integrate positions & quaternion orientations + positional correction.
+        if (tid < body_count && my_dyn != 0) {
+            var npx = pa_reg.x + s_vx[tid] * dt;
+            var npy = pa_reg.y + s_vy[tid] * dt;
+            var npz = pa_reg.z + s_vz[tid] * dt;
+            if (my_touches > 0) {
+                let me = tid as u32;
+                var dpx: f32 = 0.0; var dpy: f32 = 0.0; var dpz: f32 = 0.0;
+                for (ci in 0..contact_count) {
+                    let ia = c_a[ci];
+                    let ib = c_b[ci];
+                    if (ia == me || ib == me) {
+                        let corr = k_position_corr(
+                            s_im[ia as usize], s_im[ib as usize],
+                            kv_new(c_nx[ci], c_ny[ci], c_nz[ci]), c_pen[ci],
+                            ia == me,
+                        );
+                        dpx += corr.x; dpy += corr.y; dpz += corr.z;
+                    }
+                }
+                let inv_t = 1.0 / (my_touches as f32);
+                npx += dpx * inv_t; npy += dpy * inv_t; npz += dpz * inv_t;
+            }
+            s_px[tid] = npx; s_py[tid] = npy; s_pz[tid] = npz;
+
+            let wx = s_wx[tid]; let wy = s_wy[tid]; let wz = s_wz[tid];
+            let qx = qa_reg.x; let qy = qa_reg.y; let qz = qa_reg.z; let qw = qa_reg.w;
+            let dqx = qw * wx + (wy * qz - wz * qy);
+            let dqy = qw * wy + (wz * qx - wx * qz);
+            let dqz = qw * wz + (wx * qy - wy * qx);
+            let dqw = -(wx * qx + wy * qy + wz * qz);
+            let half_dt = 0.5 * dt;
+            let nx = qx + dqx * half_dt;
+            let ny = qy + dqy * half_dt;
+            let nz = qz + dqz * half_dt;
+            let nw = qw + dqw * half_dt;
+            let ql2 = nx * nx + ny * ny + nz * nz + nw * nw;
+            if (ql2 > 1.0e-12) {
+                let inv_ql = 1.0 / math.sqrt[f32](ql2);
+                s_qx[tid] = nx * inv_ql;
+                s_qy[tid] = ny * inv_ql;
+                s_qz[tid] = nz * inv_ql;
+                s_qw[tid] = nw * inv_ql;
+            } else {
+                s_qx[tid] = 0.0; s_qy[tid] = 0.0; s_qz[tid] = 0.0; s_qw[tid] = 1.0;
+            }
+            my_fx = 0.0; my_fy = 0.0; my_fz = 0.0;
+        }
+        workgroup.barrier();
+    }
+
+    if (tid < body_count) {
+        var b = bodies[base + tid];
+        b.px = s_px[tid]; b.py = s_py[tid]; b.pz = s_pz[tid];
+        b.qx = s_qx[tid]; b.qy = s_qy[tid]; b.qz = s_qz[tid]; b.qw = s_qw[tid];
+        b.vx = s_vx[tid]; b.vy = s_vy[tid]; b.vz = s_vz[tid];
+        b.wx = s_wx[tid]; b.wy = s_wy[tid]; b.wz = s_wz[tid];
+        b.fx = 0.0; b.fy = 0.0; b.fz = 0.0;
+        b.tx = 0.0; b.ty = 0.0; b.tz = 0.0;
+        bodies[base + tid] = b;
+    }
+    if (tid == 0 && hit_overflow != 0) {
+        overflow[world_id] = 1;
+    }
+}
+
+/// Device-side world range copy kernel for `save_checkpoint` / `restore_worlds`.
+/// Launch geometry: groups = ((count + 63) / 64, 1, 1), workgroup = (64, 1, 1).
+@workgroup_size(64, 4)
+pub kernel fn physics_copy_worlds(
+    src: []BodyState,
+    dst: []mut BodyState,
+    start_body: usize,
+    count: usize,
+) {
+    let idx = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
+    if (idx < count) {
+        dst[start_body + idx] = src[start_body + idx];
+    }
+}
+
+// --- CPU reference driver calling the exact same `@inline kernel fn` math ---
+pub fn cpu_step_world(
+    bodies: []mut BodyState,
+    base: usize,
+    body_count: usize,
+    iterations: usize,
+    ticks: usize,
+    dt: f32,
+) bool {
+    let max_contacts = if (body_count <= MAX_WG32_BODIES) MAX_WG32_CONTACTS else MAX_WG_CONTACTS;
+    var overflowed = false;
+    var min_x = [64]f32{}; var min_y = [64]f32{}; var min_z = [64]f32{};
+    var max_x = [64]f32{}; var max_y = [64]f32{}; var max_z = [64]f32{};
+    var c_a = [256]u32{}; var c_b = [256]u32{};
+    var c_px = [256]f32{}; var c_py = [256]f32{}; var c_pz = [256]f32{};
+    var c_nx = [256]f32{}; var c_ny = [256]f32{}; var c_nz = [256]f32{};
+    var c_pen = [256]f32{};
+    var c_ix = [256]f32{}; var c_iy = [256]f32{}; var c_iz = [256]f32{};
+    var touches = [64]u32{};
+
+    for (_ in 0..ticks) {
+        // 1. Velocity integration + AABBs
+        for (i in 0..body_count) {
+            var b = bodies[base + i];
+            if (b.is_dynamic != 0) {
+                let im = b.inv_mass;
+                let ld = kclamp(1.0 - b.linear_damping * dt, 0.0, 1.0);
+                let ad = kclamp(1.0 - b.angular_damping * dt, 0.0, 1.0);
+                b.vx = (b.vx + (b.gx + b.fx * im) * dt) * ld;
+                b.vy = (b.vy + (b.gy + b.fy * im) * dt) * ld;
+                b.vz = (b.vz + (b.gz + b.fz * im) * dt) * ld;
+                b.wx = b.wx * ad;
+                b.wy = b.wy * ad;
+                b.wz = b.wz * ad;
+                bodies[base + i] = b;
+            }
+            if (b.shape_tag == SHAPE_PLANE) {
+                min_x[i] = -1.0e9; min_y[i] = -1.0e9; min_z[i] = -1.0e9;
+                max_x[i] = 1.0e9; max_y[i] = 1.0e9; max_z[i] = 1.0e9;
+            } else {
+                let q = KQuat{ x = b.qx, y = b.qy, z = b.qz, w = b.qw };
+                let h = k_half_bounds(q, b.sx, b.sy, b.sz, b.shape_tag);
+                min_x[i] = b.px - h.x; min_y[i] = b.py - h.y; min_z[i] = b.pz - h.z;
+                max_x[i] = b.px + h.x; max_y[i] = b.py + h.y; max_z[i] = b.pz + h.z;
+            }
+            touches[i] = 0;
+        }
+
+        // 2. Contact generation
+        var contact_count: usize = 0;
+        for (j in 0..body_count) {
+            let bj = bodies[base + j];
+            if (bj.shape_tag == SHAPE_PLANE) {
+                let pn = kv_new(bj.sx, bj.sy, bj.sz);
+                for (corner in 0..8 as u32) {
+                    for (i in 0..body_count) {
+                        let bi = bodies[base + i];
+                        if (bi.shape_tag != SHAPE_PLANE && bi.is_dynamic != 0) {
+                            let c = k_detect_plane_corner(
+                                i as u32, kv_new(bi.px, bi.py, bi.pz),
+                                KQuat{ x = bi.qx, y = bi.qy, z = bi.qz, w = bi.qw },
+                                kv_new(bi.sx, bi.sy, bi.sz), bi.shape_tag,
+                                j as u32, pn, bj.plane_offset, corner,
+                            );
+                            if (c.hit) {
+                                if (contact_count < max_contacts) {
+                                    c_a[contact_count] = c.a; c_b[contact_count] = c.b;
+                                    c_px[contact_count] = c.px; c_py[contact_count] = c.py; c_pz[contact_count] = c.pz;
+                                    c_nx[contact_count] = c.nx; c_ny[contact_count] = c.ny; c_nz[contact_count] = c.nz;
+                                    c_pen[contact_count] = c.pen;
+                                    touches[c.a as usize] += 1;
+                                    touches[c.b as usize] += 1;
+                                    contact_count += 1;
+                                } else {
+                                    overflowed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let pb = kv_new(bj.px, bj.py, bj.pz);
+                let qb = KQuat{ x = bj.qx, y = bj.qy, z = bj.qz, w = bj.qw };
+                let sb = kv_new(bj.sx, bj.sy, bj.sz);
+                let lo_b = kv_new(min_x[j], min_y[j], min_z[j]);
+                let hi_b = kv_new(max_x[j], max_y[j], max_z[j]);
+                for (i in 0..j) {
+                    let bi = bodies[base + i];
+                    if (bi.shape_tag != SHAPE_PLANE && (bi.is_dynamic != 0 || bj.is_dynamic != 0)) {
+                        let c = k_detect_finite_pair(
+                            i as u32, kv_new(bi.px, bi.py, bi.pz),
+                            KQuat{ x = bi.qx, y = bi.qy, z = bi.qz, w = bi.qw },
+                            kv_new(bi.sx, bi.sy, bi.sz), bi.shape_tag,
+                            kv_new(min_x[i], min_y[i], min_z[i]), kv_new(max_x[i], max_y[i], max_z[i]),
+                            j as u32, pb, qb, sb, bj.shape_tag, lo_b, hi_b,
+                        );
+                        if (c.hit) {
+                            if (contact_count < max_contacts) {
+                                c_a[contact_count] = c.a; c_b[contact_count] = c.b;
+                                c_px[contact_count] = c.px; c_py[contact_count] = c.py; c_pz[contact_count] = c.pz;
+                                c_nx[contact_count] = c.nx; c_ny[contact_count] = c.ny; c_nz[contact_count] = c.nz;
+                                c_pen[contact_count] = c.pen;
+                                touches[c.a as usize] += 1;
+                                touches[c.b as usize] += 1;
+                                contact_count += 1;
+                            } else {
+                                overflowed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Contact-parallel total impulse + body gather (identical math to GPU)
+        if (contact_count > 0) {
+            for (_ in 0..iterations) {
+                for (ci in 0..contact_count) {
+                    let ba = bodies[base + (c_a[ci] as usize)];
+                    let bb = bodies[base + (c_b[ci] as usize)];
+                    let imp = k_contact_total_impulse(
+                        kv_new(ba.px, ba.py, ba.pz), KQuat{ x = ba.qx, y = ba.qy, z = ba.qz, w = ba.qw },
+                        kv_new(ba.vx, ba.vy, ba.vz), kv_new(ba.wx, ba.wy, ba.wz),
+                        ba.inv_mass, kv_new(ba.iix, ba.iiy, ba.iiz), ba.is_dynamic, ba.restitution, ba.friction,
+                        kv_new(bb.px, bb.py, bb.pz), KQuat{ x = bb.qx, y = bb.qy, z = bb.qz, w = bb.qw },
+                        kv_new(bb.vx, bb.vy, bb.vz), kv_new(bb.wx, bb.wy, bb.wz),
+                        bb.inv_mass, kv_new(bb.iix, bb.iiy, bb.iiz), bb.is_dynamic, bb.restitution, bb.friction,
+                        kv_new(c_px[ci], c_py[ci], c_pz[ci]),
+                        kv_new(c_nx[ci], c_ny[ci], c_nz[ci]),
+                    );
+                    c_ix[ci] = imp.x; c_iy[ci] = imp.y; c_iz[ci] = imp.z;
+                }
+                for (i in 0..body_count) {
+                    var b = bodies[base + i];
+                    if (b.is_dynamic == 0 || touches[i] == 0) { continue; }
+                    let me = i as u32;
+                    var sum_ix: f32 = 0.0; var sum_iy: f32 = 0.0; var sum_iz: f32 = 0.0;
+                    var sum_tx: f32 = 0.0; var sum_ty: f32 = 0.0; var sum_tz: f32 = 0.0;
+                    for (k in 0..contact_count) {
+                        let ia = c_a[k];
+                        let ib = c_b[k];
+                        if (ia == me || ib == me) {
+                            let sgn: f32 = if (ia == me) - 1.0 else 1.0;
+                            let ix = c_ix[k] * sgn;
+                            let iy = c_iy[k] * sgn;
+                            let iz = c_iz[k] * sgn;
+                            sum_ix += ix; sum_iy += iy; sum_iz += iz;
+                            let rx = c_px[k] - b.px;
+                            let ry = c_py[k] - b.py;
+                            let rz = c_pz[k] - b.pz;
+                            sum_tx += ry * iz - rz * iy;
+                            sum_ty += rz * ix - rx * iz;
+                            sum_tz += rx * iy - ry * ix;
+                        }
+                    }
+                    let inv_t = 1.0 / (touches[i] as f32);
+                    let lin_s = b.inv_mass * inv_t;
+                    b.vx += sum_ix * lin_s; b.vy += sum_iy * lin_s; b.vz += sum_iz * lin_s;
+                    let dw = k_inv_inertia(
+                        KQuat{ x = b.qx, y = b.qy, z = b.qz, w = b.qw },
+                        kv_new(b.iix, b.iiy, b.iiz), b.is_dynamic,
+                        kv_new(sum_tx * inv_t, sum_ty * inv_t, sum_tz * inv_t),
+                    );
+                    b.wx += dw.x; b.wy += dw.y; b.wz += dw.z;
+                    bodies[base + i] = b;
+                }
+            }
+        }
+
+        // 4. Position & quaternion integration + positional correction
+        for (i in 0..body_count) {
+            var b = bodies[base + i];
+            if (b.is_dynamic != 0) {
+                var npx = b.px + b.vx * dt;
+                var npy = b.py + b.vy * dt;
+                var npz = b.pz + b.vz * dt;
+                if (touches[i] > 0) {
+                    let me = i as u32;
+                    var dpx: f32 = 0.0; var dpy: f32 = 0.0; var dpz: f32 = 0.0;
+                    for (ci in 0..contact_count) {
+                        let ia = c_a[ci];
+                        let ib = c_b[ci];
+                        if (ia == me || ib == me) {
+                            let corr = k_position_corr(
+                                bodies[base + (ia as usize)].inv_mass,
+                                bodies[base + (ib as usize)].inv_mass,
+                                kv_new(c_nx[ci], c_ny[ci], c_nz[ci]),
+                                c_pen[ci],
+                                ia == me,
+                            );
+                            dpx += corr.x; dpy += corr.y; dpz += corr.z;
+                        }
+                    }
+                    let inv_t = 1.0 / (touches[i] as f32);
+                    npx += dpx * inv_t; npy += dpy * inv_t; npz += dpz * inv_t;
+                }
+                b.px = npx; b.py = npy; b.pz = npz;
+                let dqx = b.qw * b.wx + (b.wy * b.qz - b.wz * b.qy);
+                let dqy = b.qw * b.wy + (b.wz * b.qx - b.wx * b.qz);
+                let dqz = b.qw * b.wz + (b.wx * b.qy - b.wy * b.qx);
+                let dqw = -(b.wx * b.qx + b.wy * b.qy + b.wz * b.qz);
+                let half_dt = 0.5 * dt;
+                let nx = b.qx + dqx * half_dt;
+                let ny = b.qy + dqy * half_dt;
+                let nz = b.qz + dqz * half_dt;
+                let nw = b.qw + dqw * half_dt;
+                let ql2 = nx * nx + ny * ny + nz * nz + nw * nw;
+                if (ql2 > 1.0e-12) {
+                    let inv_ql = 1.0 / math.sqrt[f32](ql2);
+                    b.qx = nx * inv_ql; b.qy = ny * inv_ql; b.qz = nz * inv_ql; b.qw = nw * inv_ql;
+                } else {
+                    b.qx = 0.0; b.qy = 0.0; b.qz = 0.0; b.qw = 1.0;
+                }
+                b.fx = 0.0; b.fy = 0.0; b.fz = 0.0;
+                b.tx = 0.0; b.ty = 0.0; b.tz = 0.0;
+                bodies[base + i] = b;
+            }
+        }
+    }
+    return overflowed;
+}

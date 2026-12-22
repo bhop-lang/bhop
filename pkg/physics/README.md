@@ -2,6 +2,29 @@
 
 Pure-BunnyHopper 3D rigid-body physics engine built on [`pkg/math3d`](../math3d/README.md).
 
+## Batched `kernel fn` simulation (CPU & Metal)
+
+`WorldBatch` ([batch.bhop](batch.bhop), [kernels.bhop](kernels.bhop)) runs
+batched multi-world rollouts using portable BunnyHopper `kernel fn`s compiled
+directly to Metal MSL on macOS (`macos: kernel metal ...` in `bhop.manifest`)
+and executed directly on the CPU with the same `@inline kernel fn` physics math:
+
+- **Workgroup-per-world fused kernel (`physics_step_world_wg`, `@workgroup_size(64, 4)`):**
+  Each 64-thread workgroup owns one world (up to `MAX_WG_BODIES = 64` bodies and
+  `MAX_WG_CONTACTS = 256` active contacts), staging hot body state and contacts
+  in `@workgroup var` shared memory (~16.8 KiB) and executing `ticks` substeps
+  inside a single GPU launch without global atomics.
+- **Deterministic lock-free compaction & Jacobi solver:** Active contacts are
+  compacted with `subgroup.prefix_count` / `subgroup.count` and a workgroup
+  prefix sum. Impulse + Coulomb friction and positional correction use
+  body-owned Projected Jacobi updates across `workgroup.barrier()` boundaries,
+  giving deterministic CPU/Metal parity.
+- **Device-resident resets & composition:** `save_checkpoint()` and
+  `restore_worlds(first, count)` copy world ranges on-device via
+  `physics_copy_worlds`. On Metal, `metal_body_binding()` and
+  `encode_metal_step(...)` allow policy, reset, and observation `kernel fn`s to
+  share the same `metal.Batch` without host round-trips.
+
 ## Headless simulation
 
 A rollout can own a `PhysicsWorld`, apply actions to its bodies, advance a
