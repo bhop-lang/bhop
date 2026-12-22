@@ -150,6 +150,7 @@ struct GpuState {
     dsw: gpu.Buffer[f32];
     trans_buf: gpu.Buffer[f32];
     partial_sq: gpu.Buffer[f32];
+    norm_scale: gpu.Buffer[f32];
 }
 
 /// Device-resident batched Llama-style Transformer trainer (CPU + Metal).
@@ -331,6 +332,7 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
         for (i in 0..n_params) {
             total_partials += (param_lens[i] + NN_WG_SIZE - 1) / NN_WG_SIZE;
         }
+        let init_ns = [2]f32{ 0.0, 1.0 };
         let gst = GpuState{
             params = move g_params,
             grads = move g_grads,
@@ -358,6 +360,7 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
             dsw = sess.alloc_zeros[f32](bt * dff) catch (e) fail NnError.Device(fmt.str("{}", e)),
             trans_buf = sess.alloc_zeros[f32](trans_cap) catch (e) fail NnError.Device(fmt.str("{}", e)),
             partial_sq = sess.alloc_zeros[f32](total_partials) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            norm_scale = sess.upload[f32](init_ns[..]) catch (e) fail NnError.Device(fmt.str("{}", e)),
             session = move sess,
         };
         return TransformerTrainer{
@@ -459,6 +462,194 @@ pub fn TransformerTrainer.download_grad(self, idx: usize, dst: []mut f32) void !
 
 /// Runs forward + cross-entropy loss + exact analytical backward (without stepping optimizer).
 /// Returns mean cross-entropy loss over `B * T` tokens.
+fn encode_gpu_forward_backward(
+    batch: mut gpu.Batch, st: mut GpuState,
+    cfg: TransformerConfig, tcfg: TrainConfig, param_lens: []usize,
+) {
+    let bsz = tcfg.batch_size;
+    let seq = tcfg.seq_len;
+    let bt = bsz * seq;
+    let d = cfg.d_model;
+    let dff = cfg.d_ff;
+    let v = cfg.vocab_size;
+    let h = cfg.n_heads;
+    let hd = d / h;
+    let nl = cfg.n_layers;
+    let bht = bsz * h * seq;
+    let wg = [3]u32{ NN_WG_SIZE as u32, 1, 1 };
+
+    // 1. Forward pass
+    dispatch(mut batch, nn_embedding_fwd, wg1d(bt * d), wg,
+    st.params[0], st.tokens_in, mut st.layers[0].x_in, bt, d);
+
+    for (li in 0..nl) {
+        let pb = 1 + li * 9;
+        // Attention sub-block
+        dispatch(mut batch, nn_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
+        st.layers[li].x_in, st.params[pb + 0], mut st.layers[li].xn_attn, mut st.layers[li].inv_rms_attn,
+        bt, d, cfg.rms_eps);
+        encode_gemm(mut batch, st.layers[li].xn_attn, st.params[pb + 1], mut st.dq_raw, bt, d, d, 0);
+        encode_gemm(mut batch, st.layers[li].xn_attn, st.params[pb + 2], mut st.dk_raw, bt, d, d, 0);
+        encode_gemm(mut batch, st.layers[li].xn_attn, st.params[pb + 3], mut st.layers[li].v_proj, bt, d, d, 0);
+
+        dispatch(mut batch, nn_rope, wg1d(bht * (hd / 2)), wg,
+        st.dq_raw, mut st.layers[li].q_rot, bsz, seq, h, hd, cfg.rope_theta, 0 as u32);
+        dispatch(mut batch, nn_rope, wg1d(bht * (hd / 2)), wg,
+        st.dk_raw, mut st.layers[li].k_rot, bsz, seq, h, hd, cfg.rope_theta, 0 as u32);
+
+        if ((seq % 8) == 0 && hd <= 64) {
+            dispatch(mut batch, nn_causal_attn_fwd_tiled, [3]u32{ (bsz * h * (seq >> 3)) as u32, 1, 1 }, wg,
+            st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
+            mut st.layers[li].attn_out, mut st.layers[li].lse, bsz, seq, h, hd);
+        } else {
+            dispatch(mut batch, nn_causal_attn_fwd, [3]u32{ bht as u32, 1, 1 }, [3]u32{ 32, 1, 1 },
+            st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
+            mut st.layers[li].attn_out, mut st.layers[li].lse, bsz, seq, h, hd);
+        }
+
+        encode_gemm(mut batch, st.layers[li].attn_out, st.params[pb + 4], mut st.dx_tmp, bt, d, d, 0);
+        dispatch(mut batch, nn_add, wg1d(bt * d), wg,
+        st.layers[li].x_in, st.dx_tmp, mut st.layers[li].x_mid, bt * d);
+
+        // FFN sub-block
+        dispatch(mut batch, nn_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
+        st.layers[li].x_mid, st.params[pb + 5], mut st.layers[li].xn_ffn, mut st.layers[li].inv_rms_ffn,
+        bt, d, cfg.rms_eps);
+        encode_gemm(mut batch, st.layers[li].xn_ffn, st.params[pb + 6], mut st.layers[li].gate, bt, dff, d, 0);
+        encode_gemm(mut batch, st.layers[li].xn_ffn, st.params[pb + 7], mut st.layers[li].up, bt, dff, d, 0);
+        dispatch(mut batch, nn_swiglu_fwd, wg1d(bt * dff), wg,
+        st.layers[li].gate, st.layers[li].up, mut st.layers[li].sw, bt * dff);
+        encode_gemm(mut batch, st.layers[li].sw, st.params[pb + 8], mut st.dx_tmp, bt, d, dff, 0);
+
+        if (li + 1 < nl) {
+            dispatch(mut batch, nn_add, wg1d(bt * d), wg,
+            st.layers[li].x_mid, st.dx_tmp, mut st.layers[li + 1].x_in, bt * d);
+        } else {
+            dispatch(mut batch, nn_add, wg1d(bt * d), wg,
+            st.layers[li].x_mid, st.dx_tmp, mut st.x_final, bt * d);
+        }
+    }
+
+    let nf_idx = 1 + 9 * nl;
+    let lm_idx = 2 + 9 * nl;
+    dispatch(mut batch, nn_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
+    st.x_final, st.params[nf_idx], mut st.xf_norm, mut st.inv_rms_final, bt, d, cfg.rms_eps);
+    encode_gemm(mut batch, st.xf_norm, st.params[lm_idx], mut st.logits, bt, v, d, 0);
+
+    // 2. Fused Cross-Entropy loss + dlogits
+    dispatch(mut batch, nn_cross_entropy_fwd_bwd, [3]u32{ bt as u32, 1, 1 }, wg,
+    st.logits, st.tokens_tgt, mut st.losses, mut st.dlogits, bt, v);
+
+    // 3. Zero parameter gradients
+    for (pi in 0..param_lens.len()) {
+        let n = param_lens[pi];
+        dispatch(mut batch, nn_zero, wg1d(n), wg, mut st.grads[pi], n);
+    }
+
+    // 4. Backward pass
+    encode_linear_bwd(mut batch, st.xf_norm, st.params[lm_idx], st.dlogits,
+    mut st.dx_tmp, mut st.grads[lm_idx], mut st.trans_buf, bt, d, v, 0);
+    dispatch(mut batch, nn_zero, wg1d(bt * d), wg, mut st.dx, bt * d);
+    dispatch(mut batch, nn_rmsnorm_bwd_dx, [3]u32{ bt as u32, 1, 1 }, wg,
+    st.dx_tmp, st.x_final, st.params[nf_idx], st.inv_rms_final, mut st.dx, bt, d);
+    dispatch(mut batch, nn_rmsnorm_bwd_dw, [3]u32{ ((d + 31) / 32) as u32, 1, 1 }, wg,
+    st.dx_tmp, st.x_final, st.inv_rms_final, mut st.grads[nf_idx], bt, d);
+
+    var rev: usize = 0;
+    while (rev < nl) {
+        let li = nl - 1 - rev;
+        let pb = 1 + li * 9;
+
+        // FFN backward
+        encode_linear_bwd(mut batch, st.layers[li].sw, st.params[pb + 8], st.dx,
+        mut st.dsw, mut st.grads[pb + 8], mut st.trans_buf, bt, dff, d, 0);
+        dispatch(mut batch, nn_swiglu_bwd, wg1d(bt * dff), wg,
+        st.dsw, st.layers[li].gate, st.layers[li].up, mut st.dgate, mut st.dup, bt * dff);
+        encode_linear_bwd(mut batch, st.layers[li].xn_ffn, st.params[pb + 6], st.dgate,
+        mut st.dx_tmp, mut st.grads[pb + 6], mut st.trans_buf, bt, d, dff, 0);
+        encode_linear_bwd(mut batch, st.layers[li].xn_ffn, st.params[pb + 7], st.dup,
+        mut st.dx_tmp, mut st.grads[pb + 7], mut st.trans_buf, bt, d, dff, 1);
+        dispatch(mut batch, nn_rmsnorm_bwd_dx, [3]u32{ bt as u32, 1, 1 }, wg,
+        st.dx_tmp, st.layers[li].x_mid, st.params[pb + 5], st.layers[li].inv_rms_ffn, mut st.dx, bt, d);
+        dispatch(mut batch, nn_rmsnorm_bwd_dw, [3]u32{ ((d + 31) / 32) as u32, 1, 1 }, wg,
+        st.dx_tmp, st.layers[li].x_mid, st.layers[li].inv_rms_ffn, mut st.grads[pb + 5], bt, d);
+
+        // Attention backward
+        encode_linear_bwd(mut batch, st.layers[li].attn_out, st.params[pb + 4], st.dx,
+        mut st.dx_tmp, mut st.grads[pb + 4], mut st.trans_buf, bt, d, d, 0);
+        if ((seq % 8) == 0 && hd <= 64) {
+            let g_ab = [3]u32{ (bsz * h * (seq >> 3)) as u32, 1, 1 };
+            dispatch(mut batch, nn_causal_attn_bwd_dq_tiled, g_ab, wg,
+            st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
+            st.layers[li].attn_out, st.dx_tmp, st.layers[li].lse, mut st.dq, mut st.d_buf,
+            bsz, seq, h, hd);
+            dispatch(mut batch, nn_causal_attn_bwd_dkv_tiled, g_ab, wg,
+            st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
+            st.dx_tmp, st.layers[li].lse, st.d_buf, mut st.dk, mut st.dv,
+            bsz, seq, h, hd);
+        } else {
+            dispatch(mut batch, nn_causal_attn_bwd_dq, [3]u32{ bht as u32, 1, 1 }, [3]u32{ 32, 1, 1 },
+            st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
+            st.layers[li].attn_out, st.dx_tmp, st.layers[li].lse, mut st.dq, mut st.d_buf,
+            bsz, seq, h, hd);
+            dispatch(mut batch, nn_causal_attn_bwd_dkv, [3]u32{ bht as u32, 1, 1 }, [3]u32{ 32, 1, 1 },
+            st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
+            st.dx_tmp, st.layers[li].lse, st.d_buf, mut st.dk, mut st.dv,
+            bsz, seq, h, hd);
+        }
+        dispatch(mut batch, nn_rope, wg1d(bht * (hd / 2)), wg,
+        st.dq, mut st.dq_raw, bsz, seq, h, hd, cfg.rope_theta, 1 as u32);
+        dispatch(mut batch, nn_rope, wg1d(bht * (hd / 2)), wg,
+        st.dk, mut st.dk_raw, bsz, seq, h, hd, cfg.rope_theta, 1 as u32);
+
+        encode_linear_bwd(mut batch, st.layers[li].xn_attn, st.params[pb + 1], st.dq_raw,
+        mut st.dx_tmp, mut st.grads[pb + 1], mut st.trans_buf, bt, d, d, 0);
+        encode_linear_bwd(mut batch, st.layers[li].xn_attn, st.params[pb + 2], st.dk_raw,
+        mut st.dx_tmp, mut st.grads[pb + 2], mut st.trans_buf, bt, d, d, 1);
+        encode_linear_bwd(mut batch, st.layers[li].xn_attn, st.params[pb + 3], st.dv,
+        mut st.dx_tmp, mut st.grads[pb + 3], mut st.trans_buf, bt, d, d, 1);
+        dispatch(mut batch, nn_rmsnorm_bwd_dx, [3]u32{ bt as u32, 1, 1 }, wg,
+        st.dx_tmp, st.layers[li].x_in, st.params[pb + 0], st.layers[li].inv_rms_attn, mut st.dx, bt, d);
+        dispatch(mut batch, nn_rmsnorm_bwd_dw, [3]u32{ ((d + 31) / 32) as u32, 1, 1 }, wg,
+        st.dx_tmp, st.layers[li].x_in, st.layers[li].inv_rms_attn, mut st.grads[pb + 0], bt, d);
+
+        rev += 1;
+    }
+
+    dispatch(mut batch, nn_embedding_bwd, [3]u32{ v as u32, 1, 1 }, wg,
+    st.dx, st.tokens_in, mut st.grads[0], bt, v, d);
+}
+
+fn encode_gpu_optimizer_step(
+    batch: mut gpu.Batch, st: mut GpuState,
+    param_lens: []usize, param_wd: []bool,
+    ac: AdamWConfig, step_count: usize, lr: f32,
+) {
+    let step_f = step_count as f32;
+    let inv_bc1 = 1.0 / (1.0 - math.pow[f32](ac.beta1, step_f));
+    let inv_bc2 = 1.0 / (1.0 - math.pow[f32](ac.beta2, step_f));
+    let wg = [3]u32{ NN_WG_SIZE as u32, 1, 1 };
+
+    var offset: usize = 0;
+    for (pi in 0..param_lens.len()) {
+        let n = param_lens[pi];
+        let ng = (n + NN_WG_SIZE - 1) / NN_WG_SIZE;
+        dispatch(mut batch, nn_sum_sq_partial, [3]u32{ ng as u32, 1, 1 }, wg,
+        st.grads[pi], mut st.partial_sq, n, offset);
+        offset += ng;
+    }
+    dispatch(mut batch, nn_grad_scale_from_partials, [3]u32{ 1, 1, 1 }, wg,
+    st.partial_sq, mut st.norm_scale, offset, ac.max_grad_norm);
+    for (pi in 0..param_lens.len()) {
+        let n = param_lens[pi];
+        let wd: f32 = if (param_wd[pi]) ac.weight_decay else 0.0;
+        dispatch(mut batch, nn_adamw_step, wg1d(n), wg,
+        mut st.params[pi], st.grads[pi], mut st.m[pi], mut st.v[pi],
+        st.norm_scale,
+        n, lr, ac.beta1, ac.beta2, inv_bc1, inv_bc2, ac.eps, wd);
+    }
+}
+
 pub fn TransformerTrainer.forward_backward(mut self, input_ids: []u32, target_ids: []u32) f32 ! NnError {
     let bsz = self.train_cfg.batch_size;
     let seq = self.train_cfg.seq_len;
@@ -473,8 +664,6 @@ pub fn TransformerTrainer.forward_backward(mut self, input_ids: []u32, target_id
     let h = self.cfg.n_heads;
     let hd = d / h;
     let nl = self.cfg.n_layers;
-    let bht = bsz * h * seq;
-    let wg = [3]u32{ NN_WG_SIZE as u32, 1, 1 };
 
     if (self.backend.is_gpu()) {
         if let (st_val = take(mut self.gpu)) {
@@ -483,129 +672,7 @@ pub fn TransformerTrainer.forward_backward(mut self, input_ids: []u32, target_id
             st.tokens_tgt.upload(target_ids) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
 
             var batch = gpu.Batch.new();
-
-            // 1. Forward pass
-            dispatch(mut batch, nn_embedding_fwd, wg1d(bt * d), wg,
-            st.params[0], st.tokens_in, mut st.layers[0].x_in, bt, d);
-
-            for (li in 0..nl) {
-                let pb = 1 + li * 9;
-                // Attention sub-block
-                dispatch(mut batch, nn_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
-                st.layers[li].x_in, st.params[pb + 0], mut st.layers[li].xn_attn, mut st.layers[li].inv_rms_attn,
-                bt, d, self.cfg.rms_eps);
-                encode_gemm(mut batch, st.layers[li].xn_attn, st.params[pb + 1], mut st.dq_raw, bt, d, d, 0);
-                encode_gemm(mut batch, st.layers[li].xn_attn, st.params[pb + 2], mut st.dk_raw, bt, d, d, 0);
-                encode_gemm(mut batch, st.layers[li].xn_attn, st.params[pb + 3], mut st.layers[li].v_proj, bt, d, d, 0);
-
-                dispatch(mut batch, nn_rope, wg1d(bht * (hd / 2)), wg,
-                st.dq_raw, mut st.layers[li].q_rot, bsz, seq, h, hd, self.cfg.rope_theta, 0 as u32);
-                dispatch(mut batch, nn_rope, wg1d(bht * (hd / 2)), wg,
-                st.dk_raw, mut st.layers[li].k_rot, bsz, seq, h, hd, self.cfg.rope_theta, 0 as u32);
-
-                dispatch(mut batch, nn_causal_attn_fwd, [3]u32{ bht as u32, 1, 1 }, [3]u32{ 32, 1, 1 },
-                st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
-                mut st.layers[li].attn_out, mut st.layers[li].lse, bsz, seq, h, hd);
-
-                encode_gemm(mut batch, st.layers[li].attn_out, st.params[pb + 4], mut st.dx_tmp, bt, d, d, 0);
-                dispatch(mut batch, nn_add, wg1d(bt * d), wg,
-                st.layers[li].x_in, st.dx_tmp, mut st.layers[li].x_mid, bt * d);
-
-                // FFN sub-block
-                dispatch(mut batch, nn_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
-                st.layers[li].x_mid, st.params[pb + 5], mut st.layers[li].xn_ffn, mut st.layers[li].inv_rms_ffn,
-                bt, d, self.cfg.rms_eps);
-                encode_gemm(mut batch, st.layers[li].xn_ffn, st.params[pb + 6], mut st.layers[li].gate, bt, dff, d, 0);
-                encode_gemm(mut batch, st.layers[li].xn_ffn, st.params[pb + 7], mut st.layers[li].up, bt, dff, d, 0);
-                dispatch(mut batch, nn_swiglu_fwd, wg1d(bt * dff), wg,
-                st.layers[li].gate, st.layers[li].up, mut st.layers[li].sw, bt * dff);
-                encode_gemm(mut batch, st.layers[li].sw, st.params[pb + 8], mut st.dx_tmp, bt, d, dff, 0);
-
-                if (li + 1 < nl) {
-                    dispatch(mut batch, nn_add, wg1d(bt * d), wg,
-                    st.layers[li].x_mid, st.dx_tmp, mut st.layers[li + 1].x_in, bt * d);
-                } else {
-                    dispatch(mut batch, nn_add, wg1d(bt * d), wg,
-                    st.layers[li].x_mid, st.dx_tmp, mut st.x_final, bt * d);
-                }
-            }
-
-            let nf_idx = 1 + 9 * nl;
-            let lm_idx = 2 + 9 * nl;
-            dispatch(mut batch, nn_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
-            st.x_final, st.params[nf_idx], mut st.xf_norm, mut st.inv_rms_final, bt, d, self.cfg.rms_eps);
-            encode_gemm(mut batch, st.xf_norm, st.params[lm_idx], mut st.logits, bt, v, d, 0);
-
-            // 2. Fused Cross-Entropy loss + dlogits
-            dispatch(mut batch, nn_cross_entropy_fwd_bwd, [3]u32{ bt as u32, 1, 1 }, wg,
-            st.logits, st.tokens_tgt, mut st.losses, mut st.dlogits, bt, v);
-
-            // 3. Zero parameter gradients
-            for (pi in 0..self.param_lens.len()) {
-                let n = self.param_lens[pi];
-                dispatch(mut batch, nn_zero, wg1d(n), wg, mut st.grads[pi], n);
-            }
-
-            // 4. Backward pass
-            encode_linear_bwd(mut batch, st.xf_norm, st.params[lm_idx], st.dlogits,
-            mut st.dx_tmp, mut st.grads[lm_idx], mut st.trans_buf, bt, d, v, 0);
-            dispatch(mut batch, nn_zero, wg1d(bt * d), wg, mut st.dx, bt * d);
-            dispatch(mut batch, nn_rmsnorm_bwd_dx, [3]u32{ bt as u32, 1, 1 }, wg,
-            st.dx_tmp, st.x_final, st.params[nf_idx], st.inv_rms_final, mut st.dx, bt, d);
-            dispatch(mut batch, nn_rmsnorm_bwd_dw, wg1d(d), wg,
-            st.dx_tmp, st.x_final, st.inv_rms_final, mut st.grads[nf_idx], bt, d);
-
-            var rev: usize = 0;
-            while (rev < nl) {
-                let li = nl - 1 - rev;
-                let pb = 1 + li * 9;
-
-                // FFN backward
-                encode_linear_bwd(mut batch, st.layers[li].sw, st.params[pb + 8], st.dx,
-                mut st.dsw, mut st.grads[pb + 8], mut st.trans_buf, bt, dff, d, 0);
-                dispatch(mut batch, nn_swiglu_bwd, wg1d(bt * dff), wg,
-                st.dsw, st.layers[li].gate, st.layers[li].up, mut st.dgate, mut st.dup, bt * dff);
-                encode_linear_bwd(mut batch, st.layers[li].xn_ffn, st.params[pb + 6], st.dgate,
-                mut st.dx_tmp, mut st.grads[pb + 6], mut st.trans_buf, bt, d, dff, 0);
-                encode_linear_bwd(mut batch, st.layers[li].xn_ffn, st.params[pb + 7], st.dup,
-                mut st.dx_tmp, mut st.grads[pb + 7], mut st.trans_buf, bt, d, dff, 1);
-                dispatch(mut batch, nn_rmsnorm_bwd_dx, [3]u32{ bt as u32, 1, 1 }, wg,
-                st.dx_tmp, st.layers[li].x_mid, st.params[pb + 5], st.layers[li].inv_rms_ffn, mut st.dx, bt, d);
-                dispatch(mut batch, nn_rmsnorm_bwd_dw, wg1d(d), wg,
-                st.dx_tmp, st.layers[li].x_mid, st.layers[li].inv_rms_ffn, mut st.grads[pb + 5], bt, d);
-
-                // Attention backward
-                encode_linear_bwd(mut batch, st.layers[li].attn_out, st.params[pb + 4], st.dx,
-                mut st.dx_tmp, mut st.grads[pb + 4], mut st.trans_buf, bt, d, d, 0);
-                dispatch(mut batch, nn_causal_attn_bwd_dq, [3]u32{ bht as u32, 1, 1 }, [3]u32{ 32, 1, 1 },
-                st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
-                st.layers[li].attn_out, st.dx_tmp, st.layers[li].lse, mut st.dq, mut st.d_buf,
-                bsz, seq, h, hd);
-                dispatch(mut batch, nn_causal_attn_bwd_dkv, [3]u32{ bht as u32, 1, 1 }, [3]u32{ 32, 1, 1 },
-                st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
-                st.dx_tmp, st.layers[li].lse, st.d_buf, mut st.dk, mut st.dv,
-                bsz, seq, h, hd);
-                dispatch(mut batch, nn_rope, wg1d(bht * (hd / 2)), wg,
-                st.dq, mut st.dq_raw, bsz, seq, h, hd, self.cfg.rope_theta, 1 as u32);
-                dispatch(mut batch, nn_rope, wg1d(bht * (hd / 2)), wg,
-                st.dk, mut st.dk_raw, bsz, seq, h, hd, self.cfg.rope_theta, 1 as u32);
-
-                encode_linear_bwd(mut batch, st.layers[li].xn_attn, st.params[pb + 1], st.dq_raw,
-                mut st.dx_tmp, mut st.grads[pb + 1], mut st.trans_buf, bt, d, d, 0);
-                encode_linear_bwd(mut batch, st.layers[li].xn_attn, st.params[pb + 2], st.dk_raw,
-                mut st.dx_tmp, mut st.grads[pb + 2], mut st.trans_buf, bt, d, d, 1);
-                encode_linear_bwd(mut batch, st.layers[li].xn_attn, st.params[pb + 3], st.dv,
-                mut st.dx_tmp, mut st.grads[pb + 3], mut st.trans_buf, bt, d, d, 1);
-                dispatch(mut batch, nn_rmsnorm_bwd_dx, [3]u32{ bt as u32, 1, 1 }, wg,
-                st.dx_tmp, st.layers[li].x_in, st.params[pb + 0], st.layers[li].inv_rms_attn, mut st.dx, bt, d);
-                dispatch(mut batch, nn_rmsnorm_bwd_dw, wg1d(d), wg,
-                st.dx_tmp, st.layers[li].x_in, st.layers[li].inv_rms_attn, mut st.grads[pb + 0], bt, d);
-
-                rev += 1;
-            }
-
-            dispatch(mut batch, nn_embedding_bwd, [3]u32{ v as u32, 1, 1 }, wg,
-            st.dx, st.tokens_in, mut st.grads[0], bt, v, d);
+            encode_gpu_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..]);
 
             unsafe {
                 batch.run(st.session) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
@@ -698,44 +765,15 @@ pub fn TransformerTrainer.optimizer_step(mut self, lr: f32) f32 ! NnError {
     if (self.backend.is_gpu()) {
         if let (st_val = take(mut self.gpu)) {
             var st = move st_val;
-            var grad_scale: f32 = 1.0;
-            var pre_norm: f32 = 0.0;
-            if (ac.max_grad_norm > 0.0) {
-                var b = gpu.Batch.new();
-                var offset: usize = 0;
-                for (pi in 0..self.param_lens.len()) {
-                    let n = self.param_lens[pi];
-                    let ng = (n + NN_WG_SIZE - 1) / NN_WG_SIZE;
-                    dispatch(mut b, nn_sum_sq_partial, [3]u32{ ng as u32, 1, 1 }, wg,
-                    st.grads[pi], mut st.partial_sq, n, offset);
-                    offset += ng;
-                }
-                unsafe {
-                    b.run(st.session) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
-                }
-                var hp = init_zeros(offset);
-                st.partial_sq.download(mut hp[..]) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
-                var sum_sq: f32 = 0.0;
-                for (gi in 0..offset) { sum_sq += hp[gi]; }
-                pre_norm = math.sqrt[f32](sum_sq);
-                if (pre_norm > ac.max_grad_norm && pre_norm > 0.0) {
-                    grad_scale = ac.max_grad_norm / pre_norm;
-                }
-            }
-
             var batch = gpu.Batch.new();
-            for (pi in 0..self.param_lens.len()) {
-                let n = self.param_lens[pi];
-                let wd: f32 = if (self.param_wd[pi]) ac.weight_decay else 0.0;
-                dispatch(mut batch, nn_adamw_step, wg1d(n), wg,
-                mut st.params[pi], st.grads[pi], mut st.m[pi], mut st.v[pi],
-                n, lr, ac.beta1, ac.beta2, inv_bc1, inv_bc2, ac.eps, wd, grad_scale);
-            }
+            encode_gpu_optimizer_step(mut batch, mut st, self.param_lens[..], self.param_wd[..], ac, self.step_count, lr);
             unsafe {
                 batch.run(st.session) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
             }
+            var h_ns = [2]f32{ 0.0, 1.0 };
+            st.norm_scale.download(mut h_ns[..]) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
             self.gpu = move st;
-            return pre_norm;
+            return h_ns[0];
         }
         fail .GpuUnavailable;
     }
@@ -761,8 +799,33 @@ pub fn TransformerTrainer.optimizer_step(mut self, lr: f32) f32 ! NnError {
     fail .InvalidConfig;
 }
 
-/// Convenience: runs `forward_backward` + `optimizer_step` and returns mean loss.
+/// Runs forward + cross-entropy + backward + grad-norm + AdamW in a single GPU batch.
 pub fn TransformerTrainer.train_step(mut self, input_ids: []u32, target_ids: []u32, lr: f32) f32 ! NnError {
+    if (self.backend.is_gpu()) {
+        let bt = self.train_cfg.batch_size * self.train_cfg.seq_len;
+        if (input_ids.len() != bt || target_ids.len() != bt) { fail .InvalidInput; }
+        for (tok in input_ids) { if ((tok as usize) >= self.cfg.vocab_size) { fail .InvalidInput; } }
+        for (tok in target_ids) { if ((tok as usize) >= self.cfg.vocab_size) { fail .InvalidInput; } }
+        self.step_count += 1;
+        if let (st_val = take(mut self.gpu)) {
+            var st = move st_val;
+            st.tokens_in.upload(input_ids) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+            st.tokens_tgt.upload(target_ids) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+            var batch = gpu.Batch.new();
+            encode_gpu_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..]);
+            encode_gpu_optimizer_step(mut batch, mut st, self.param_lens[..], self.param_wd[..], self.train_cfg.adamw, self.step_count, lr);
+            unsafe {
+                batch.run(st.session) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+            }
+            var h_losses = init_zeros(bt);
+            st.losses.download(mut h_losses[..]) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+            var sum_loss: f32 = 0.0;
+            for (lv in h_losses) { sum_loss += lv; }
+            self.gpu = move st;
+            return sum_loss / (bt as f32);
+        }
+        fail .GpuUnavailable;
+    }
     let loss = try self.forward_backward(input_ids, target_ids);
     _ = try self.optimizer_step(lr);
     return loss;

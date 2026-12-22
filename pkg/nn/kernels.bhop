@@ -278,22 +278,35 @@ pub kernel fn nn_rmsnorm_bwd_dx(
     }
 }
 
-/// RMSNorm backward (dw): zero-atomic reduction over `rows` per feature `j in 0..d`.
-/// Launch: groups = ((d + 127) / 128, 1, 1), workgroup = (128, 1, 1).
+/// RMSNorm backward (dw): zero-atomic coalesced 4x32 reduction over `rows`.
+/// Each 128-thread workgroup owns 32 contiguous feature columns `j`, with 4 SIMD-groups
+/// striding over `rows` in parallel (4x more workgroups to saturate wide GPUs).
+/// Launch: groups = ((d + 31) / 32, 1, 1), workgroup = (128, 1, 1).
 @device(metal)
 @workgroup_size(128, 4)
 pub kernel fn nn_rmsnorm_bwd_dw(
     dout: []f32, x: []f32, inv_rms_buf: []f32, dw: []mut f32,
     rows: usize, d: usize,
 ) {
-    let j = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
-    if (j >= d) { return; }
+    @workgroup var sp: [128]f32;
+    let tid = workgroup.local_index();
+    let sg = tid >> 5;
+    let lane = tid & 31;
+    let j = workgroup.id_x() * 32 + lane;
     var acc: f32 = 0.0;
-    for (r in 0..rows) {
-        let idx = r * d + j;
-        acc += dout[idx] * x[idx] * inv_rms_buf[r];
+    if (j < d) {
+        var r = sg;
+        while (r < rows) {
+            let idx = r * d + j;
+            acc += dout[idx] * x[idx] * inv_rms_buf[r];
+            r += 4;
+        }
     }
-    dw[j] = dw[j] + acc;
+    sp[tid] = acc;
+    workgroup.barrier();
+    if (sg == 0 && j < d) {
+        dw[j] = dw[j] + sp[lane] + sp[lane + 32] + sp[lane + 64] + sp[lane + 96];
+    }
 }
 
 // ============================================================================
@@ -557,6 +570,365 @@ pub kernel fn nn_causal_attn_bwd_dkv(
     if (i3 < hd) { dk[k_base + i3] = ak3; dv[k_base + i3] = av3; }
 }
 
+/// SRAM-tiled FlashAttention-2 forward: 8 queries per 128-thread workgroup
+/// (4 SIMD-groups x 2 queries/SG), cooperatively caching 16x64 K/V blocks in SRAM.
+/// Requires `(seq_len % 8) == 0` and `hd <= 64`.
+/// Launch: groups = (B * H * (seq_len / 8), 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_causal_attn_fwd_tiled(
+    q: []f32, k: []f32, v: []f32, out: []mut f32, lse_out: []mut f32,
+    batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+) {
+    @workgroup var sk: [1024]f32; // 16 x 64
+    @workgroup var sv: [1024]f32; // 16 x 64
+
+    let n_qb = seq_len >> 3;
+    let gid = workgroup.id_x();
+    if (gid >= batch_size * n_heads * n_qb) { return; }
+    let qb_idx = gid % n_qb;
+    let bh = gid / n_qb;
+    let h = bh % n_heads;
+    let b = bh / n_heads;
+
+    let tid = workgroup.local_index();
+    let sg = tid >> 5;
+    let lane = tid & 31;
+    let d_model = n_heads * hd;
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+
+    let t_base = qb_idx << 3;
+    let ta = t_base + sg * 2;
+    let tb = ta + 1;
+    let qa_off = (b * seq_len + ta) * d_model + h * hd;
+    let qb_off = (b * seq_len + tb) * d_model + h * hd;
+
+    let i0 = lane;
+    let i1 = lane + 32;
+    let qa0: f32 = if (i0 < hd) q[qa_off + i0] else 0.0;
+    let qa1: f32 = if (i1 < hd) q[qa_off + i1] else 0.0;
+    let qb0: f32 = if (i0 < hd) q[qb_off + i0] else 0.0;
+    let qb1: f32 = if (i1 < hd) q[qb_off + i1] else 0.0;
+
+    var ma: f32 = -1.0e30; var la: f32 = 0.0;
+    var aa0: f32 = 0.0; var aa1: f32 = 0.0;
+    var mb: f32 = -1.0e30; var lb: f32 = 0.0;
+    var ab0: f32 = 0.0; var ab1: f32 = 0.0;
+
+    let k_end = t_base + 8;
+    var k0: usize = 0;
+    while (k0 < k_end) {
+        var idx = tid;
+        while (idx < 1024) {
+            let kr = idx >> 6;
+            let kc = idx & 63;
+            let ks_pos = k0 + kr;
+            if (ks_pos < seq_len && kc < hd) {
+                let goff = (b * seq_len + ks_pos) * d_model + h * hd + kc;
+                sk[idx] = k[goff];
+                sv[idx] = v[goff];
+            } else {
+                sk[idx] = 0.0;
+                sv[idx] = 0.0;
+            }
+            idx += 128;
+        }
+        workgroup.barrier();
+
+        let blk_n = if (k0 + 16 <= k_end) 16 as usize else (k_end - k0);
+        for (kr in 0..blk_n) {
+            let ks_pos = k0 + kr;
+            let sbase = kr << 6;
+            let k0_val = sk[sbase + i0];
+            let k1_val = sk[sbase + i1];
+            let v0_val = sv[sbase + i0];
+            let v1_val = sv[sbase + i1];
+
+            let sa_score = subgroup.sum(qa0 * k0_val + qa1 * k1_val) * scale;
+            if (ks_pos <= ta) {
+                let mn = k_max_f32(ma, sa_score);
+                let alpha = math.exp[f32](ma - mn);
+                let p = math.exp[f32](sa_score - mn);
+                la = la * alpha + p;
+                aa0 = aa0 * alpha + p * v0_val;
+                aa1 = aa1 * alpha + p * v1_val;
+                ma = mn;
+            }
+
+            let sb_score = subgroup.sum(qb0 * k0_val + qb1 * k1_val) * scale;
+            if (ks_pos <= tb) {
+                let mn = k_max_f32(mb, sb_score);
+                let alpha = math.exp[f32](mb - mn);
+                let p = math.exp[f32](sb_score - mn);
+                lb = lb * alpha + p;
+                ab0 = ab0 * alpha + p * v0_val;
+                ab1 = ab1 * alpha + p * v1_val;
+                mb = mn;
+            }
+        }
+        workgroup.barrier();
+        k0 += 16;
+    }
+
+    if (lane == 0) {
+        lse_out[bh * seq_len + ta] = ma + math.log[f32](la);
+        lse_out[bh * seq_len + tb] = mb + math.log[f32](lb);
+    }
+    let inv_la = 1.0 / la;
+    let inv_lb = 1.0 / lb;
+    if (i0 < hd) { out[qa_off + i0] = aa0 * inv_la; out[qb_off + i0] = ab0 * inv_lb; }
+    if (i1 < hd) { out[qa_off + i1] = aa1 * inv_la; out[qb_off + i1] = ab1 * inv_lb; }
+}
+
+/// SRAM-tiled FlashAttention-2 backward (dQ): 8 queries per 128-thread workgroup
+/// (4 SIMD-groups x 2 queries/SG), cooperatively caching 16x64 K/V blocks in SRAM.
+/// Requires `(seq_len % 8) == 0` and `hd <= 64`.
+/// Launch: groups = (B * H * (seq_len / 8), 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_causal_attn_bwd_dq_tiled(
+    q: []f32, k: []f32, v: []f32, out: []f32, dout: []f32, lse_buf: []f32,
+    dq: []mut f32, d_buf: []mut f32,
+    batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+) {
+    @workgroup var sk: [1024]f32; // 16 x 64
+    @workgroup var sv: [1024]f32; // 16 x 64
+
+    let n_qb = seq_len >> 3;
+    let gid = workgroup.id_x();
+    if (gid >= batch_size * n_heads * n_qb) { return; }
+    let qb_idx = gid % n_qb;
+    let bh = gid / n_qb;
+    let h = bh % n_heads;
+    let b = bh / n_heads;
+
+    let tid = workgroup.local_index();
+    let sg = tid >> 5;
+    let lane = tid & 31;
+    let d_model = n_heads * hd;
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+
+    let t_base = qb_idx << 3;
+    let ta = t_base + sg * 2;
+    let tb = ta + 1;
+    let qa_off = (b * seq_len + ta) * d_model + h * hd;
+    let qb_off = (b * seq_len + tb) * d_model + h * hd;
+    let lse_a = lse_buf[bh * seq_len + ta];
+    let lse_b = lse_buf[bh * seq_len + tb];
+
+    let i0 = lane;
+    let i1 = lane + 32;
+    let qa0: f32 = if (i0 < hd) q[qa_off + i0] else 0.0;
+    let qa1: f32 = if (i1 < hd) q[qa_off + i1] else 0.0;
+    let doa0: f32 = if (i0 < hd) dout[qa_off + i0] else 0.0;
+    let doa1: f32 = if (i1 < hd) dout[qa_off + i1] else 0.0;
+    let oa0: f32 = if (i0 < hd) out[qa_off + i0] else 0.0;
+    let oa1: f32 = if (i1 < hd) out[qa_off + i1] else 0.0;
+
+    let qb0: f32 = if (i0 < hd) q[qb_off + i0] else 0.0;
+    let qb1: f32 = if (i1 < hd) q[qb_off + i1] else 0.0;
+    let dob0: f32 = if (i0 < hd) dout[qb_off + i0] else 0.0;
+    let dob1: f32 = if (i1 < hd) dout[qb_off + i1] else 0.0;
+    let ob0: f32 = if (i0 < hd) out[qb_off + i0] else 0.0;
+    let ob1: f32 = if (i1 < hd) out[qb_off + i1] else 0.0;
+
+    let da_val = subgroup.sum(doa0 * oa0 + doa1 * oa1);
+    let db_val = subgroup.sum(dob0 * ob0 + dob1 * ob1);
+    if (lane == 0) {
+        d_buf[bh * seq_len + ta] = da_val;
+        d_buf[bh * seq_len + tb] = db_val;
+    }
+
+    var acc_a0: f32 = 0.0;
+    var acc_a1: f32 = 0.0;
+    var acc_b0: f32 = 0.0;
+    var acc_b1: f32 = 0.0;
+
+    let k_end = t_base + 8;
+    var k0: usize = 0;
+    while (k0 < k_end) {
+        // Cooperatively load up to 16 rows of K and V into SRAM (128 threads x 8 floats).
+        var idx = tid;
+        while (idx < 1024) {
+            let kr = idx >> 6;
+            let kc = idx & 63;
+            let ks_pos = k0 + kr;
+            if (ks_pos < seq_len && kc < hd) {
+                let goff = (b * seq_len + ks_pos) * d_model + h * hd + kc;
+                sk[idx] = k[goff];
+                sv[idx] = v[goff];
+            } else {
+                sk[idx] = 0.0;
+                sv[idx] = 0.0;
+            }
+            idx += 128;
+        }
+        workgroup.barrier();
+
+        let blk_n = if (k0 + 16 <= k_end) 16 as usize else (k_end - k0);
+        for (kr in 0..blk_n) {
+            let ks_pos = k0 + kr;
+            let sbase = kr << 6;
+            let k0_val = sk[sbase + i0];
+            let k1_val = sk[sbase + i1];
+            let v0_val = sv[sbase + i0];
+            let v1_val = sv[sbase + i1];
+
+            let dot_qka = subgroup.sum(qa0 * k0_val + qa1 * k1_val);
+            let dot_dva = subgroup.sum(doa0 * v0_val + doa1 * v1_val);
+            if (ks_pos <= ta) {
+                let pa = math.exp[f32](dot_qka * scale - lse_a);
+                let dsa = pa * (dot_dva - da_val) * scale;
+                acc_a0 += dsa * k0_val;
+                acc_a1 += dsa * k1_val;
+            }
+
+            let dot_qkb = subgroup.sum(qb0 * k0_val + qb1 * k1_val);
+            let dot_dvb = subgroup.sum(dob0 * v0_val + dob1 * v1_val);
+            if (ks_pos <= tb) {
+                let pb = math.exp[f32](dot_qkb * scale - lse_b);
+                let dsb = pb * (dot_dvb - db_val) * scale;
+                acc_b0 += dsb * k0_val;
+                acc_b1 += dsb * k1_val;
+            }
+        }
+        workgroup.barrier();
+        k0 += 16;
+    }
+
+    if (i0 < hd) { dq[qa_off + i0] = acc_a0; dq[qb_off + i0] = acc_b0; }
+    if (i1 < hd) { dq[qa_off + i1] = acc_a1; dq[qb_off + i1] = acc_b1; }
+}
+
+/// SRAM-tiled FlashAttention-2 backward (dK & dV): 8 keys per 128-thread workgroup
+/// (4 SIMD-groups x 2 keys/SG), cooperatively caching 16x64 Q/dO blocks in SRAM.
+/// Requires `(seq_len % 8) == 0` and `hd <= 64`.
+/// Launch: groups = (B * H * (seq_len / 8), 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_causal_attn_bwd_dkv_tiled(
+    q: []f32, k: []f32, v: []f32, dout: []f32, lse_buf: []f32, d_buf: []f32,
+    dk: []mut f32, dv: []mut f32,
+    batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+) {
+    @workgroup var sq: [1024]f32; // 16 x 64
+    @workgroup var sdo: [1024]f32; // 16 x 64
+    @workgroup var slse: [16]f32;
+    @workgroup var sd: [16]f32;
+
+    let n_kb = seq_len >> 3;
+    let gid = workgroup.id_x();
+    if (gid >= batch_size * n_heads * n_kb) { return; }
+    let kb_idx = gid % n_kb;
+    let bh = gid / n_kb;
+    let h = bh % n_heads;
+    let b = bh / n_heads;
+
+    let tid = workgroup.local_index();
+    let sg = tid >> 5;
+    let lane = tid & 31;
+    let d_model = n_heads * hd;
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+
+    let s_base = kb_idx << 3;
+    let sa = s_base + sg * 2;
+    let sb = sa + 1;
+    let ka_off = (b * seq_len + sa) * d_model + h * hd;
+    let kb_off = (b * seq_len + sb) * d_model + h * hd;
+
+    let i0 = lane;
+    let i1 = lane + 32;
+    let ka0: f32 = if (i0 < hd) k[ka_off + i0] else 0.0;
+    let ka1: f32 = if (i1 < hd) k[ka_off + i1] else 0.0;
+    let va0: f32 = if (i0 < hd) v[ka_off + i0] else 0.0;
+    let va1: f32 = if (i1 < hd) v[ka_off + i1] else 0.0;
+
+    let kb0: f32 = if (i0 < hd) k[kb_off + i0] else 0.0;
+    let kb1: f32 = if (i1 < hd) k[kb_off + i1] else 0.0;
+    let vb0: f32 = if (i0 < hd) v[kb_off + i0] else 0.0;
+    let vb1: f32 = if (i1 < hd) v[kb_off + i1] else 0.0;
+
+    var aka0: f32 = 0.0; var aka1: f32 = 0.0;
+    var ava0: f32 = 0.0; var ava1: f32 = 0.0;
+    var akb0: f32 = 0.0; var akb1: f32 = 0.0;
+    var avb0: f32 = 0.0; var avb1: f32 = 0.0;
+
+    var q0 = s_base;
+    while (q0 < seq_len) {
+        var idx = tid;
+        while (idx < 1024) {
+            let qr = idx >> 6;
+            let qc = idx & 63;
+            let qs_pos = q0 + qr;
+            if (qs_pos < seq_len && qc < hd) {
+                let goff = (b * seq_len + qs_pos) * d_model + h * hd + qc;
+                sq[idx] = q[goff];
+                sdo[idx] = dout[goff];
+            } else {
+                sq[idx] = 0.0;
+                sdo[idx] = 0.0;
+            }
+            idx += 128;
+        }
+        if (tid < 16) {
+            let qs_pos = q0 + tid;
+            if (qs_pos < seq_len) {
+                slse[tid] = lse_buf[bh * seq_len + qs_pos];
+                sd[tid] = d_buf[bh * seq_len + qs_pos];
+            } else {
+                slse[tid] = 0.0;
+                sd[tid] = 0.0;
+            }
+        }
+        workgroup.barrier();
+
+        let blk_n = if (q0 + 16 <= seq_len) 16 as usize else (seq_len - q0);
+        for (qr in 0..blk_n) {
+            let qs_pos = q0 + qr;
+            let sbase = qr << 6;
+            let q0_val = sq[sbase + i0];
+            let q1_val = sq[sbase + i1];
+            let do0_val = sdo[sbase + i0];
+            let do1_val = sdo[sbase + i1];
+            let lse = slse[qr];
+            let d_val = sd[qr];
+
+            let dot_qka = subgroup.sum(q0_val * ka0 + q1_val * ka1);
+            let dot_dva = subgroup.sum(do0_val * va0 + do1_val * va1);
+            if (qs_pos >= sa) {
+                let pa = math.exp[f32](dot_qka * scale - lse);
+                let dsa = pa * (dot_dva - d_val) * scale;
+                aka0 += dsa * q0_val;
+                aka1 += dsa * q1_val;
+                ava0 += pa * do0_val;
+                ava1 += pa * do1_val;
+            }
+
+            let dot_qkb = subgroup.sum(q0_val * kb0 + q1_val * kb1);
+            let dot_dvb = subgroup.sum(do0_val * vb0 + do1_val * vb1);
+            if (qs_pos >= sb) {
+                let pb = math.exp[f32](dot_qkb * scale - lse);
+                let dsb = pb * (dot_dvb - d_val) * scale;
+                akb0 += dsb * q0_val;
+                akb1 += dsb * q1_val;
+                avb0 += pb * do0_val;
+                avb1 += pb * do1_val;
+            }
+        }
+        workgroup.barrier();
+        q0 += 16;
+    }
+
+    if (i0 < hd) {
+        dk[ka_off + i0] = aka0; dv[ka_off + i0] = ava0;
+        dk[kb_off + i0] = akb0; dv[kb_off + i0] = avb0;
+    }
+    if (i1 < hd) {
+        dk[ka_off + i1] = aka1; dv[ka_off + i1] = ava1;
+        dk[kb_off + i1] = akb1; dv[kb_off + i1] = avb1;
+    }
+}
+
 // ============================================================================
 // 7. SwiGLU Forward & Fused Backward
 // ============================================================================
@@ -660,17 +1032,48 @@ pub kernel fn nn_sum_sq_partial(src: []f32, partial: []mut f32, n: usize, out_of
     if (tid == 0) { partial[out_offset + workgroup.id_x()] = s; }
 }
 
-/// Fused AdamW parameter update with optional grad-clip scale and decoupled weight decay.
+/// Finalizes global L2 gradient norm & clip scale on-device from `partial[0..n]`.
+/// Writes `out_norm_scale[0] = pre_norm` and `out_norm_scale[1] = grad_scale`.
+/// Launch: groups = (1, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_grad_scale_from_partials(
+    partial: []f32, out_norm_scale: []mut f32,
+    n: usize, max_grad_norm: f32,
+) {
+    let tid = workgroup.local_index();
+    var acc: f32 = 0.0;
+    var i = tid;
+    while (i < n) {
+        acc += partial[i];
+        i += NN_WG_SIZE;
+    }
+    let total = workgroup.sum(acc);
+    if (tid == 0) {
+        let pre_norm = math.sqrt[f32](total);
+        var scale: f32 = 1.0;
+        if (max_grad_norm > 0.0 && pre_norm > max_grad_norm && pre_norm > 0.0) {
+            scale = max_grad_norm / pre_norm;
+        }
+        out_norm_scale[0] = pre_norm;
+        out_norm_scale[1] = scale;
+    }
+}
+
+/// Fused AdamW parameter update reading `grad_scale` from device buffer `norm_scale[1]`.
+/// Enables zero-sync grad-clipping + AdamW inside a single `gpu.Batch`.
 /// Launch: groups = ((n + 127) / 128, 1, 1), workgroup = (128, 1, 1).
 @device(metal)
 @workgroup_size(128, 4)
 pub kernel fn nn_adamw_step(
     param: []mut f32, grad: []f32, m_buf: []mut f32, v_buf: []mut f32,
+    norm_scale: []f32,
     n: usize, lr: f32, beta1: f32, beta2: f32,
-    inv_bc1: f32, inv_bc2: f32, eps: f32, wd: f32, grad_scale: f32,
+    inv_bc1: f32, inv_bc2: f32, eps: f32, wd: f32,
 ) {
     let i = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
     if (i >= n) { return; }
+    let grad_scale = norm_scale[1];
     let g = grad[i] * grad_scale;
     let m_new = beta1 * m_buf[i] + (1.0 - beta1) * g;
     let v_new = beta2 * v_buf[i] + (1.0 - beta2) * g * g;
