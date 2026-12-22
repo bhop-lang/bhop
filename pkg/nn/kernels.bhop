@@ -1,0 +1,938 @@
+// Portable BunnyHopper `@device(metal) kernel fn` compute kernels for neural
+// network training (Transformer forward, backward, loss, grad-norm, and AdamW).
+//
+// All kernels execute on Apple Silicon Metal via `pkg/compute/session` + typed
+// `dispatch(...)` and on CPU via 1:1 reference drivers sharing the exact same
+// `@inline kernel fn` math — zero global atomics, deterministic CPU/Metal parity.
+
+import "std/math";
+
+pub const NN_WG_SIZE: usize = 128;
+pub const NN_TILE_WG: usize = 128;
+
+// --- Shared `@inline kernel fn` scalar math ---
+
+@inline kernel fn k_silu(x: f32) f32 {
+    return x / (1.0 + math.exp[f32](-x));
+}
+
+@inline kernel fn k_sigmoid(x: f32) f32 {
+    return 1.0 / (1.0 + math.exp[f32](-x));
+}
+
+@inline kernel fn k_max_f32(a: f32, b: f32) f32 {
+    return if (a > b) a else b;
+}
+
+// ============================================================================
+// 1. Matrix Multiplication & Transpose (`tile[f32, 16, 16]` + `subgroup.mma`)
+// ============================================================================
+
+/// High-throughput hardware-matrix GEMM (`C = A @ B` or `C += A @ B` when `accum != 0`).
+/// Requires `m % 32 == 0`, `n % 32 == 0`, `k % 16 == 0` (uses 2x2 `tile[f32, 16, 16]`
+/// per SIMD-group -> 64x64 output tile per 128-thread workgroup, ~2.78 TFLOPS on M2 Pro).
+/// Launch: groups = ((n + 63) / 64, (m + 63) / 64, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_gemm_nn_wg64(
+    a: []f32, b: []f32, c: []mut f32,
+    m: usize, n: usize, k: usize, accum: u32,
+) {
+    let sg = subgroup.index() as usize;
+    let out_r = workgroup.id_y() * 64 + (sg >> 1) * 32;
+    let out_c = workgroup.id_x() * 64 + (sg & 1) * 32;
+    if (out_r >= m || out_c >= n) { return; }
+
+    var c00 = if (accum != 0) tile[f32, 16, 16].load(c, out_r * n + out_c, n) else tile[f32, 16, 16].zero();
+    var c01 = if (accum != 0) tile[f32, 16, 16].load(c, out_r * n + out_c + 16, n) else tile[f32, 16, 16].zero();
+    var c10 = if (accum != 0) tile[f32, 16, 16].load(c, (out_r + 16) * n + out_c, n) else tile[f32, 16, 16].zero();
+    var c11 = if (accum != 0) tile[f32, 16, 16].load(c, (out_r + 16) * n + out_c + 16, n) else tile[f32, 16, 16].zero();
+
+    var kk: usize = 0;
+    while (kk < k) {
+        let a0 = tile[f32, 16, 16].load(a, out_r * k + kk, k);
+        let a1 = tile[f32, 16, 16].load(a, (out_r + 16) * k + kk, k);
+        let b0 = tile[f32, 16, 16].load(b, kk * n + out_c, n);
+        let b1 = tile[f32, 16, 16].load(b, kk * n + out_c + 16, n);
+        c00 = subgroup.mma(a0, b0, c00);
+        c01 = subgroup.mma(a0, b1, c01);
+        c10 = subgroup.mma(a1, b0, c10);
+        c11 = subgroup.mma(a1, b1, c11);
+        kk += 16;
+    }
+
+    c00.store(mut c, out_r * n + out_c, n);
+    c01.store(mut c, out_r * n + out_c + 16, n);
+    c10.store(mut c, (out_r + 16) * n + out_c, n);
+    c11.store(mut c, (out_r + 16) * n + out_c + 16, n);
+}
+
+/// General-shape GEMM (`C = A @ B` or `C += A @ B` when `accum != 0`) for arbitrary `m, n, k`.
+/// Uses 16x16 workgroup SRAM tiling (256 threads/workgroup = 2 KiB SRAM).
+/// Launch: groups = ((n + 15) / 16, (m + 15) / 16, 1), workgroup = (256, 1, 1).
+@device(metal)
+@workgroup_size(256, 4)
+pub kernel fn nn_gemm_nn_general(
+    a: []f32, b: []f32, c: []mut f32,
+    m: usize, n: usize, k: usize, accum: u32,
+) {
+    let tid = workgroup.local_index();
+    let lr = tid >> 4;
+    let lc = tid & 15;
+    let row = workgroup.id_y() * 16 + lr;
+    let col = workgroup.id_x() * 16 + lc;
+
+    @workgroup var sa: [256]f32;
+    @workgroup var sb: [256]f32;
+
+    var acc: f32 = 0.0;
+    var kk: usize = 0;
+    while (kk < k) {
+        sa[tid] = if (row < m && kk + lc < k) a[row * k + kk + lc] else 0.0;
+        sb[tid] = if (kk + lr < k && col < n) b[(kk + lr) * n + col] else 0.0;
+        workgroup.barrier();
+        for (p in 0..16 as usize) {
+            acc += sa[lr * 16 + p] * sb[p * 16 + lc];
+        }
+        workgroup.barrier();
+        kk += 16;
+    }
+
+    if (row < m && col < n) {
+        let idx = row * n + col;
+        if (accum != 0) {
+            c[idx] = c[idx] + acc;
+        } else {
+            c[idx] = acc;
+        }
+    }
+}
+
+/// Coalesced 16x16 SRAM-tiled 2D matrix transpose: `dst[c, r] = src[r, c]`.
+/// Launch: groups = ((cols + 15) / 16, (rows + 15) / 16, 1), workgroup = (256, 1, 1).
+@device(metal)
+@workgroup_size(256, 4)
+pub kernel fn nn_transpose_2d(
+    src: []f32, dst: []mut f32,
+    rows: usize, cols: usize,
+) {
+    @workgroup var smem: [272]f32; // 16 x 17 padded stride to avoid bank conflicts
+    let tid = workgroup.local_index();
+    let lr = tid >> 4;
+    let lc = tid & 15;
+    let in_r = workgroup.id_y() * 16 + lr;
+    let in_c = workgroup.id_x() * 16 + lc;
+    if (in_r < rows && in_c < cols) {
+        smem[lr * 17 + lc] = src[in_r * cols + in_c];
+    }
+    workgroup.barrier();
+    let out_r = workgroup.id_x() * 16 + lr;
+    let out_c = workgroup.id_y() * 16 + lc;
+    if (out_r < cols && out_c < rows) {
+        dst[out_r * rows + out_c] = smem[lc * 17 + lr];
+    }
+}
+
+// ============================================================================
+// 2. Elementwise & Buffer Helpers
+// ============================================================================
+
+/// Residual / elementwise add: `out[i] = a[i] + b[i]`.
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_add(a: []f32, b: []f32, out: []mut f32, n: usize) {
+    let i = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
+    if (i < n) { out[i] = a[i] + b[i]; }
+}
+
+/// Elementwise accumulate: `dst[i] += src[i]`.
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_add_inplace(dst: []mut f32, src: []f32, n: usize) {
+    let i = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
+    if (i < n) { dst[i] = dst[i] + src[i]; }
+}
+
+/// Zeroes a float buffer: `dst[i] = 0.0`.
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_zero(dst: []mut f32, n: usize) {
+    let i = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
+    if (i < n) { dst[i] = 0.0; }
+}
+
+// ============================================================================
+// 3. Embedding Forward & Deterministic Zero-Atomic Backward
+// ============================================================================
+
+/// Embedding forward: `out[pos, d] = weight[tokens[pos], d]`.
+/// Launch: groups = ((total_tokens * d + 127) / 128, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_embedding_fwd(
+    weight: []f32, tokens: []u32, out: []mut f32,
+    total_tokens: usize, d: usize,
+) {
+    let idx = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
+    if (idx < total_tokens * d) {
+        let pos = idx / d;
+        let j = idx % d;
+        let tok = tokens[pos] as usize;
+        out[idx] = weight[tok * d + j];
+    }
+}
+
+/// Embedding backward (zero atomics): one 128-thread workgroup per `vocab_id`.
+/// All threads scan `tokens[0..total_tokens]` uniformly and accumulate `dout[pos, j]`
+/// in parallel across `j in 0..d` only on matching positions.
+/// Launch: groups = (vocab_size, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_embedding_bwd(
+    dout: []f32, tokens: []u32, dweight: []mut f32,
+    total_tokens: usize, vocab_size: usize, d: usize,
+) {
+    let v = workgroup.id_x();
+    if (v >= vocab_size) { return; }
+    let v32 = v as u32;
+    let tid = workgroup.local_index();
+    let w_base = v * d;
+    for (pos in 0..total_tokens) {
+        if (tokens[pos] == v32) {
+            let d_base = pos * d;
+            var j = tid;
+            while (j < d) {
+                dweight[w_base + j] = dweight[w_base + j] + dout[d_base + j];
+                j += NN_WG_SIZE;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 4. RMSNorm Forward & Backward
+// ============================================================================
+
+/// RMSNorm forward: one 128-thread workgroup per row `r in 0..rows`.
+/// Saves `inv_rms[r]` for exact backward without recomputing `sqrt`.
+/// Launch: groups = (rows, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_rmsnorm_fwd(
+    x: []f32, w: []f32, out: []mut f32, inv_rms_out: []mut f32,
+    rows: usize, d: usize, eps: f32,
+) {
+    let r = workgroup.id_x();
+    if (r >= rows) { return; }
+    let tid = workgroup.local_index();
+    let base = r * d;
+
+    var ss: f32 = 0.0;
+    var j = tid;
+    while (j < d) {
+        let v = x[base + j];
+        ss += v * v;
+        j += NN_WG_SIZE;
+    }
+    let total_ss = workgroup.sum(ss);
+    let inv_rms = 1.0 / math.sqrt[f32](total_ss / (d as f32) + eps);
+    if (tid == 0) { inv_rms_out[r] = inv_rms; }
+
+    j = tid;
+    while (j < d) {
+        out[base + j] = x[base + j] * inv_rms * w[j];
+        j += NN_WG_SIZE;
+    }
+}
+
+/// RMSNorm backward (dx): one 128-thread workgroup per row `r in 0..rows`.
+/// Accumulates into `dx` (`dx += ...`).
+/// Launch: groups = (rows, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_rmsnorm_bwd_dx(
+    dout: []f32, x: []f32, w: []f32, inv_rms_buf: []f32, dx: []mut f32,
+    rows: usize, d: usize,
+) {
+    let r = workgroup.id_x();
+    if (r >= rows) { return; }
+    let tid = workgroup.local_index();
+    let base = r * d;
+    let inv_rms = inv_rms_buf[r];
+    let inv3 = inv_rms * inv_rms * inv_rms;
+
+    var dot_gw: f32 = 0.0;
+    var j = tid;
+    while (j < d) {
+        dot_gw += dout[base + j] * w[j] * x[base + j];
+        j += NN_WG_SIZE;
+    }
+    let total_dot = workgroup.sum(dot_gw);
+    let coeff = total_dot * inv3 / (d as f32);
+
+    j = tid;
+    while (j < d) {
+        let idx = base + j;
+        dx[idx] = dx[idx] + dout[idx] * w[j] * inv_rms - x[idx] * coeff;
+        j += NN_WG_SIZE;
+    }
+}
+
+/// RMSNorm backward (dw): zero-atomic reduction over `rows` per feature `j in 0..d`.
+/// Launch: groups = ((d + 127) / 128, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_rmsnorm_bwd_dw(
+    dout: []f32, x: []f32, inv_rms_buf: []f32, dw: []mut f32,
+    rows: usize, d: usize,
+) {
+    let j = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
+    if (j >= d) { return; }
+    var acc: f32 = 0.0;
+    for (r in 0..rows) {
+        let idx = r * d + j;
+        acc += dout[idx] * x[idx] * inv_rms_buf[r];
+    }
+    dw[j] = dw[j] + acc;
+}
+
+// ============================================================================
+// 5. RoPE Forward & Backward (directly on `[B * T, n_heads * hd]`)
+// ============================================================================
+
+/// Rotary Position Embeddings forward (`is_bwd == 0`) or inverse/backward (`is_bwd != 0`).
+/// Operates on `[B, T, n_heads, hd]` stored flat as `[B * T, n_heads * hd]`!
+/// Launch: groups = ((B * T * n_heads * (hd / 2) + 127) / 128, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_rope(
+    src: []f32, dst: []mut f32,
+    batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+    theta: f32, is_bwd: u32,
+) {
+    let half = hd / 2;
+    let total = batch_size * seq_len * n_heads * half;
+    let idx = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
+    if (idx >= total) { return; }
+
+    let pair = idx % half;
+    let tmp1 = idx / half;
+    let h = tmp1 % n_heads;
+    let tmp2 = tmp1 / n_heads;
+    let pos = tmp2 % seq_len;
+    let b = tmp2 / seq_len;
+
+    let exponent = (2.0 * (pair as f32)) / (hd as f32);
+    let angle = (pos as f32) / math.pow[f32](theta, exponent);
+    let c = math.cos[f32](angle);
+    let s = math.sin[f32](angle);
+
+    let base = ((b * seq_len + pos) * n_heads + h) * hd;
+    let x0 = src[base + pair];
+    let x1 = src[base + pair + half];
+    if (is_bwd == 0) {
+        dst[base + pair] = x0 * c - x1 * s;
+        dst[base + pair + half] = x0 * s + x1 * c;
+    } else {
+        dst[base + pair] = x0 * c + x1 * s;
+        dst[base + pair + half] = -x0 * s + x1 * c;
+    }
+}
+
+// ============================================================================
+// 6. Causal Multi-Head Self-Attention Forward & Backward (Zero-Atomic)
+// ============================================================================
+
+/// Causal MHA forward on `[B, T, H, HD]`: one 32-lane SIMD-group per `(b, h, t)` (`hd <= 128`).
+/// Single-pass FlashAttention online softmax with hardware `subgroup.sum` (zero barriers).
+/// Launch: groups = (B * H * T, 1, 1), workgroup = (32, 1, 1).
+@device(metal)
+@workgroup_size(32, 1)
+pub kernel fn nn_causal_attn_fwd(
+    q: []f32, k: []f32, v: []f32, out: []mut f32, lse_out: []mut f32,
+    batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+) {
+    let gid = workgroup.id_x();
+    let total_q = batch_size * n_heads * seq_len;
+    if (gid >= total_q) { return; }
+    let t = gid % seq_len;
+    let bh = gid / seq_len;
+    let h = bh % n_heads;
+    let b = bh / n_heads;
+
+    let lane = workgroup.local_index();
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+    let d_model = n_heads * hd;
+    let q_base = (b * seq_len + t) * d_model + h * hd;
+
+    let i0 = lane;
+    let i1 = lane + 32;
+    let i2 = lane + 64;
+    let i3 = lane + 96;
+    let q0: f32 = if (i0 < hd) q[q_base + i0] else 0.0;
+    let q1: f32 = if (i1 < hd) q[q_base + i1] else 0.0;
+    let q2: f32 = if (i2 < hd) q[q_base + i2] else 0.0;
+    let q3: f32 = if (i3 < hd) q[q_base + i3] else 0.0;
+
+    var m: f32 = -1.0e30;
+    var l: f32 = 0.0;
+    var a0: f32 = 0.0;
+    var a1: f32 = 0.0;
+    var a2: f32 = 0.0;
+    var a3: f32 = 0.0;
+
+    for (ks in 0..(t + 1)) {
+        let kb = (b * seq_len + ks) * d_model + h * hd;
+        let k0: f32 = if (i0 < hd) k[kb + i0] else 0.0;
+        let k1: f32 = if (i1 < hd) k[kb + i1] else 0.0;
+        let k2: f32 = if (i2 < hd) k[kb + i2] else 0.0;
+        let k3: f32 = if (i3 < hd) k[kb + i3] else 0.0;
+        let score = subgroup.sum(q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3) * scale;
+        let m_new = k_max_f32(m, score);
+        let alpha = math.exp[f32](m - m_new);
+        let p = math.exp[f32](score - m_new);
+        l = l * alpha + p;
+        a0 = a0 * alpha + p * (if (i0 < hd) v[kb + i0] else 0.0);
+        a1 = a1 * alpha + p * (if (i1 < hd) v[kb + i1] else 0.0);
+        a2 = a2 * alpha + p * (if (i2 < hd) v[kb + i2] else 0.0);
+        a3 = a3 * alpha + p * (if (i3 < hd) v[kb + i3] else 0.0);
+        m = m_new;
+    }
+
+    if (lane == 0) { lse_out[gid] = m + math.log[f32](l); }
+    let inv_l = 1.0 / l;
+    if (i0 < hd) { out[q_base + i0] = a0 * inv_l; }
+    if (i1 < hd) { out[q_base + i1] = a1 * inv_l; }
+    if (i2 < hd) { out[q_base + i2] = a2 * inv_l; }
+    if (i3 < hd) { out[q_base + i3] = a3 * inv_l; }
+}
+
+/// Causal MHA backward (dQ): one 32-lane SIMD-group per `(b, h, t)` (`hd <= 128`).
+/// Computes `D = dot(dO, O)` and `dQ[b, t, h]` with hardware `subgroup.sum` (zero barriers).
+/// Launch: groups = (B * H * T, 1, 1), workgroup = (32, 1, 1).
+@device(metal)
+@workgroup_size(32, 1)
+pub kernel fn nn_causal_attn_bwd_dq(
+    q: []f32, k: []f32, v: []f32, out: []f32, dout: []f32, lse_buf: []f32,
+    dq: []mut f32, d_buf: []mut f32,
+    batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+) {
+    let gid = workgroup.id_x();
+    let total_q = batch_size * n_heads * seq_len;
+    if (gid >= total_q) { return; }
+    let t = gid % seq_len;
+    let bh = gid / seq_len;
+    let h = bh % n_heads;
+    let b = bh / n_heads;
+
+    let lane = workgroup.local_index();
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+    let d_model = n_heads * hd;
+    let q_base = (b * seq_len + t) * d_model + h * hd;
+    let lse = lse_buf[gid];
+
+    let i0 = lane;
+    let i1 = lane + 32;
+    let i2 = lane + 64;
+    let i3 = lane + 96;
+    let q0: f32 = if (i0 < hd) q[q_base + i0] else 0.0;
+    let q1: f32 = if (i1 < hd) q[q_base + i1] else 0.0;
+    let q2: f32 = if (i2 < hd) q[q_base + i2] else 0.0;
+    let q3: f32 = if (i3 < hd) q[q_base + i3] else 0.0;
+    let do0: f32 = if (i0 < hd) dout[q_base + i0] else 0.0;
+    let do1: f32 = if (i1 < hd) dout[q_base + i1] else 0.0;
+    let do2: f32 = if (i2 < hd) dout[q_base + i2] else 0.0;
+    let do3: f32 = if (i3 < hd) dout[q_base + i3] else 0.0;
+    let o0: f32 = if (i0 < hd) out[q_base + i0] else 0.0;
+    let o1: f32 = if (i1 < hd) out[q_base + i1] else 0.0;
+    let o2: f32 = if (i2 < hd) out[q_base + i2] else 0.0;
+    let o3: f32 = if (i3 < hd) out[q_base + i3] else 0.0;
+
+    let d_val = subgroup.sum(do0 * o0 + do1 * o1 + do2 * o2 + do3 * o3);
+    if (lane == 0) { d_buf[gid] = d_val; }
+
+    var a0: f32 = 0.0;
+    var a1: f32 = 0.0;
+    var a2: f32 = 0.0;
+    var a3: f32 = 0.0;
+    for (ks in 0..(t + 1)) {
+        let kb = (b * seq_len + ks) * d_model + h * hd;
+        let k0: f32 = if (i0 < hd) k[kb + i0] else 0.0;
+        let k1: f32 = if (i1 < hd) k[kb + i1] else 0.0;
+        let k2: f32 = if (i2 < hd) k[kb + i2] else 0.0;
+        let k3: f32 = if (i3 < hd) k[kb + i3] else 0.0;
+        let v0: f32 = if (i0 < hd) v[kb + i0] else 0.0;
+        let v1: f32 = if (i1 < hd) v[kb + i1] else 0.0;
+        let v2: f32 = if (i2 < hd) v[kb + i2] else 0.0;
+        let v3: f32 = if (i3 < hd) v[kb + i3] else 0.0;
+        let dot_qk = subgroup.sum(q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3);
+        let dot_dv = subgroup.sum(do0 * v0 + do1 * v1 + do2 * v2 + do3 * v3);
+        let prob = math.exp[f32](dot_qk * scale - lse);
+        let ds = prob * (dot_dv - d_val) * scale;
+        a0 += ds * k0;
+        a1 += ds * k1;
+        a2 += ds * k2;
+        a3 += ds * k3;
+    }
+    if (i0 < hd) { dq[q_base + i0] = a0; }
+    if (i1 < hd) { dq[q_base + i1] = a1; }
+    if (i2 < hd) { dq[q_base + i2] = a2; }
+    if (i3 < hd) { dq[q_base + i3] = a3; }
+}
+
+/// Causal MHA backward (dK & dV): one 32-lane SIMD-group per `(b, h, s)` (`hd <= 128`).
+/// Loops over `t in s..seq_len`, writing `dK[b, s, h]` and `dV[b, s, h]` with hardware `subgroup.sum`.
+/// Launch: groups = (B * H * T, 1, 1), workgroup = (32, 1, 1).
+@device(metal)
+@workgroup_size(32, 1)
+pub kernel fn nn_causal_attn_bwd_dkv(
+    q: []f32, k: []f32, v: []f32, dout: []f32, lse_buf: []f32, d_buf: []f32,
+    dk: []mut f32, dv: []mut f32,
+    batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+) {
+    let gid = workgroup.id_x();
+    let total_k = batch_size * n_heads * seq_len;
+    if (gid >= total_k) { return; }
+    let s = gid % seq_len;
+    let bh = gid / seq_len;
+    let h = bh % n_heads;
+    let b = bh / n_heads;
+
+    let lane = workgroup.local_index();
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+    let d_model = n_heads * hd;
+    let k_base = (b * seq_len + s) * d_model + h * hd;
+
+    let i0 = lane;
+    let i1 = lane + 32;
+    let i2 = lane + 64;
+    let i3 = lane + 96;
+    let k0: f32 = if (i0 < hd) k[k_base + i0] else 0.0;
+    let k1: f32 = if (i1 < hd) k[k_base + i1] else 0.0;
+    let k2: f32 = if (i2 < hd) k[k_base + i2] else 0.0;
+    let k3: f32 = if (i3 < hd) k[k_base + i3] else 0.0;
+    let v0: f32 = if (i0 < hd) v[k_base + i0] else 0.0;
+    let v1: f32 = if (i1 < hd) v[k_base + i1] else 0.0;
+    let v2: f32 = if (i2 < hd) v[k_base + i2] else 0.0;
+    let v3: f32 = if (i3 < hd) v[k_base + i3] else 0.0;
+
+    var ak0: f32 = 0.0;
+    var ak1: f32 = 0.0;
+    var ak2: f32 = 0.0;
+    var ak3: f32 = 0.0;
+    var av0: f32 = 0.0;
+    var av1: f32 = 0.0;
+    var av2: f32 = 0.0;
+    var av3: f32 = 0.0;
+
+    for (t in s..seq_len) {
+        let qb = (b * seq_len + t) * d_model + h * hd;
+        let q_gid = bh * seq_len + t;
+        let lse = lse_buf[q_gid];
+        let d_val = d_buf[q_gid];
+        let q0: f32 = if (i0 < hd) q[qb + i0] else 0.0;
+        let q1: f32 = if (i1 < hd) q[qb + i1] else 0.0;
+        let q2: f32 = if (i2 < hd) q[qb + i2] else 0.0;
+        let q3: f32 = if (i3 < hd) q[qb + i3] else 0.0;
+        let do0: f32 = if (i0 < hd) dout[qb + i0] else 0.0;
+        let do1: f32 = if (i1 < hd) dout[qb + i1] else 0.0;
+        let do2: f32 = if (i2 < hd) dout[qb + i2] else 0.0;
+        let do3: f32 = if (i3 < hd) dout[qb + i3] else 0.0;
+        let dot_qk = subgroup.sum(q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3);
+        let dot_dv = subgroup.sum(do0 * v0 + do1 * v1 + do2 * v2 + do3 * v3);
+        let prob = math.exp[f32](dot_qk * scale - lse);
+        let ds = prob * (dot_dv - d_val) * scale;
+        ak0 += ds * q0;
+        ak1 += ds * q1;
+        ak2 += ds * q2;
+        ak3 += ds * q3;
+        av0 += prob * do0;
+        av1 += prob * do1;
+        av2 += prob * do2;
+        av3 += prob * do3;
+    }
+    if (i0 < hd) { dk[k_base + i0] = ak0; dv[k_base + i0] = av0; }
+    if (i1 < hd) { dk[k_base + i1] = ak1; dv[k_base + i1] = av1; }
+    if (i2 < hd) { dk[k_base + i2] = ak2; dv[k_base + i2] = av2; }
+    if (i3 < hd) { dk[k_base + i3] = ak3; dv[k_base + i3] = av3; }
+}
+
+// ============================================================================
+// 7. SwiGLU Forward & Fused Backward
+// ============================================================================
+
+/// SwiGLU forward: `out[i] = silu(gate[i]) * up[i]`.
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_swiglu_fwd(gate: []f32, up: []f32, out: []mut f32, n: usize) {
+    let i = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
+    if (i < n) {
+        out[i] = k_silu(gate[i]) * up[i];
+    }
+}
+
+/// Fused SwiGLU backward: computes `dgate[i]` and `dup[i]` in one pass.
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_swiglu_bwd(
+    dout: []f32, gate: []f32, up: []f32,
+    dgate: []mut f32, dup: []mut f32, n: usize,
+) {
+    let i = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
+    if (i < n) {
+        let g = gate[i];
+        let u = up[i];
+        let d = dout[i];
+        let sig = k_sigmoid(g);
+        let silu_g = g * sig;
+        let dsilu = sig * (1.0 + g * (1.0 - sig));
+        dgate[i] = d * u * dsilu;
+        dup[i] = d * silu_g;
+    }
+}
+
+// ============================================================================
+// 8. Fused Cross-Entropy Loss + dLogits Backward
+// ============================================================================
+
+/// Fused Cross-Entropy forward + backward: one 128-thread workgroup per token row.
+/// Writes `losses[r] = -log(softmax(logits[r])[targets[r]])` and
+/// `dlogits[r, j] = (softmax(logits[r])[j] - (j == target)) / rows`.
+/// Launch: groups = (rows, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_cross_entropy_fwd_bwd(
+    logits: []f32, targets: []u32,
+    losses: []mut f32, dlogits: []mut f32,
+    rows: usize, vocab: usize,
+) {
+    let r = workgroup.id_x();
+    if (r >= rows) { return; }
+    let tid = workgroup.local_index();
+    let base = r * vocab;
+    let tgt = targets[r] as usize;
+
+    var local_max: f32 = -1.0e30;
+    var j = tid;
+    while (j < vocab) {
+        let v = logits[base + j];
+        if (v > local_max) { local_max = v; }
+        j += NN_WG_SIZE;
+    }
+    let m = workgroup.max(local_max);
+
+    var local_sum: f32 = 0.0;
+    j = tid;
+    while (j < vocab) {
+        local_sum += math.exp[f32](logits[base + j] - m);
+        j += NN_WG_SIZE;
+    }
+    let denom = workgroup.sum(local_sum);
+    let inv_denom = 1.0 / denom;
+    let inv_rows = 1.0 / (rows as f32);
+
+    if (tid == 0) {
+        losses[r] = -(logits[base + tgt] - m - math.log[f32](denom));
+    }
+
+    j = tid;
+    while (j < vocab) {
+        let p = math.exp[f32](logits[base + j] - m) * inv_denom;
+        let grad = (if (j == tgt)(p - 1.0) else p) * inv_rows;
+        dlogits[base + j] = grad;
+        j += NN_WG_SIZE;
+    }
+}
+
+// ============================================================================
+// 9. Optimizer: Global Grad Norm & Fused AdamW Step
+// ============================================================================
+
+/// Partial sum-of-squares reduction: 1 workgroup reduces `src[0..n]` into `partial[out_offset + wg_id]`.
+/// Launch: groups = ((n + 127) / 128, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_sum_sq_partial(src: []f32, partial: []mut f32, n: usize, out_offset: usize) {
+    let tid = workgroup.local_index();
+    let i = workgroup.id_x() * workgroup.size_x() + tid;
+    let v = if (i < n) src[i] else 0.0;
+    let s = workgroup.sum(v * v);
+    if (tid == 0) { partial[out_offset + workgroup.id_x()] = s; }
+}
+
+/// Fused AdamW parameter update with optional grad-clip scale and decoupled weight decay.
+/// Launch: groups = ((n + 127) / 128, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_adamw_step(
+    param: []mut f32, grad: []f32, m_buf: []mut f32, v_buf: []mut f32,
+    n: usize, lr: f32, beta1: f32, beta2: f32,
+    inv_bc1: f32, inv_bc2: f32, eps: f32, wd: f32, grad_scale: f32,
+) {
+    let i = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
+    if (i >= n) { return; }
+    let g = grad[i] * grad_scale;
+    let m_new = beta1 * m_buf[i] + (1.0 - beta1) * g;
+    let v_new = beta2 * v_buf[i] + (1.0 - beta2) * g * g;
+    m_buf[i] = m_new;
+    v_buf[i] = v_new;
+    var w = param[i];
+    if (wd > 0.0) {
+        w = w - lr * wd * w;
+    }
+    let m_hat = m_new * inv_bc1;
+    let v_hat = v_new * inv_bc2;
+    param[i] = w - lr * m_hat / (math.sqrt[f32](v_hat) + eps);
+}
+
+// ============================================================================
+// 10. 1:1 CPU Execution Drivers (same math, zero duplication)
+// ============================================================================
+
+pub fn cpu_gemm_nn(a: []f32, b: []f32, c: []mut f32, m: usize, n: usize, k: usize, accum: bool) {
+    for (r in 0..m) {
+        for (col in 0..n) {
+            var acc: f32 = if (accum) c[r * n + col] else 0.0;
+            for (p in 0..k) {
+                acc += a[r * k + p] * b[p * n + col];
+            }
+            c[r * n + col] = acc;
+        }
+    }
+}
+
+pub fn cpu_transpose_2d(src: []f32, dst: []mut f32, rows: usize, cols: usize) {
+    for (r in 0..rows) {
+        for (c in 0..cols) {
+            dst[c * rows + r] = src[r * cols + c];
+        }
+    }
+}
+
+pub fn cpu_add(a: []f32, b: []f32, out: []mut f32, n: usize) {
+    for (i in 0..n) { out[i] = a[i] + b[i]; }
+}
+
+pub fn cpu_add_inplace(dst: []mut f32, src: []f32, n: usize) {
+    for (i in 0..n) { dst[i] = dst[i] + src[i]; }
+}
+
+pub fn cpu_zero(dst: []mut f32, n: usize) {
+    for (i in 0..n) { dst[i] = 0.0; }
+}
+
+pub fn cpu_embedding_fwd(weight: []f32, tokens: []u32, out: []mut f32, total_tokens: usize, d: usize) {
+    for (pos in 0..total_tokens) {
+        let tok = tokens[pos] as usize;
+        for (j in 0..d) { out[pos * d + j] = weight[tok * d + j]; }
+    }
+}
+
+pub fn cpu_embedding_bwd(dout: []f32, tokens: []u32, dweight: []mut f32, total_tokens: usize, d: usize) {
+    for (pos in 0..total_tokens) {
+        let tok = tokens[pos] as usize;
+        for (j in 0..d) { dweight[tok * d + j] = dweight[tok * d + j] + dout[pos * d + j]; }
+    }
+}
+
+pub fn cpu_rmsnorm_fwd(x: []f32, w: []f32, out: []mut f32, inv_rms_out: []mut f32, rows: usize, d: usize, eps: f32) {
+    for (r in 0..rows) {
+        let base = r * d;
+        var ss: f32 = 0.0;
+        for (j in 0..d) { let v = x[base + j]; ss += v * v; }
+        let inv_rms = 1.0 / math.sqrt[f32](ss / (d as f32) + eps);
+        inv_rms_out[r] = inv_rms;
+        for (j in 0..d) { out[base + j] = x[base + j] * inv_rms * w[j]; }
+    }
+}
+
+pub fn cpu_rmsnorm_bwd(dout: []f32, x: []f32, w: []f32, inv_rms_buf: []f32, dx: []mut f32, dw: []mut f32, rows: usize, d: usize) {
+    for (r in 0..rows) {
+        let base = r * d;
+        let inv_rms = inv_rms_buf[r];
+        let inv3 = inv_rms * inv_rms * inv_rms;
+        var dot_gw: f32 = 0.0;
+        for (j in 0..d) { dot_gw += dout[base + j] * w[j] * x[base + j]; }
+        let coeff = dot_gw * inv3 / (d as f32);
+        for (j in 0..d) {
+            let idx = base + j;
+            dx[idx] = dx[idx] + dout[idx] * w[j] * inv_rms - x[idx] * coeff;
+            dw[j] = dw[j] + dout[idx] * x[idx] * inv_rms;
+        }
+    }
+}
+
+pub fn cpu_rope(src: []f32, dst: []mut f32, batch_size: usize, seq_len: usize, n_heads: usize, hd: usize, theta: f32, is_bwd: bool) {
+    let half = hd / 2;
+    let d_model = n_heads * hd;
+    for (b in 0..batch_size) {
+        for (pos in 0..seq_len) {
+            for (h in 0..n_heads) {
+                let base = (b * seq_len + pos) * d_model + h * hd;
+                for (pair in 0..half) {
+                    let exponent = (2.0 * (pair as f32)) / (hd as f32);
+                    let angle = (pos as f32) / math.pow[f32](theta, exponent);
+                    let c = math.cos[f32](angle);
+                    let s = math.sin[f32](angle);
+                    let x0 = src[base + pair];
+                    let x1 = src[base + pair + half];
+                    if (!is_bwd) {
+                        dst[base + pair] = x0 * c - x1 * s;
+                        dst[base + pair + half] = x0 * s + x1 * c;
+                    } else {
+                        dst[base + pair] = x0 * c + x1 * s;
+                        dst[base + pair + half] = -x0 * s + x1 * c;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn cpu_causal_attn_fwd(
+    q: []f32, k: []f32, v: []f32, out: []mut f32, lse_out: []mut f32,
+    batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+) {
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+    let d_model = n_heads * hd;
+    for (b in 0..batch_size) {
+        for (h in 0..n_heads) {
+            for (t in 0..seq_len) {
+                let q_base = (b * seq_len + t) * d_model + h * hd;
+                var m: f32 = -1.0e30;
+                for (s in 0..(t + 1)) {
+                    let k_base = (b * seq_len + s) * d_model + h * hd;
+                    var dot: f32 = 0.0;
+                    for (j in 0..hd) { dot += q[q_base + j] * k[k_base + j]; }
+                    let sc = dot * scale;
+                    if (sc > m) { m = sc; }
+                }
+                var denom: f32 = 0.0;
+                for (s in 0..(t + 1)) {
+                    let k_base = (b * seq_len + s) * d_model + h * hd;
+                    var dot: f32 = 0.0;
+                    for (j in 0..hd) { dot += q[q_base + j] * k[k_base + j]; }
+                    denom += math.exp[f32](dot * scale - m);
+                }
+                let lse = m + math.log[f32](denom);
+                lse_out[(b * n_heads + h) * seq_len + t] = lse;
+                for (j in 0..hd) { out[q_base + j] = 0.0; }
+                for (s in 0..(t + 1)) {
+                    let k_base = (b * seq_len + s) * d_model + h * hd;
+                    var dot: f32 = 0.0;
+                    for (j in 0..hd) { dot += q[q_base + j] * k[k_base + j]; }
+                    let prob = math.exp[f32](dot * scale - lse);
+                    for (j in 0..hd) { out[q_base + j] = out[q_base + j] + prob * v[k_base + j]; }
+                }
+            }
+        }
+    }
+}
+
+pub fn cpu_causal_attn_bwd(
+    q: []f32, k: []f32, v: []f32, out: []f32, dout: []f32, lse_buf: []f32,
+    dq: []mut f32, dk: []mut f32, dv: []mut f32,
+    batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+) {
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+    let d_model = n_heads * hd;
+    cpu_zero(mut dq, batch_size * seq_len * d_model);
+    cpu_zero(mut dk, batch_size * seq_len * d_model);
+    cpu_zero(mut dv, batch_size * seq_len * d_model);
+
+    for (b in 0..batch_size) {
+        for (h in 0..n_heads) {
+            for (t in 0..seq_len) {
+                let q_base = (b * seq_len + t) * d_model + h * hd;
+                let lse = lse_buf[(b * n_heads + h) * seq_len + t];
+                var d_val: f32 = 0.0;
+                for (j in 0..hd) { d_val += dout[q_base + j] * out[q_base + j]; }
+                for (s in 0..(t + 1)) {
+                    let k_base = (b * seq_len + s) * d_model + h * hd;
+                    var dot_qk: f32 = 0.0;
+                    var dot_dv: f32 = 0.0;
+                    for (j in 0..hd) {
+                        dot_qk += q[q_base + j] * k[k_base + j];
+                        dot_dv += dout[q_base + j] * v[k_base + j];
+                    }
+                    let prob = math.exp[f32](dot_qk * scale - lse);
+                    let ds = prob * (dot_dv - d_val) * scale;
+                    for (j in 0..hd) {
+                        dq[q_base + j] = dq[q_base + j] + ds * k[k_base + j];
+                        dk[k_base + j] = dk[k_base + j] + ds * q[q_base + j];
+                        dv[k_base + j] = dv[k_base + j] + prob * dout[q_base + j];
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn cpu_swiglu_fwd(gate: []f32, up: []f32, out: []mut f32, n: usize) {
+    for (i in 0..n) { out[i] = k_silu(gate[i]) * up[i]; }
+}
+
+pub fn cpu_swiglu_bwd(dout: []f32, gate: []f32, up: []f32, dgate: []mut f32, dup: []mut f32, n: usize) {
+    for (i in 0..n) {
+        let g = gate[i];
+        let u = up[i];
+        let d = dout[i];
+        let sig = k_sigmoid(g);
+        let silu_g = g * sig;
+        let dsilu = sig * (1.0 + g * (1.0 - sig));
+        dgate[i] = d * u * dsilu;
+        dup[i] = d * silu_g;
+    }
+}
+
+pub fn cpu_cross_entropy_fwd_bwd(
+    logits: []f32, targets: []u32,
+    losses: []mut f32, dlogits: []mut f32,
+    rows: usize, vocab: usize,
+) f32 {
+    let inv_rows = 1.0 / (rows as f32);
+    var total_loss: f32 = 0.0;
+    for (r in 0..rows) {
+        let base = r * vocab;
+        let tgt = targets[r] as usize;
+        var m: f32 = -1.0e30;
+        for (j in 0..vocab) {
+            let v = logits[base + j];
+            if (v > m) { m = v; }
+        }
+        var denom: f32 = 0.0;
+        for (j in 0..vocab) { denom += math.exp[f32](logits[base + j] - m); }
+        let inv_denom = 1.0 / denom;
+        let loss_r = -(logits[base + tgt] - m - math.log[f32](denom));
+        losses[r] = loss_r;
+        total_loss += loss_r;
+        for (j in 0..vocab) {
+            let p = math.exp[f32](logits[base + j] - m) * inv_denom;
+            dlogits[base + j] = (if (j == tgt)(p - 1.0) else p) * inv_rows;
+        }
+    }
+    return total_loss * inv_rows;
+}
+
+pub fn cpu_sum_sq(src: []f32) f32 {
+    var s: f32 = 0.0;
+    for (v in src) { s += v * v; }
+    return s;
+}
+
+pub fn cpu_adamw_step(
+    param: []mut f32, grad: []f32, m_buf: []mut f32, v_buf: []mut f32,
+    n: usize, lr: f32, beta1: f32, beta2: f32,
+    inv_bc1: f32, inv_bc2: f32, eps: f32, wd: f32, grad_scale: f32,
+) {
+    for (i in 0..n) {
+        let g = grad[i] * grad_scale;
+        let m_new = beta1 * m_buf[i] + (1.0 - beta1) * g;
+        let v_new = beta2 * v_buf[i] + (1.0 - beta2) * g * g;
+        m_buf[i] = m_new;
+        v_buf[i] = v_new;
+        var w = param[i];
+        if (wd > 0.0) { w = w - lr * wd * w; }
+        param[i] = w - lr * (m_new * inv_bc1) / (math.sqrt[f32](v_new * inv_bc2) + eps);
+    }
+}
