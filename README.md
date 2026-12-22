@@ -11,6 +11,14 @@ handling, and structured concurrency—without a garbage collector.
 BunnyHopper is under active development. The compiler works today and builds real
 programs, while parts of the language and tooling are still evolving.
 
+**Nightly builds:** Prebuilt `bhopc` binaries and source snapshots are published
+daily in [bhop-lang/nightlies](https://github.com/bhop-lang/nightlies/releases/latest)
+([macOS ARM64](https://github.com/bhop-lang/nightlies/releases/latest/download/bhopc-macos-arm64.tar.gz)
+· [Linux x86-64](https://github.com/bhop-lang/nightlies/releases/latest/download/bhopc-linux-x86_64.tar.gz)
+· [Linux ARM64](https://github.com/bhop-lang/nightlies/releases/latest/download/bhopc-linux-arm64.tar.gz)
+· [Source](https://github.com/bhop-lang/nightlies/releases/latest/download/bhop-src.tar.gz)
+— signed and attested; see [verification instructions](https://github.com/bhop-lang/nightlies#verify-downloads)).
+
 ## At a glance
 
 Measured on Apple Silicon (macOS ARM64), comparing BunnyHopper's self-hosted
