@@ -326,6 +326,33 @@ kernel fn reduce_tile(src: []f32, out: []mut f32, grid: (usize, usize)) {
     prove static upper bounds on `workgroup.local_index()`, `subgroup.index()`,
     and `workgroup.subgroup_count()`.
   - On CPU targets, `@workgroup_size` has no effect on execution.
+- **Explicit device compilation (`@device`)**: a non-generic `kernel fn`
+  declaration may carry `@device` or `@device(metal, ptx, ...)` (listing one or
+  more of `metal`, `ptx`, `d3d12`, `ane`) to explicitly opt into device code
+  generation without duplicating the kernel name in `bhop.manifest`.
+  - Bare `@device` selects the target OS's default GPU backend (`metal` on
+    macOS, `ptx` on Linux, `d3d12` on Windows). A backend list compiles the
+    kernel when any listed backend matches the target OS's default or an
+    explicit `--kernel-target` flag; unlisted backends are not emitted.
+  - A `kernel fn` without `@device` (and without a manifest `kernel` entry)
+    compiles for CPU only.
+  - Placing `@device` on a non-kernel `fn`, a `kernel? fn`, or a generic
+    `kernel fn` is rejected with `misplaced-attribute`; unknown target names
+    are rejected with `invalid-attribute-argument`.
+- **Typed kernel dispatch (`dispatch`)**: the predeclared builtin
+  `dispatch(mut encoder, kernel_fn, groups, workgroup, args...)` statically
+  checks and lowers a device kernel launch without magic package names:
+  - `encoder` must be a mutable struct implementing
+    `encode_dispatch(mut self, name: str, bufs: []B, args: []u8, groups: [3]u32, workgroup: [3]u32)`.
+  - `kernel_fn` must be a non-generic `kernel fn` returning `void`.
+  - `groups` and `workgroup` must have type `[3]u32`.
+  - Each `[]T` / `[]mut T` parameter of `kernel_fn` accepts a raw binding `B`
+    or a typed buffer struct implementing `bind(self) B` whose type argument
+    matches `T`. Mutable slice parameters (`[]mut T`) require `mut` at the call
+    site and obey BunnyHopper's argument overlap rules.
+  - Scalar parameters are type-checked in declaration order and automatically
+    packed into a naturally aligned `[]u8` argument block matching the device
+    kernel ABI before calling `encoder.encode_dispatch(...)`.
 - **Loop unrolling (`@unroll`)**: a `for` or `while` statement inside a
   `kernel fn` may carry `@unroll` or `@unroll(N)` where `N` is an integer
   literal in `1..64`:
