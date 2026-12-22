@@ -1,0 +1,1567 @@
+// Mixed-precision FP16-FP32 compute kernels for `pkg/nn`.
+//
+// Design:
+//   - Activations, working weights (`W_f16`), and activation gradients (`dX`)
+//     are stored in `f16` (2x memory bandwidth + 2x SRAM capacity).
+//   - Linear GEMMs (`NN`, `NT`, `TN`) use `f16 * f16 -> f32` simdgroup MMA
+//     (`tile[f16, 16, 16]` -> `tile[f32, 16, 16]`) over `+8`-padded `@workgroup`
+//     SRAM with `f16x4` vectorized loads.
+//   - Weight gradients (`dW` from `TN` GEMMs, `d_embed`, `d_rms_w`), master
+//     weights, AdamW moments, softmax/CE reductions, and global grad-norm
+//     stay in `f32` for full numerical stability.
+//   - Dynamic loss scaling (`GradScaler`) checks finiteness on-device in
+//     `nn_grad_scale_from_partials_amp` and fuses the FP32->FP16 working-weight
+//     cast directly into `nn_adamw_step_amp` (zero extra syncs or dispatches).
+
+import "std/math";
+
+const NN_F16_WG: usize = 128;
+
+// ============================================================================
+// 1. FP16-FP32 Steel SRAM GEMMs (NN, NT, TN) + General Fallbacks
+// ============================================================================
+
+/// Steel SRAM FP16 GEMM (`C (+)= A @ B`) for `A: [m, k]` (f16), `B: [k, n]` (f16) -> `C: [m, n]` (f16).
+/// Accumulates in `f32` (`tile[f32, 16, 16]`), casts to `f16` in the epilogue.
+/// Requires `m % 64 == 0`, `n % 64 == 0`, `k % 32 == 0`.
+/// Launch: groups = (n / 64, m / 64, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_gemm_nn_f16_wg64(
+    a: []f16, b: []f16, c: []mut f16,
+    m: usize, n: usize, k: usize, accum: u32,
+) {
+    @workgroup var sa: [2560]f16; // 64 x 40 (32 + 8 pad)
+    @workgroup var sb: [2304]f16; // 32 x 72 (64 + 8 pad)
+    let br = workgroup.id_y() * 64;
+    let bc = workgroup.id_x() * 64;
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let sgr = (sg >> 1) * 32;
+    let sgc = (sg & 1) * 32;
+    let out_r = br + sgr;
+    let out_c = bc + sgc;
+
+    let ar0 = tid >> 3;
+    let ac = (tid & 7) << 2;
+    let sa0 = ar0 * 40 + ac;
+    var ga0 = (br + ar0) * k + ac;
+    let a_r16 = 16 * k;
+
+    let br0 = tid >> 4;
+    let bc0 = (tid & 15) << 2;
+    let sb0 = br0 * 72 + bc0;
+    var gb0 = br0 * n + bc + bc0;
+    let b_r8 = 8 * n;
+    let b_r32 = 32 * n;
+
+    let sgr0 = sgr * 40;
+    let sgr1 = (sgr + 16) * 40;
+    let sgc1 = sgc + 16;
+
+    var c00 = if (accum != 0) tile[f16, 16, 16].load(c, out_r * n + out_c, n).cast_f32() else tile[f32, 16, 16].zero();
+    var c01 = if (accum != 0) tile[f16, 16, 16].load(c, out_r * n + out_c + 16, n).cast_f32() else tile[f32, 16, 16].zero();
+    var c10 = if (accum != 0) tile[f16, 16, 16].load(c, (out_r + 16) * n + out_c, n).cast_f32() else tile[f32, 16, 16].zero();
+    var c11 = if (accum != 0) tile[f16, 16, 16].load(c, (out_r + 16) * n + out_c + 16, n).cast_f32() else tile[f32, 16, 16].zero();
+
+    var kk: usize = 0;
+    while (kk < k) {
+        let va0 = f16x4.load(a, ga0);
+        let va1 = f16x4.load(a, ga0 + a_r16);
+        let va2 = f16x4.load(a, ga0 + a_r16 * 2);
+        let va3 = f16x4.load(a, ga0 + a_r16 * 3);
+        let vb0 = f16x4.load(b, gb0);
+        let vb1 = f16x4.load(b, gb0 + b_r8);
+        let vb2 = f16x4.load(b, gb0 + b_r8 * 2);
+        let vb3 = f16x4.load(b, gb0 + b_r8 * 3);
+        va0.store(mut sa[..], sa0);
+        va1.store(mut sa[..], sa0 + 640);
+        va2.store(mut sa[..], sa0 + 1280);
+        va3.store(mut sa[..], sa0 + 1920);
+        vb0.store(mut sb[..], sb0);
+        vb1.store(mut sb[..], sb0 + 576);
+        vb2.store(mut sb[..], sb0 + 1152);
+        vb3.store(mut sb[..], sb0 + 1728);
+        ga0 += 32;
+        gb0 += b_r32;
+        workgroup.barrier();
+
+        let a0_0 = tile[f16, 16, 16].load(sa[..], sgr0, 40);
+        let a1_0 = tile[f16, 16, 16].load(sa[..], sgr1, 40);
+        let b0_0 = tile[f16, 16, 16].load(sb[..], sgc, 72);
+        let b1_0 = tile[f16, 16, 16].load(sb[..], sgc1, 72);
+        c00 = subgroup.mma(a0_0, b0_0, c00); c01 = subgroup.mma(a0_0, b1_0, c01);
+        c10 = subgroup.mma(a1_0, b0_0, c10); c11 = subgroup.mma(a1_0, b1_0, c11);
+
+        let a0_1 = tile[f16, 16, 16].load(sa[..], sgr0 + 16, 40);
+        let a1_1 = tile[f16, 16, 16].load(sa[..], sgr1 + 16, 40);
+        let b0_1 = tile[f16, 16, 16].load(sb[..], 1152 + sgc, 72);
+        let b1_1 = tile[f16, 16, 16].load(sb[..], 1152 + sgc1, 72);
+        c00 = subgroup.mma(a0_1, b0_1, c00); c01 = subgroup.mma(a0_1, b1_1, c01);
+        c10 = subgroup.mma(a1_1, b0_1, c10); c11 = subgroup.mma(a1_1, b1_1, c11);
+
+        workgroup.barrier();
+        kk += 32;
+    }
+
+    c00.cast_f16().store(mut c, out_r * n + out_c, n);
+    c01.cast_f16().store(mut c, out_r * n + out_c + 16, n);
+    c10.cast_f16().store(mut c, (out_r + 16) * n + out_c, n);
+    c11.cast_f16().store(mut c, (out_r + 16) * n + out_c + 16, n);
+}
+
+/// Fused Steel SRAM FP16 GEMM (`C (+)= A @ B^T`) for `A: [m, k]` (f16), `B: [n, k]` (f16) -> `C: [m, n]` (f16).
+/// Transposes `B` in-flight inside `@workgroup` SRAM (backward `dX`).
+/// Requires `m % 64 == 0`, `n % 64 == 0`, `k % 32 == 0`.
+/// Launch: groups = (n / 64, m / 64, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_gemm_nt_f16_wg64(
+    a: []f16, b: []f16, c: []mut f16,
+    m: usize, n: usize, k: usize, accum: u32,
+) {
+    @workgroup var sa: [2560]f16; // 64 x 40
+    @workgroup var sb: [2304]f16; // 32 x 72 (stores B^T tile [k_tile, n_tile])
+    let br = workgroup.id_y() * 64;
+    let bc = workgroup.id_x() * 64;
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let sgr = (sg >> 1) * 32;
+    let sgc = (sg & 1) * 32;
+    let out_r = br + sgr;
+    let out_c = bc + sgc;
+
+    // 128 threads load 64x32 A and 64x32 B (4 f16x4 each, coalesced along k)
+    let r0 = tid >> 3;       // 0..15
+    let c0 = (tid & 7) << 2; // 0, 4, ..., 28
+    let sa0 = r0 * 40 + c0;
+    var ga0 = (br + r0) * k + c0;
+    var gb0 = (bc + r0) * k + c0;
+    let r16 = 16 * k;
+
+    let sgr0 = sgr * 40;
+    let sgr1 = (sgr + 16) * 40;
+    let sgc1 = sgc + 16;
+
+    var c00 = if (accum != 0) tile[f16, 16, 16].load(c, out_r * n + out_c, n).cast_f32() else tile[f32, 16, 16].zero();
+    var c01 = if (accum != 0) tile[f16, 16, 16].load(c, out_r * n + out_c + 16, n).cast_f32() else tile[f32, 16, 16].zero();
+    var c10 = if (accum != 0) tile[f16, 16, 16].load(c, (out_r + 16) * n + out_c, n).cast_f32() else tile[f32, 16, 16].zero();
+    var c11 = if (accum != 0) tile[f16, 16, 16].load(c, (out_r + 16) * n + out_c + 16, n).cast_f32() else tile[f32, 16, 16].zero();
+
+    var kk: usize = 0;
+    while (kk < k) {
+        let va0 = f16x4.load(a, ga0);
+        let va1 = f16x4.load(a, ga0 + r16);
+        let va2 = f16x4.load(a, ga0 + r16 * 2);
+        let va3 = f16x4.load(a, ga0 + r16 * 3);
+        let vb0 = f16x4.load(b, gb0);
+        let vb1 = f16x4.load(b, gb0 + r16);
+        let vb2 = f16x4.load(b, gb0 + r16 * 2);
+        let vb3 = f16x4.load(b, gb0 + r16 * 3);
+        va0.store(mut sa[..], sa0);
+        va1.store(mut sa[..], sa0 + 640);
+        va2.store(mut sa[..], sa0 + 1280);
+        va3.store(mut sa[..], sa0 + 1920);
+
+        let sb_c0 = c0 * 72 + r0;
+        let sb_c1 = (c0 + 1) * 72 + r0;
+        let sb_c2 = (c0 + 2) * 72 + r0;
+        let sb_c3 = (c0 + 3) * 72 + r0;
+        sb[sb_c0] = vb0.x; sb[sb_c1] = vb0.y; sb[sb_c2] = vb0.z; sb[sb_c3] = vb0.w;
+        sb[sb_c0 + 16] = vb1.x; sb[sb_c1 + 16] = vb1.y; sb[sb_c2 + 16] = vb1.z; sb[sb_c3 + 16] = vb1.w;
+        sb[sb_c0 + 32] = vb2.x; sb[sb_c1 + 32] = vb2.y; sb[sb_c2 + 32] = vb2.z; sb[sb_c3 + 32] = vb2.w;
+        sb[sb_c0 + 48] = vb3.x; sb[sb_c1 + 48] = vb3.y; sb[sb_c2 + 48] = vb3.z; sb[sb_c3 + 48] = vb3.w;
+
+        ga0 += 32;
+        gb0 += 32;
+        workgroup.barrier();
+
+        let a0_0 = tile[f16, 16, 16].load(sa[..], sgr0, 40);
+        let a1_0 = tile[f16, 16, 16].load(sa[..], sgr1, 40);
+        let b0_0 = tile[f16, 16, 16].load(sb[..], sgc, 72);
+        let b1_0 = tile[f16, 16, 16].load(sb[..], sgc1, 72);
+        c00 = subgroup.mma(a0_0, b0_0, c00); c01 = subgroup.mma(a0_0, b1_0, c01);
+        c10 = subgroup.mma(a1_0, b0_0, c10); c11 = subgroup.mma(a1_0, b1_0, c11);
+
+        let a0_1 = tile[f16, 16, 16].load(sa[..], sgr0 + 16, 40);
+        let a1_1 = tile[f16, 16, 16].load(sa[..], sgr1 + 16, 40);
+        let b0_1 = tile[f16, 16, 16].load(sb[..], 1152 + sgc, 72);
+        let b1_1 = tile[f16, 16, 16].load(sb[..], 1152 + sgc1, 72);
+        c00 = subgroup.mma(a0_1, b0_1, c00); c01 = subgroup.mma(a0_1, b1_1, c01);
+        c10 = subgroup.mma(a1_1, b0_1, c10); c11 = subgroup.mma(a1_1, b1_1, c11);
+
+        workgroup.barrier();
+        kk += 32;
+    }
+
+    c00.cast_f16().store(mut c, out_r * n + out_c, n);
+    c01.cast_f16().store(mut c, out_r * n + out_c + 16, n);
+    c10.cast_f16().store(mut c, (out_r + 16) * n + out_c, n);
+    c11.cast_f16().store(mut c, (out_r + 16) * n + out_c + 16, n);
+}
+
+/// Fused Steel SRAM FP16 GEMM (`C (+)= A^T @ B`) for `A: [k, m]` (f16), `B: [k, n]` (f16) -> `C: [m, n]` (f32!).
+/// Transposes `A` in-flight inside `@workgroup` SRAM and writes `f32` weight gradients directly.
+/// Requires `m % 64 == 0`, `n % 64 == 0`, `k % 32 == 0`.
+/// Launch: groups = (n / 64, m / 64, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_gemm_tn_f16_wg64(
+    a: []f16, b: []f16, c: []mut f32,
+    m: usize, n: usize, k: usize, accum: u32,
+) {
+    @workgroup var sa: [2560]f16; // 64 x 40 (stores A^T tile [m_tile, k_tile])
+    @workgroup var sb: [2304]f16; // 32 x 72
+    let br = workgroup.id_y() * 64;
+    let bc = workgroup.id_x() * 64;
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let sgr = (sg >> 1) * 32;
+    let sgc = (sg & 1) * 32;
+    let out_r = br + sgr;
+    let out_c = bc + sgc;
+
+    // 128 threads load A [32, 64] and B [32, 64] (4 f16x4 each, coalesced)
+    let r0 = tid >> 4;        // 0..7
+    let c0 = (tid & 15) << 2; // 0, 4, ..., 60
+    let sb0 = r0 * 72 + c0;
+    var ga0 = r0 * m + br + c0;
+    var gb0 = r0 * n + bc + c0;
+    let a_r8 = 8 * m;
+    let b_r8 = 8 * n;
+    let a_r32 = 32 * m;
+    let b_r32 = 32 * n;
+
+    let sgr0 = sgr * 40;
+    let sgr1 = (sgr + 16) * 40;
+    let sgc1 = sgc + 16;
+
+    var c00 = if (accum != 0) tile[f32, 16, 16].load(c, out_r * n + out_c, n) else tile[f32, 16, 16].zero();
+    var c01 = if (accum != 0) tile[f32, 16, 16].load(c, out_r * n + out_c + 16, n) else tile[f32, 16, 16].zero();
+    var c10 = if (accum != 0) tile[f32, 16, 16].load(c, (out_r + 16) * n + out_c, n) else tile[f32, 16, 16].zero();
+    var c11 = if (accum != 0) tile[f32, 16, 16].load(c, (out_r + 16) * n + out_c + 16, n) else tile[f32, 16, 16].zero();
+
+    var kk: usize = 0;
+    while (kk < k) {
+        let va0 = f16x4.load(a, ga0);
+        let va1 = f16x4.load(a, ga0 + a_r8);
+        let va2 = f16x4.load(a, ga0 + a_r8 * 2);
+        let va3 = f16x4.load(a, ga0 + a_r8 * 3);
+        let vb0 = f16x4.load(b, gb0);
+        let vb1 = f16x4.load(b, gb0 + b_r8);
+        let vb2 = f16x4.load(b, gb0 + b_r8 * 2);
+        let vb3 = f16x4.load(b, gb0 + b_r8 * 3);
+
+        let sa_c0 = c0 * 40 + r0;
+        let sa_c1 = (c0 + 1) * 40 + r0;
+        let sa_c2 = (c0 + 2) * 40 + r0;
+        let sa_c3 = (c0 + 3) * 40 + r0;
+        sa[sa_c0] = va0.x; sa[sa_c1] = va0.y; sa[sa_c2] = va0.z; sa[sa_c3] = va0.w;
+        sa[sa_c0 + 8] = va1.x; sa[sa_c1 + 8] = va1.y; sa[sa_c2 + 8] = va1.z; sa[sa_c3 + 8] = va1.w;
+        sa[sa_c0 + 16] = va2.x; sa[sa_c1 + 16] = va2.y; sa[sa_c2 + 16] = va2.z; sa[sa_c3 + 16] = va2.w;
+        sa[sa_c0 + 24] = va3.x; sa[sa_c1 + 24] = va3.y; sa[sa_c2 + 24] = va3.z; sa[sa_c3 + 24] = va3.w;
+
+        vb0.store(mut sb[..], sb0);
+        vb1.store(mut sb[..], sb0 + 576);
+        vb2.store(mut sb[..], sb0 + 1152);
+        vb3.store(mut sb[..], sb0 + 1728);
+        ga0 += a_r32;
+        gb0 += b_r32;
+        workgroup.barrier();
+
+        let a0_0 = tile[f16, 16, 16].load(sa[..], sgr0, 40);
+        let a1_0 = tile[f16, 16, 16].load(sa[..], sgr1, 40);
+        let b0_0 = tile[f16, 16, 16].load(sb[..], sgc, 72);
+        let b1_0 = tile[f16, 16, 16].load(sb[..], sgc1, 72);
+        c00 = subgroup.mma(a0_0, b0_0, c00); c01 = subgroup.mma(a0_0, b1_0, c01);
+        c10 = subgroup.mma(a1_0, b0_0, c10); c11 = subgroup.mma(a1_0, b1_0, c11);
+
+        let a0_1 = tile[f16, 16, 16].load(sa[..], sgr0 + 16, 40);
+        let a1_1 = tile[f16, 16, 16].load(sa[..], sgr1 + 16, 40);
+        let b0_1 = tile[f16, 16, 16].load(sb[..], 1152 + sgc, 72);
+        let b1_1 = tile[f16, 16, 16].load(sb[..], 1152 + sgc1, 72);
+        c00 = subgroup.mma(a0_1, b0_1, c00); c01 = subgroup.mma(a0_1, b1_1, c01);
+        c10 = subgroup.mma(a1_1, b0_1, c10); c11 = subgroup.mma(a1_1, b1_1, c11);
+
+        workgroup.barrier();
+        kk += 32;
+    }
+
+    c00.store(mut c, out_r * n + out_c, n);
+    c01.store(mut c, out_r * n + out_c + 16, n);
+    c10.store(mut c, (out_r + 16) * n + out_c, n);
+    c11.store(mut c, (out_r + 16) * n + out_c + 16, n);
+}
+
+/// General arbitrary-dimension FP16 GEMM (`C (+)= A @ B`, f16 out, f32 accum).
+/// Launch: groups = ((n + 15) / 16, (m + 15) / 16, 1), workgroup = (256, 1, 1).
+@device(metal)
+@workgroup_size(256, 8)
+pub kernel fn nn_gemm_nn_f16_general(
+    a: []f16, b: []f16, c: []mut f16,
+    m: usize, n: usize, k: usize, accum: u32,
+) {
+    @workgroup var sa: [256]f32;
+    @workgroup var sb: [256]f32;
+    let tid = workgroup.local_index();
+    let lr = tid / 16;
+    let lc = tid % 16;
+    let row = workgroup.id_y() * 16 + lr;
+    let col = workgroup.id_x() * 16 + lc;
+
+    var acc: f32 = if (accum != 0 && row < m && col < n) (c[row * n + col] as f32) else 0.0;
+    var kk: usize = 0;
+    while (kk < k) {
+        let a_col = kk + lc;
+        let b_row = kk + lr;
+        sa[lr * 16 + lc] = if (row < m && a_col < k) (a[row * k + a_col] as f32) else 0.0;
+        sb[lr * 16 + lc] = if (b_row < k && col < n) (b[b_row * n + col] as f32) else 0.0;
+        workgroup.barrier();
+        for (p in 0..16) {
+            let pu = p as usize;
+            acc += sa[lr * 16 + pu] * sb[pu * 16 + lc];
+        }
+        workgroup.barrier();
+        kk += 16;
+    }
+    if (row < m && col < n) {
+        c[row * n + col] = acc as f16;
+    }
+}
+
+/// General arbitrary-dimension FP16 NT GEMM (`C (+)= A @ B^T`, A:[m,k], B:[n,k] -> C:[m,n] f16).
+/// Launch: groups = ((n + 15) / 16, (m + 15) / 16, 1), workgroup = (256, 1, 1).
+@device(metal)
+@workgroup_size(256, 8)
+pub kernel fn nn_gemm_nt_f16_general(
+    a: []f16, b: []f16, c: []mut f16,
+    m: usize, n: usize, k: usize, accum: u32,
+) {
+    @workgroup var sa: [256]f32;
+    @workgroup var sb: [256]f32;
+    let tid = workgroup.local_index();
+    let lr = tid / 16;
+    let lc = tid % 16;
+    let row = workgroup.id_y() * 16 + lr;
+    let col = workgroup.id_x() * 16 + lc;
+
+    var acc: f32 = if (accum != 0 && row < m && col < n) (c[row * n + col] as f32) else 0.0;
+    var kk: usize = 0;
+    while (kk < k) {
+        let a_col = kk + lc;
+        let b_n = workgroup.id_x() * 16 + lr;
+        let b_k = kk + lc;
+        sa[lr * 16 + lc] = if (row < m && a_col < k) (a[row * k + a_col] as f32) else 0.0;
+        // Store B^T[lc, lr] = B[b_n, b_k]
+        sb[lc * 16 + lr] = if (b_n < n && b_k < k) (b[b_n * k + b_k] as f32) else 0.0;
+        workgroup.barrier();
+        for (p in 0..16) {
+            let pu = p as usize;
+            acc += sa[lr * 16 + pu] * sb[pu * 16 + lc];
+        }
+        workgroup.barrier();
+        kk += 16;
+    }
+    if (row < m && col < n) {
+        c[row * n + col] = acc as f16;
+    }
+}
+
+/// General arbitrary-dimension FP16 TN GEMM (`C (+)= A^T @ B`, A:[k,m], B:[k,n] -> C:[m,n] f32).
+/// Launch: groups = ((n + 15) / 16, (m + 15) / 16, 1), workgroup = (256, 1, 1).
+@device(metal)
+@workgroup_size(256, 8)
+pub kernel fn nn_gemm_tn_f16_general(
+    a: []f16, b: []f16, c: []mut f32,
+    m: usize, n: usize, k: usize, accum: u32,
+) {
+    @workgroup var sa: [256]f32;
+    @workgroup var sb: [256]f32;
+    let tid = workgroup.local_index();
+    let lr = tid / 16;
+    let lc = tid % 16;
+    let row = workgroup.id_y() * 16 + lr;
+    let col = workgroup.id_x() * 16 + lc;
+
+    var acc: f32 = if (accum != 0 && row < m && col < n) c[row * n + col] else 0.0;
+    var kk: usize = 0;
+    while (kk < k) {
+        let a_k = kk + lr;
+        let a_m = workgroup.id_y() * 16 + lc;
+        let b_k = kk + lr;
+        // Store A^T[lc, lr] = A[a_k, a_m]
+        sa[lc * 16 + lr] = if (a_k < k && a_m < m) (a[a_k * m + a_m] as f32) else 0.0;
+        sb[lr * 16 + lc] = if (b_k < k && col < n) (b[b_k * n + col] as f32) else 0.0;
+        workgroup.barrier();
+        for (p in 0..16) {
+            let pu = p as usize;
+            acc += sa[lr * 16 + pu] * sb[pu * 16 + lc];
+        }
+        workgroup.barrier();
+        kk += 16;
+    }
+    if (row < m && col < n) {
+        c[row * n + col] = acc;
+    }
+}
+
+// ============================================================================
+// 2. Cast, Embedding, Elementwise & SwiGLU (FP16)
+// ============================================================================
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_cast_f32_to_f16(src: []f32, dst: []mut f16, n: usize) {
+    let i = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
+    if (i < n) { dst[i] = src[i] as f16; }
+}
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_add_inplace_f16(dst: []mut f16, src: []f16, n: usize) {
+    let i = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
+    if (i < n) { dst[i] = ((dst[i] as f32) + (src[i] as f32)) as f16; }
+}
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_embedding_fwd_f16(
+    tokens: []u32, w_emb: []f32, out: []mut f16,
+    n_tokens: usize, d_model: usize,
+) {
+    let idx = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
+    let total = n_tokens * d_model;
+    if (idx < total) {
+        let t = idx / d_model;
+        let d = idx % d_model;
+        let tok = tokens[t] as usize;
+        out[idx] = w_emb[tok * d_model + d] as f16;
+    }
+}
+
+/// Chunk-skipping FP16->FP32 embedding backward (128 tokens/chunk, accumulates into FP32 `dw_emb`).
+/// Launch: groups = ((d_model + 127) / 128, vocab_size, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_embedding_bwd_f16(
+    tokens: []u32, dx: []f16, dw_emb: []mut f32,
+    n_tokens: usize, d_model: usize, vocab_size: usize,
+) {
+    @workgroup var smatch: [128]u32;
+    let d = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
+    let v = workgroup.id_y();
+    if (v >= vocab_size) { return; }
+    let tid = workgroup.local_index();
+    let v32 = v as u32;
+    var acc: f32 = 0.0;
+    var t0: usize = 0;
+    while (t0 < n_tokens) {
+        let ti = t0 + tid;
+        let hit: u32 = if (ti < n_tokens && tokens[ti] == v32) 1 else 0;
+        smatch[tid] = hit;
+        let any_hit = workgroup.sum(hit);
+        if (any_hit > 0) {
+            workgroup.barrier();
+            if (d < d_model) {
+                let lim = if (t0 + 128 <= n_tokens) 128 as usize else (n_tokens - t0);
+                for (j in 0..lim) {
+                    if (smatch[j] != 0) {
+                        acc += dx[(t0 + j) * d_model + d] as f32;
+                    }
+                }
+            }
+            workgroup.barrier();
+        }
+        t0 += 128;
+    }
+    if (d < d_model && acc != 0.0) {
+        dw_emb[v * d_model + d] += acc;
+    }
+}
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_swiglu_fwd_f16(gate: []f16, up: []f16, out: []mut f16, n: usize) {
+    let i = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
+    if (i < n) {
+        out[i] = (k_silu(gate[i] as f32) * (up[i] as f32)) as f16;
+    }
+}
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_swiglu_bwd_f16(
+    dout: []f16, gate: []f16, up: []f16,
+    dgate: []mut f16, dup: []mut f16, n: usize,
+) {
+    let i = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
+    if (i < n) {
+        let g = gate[i] as f32;
+        let u = up[i] as f32;
+        let d = dout[i] as f32;
+        let sig = k_sigmoid(g);
+        let silu_g = g * sig;
+        let dsilu = sig * (1.0 + g * (1.0 - sig));
+        dgate[i] = (d * u * dsilu) as f16;
+        dup[i] = (d * silu_g) as f16;
+    }
+}
+
+// ============================================================================
+// 3. RMSNorm & Fused Add+RMSNorm (FP16 activations, FP32 weights/stats)
+// ============================================================================
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_rmsnorm_fwd_f16(
+    x: []f16, w: []f32, y: []mut f16, inv_rms_out: []mut f32,
+    rows: usize, d: usize, eps: f32,
+) {
+    let r = workgroup.id_x();
+    if (r >= rows) { return; }
+    let tid = workgroup.local_index();
+    let base = r * d;
+    var sum_sq: f32 = 0.0;
+    var j = tid;
+    while (j < d) {
+        let v = x[base + j] as f32;
+        sum_sq += v * v;
+        j += NN_F16_WG;
+    }
+    let total = workgroup.sum(sum_sq);
+    let inv = 1.0 / math.sqrt[f32](total / (d as f32) + eps);
+    if (tid == 0) { inv_rms_out[r] = inv; }
+    j = tid;
+    while (j < d) {
+        y[base + j] = ((x[base + j] as f32) * inv * w[j]) as f16;
+        j += NN_F16_WG;
+    }
+}
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_add_rmsnorm_fwd_f16(
+    a: []f16, b: []f16, w: []f32,
+    s_out: []mut f16, y_out: []mut f16, inv_rms_out: []mut f32,
+    rows: usize, d: usize, eps: f32,
+) {
+    let r = workgroup.id_x();
+    if (r >= rows) { return; }
+    let tid = workgroup.local_index();
+    let base = r * d;
+    var sum_sq: f32 = 0.0;
+    var j = tid;
+    while (j < d) {
+        let sv = (a[base + j] as f32) + (b[base + j] as f32);
+        let sv16 = sv as f16;
+        s_out[base + j] = sv16;
+        let sf = sv16 as f32;
+        sum_sq += sf * sf;
+        j += NN_F16_WG;
+    }
+    let total = workgroup.sum(sum_sq);
+    let inv = 1.0 / math.sqrt[f32](total / (d as f32) + eps);
+    if (tid == 0) { inv_rms_out[r] = inv; }
+    j = tid;
+    while (j < d) {
+        y_out[base + j] = ((s_out[base + j] as f32) * inv * w[j]) as f16;
+        j += NN_F16_WG;
+    }
+}
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_rmsnorm_bwd_dx_f16(
+    x: []f16, w: []f32, dy: []f16, inv_rms: []f32,
+    dx: []mut f16, rows: usize, d: usize, accum: u32,
+) {
+    let r = workgroup.id_x();
+    if (r >= rows) { return; }
+    let tid = workgroup.local_index();
+    let base = r * d;
+    let inv = inv_rms[r];
+    var dot: f32 = 0.0;
+    var j = tid;
+    while (j < d) {
+        dot += (dy[base + j] as f32) * w[j] * (x[base + j] as f32);
+        j += NN_F16_WG;
+    }
+    let total_dot = workgroup.sum(dot);
+    let coeff = total_dot * inv * inv * inv / (d as f32);
+    j = tid;
+    while (j < d) {
+        let g = (dy[base + j] as f32) * w[j] * inv - (x[base + j] as f32) * coeff;
+        if (accum != 0) {
+            dx[base + j] = ((dx[base + j] as f32) + g) as f16;
+        } else {
+            dx[base + j] = g as f16;
+        }
+        j += NN_F16_WG;
+    }
+}
+
+/// Coalesced 4x32 RMSNorm dW backward (accumulates into FP32 `dw`).
+/// Launch: groups = ((d + 31) / 32, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_rmsnorm_bwd_dw_f16(
+    x: []f16, dy: []f16, inv_rms: []f32,
+    dw: []mut f32, rows: usize, d: usize,
+) {
+    @workgroup var sbuf: [128]f32;
+    let tid = workgroup.local_index();
+    let lane = tid & 31;
+    let sg = tid >> 5;
+    let col = workgroup.id_x() * 32 + lane;
+    var acc: f32 = 0.0;
+    if (col < d) {
+        var r = sg;
+        while (r < rows) {
+            acc += (dy[r * d + col] as f32) * (x[r * d + col] as f32) * inv_rms[r];
+            r += 4;
+        }
+    }
+    sbuf[sg * 32 + lane] = acc;
+    workgroup.barrier();
+    if (sg == 0 && col < d) {
+        dw[col] += sbuf[lane] + sbuf[32 + lane] + sbuf[64 + lane] + sbuf[96 + lane];
+    }
+}
+
+// ============================================================================
+// 4. Precomputed Fused RoPE Q+K (FP16)
+// ============================================================================
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_rope_qk_f16(
+    q: []mut f16, k: []mut f16, cos_tbl: []f32, sin_tbl: []f32,
+    batch_size: usize, seq_len: usize, n_heads: usize, hd: usize, is_bwd: u32,
+) {
+    let half = hd / 2;
+    let total = batch_size * seq_len * n_heads * half;
+    let idx = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
+    if (idx >= total) { return; }
+    let i = idx % half;
+    let tmp1 = idx / half;
+    let h = tmp1 % n_heads;
+    let tmp2 = tmp1 / n_heads;
+    let pos = tmp2 % seq_len;
+    let b = tmp2 / seq_len;
+
+    let c = cos_tbl[pos * half + i];
+    let s_raw = sin_tbl[pos * half + i];
+    let s = if (is_bwd != 0) -s_raw else s_raw;
+
+    let base = (b * seq_len + pos) * (n_heads * hd) + h * hd;
+    let q0 = q[base + 2 * i] as f32;
+    let q1 = q[base + 2 * i + 1] as f32;
+    q[base + 2 * i] = (q0 * c - q1 * s) as f16;
+    q[base + 2 * i + 1] = (q0 * s + q1 * c) as f16;
+
+    let k0 = k[base + 2 * i] as f32;
+    let k1 = k[base + 2 * i + 1] as f32;
+    k[base + 2 * i] = (k0 * c - k1 * s) as f16;
+    k[base + 2 * i + 1] = (k0 * s + k1 * c) as f16;
+}
+
+// ============================================================================
+// 5. FlashAttention-2 Forward & Backward (FP16 Q/K/V/O, FP32 Softmax/LSE)
+// ============================================================================
+
+@device(metal)
+@workgroup_size(32, 1)
+pub kernel fn nn_causal_attn_fwd_f16(
+    q: []f16, k: []f16, v: []f16, out: []mut f16, lse_out: []mut f32,
+    batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+) {
+    let gid = workgroup.id_x();
+    let total_q = batch_size * n_heads * seq_len;
+    if (gid >= total_q) { return; }
+    let t = gid % seq_len;
+    let bh = gid / seq_len;
+    let h = bh % n_heads;
+    let b = bh / n_heads;
+
+    let lane = workgroup.local_index();
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+    let d_model = n_heads * hd;
+    let q_base = (b * seq_len + t) * d_model + h * hd;
+
+    let i0 = lane; let i1 = lane + 32; let i2 = lane + 64; let i3 = lane + 96;
+    let q0: f32 = if (i0 < hd) (q[q_base + i0] as f32) else 0.0;
+    let q1: f32 = if (i1 < hd) (q[q_base + i1] as f32) else 0.0;
+    let q2: f32 = if (i2 < hd) (q[q_base + i2] as f32) else 0.0;
+    let q3: f32 = if (i3 < hd) (q[q_base + i3] as f32) else 0.0;
+
+    var m_val: f32 = -1.0e30;
+    var l_val: f32 = 0.0;
+    var a0: f32 = 0.0; var a1: f32 = 0.0; var a2: f32 = 0.0; var a3: f32 = 0.0;
+
+    for (s in 0..(t + 1)) {
+        let kb = (b * seq_len + s) * d_model + h * hd;
+        let k0: f32 = if (i0 < hd) (k[kb + i0] as f32) else 0.0;
+        let k1: f32 = if (i1 < hd) (k[kb + i1] as f32) else 0.0;
+        let k2: f32 = if (i2 < hd) (k[kb + i2] as f32) else 0.0;
+        let k3: f32 = if (i3 < hd) (k[kb + i3] as f32) else 0.0;
+        let score = subgroup.sum(q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3) * scale;
+        let m_new = if (score > m_val) score else m_val;
+        let alpha = math.exp[f32](m_val - m_new);
+        let p = math.exp[f32](score - m_new);
+        l_val = l_val * alpha + p;
+        let v0: f32 = if (i0 < hd) (v[kb + i0] as f32) else 0.0;
+        let v1: f32 = if (i1 < hd) (v[kb + i1] as f32) else 0.0;
+        let v2: f32 = if (i2 < hd) (v[kb + i2] as f32) else 0.0;
+        let v3: f32 = if (i3 < hd) (v[kb + i3] as f32) else 0.0;
+        a0 = a0 * alpha + p * v0;
+        a1 = a1 * alpha + p * v1;
+        a2 = a2 * alpha + p * v2;
+        a3 = a3 * alpha + p * v3;
+        m_val = m_new;
+    }
+    let inv_l = 1.0 / l_val;
+    if (lane == 0) { lse_out[gid] = m_val + math.log[f32](l_val); }
+    if (i0 < hd) { out[q_base + i0] = (a0 * inv_l) as f16; }
+    if (i1 < hd) { out[q_base + i1] = (a1 * inv_l) as f16; }
+    if (i2 < hd) { out[q_base + i2] = (a2 * inv_l) as f16; }
+    if (i3 < hd) { out[q_base + i3] = (a3 * inv_l) as f16; }
+}
+
+@device(metal)
+@workgroup_size(32, 1)
+pub kernel fn nn_causal_attn_bwd_d_f16(
+    out: []f16, dout: []f16, d_buf: []mut f32,
+    batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+) {
+    let gid = workgroup.id_x();
+    if (gid >= batch_size * n_heads * seq_len) { return; }
+    let t = gid % seq_len;
+    let bh = gid / seq_len;
+    let h = bh % n_heads;
+    let b = bh / n_heads;
+    let lane = workgroup.local_index();
+    let d_model = n_heads * hd;
+    let base = (b * seq_len + t) * d_model + h * hd;
+    let i0 = lane; let i1 = lane + 32; let i2 = lane + 64; let i3 = lane + 96;
+    var s: f32 = 0.0;
+    if (i0 < hd) { s += (out[base + i0] as f32) * (dout[base + i0] as f32); }
+    if (i1 < hd) { s += (out[base + i1] as f32) * (dout[base + i1] as f32); }
+    if (i2 < hd) { s += (out[base + i2] as f32) * (dout[base + i2] as f32); }
+    if (i3 < hd) { s += (out[base + i3] as f32) * (dout[base + i3] as f32); }
+    let total = subgroup.sum(s);
+    if (lane == 0) { d_buf[gid] = total; }
+}
+
+@device(metal)
+@workgroup_size(32, 1)
+pub kernel fn nn_causal_attn_bwd_dq_f16(
+    q: []f16, k: []f16, v: []f16, dout: []f16, lse_buf: []f32, d_buf: []f32,
+    dq: []mut f16, batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+) {
+    let gid = workgroup.id_x();
+    if (gid >= batch_size * n_heads * seq_len) { return; }
+    let t = gid % seq_len;
+    let bh = gid / seq_len;
+    let h = bh % n_heads;
+    let b = bh / n_heads;
+    let lane = workgroup.local_index();
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+    let d_model = n_heads * hd;
+    let q_base = (b * seq_len + t) * d_model + h * hd;
+    let lse = lse_buf[gid];
+    let d_val = d_buf[gid];
+
+    let i0 = lane; let i1 = lane + 32; let i2 = lane + 64; let i3 = lane + 96;
+    let q0: f32 = if (i0 < hd) (q[q_base + i0] as f32) else 0.0;
+    let q1: f32 = if (i1 < hd) (q[q_base + i1] as f32) else 0.0;
+    let q2: f32 = if (i2 < hd) (q[q_base + i2] as f32) else 0.0;
+    let q3: f32 = if (i3 < hd) (q[q_base + i3] as f32) else 0.0;
+    let do0: f32 = if (i0 < hd) (dout[q_base + i0] as f32) else 0.0;
+    let do1: f32 = if (i1 < hd) (dout[q_base + i1] as f32) else 0.0;
+    let do2: f32 = if (i2 < hd) (dout[q_base + i2] as f32) else 0.0;
+    let do3: f32 = if (i3 < hd) (dout[q_base + i3] as f32) else 0.0;
+
+    var aq0: f32 = 0.0; var aq1: f32 = 0.0; var aq2: f32 = 0.0; var aq3: f32 = 0.0;
+    for (s in 0..(t + 1)) {
+        let kb = (b * seq_len + s) * d_model + h * hd;
+        let k0: f32 = if (i0 < hd) (k[kb + i0] as f32) else 0.0;
+        let k1: f32 = if (i1 < hd) (k[kb + i1] as f32) else 0.0;
+        let k2: f32 = if (i2 < hd) (k[kb + i2] as f32) else 0.0;
+        let k3: f32 = if (i3 < hd) (k[kb + i3] as f32) else 0.0;
+        let v0: f32 = if (i0 < hd) (v[kb + i0] as f32) else 0.0;
+        let v1: f32 = if (i1 < hd) (v[kb + i1] as f32) else 0.0;
+        let v2: f32 = if (i2 < hd) (v[kb + i2] as f32) else 0.0;
+        let v3: f32 = if (i3 < hd) (v[kb + i3] as f32) else 0.0;
+        let dot_qk = subgroup.sum(q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3);
+        let dot_dv = subgroup.sum(do0 * v0 + do1 * v1 + do2 * v2 + do3 * v3);
+        let prob = math.exp[f32](dot_qk * scale - lse);
+        let ds = prob * (dot_dv - d_val) * scale;
+        aq0 += ds * k0; aq1 += ds * k1; aq2 += ds * k2; aq3 += ds * k3;
+    }
+    if (i0 < hd) { dq[q_base + i0] = aq0 as f16; }
+    if (i1 < hd) { dq[q_base + i1] = aq1 as f16; }
+    if (i2 < hd) { dq[q_base + i2] = aq2 as f16; }
+    if (i3 < hd) { dq[q_base + i3] = aq3 as f16; }
+}
+
+@device(metal)
+@workgroup_size(32, 1)
+pub kernel fn nn_causal_attn_bwd_dkv_f16(
+    q: []f16, k: []f16, v: []f16, dout: []f16, lse_buf: []f32, d_buf: []f32,
+    dk: []mut f16, dv: []mut f16,
+    batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+) {
+    let gid = workgroup.id_x();
+    if (gid >= batch_size * n_heads * seq_len) { return; }
+    let s = gid % seq_len;
+    let bh = gid / seq_len;
+    let h = bh % n_heads;
+    let b = bh / n_heads;
+    let lane = workgroup.local_index();
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+    let d_model = n_heads * hd;
+    let k_base = (b * seq_len + s) * d_model + h * hd;
+
+    let i0 = lane; let i1 = lane + 32; let i2 = lane + 64; let i3 = lane + 96;
+    let k0: f32 = if (i0 < hd) (k[k_base + i0] as f32) else 0.0;
+    let k1: f32 = if (i1 < hd) (k[k_base + i1] as f32) else 0.0;
+    let k2: f32 = if (i2 < hd) (k[k_base + i2] as f32) else 0.0;
+    let k3: f32 = if (i3 < hd) (k[k_base + i3] as f32) else 0.0;
+    let v0: f32 = if (i0 < hd) (v[k_base + i0] as f32) else 0.0;
+    let v1: f32 = if (i1 < hd) (v[k_base + i1] as f32) else 0.0;
+    let v2: f32 = if (i2 < hd) (v[k_base + i2] as f32) else 0.0;
+    let v3: f32 = if (i3 < hd) (v[k_base + i3] as f32) else 0.0;
+
+    var ak0: f32 = 0.0; var ak1: f32 = 0.0; var ak2: f32 = 0.0; var ak3: f32 = 0.0;
+    var av0: f32 = 0.0; var av1: f32 = 0.0; var av2: f32 = 0.0; var av3: f32 = 0.0;
+    for (t in s..seq_len) {
+        let qb = (b * seq_len + t) * d_model + h * hd;
+        let q_gid = bh * seq_len + t;
+        let lse = lse_buf[q_gid];
+        let d_val = d_buf[q_gid];
+        let q0: f32 = if (i0 < hd) (q[qb + i0] as f32) else 0.0;
+        let q1: f32 = if (i1 < hd) (q[qb + i1] as f32) else 0.0;
+        let q2: f32 = if (i2 < hd) (q[qb + i2] as f32) else 0.0;
+        let q3: f32 = if (i3 < hd) (q[qb + i3] as f32) else 0.0;
+        let do0: f32 = if (i0 < hd) (dout[qb + i0] as f32) else 0.0;
+        let do1: f32 = if (i1 < hd) (dout[qb + i1] as f32) else 0.0;
+        let do2: f32 = if (i2 < hd) (dout[qb + i2] as f32) else 0.0;
+        let do3: f32 = if (i3 < hd) (dout[qb + i3] as f32) else 0.0;
+        let dot_qk = subgroup.sum(q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3);
+        let dot_dv = subgroup.sum(do0 * v0 + do1 * v1 + do2 * v2 + do3 * v3);
+        let prob = math.exp[f32](dot_qk * scale - lse);
+        let ds = prob * (dot_dv - d_val) * scale;
+        ak0 += ds * q0; ak1 += ds * q1; ak2 += ds * q2; ak3 += ds * q3;
+        av0 += prob * do0; av1 += prob * do1; av2 += prob * do2; av3 += prob * do3;
+    }
+    if (i0 < hd) { dk[k_base + i0] = ak0 as f16; dv[k_base + i0] = av0 as f16; }
+    if (i1 < hd) { dk[k_base + i1] = ak1 as f16; dv[k_base + i1] = av1 as f16; }
+    if (i2 < hd) { dk[k_base + i2] = ak2 as f16; dv[k_base + i2] = av2 as f16; }
+    if (i3 < hd) { dk[k_base + i3] = ak3 as f16; dv[k_base + i3] = av3 as f16; }
+}
+
+/// SRAM-tiled FP16 FlashAttention-2 forward (`(seq_len % 8) == 0 && hd <= 64`).
+/// Caches 16x64 K/V blocks in `@workgroup` FP16 SRAM (half the SRAM footprint).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_causal_attn_fwd_f16_tiled(
+    q: []f16, k: []f16, v: []f16, out: []mut f16, lse_out: []mut f32,
+    batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+) {
+    @workgroup var sk: [1024]f16; // 16 x 64
+    @workgroup var sv: [1024]f16; // 16 x 64
+
+    let n_qb = seq_len >> 3;
+    let gid = workgroup.id_x();
+    if (gid >= batch_size * n_heads * n_qb) { return; }
+    let qb_idx = gid % n_qb;
+    let bh = gid / n_qb;
+    let h = bh % n_heads;
+    let b = bh / n_heads;
+
+    let tid = workgroup.local_index();
+    let sg = tid >> 5;
+    let lane = tid & 31;
+    let d_model = n_heads * hd;
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+
+    let t_base = qb_idx << 3;
+    let ta = t_base + sg * 2;
+    let tb = ta + 1;
+    let qa_off = (b * seq_len + ta) * d_model + h * hd;
+    let qb_off = (b * seq_len + tb) * d_model + h * hd;
+
+    let i0 = lane;
+    let i1 = lane + 32;
+    let qa0: f32 = if (i0 < hd) (q[qa_off + i0] as f32) else 0.0;
+    let qa1: f32 = if (i1 < hd) (q[qa_off + i1] as f32) else 0.0;
+    let qb0: f32 = if (i0 < hd) (q[qb_off + i0] as f32) else 0.0;
+    let qb1: f32 = if (i1 < hd) (q[qb_off + i1] as f32) else 0.0;
+
+    var ma: f32 = -1.0e30; var la: f32 = 0.0;
+    var aa0: f32 = 0.0; var aa1: f32 = 0.0;
+    var mb: f32 = -1.0e30; var lb: f32 = 0.0;
+    var ab0: f32 = 0.0; var ab1: f32 = 0.0;
+
+    let k_end = t_base + 8;
+    var k0: usize = 0;
+    while (k0 < k_end) {
+        var idx = tid;
+        while (idx < 1024) {
+            let kr = idx >> 6;
+            let kc = idx & 63;
+            let ks_pos = k0 + kr;
+            if (ks_pos < seq_len && kc < hd) {
+                let goff = (b * seq_len + ks_pos) * d_model + h * hd + kc;
+                sk[idx] = k[goff];
+                sv[idx] = v[goff];
+            } else {
+                sk[idx] = 0.0 as f16;
+                sv[idx] = 0.0 as f16;
+            }
+            idx += 128;
+        }
+        workgroup.barrier();
+
+        let blk_n = if (k0 + 16 <= k_end) 16 as usize else (k_end - k0);
+        for (kr in 0..blk_n) {
+            let ks_pos = k0 + kr;
+            let sbase = kr << 6;
+            let k0_val = sk[sbase + i0] as f32;
+            let k1_val = sk[sbase + i1] as f32;
+            let v0_val = sv[sbase + i0] as f32;
+            let v1_val = sv[sbase + i1] as f32;
+
+            let sa_score = subgroup.sum(qa0 * k0_val + qa1 * k1_val) * scale;
+            if (ks_pos <= ta) {
+                let m_new = if (sa_score > ma) sa_score else ma;
+                let alpha = math.exp[f32](ma - m_new);
+                let p = math.exp[f32](sa_score - m_new);
+                la = la * alpha + p;
+                aa0 = aa0 * alpha + p * v0_val;
+                aa1 = aa1 * alpha + p * v1_val;
+                ma = m_new;
+            }
+
+            let sb_score = subgroup.sum(qb0 * k0_val + qb1 * k1_val) * scale;
+            if (ks_pos <= tb) {
+                let m_new = if (sb_score > mb) sb_score else mb;
+                let alpha = math.exp[f32](mb - m_new);
+                let p = math.exp[f32](sb_score - m_new);
+                lb = lb * alpha + p;
+                ab0 = ab0 * alpha + p * v0_val;
+                ab1 = ab1 * alpha + p * v1_val;
+                mb = m_new;
+            }
+        }
+        workgroup.barrier();
+        k0 += 16;
+    }
+
+    let inv_la = 1.0 / la;
+    let inv_lb = 1.0 / lb;
+    if (lane == 0) {
+        lse_out[bh * seq_len + ta] = ma + math.log[f32](la);
+        lse_out[bh * seq_len + tb] = mb + math.log[f32](lb);
+    }
+    if (i0 < hd) {
+        out[qa_off + i0] = (aa0 * inv_la) as f16;
+        out[qb_off + i0] = (ab0 * inv_lb) as f16;
+    }
+    if (i1 < hd) {
+        out[qa_off + i1] = (aa1 * inv_la) as f16;
+        out[qb_off + i1] = (ab1 * inv_lb) as f16;
+    }
+}
+
+/// SRAM-tiled FP16 FlashAttention-2 backward dQ (`(seq_len % 8) == 0 && hd <= 64`).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_causal_attn_bwd_dq_f16_tiled(
+    q: []f16, k: []f16, v: []f16, dout: []f16, lse_buf: []f32, d_buf: []f32,
+    dq: []mut f16, batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+) {
+    @workgroup var sk: [1024]f16;
+    @workgroup var sv: [1024]f16;
+
+    let n_qb = seq_len >> 3;
+    let gid = workgroup.id_x();
+    if (gid >= batch_size * n_heads * n_qb) { return; }
+    let qb_idx = gid % n_qb;
+    let bh = gid / n_qb;
+    let h = bh % n_heads;
+    let b = bh / n_heads;
+
+    let tid = workgroup.local_index();
+    let sg = tid >> 5;
+    let lane = tid & 31;
+    let d_model = n_heads * hd;
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+
+    let t_base = qb_idx << 3;
+    let ta = t_base + sg * 2;
+    let tb = ta + 1;
+    let qa_off = (b * seq_len + ta) * d_model + h * hd;
+    let qb_off = (b * seq_len + tb) * d_model + h * hd;
+    let lse_a = lse_buf[bh * seq_len + ta];
+    let lse_b = lse_buf[bh * seq_len + tb];
+    let d_a = d_buf[bh * seq_len + ta];
+    let d_b = d_buf[bh * seq_len + tb];
+
+    let i0 = lane;
+    let i1 = lane + 32;
+    let qa0: f32 = if (i0 < hd) (q[qa_off + i0] as f32) else 0.0;
+    let qa1: f32 = if (i1 < hd) (q[qa_off + i1] as f32) else 0.0;
+    let qb0: f32 = if (i0 < hd) (q[qb_off + i0] as f32) else 0.0;
+    let qb1: f32 = if (i1 < hd) (q[qb_off + i1] as f32) else 0.0;
+    let doa0: f32 = if (i0 < hd) (dout[qa_off + i0] as f32) else 0.0;
+    let doa1: f32 = if (i1 < hd) (dout[qa_off + i1] as f32) else 0.0;
+    let dob0: f32 = if (i0 < hd) (dout[qb_off + i0] as f32) else 0.0;
+    let dob1: f32 = if (i1 < hd) (dout[qb_off + i1] as f32) else 0.0;
+
+    var aqa0: f32 = 0.0; var aqa1: f32 = 0.0;
+    var aqb0: f32 = 0.0; var aqb1: f32 = 0.0;
+
+    let k_end = t_base + 8;
+    var k0: usize = 0;
+    while (k0 < k_end) {
+        var idx = tid;
+        while (idx < 1024) {
+            let kr = idx >> 6;
+            let kc = idx & 63;
+            let ks_pos = k0 + kr;
+            if (ks_pos < seq_len && kc < hd) {
+                let goff = (b * seq_len + ks_pos) * d_model + h * hd + kc;
+                sk[idx] = k[goff];
+                sv[idx] = v[goff];
+            } else {
+                sk[idx] = 0.0 as f16;
+                sv[idx] = 0.0 as f16;
+            }
+            idx += 128;
+        }
+        workgroup.barrier();
+
+        let blk_n = if (k0 + 16 <= k_end) 16 as usize else (k_end - k0);
+        for (kr in 0..blk_n) {
+            let ks_pos = k0 + kr;
+            let sbase = kr << 6;
+            let k0_val = sk[sbase + i0] as f32;
+            let k1_val = sk[sbase + i1] as f32;
+            let v0_val = sv[sbase + i0] as f32;
+            let v1_val = sv[sbase + i1] as f32;
+
+            let dot_qka = subgroup.sum(qa0 * k0_val + qa1 * k1_val);
+            let dot_dva = subgroup.sum(doa0 * v0_val + doa1 * v1_val);
+            if (ks_pos <= ta) {
+                let pa = math.exp[f32](dot_qka * scale - lse_a);
+                let dsa = pa * (dot_dva - d_a) * scale;
+                aqa0 += dsa * k0_val;
+                aqa1 += dsa * k1_val;
+            }
+
+            let dot_qkb = subgroup.sum(qb0 * k0_val + qb1 * k1_val);
+            let dot_dvb = subgroup.sum(dob0 * v0_val + dob1 * v1_val);
+            if (ks_pos <= tb) {
+                let pb = math.exp[f32](dot_qkb * scale - lse_b);
+                let dsb = pb * (dot_dvb - d_b) * scale;
+                aqb0 += dsb * k0_val;
+                aqb1 += dsb * k1_val;
+            }
+        }
+        workgroup.barrier();
+        k0 += 16;
+    }
+
+    if (i0 < hd) { dq[qa_off + i0] = aqa0 as f16; dq[qb_off + i0] = aqb0 as f16; }
+    if (i1 < hd) { dq[qa_off + i1] = aqa1 as f16; dq[qb_off + i1] = aqb1 as f16; }
+}
+
+/// SRAM-tiled FP16 FlashAttention-2 backward dK/dV (`(seq_len % 8) == 0 && hd <= 64`).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_causal_attn_bwd_dkv_f16_tiled(
+    q: []f16, k: []f16, v: []f16, dout: []f16, lse_buf: []f32, d_buf: []f32,
+    dk: []mut f16, dv: []mut f16,
+    batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+) {
+    @workgroup var sq: [1024]f16;
+    @workgroup var sdo: [1024]f16;
+    @workgroup var slse: [16]f32;
+    @workgroup var sd: [16]f32;
+
+    let n_kb = seq_len >> 3;
+    let gid = workgroup.id_x();
+    if (gid >= batch_size * n_heads * n_kb) { return; }
+    let kb_idx = gid % n_kb;
+    let bh = gid / n_kb;
+    let h = bh % n_heads;
+    let b = bh / n_heads;
+
+    let tid = workgroup.local_index();
+    let sg = tid >> 5;
+    let lane = tid & 31;
+    let d_model = n_heads * hd;
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+
+    let s_base = kb_idx << 3;
+    let sa = s_base + sg * 2;
+    let sb = sa + 1;
+    let ka_off = (b * seq_len + sa) * d_model + h * hd;
+    let kb_off = (b * seq_len + sb) * d_model + h * hd;
+
+    let i0 = lane;
+    let i1 = lane + 32;
+    let ka0: f32 = if (i0 < hd) (k[ka_off + i0] as f32) else 0.0;
+    let ka1: f32 = if (i1 < hd) (k[ka_off + i1] as f32) else 0.0;
+    let va0: f32 = if (i0 < hd) (v[ka_off + i0] as f32) else 0.0;
+    let va1: f32 = if (i1 < hd) (v[ka_off + i1] as f32) else 0.0;
+    let kb0: f32 = if (i0 < hd) (k[kb_off + i0] as f32) else 0.0;
+    let kb1: f32 = if (i1 < hd) (k[kb_off + i1] as f32) else 0.0;
+    let vb0: f32 = if (i0 < hd) (v[kb_off + i0] as f32) else 0.0;
+    let vb1: f32 = if (i1 < hd) (v[kb_off + i1] as f32) else 0.0;
+
+    var aka0: f32 = 0.0; var aka1: f32 = 0.0;
+    var ava0: f32 = 0.0; var ava1: f32 = 0.0;
+    var akb0: f32 = 0.0; var akb1: f32 = 0.0;
+    var avb0: f32 = 0.0; var avb1: f32 = 0.0;
+
+    var q0 = s_base;
+    while (q0 < seq_len) {
+        var idx = tid;
+        while (idx < 1024) {
+            let qr = idx >> 6;
+            let qc = idx & 63;
+            let qs_pos = q0 + qr;
+            if (qs_pos < seq_len && qc < hd) {
+                let goff = (b * seq_len + qs_pos) * d_model + h * hd + qc;
+                sq[idx] = q[goff];
+                sdo[idx] = dout[goff];
+            } else {
+                sq[idx] = 0.0 as f16;
+                sdo[idx] = 0.0 as f16;
+            }
+            idx += 128;
+        }
+        if (tid < 16) {
+            let qs_pos = q0 + tid;
+            if (qs_pos < seq_len) {
+                slse[tid] = lse_buf[bh * seq_len + qs_pos];
+                sd[tid] = d_buf[bh * seq_len + qs_pos];
+            } else {
+                slse[tid] = 0.0;
+                sd[tid] = 0.0;
+            }
+        }
+        workgroup.barrier();
+
+        let blk_n = if (q0 + 16 <= seq_len) 16 as usize else (seq_len - q0);
+        for (qr in 0..blk_n) {
+            let qs_pos = q0 + qr;
+            let sbase = qr << 6;
+            let q0_val = sq[sbase + i0] as f32;
+            let q1_val = sq[sbase + i1] as f32;
+            let do0_val = sdo[sbase + i0] as f32;
+            let do1_val = sdo[sbase + i1] as f32;
+            let lse = slse[qr];
+            let d_val = sd[qr];
+
+            let dot_qka = subgroup.sum(q0_val * ka0 + q1_val * ka1);
+            let dot_dva = subgroup.sum(do0_val * va0 + do1_val * va1);
+            if (qs_pos >= sa) {
+                let pa = math.exp[f32](dot_qka * scale - lse);
+                let dsa = pa * (dot_dva - d_val) * scale;
+                aka0 += dsa * q0_val; aka1 += dsa * q1_val;
+                ava0 += pa * do0_val; ava1 += pa * do1_val;
+            }
+
+            let dot_qkb = subgroup.sum(q0_val * kb0 + q1_val * kb1);
+            let dot_dvb = subgroup.sum(do0_val * vb0 + do1_val * vb1);
+            if (qs_pos >= sb) {
+                let pb = math.exp[f32](dot_qkb * scale - lse);
+                let dsb = pb * (dot_dvb - d_val) * scale;
+                akb0 += dsb * q0_val; akb1 += dsb * q1_val;
+                avb0 += pb * do0_val; avb1 += pb * do1_val;
+            }
+        }
+        workgroup.barrier();
+        q0 += 16;
+    }
+
+    if (i0 < hd) {
+        dk[ka_off + i0] = aka0 as f16; dv[ka_off + i0] = ava0 as f16;
+        dk[kb_off + i0] = akb0 as f16; dv[kb_off + i0] = avb0 as f16;
+    }
+    if (i1 < hd) {
+        dk[ka_off + i1] = aka1 as f16; dv[ka_off + i1] = ava1 as f16;
+        dk[kb_off + i1] = akb1 as f16; dv[kb_off + i1] = avb1 as f16;
+    }
+}
+
+// ============================================================================
+// 6. Cross-Entropy (FP16 logits -> FP32 softmax/loss -> scaled FP16 dlogits)
+// ============================================================================
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_cross_entropy_fwd_bwd_f16(
+    logits: []f16, targets: []u32,
+    losses: []mut f32, dlogits: []mut f16,
+    rows: usize, vocab: usize, loss_scale: f32,
+) {
+    let r = workgroup.id_x();
+    if (r >= rows) { return; }
+    let tid = workgroup.local_index();
+    let base = r * vocab;
+    let tgt = targets[r] as usize;
+
+    var local_max: f32 = -1.0e30;
+    var j = tid;
+    while (j < vocab) {
+        let v = logits[base + j] as f32;
+        if (v > local_max) { local_max = v; }
+        j += NN_F16_WG;
+    }
+    let m = workgroup.max(local_max);
+
+    var local_sum: f32 = 0.0;
+    j = tid;
+    while (j < vocab) {
+        local_sum += math.exp[f32]((logits[base + j] as f32) - m);
+        j += NN_F16_WG;
+    }
+    let denom = workgroup.sum(local_sum);
+    let inv_denom = 1.0 / denom;
+    let scale_rows = loss_scale / (rows as f32);
+
+    if (tid == 0) {
+        losses[r] = -((logits[base + tgt] as f32) - m - math.log[f32](denom));
+    }
+
+    j = tid;
+    while (j < vocab) {
+        let p = math.exp[f32]((logits[base + j] as f32) - m) * inv_denom;
+        let grad = (if (j == tgt) (p - 1.0) else p) * scale_rows;
+        dlogits[base + j] = grad as f16;
+        j += NN_F16_WG;
+    }
+}
+
+// ============================================================================
+// 7. AMP GradScaler Finalize & Fused AdamW + FP32->FP16 Working-Weight Cast
+// ============================================================================
+
+/// Finalizes global unscaled L2 grad norm, overflow flag, and clip*unscale factor.
+/// Writes:
+///   `out_norm_scale[0] = unscaled_pre_norm` (0.0 on overflow)
+///   `out_norm_scale[1] = inv_loss_scale * clip_factor` (0.0 on overflow)
+///   `out_norm_scale[2] = found_inf` (`1.0` if NaN/Inf detected, else `0.0`)
+/// Launch: groups = (1, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_grad_scale_from_partials_amp(
+    partial: []f32, out_norm_scale: []mut f32,
+    n: usize, max_grad_norm: f32, inv_loss_scale: f32,
+) {
+    let tid = workgroup.local_index();
+    var acc: f32 = 0.0;
+    var i = tid;
+    while (i < n) {
+        acc += partial[i];
+        i += NN_F16_WG;
+    }
+    let total = workgroup.sum(acc);
+    if (tid == 0) {
+        let is_finite = total >= 0.0 && total < 3.4e38;
+        if (!is_finite) {
+            out_norm_scale[0] = 0.0;
+            out_norm_scale[1] = 0.0;
+            out_norm_scale[2] = 1.0;
+        } else {
+            let pre_norm = math.sqrt[f32](total) * inv_loss_scale;
+            var clip: f32 = 1.0;
+            if (max_grad_norm > 0.0 && pre_norm > max_grad_norm && pre_norm > 0.0) {
+                clip = max_grad_norm / pre_norm;
+            }
+            out_norm_scale[0] = pre_norm;
+            out_norm_scale[1] = inv_loss_scale * clip;
+            out_norm_scale[2] = 0.0;
+        }
+    }
+}
+
+/// Fused AMP AdamW step: skips update if `norm_scale[2] != 0.0` (overflow),
+/// otherwise updates FP32 master weights `param`, `m_buf`, `v_buf` AND casts
+/// updated weights directly into `param_f16` when `write_f16 != 0`.
+/// Launch: groups = ((n + 127) / 128, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_adamw_step_amp(
+    param: []mut f32, param_f16: []mut f16,
+    grad: []f32, m_buf: []mut f32, v_buf: []mut f32,
+    norm_scale: []f32,
+    n: usize, lr: f32, beta1: f32, beta2: f32,
+    inv_bc1: f32, inv_bc2: f32, eps: f32, wd: f32, write_f16: u32,
+) {
+    let i = workgroup.id_x() * workgroup.size_x() + workgroup.local_index();
+    if (i >= n) { return; }
+    if (norm_scale[2] != 0.0) { return; }
+    let grad_scale = norm_scale[1];
+    let g = grad[i] * grad_scale;
+    let m_new = beta1 * m_buf[i] + (1.0 - beta1) * g;
+    let v_new = beta2 * v_buf[i] + (1.0 - beta2) * g * g;
+    m_buf[i] = m_new;
+    v_buf[i] = v_new;
+    var w = param[i];
+    if (wd > 0.0) {
+        w = w - lr * wd * w;
+    }
+    let m_hat = m_new * inv_bc1;
+    let v_hat = v_new * inv_bc2;
+    let w_new = w - lr * m_hat / (math.sqrt[f32](v_hat) + eps);
+    param[i] = w_new;
+    if (write_f16 != 0) {
+        param_f16[i] = w_new as f16;
+    }
+}
+
+// ============================================================================
+// 8. CPU Reference Execution Helpers for Exact FP16-FP32 Parity
+// ============================================================================
+
+pub fn cpu_cast_f32_to_f16(src: []f32, dst: []mut f16) {
+    for (i in 0..src.len()) { dst[i] = src[i] as f16; }
+}
+
+pub fn cpu_gemm_nn_f16(a: []f16, b: []f16, c: []mut f16, m: usize, n: usize, k: usize, accum: bool) {
+    for (i in 0..m) {
+        for (j in 0..n) {
+            var acc: f32 = if (accum) (c[i * n + j] as f32) else 0.0;
+            for (p in 0..k) {
+                acc += (a[i * k + p] as f32) * (b[p * n + j] as f32);
+            }
+            c[i * n + j] = acc as f16;
+        }
+    }
+}
+
+pub fn cpu_gemm_nt_f16(a: []f16, b: []f16, c: []mut f16, m: usize, n: usize, k: usize, accum: bool) {
+    for (i in 0..m) {
+        for (j in 0..n) {
+            var acc: f32 = if (accum) (c[i * n + j] as f32) else 0.0;
+            for (p in 0..k) {
+                acc += (a[i * k + p] as f32) * (b[j * k + p] as f32);
+            }
+            c[i * n + j] = acc as f16;
+        }
+    }
+}
+
+pub fn cpu_gemm_tn_f16(a: []f16, b: []f16, c: []mut f32, m: usize, n: usize, k: usize, accum: bool) {
+    for (i in 0..m) {
+        for (j in 0..n) {
+            var acc: f32 = if (accum) c[i * n + j] else 0.0;
+            for (p in 0..k) {
+                acc += (a[p * m + i] as f32) * (b[p * n + j] as f32);
+            }
+            c[i * n + j] = acc;
+        }
+    }
+}
+
+pub fn cpu_embedding_fwd_f16(tokens: []u32, w_emb: []f32, out: []mut f16, n_tokens: usize, d: usize) {
+    for (t in 0..n_tokens) {
+        let tok = tokens[t] as usize;
+        for (j in 0..d) { out[t * d + j] = w_emb[tok * d + j] as f16; }
+    }
+}
+
+pub fn cpu_embedding_bwd_f16(tokens: []u32, dx: []f16, dw_emb: []mut f32, n_tokens: usize, d: usize) {
+    for (t in 0..n_tokens) {
+        let tok = tokens[t] as usize;
+        for (j in 0..d) { dw_emb[tok * d + j] += dx[t * d + j] as f32; }
+    }
+}
+
+pub fn cpu_add_inplace_f16(dst: []mut f16, src: []f16) {
+    for (i in 0..dst.len()) { dst[i] = ((dst[i] as f32) + (src[i] as f32)) as f16; }
+}
+
+pub fn cpu_rmsnorm_fwd_f16(x: []f16, w: []f32, y: []mut f16, inv_rms_out: []mut f32, rows: usize, d: usize, eps: f32) {
+    for (r in 0..rows) {
+        let base = r * d;
+        var s: f32 = 0.0;
+        for (j in 0..d) { let v = x[base + j] as f32; s += v * v; }
+        let inv = 1.0 / math.sqrt[f32](s / (d as f32) + eps);
+        inv_rms_out[r] = inv;
+        for (j in 0..d) { y[base + j] = ((x[base + j] as f32) * inv * w[j]) as f16; }
+    }
+}
+
+pub fn cpu_rmsnorm_bwd_f16(
+    x: []f16, w: []f32, dy: []f16, inv_rms: []f32,
+    dx: []mut f16, dw: []mut f32, rows: usize, d: usize, accum_dx: bool,
+) {
+    for (r in 0..rows) {
+        let base = r * d;
+        let inv = inv_rms[r];
+        var dot: f32 = 0.0;
+        for (j in 0..d) { dot += (dy[base + j] as f32) * w[j] * (x[base + j] as f32); }
+        let coeff = dot * inv * inv * inv / (d as f32);
+        for (j in 0..d) {
+            let xv = x[base + j] as f32;
+            let dyv = dy[base + j] as f32;
+            let g = dyv * w[j] * inv - xv * coeff;
+            if (accum_dx) { dx[base + j] = ((dx[base + j] as f32) + g) as f16; }
+            else { dx[base + j] = g as f16; }
+            dw[j] += dyv * xv * inv;
+        }
+    }
+}
+
+pub fn cpu_rope_f16(
+    x: []mut f16, batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+    theta: f32, is_bwd: bool,
+) {
+    let half = hd / 2;
+    let d_model = n_heads * hd;
+    for (b in 0..batch_size) {
+        for (pos in 0..seq_len) {
+            for (h in 0..n_heads) {
+                let base = (b * seq_len + pos) * d_model + h * hd;
+                for (i in 0..half) {
+                    let freq = 1.0 / math.pow[f32](theta, ((2 * i) as f32) / (hd as f32));
+                    let angle = (pos as f32) * freq;
+                    let c = math.cos[f32](angle);
+                    let s = if (is_bwd) -math.sin[f32](angle) else math.sin[f32](angle);
+                    let x0 = x[base + 2 * i] as f32;
+                    let x1 = x[base + 2 * i + 1] as f32;
+                    x[base + 2 * i] = (x0 * c - x1 * s) as f16;
+                    x[base + 2 * i + 1] = (x0 * s + x1 * c) as f16;
+                }
+            }
+        }
+    }
+}
+
+pub fn cpu_causal_attn_fwd_f16(
+    q: []f16, k: []f16, v: []f16, out: []mut f16, lse_out: []mut f32,
+    batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+) {
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+    let d_model = n_heads * hd;
+    var acc = List[f32].new();
+    for (_ in 0..hd) { acc.push(0.0); }
+    for (b in 0..batch_size) {
+        for (h in 0..n_heads) {
+            let bh = b * n_heads + h;
+            for (t in 0..seq_len) {
+                let qb = (b * seq_len + t) * d_model + h * hd;
+                var m_val: f32 = -1.0e30;
+                var l_val: f32 = 0.0;
+                for (j in 0..hd) { acc[j] = 0.0; }
+                for (s in 0..(t + 1)) {
+                    let kb = (b * seq_len + s) * d_model + h * hd;
+                    var dot: f32 = 0.0;
+                    for (j in 0..hd) { dot += (q[qb + j] as f32) * (k[kb + j] as f32); }
+                    let score = dot * scale;
+                    let m_new = if (score > m_val) score else m_val;
+                    let alpha = math.exp[f32](m_val - m_new);
+                    let p = math.exp[f32](score - m_new);
+                    l_val = l_val * alpha + p;
+                    for (j in 0..hd) { acc[j] = acc[j] * alpha + p * (v[kb + j] as f32); }
+                    m_val = m_new;
+                }
+                let inv_l = 1.0 / l_val;
+                lse_out[bh * seq_len + t] = m_val + math.log[f32](l_val);
+                for (j in 0..hd) { out[qb + j] = (acc[j] * inv_l) as f16; }
+            }
+        }
+    }
+}
+
+pub fn cpu_causal_attn_bwd_f16(
+    q: []f16, k: []f16, v: []f16, out: []f16, dout: []f16, lse_buf: []f32,
+    dq: []mut f16, dk: []mut f16, dv: []mut f16,
+    batch_size: usize, seq_len: usize, n_heads: usize, hd: usize,
+) {
+    let scale = 1.0 / math.sqrt[f32](hd as f32);
+    let d_model = n_heads * hd;
+    var dq_f = List[f32].new();
+    var dk_f = List[f32].new();
+    var dv_f = List[f32].new();
+    for (_ in 0..dq.len()) { dq_f.push(0.0); dk_f.push(0.0); dv_f.push(0.0); }
+    for (b in 0..batch_size) {
+        for (h in 0..n_heads) {
+            let bh = b * n_heads + h;
+            for (t in 0..seq_len) {
+                let qb = (b * seq_len + t) * d_model + h * hd;
+                let lse = lse_buf[bh * seq_len + t];
+                var d_val: f32 = 0.0;
+                for (j in 0..hd) { d_val += (out[qb + j] as f32) * (dout[qb + j] as f32); }
+                for (s in 0..(t + 1)) {
+                    let kb = (b * seq_len + s) * d_model + h * hd;
+                    var dot_qk: f32 = 0.0;
+                    var dot_dv: f32 = 0.0;
+                    for (j in 0..hd) {
+                        dot_qk += (q[qb + j] as f32) * (k[kb + j] as f32);
+                        dot_dv += (dout[qb + j] as f32) * (v[kb + j] as f32);
+                    }
+                    let prob = math.exp[f32](dot_qk * scale - lse);
+                    let ds = prob * (dot_dv - d_val) * scale;
+                    for (j in 0..hd) {
+                        dq_f[qb + j] += ds * (k[kb + j] as f32);
+                        dk_f[kb + j] += ds * (q[qb + j] as f32);
+                        dv_f[kb + j] += prob * (dout[qb + j] as f32);
+                    }
+                }
+            }
+        }
+    }
+    for (i in 0..dq.len()) {
+        dq[i] = dq_f[i] as f16;
+        dk[i] = dk_f[i] as f16;
+        dv[i] = dv_f[i] as f16;
+    }
+}
+
+pub fn cpu_swiglu_fwd_f16(gate: []f16, up: []f16, out: []mut f16) {
+    for (i in 0..out.len()) { out[i] = (k_silu(gate[i] as f32) * (up[i] as f32)) as f16; }
+}
+
+pub fn cpu_swiglu_bwd_f16(dout: []f16, gate: []f16, up: []f16, dgate: []mut f16, dup: []mut f16) {
+    for (i in 0..dout.len()) {
+        let g = gate[i] as f32;
+        let u = up[i] as f32;
+        let d = dout[i] as f32;
+        let sig = k_sigmoid(g);
+        let silu_g = g * sig;
+        let dsilu = sig * (1.0 + g * (1.0 - sig));
+        dgate[i] = (d * u * dsilu) as f16;
+        dup[i] = (d * silu_g) as f16;
+    }
+}
+
+pub fn cpu_cross_entropy_fwd_bwd_f16(
+    logits: []f16, targets: []u32, losses: []mut f32, dlogits: []mut f16,
+    rows: usize, vocab: usize, loss_scale: f32,
+) {
+    let scale_rows = loss_scale / (rows as f32);
+    for (r in 0..rows) {
+        let base = r * vocab;
+        let tgt = targets[r] as usize;
+        var m: f32 = -1.0e30;
+        for (j in 0..vocab) {
+            let v = logits[base + j] as f32;
+            if (v > m) { m = v; }
+        }
+        var denom: f32 = 0.0;
+        for (j in 0..vocab) { denom += math.exp[f32]((logits[base + j] as f32) - m); }
+        let inv_denom = 1.0 / denom;
+        losses[r] = -((logits[base + tgt] as f32) - m - math.log[f32](denom));
+        for (j in 0..vocab) {
+            let p = math.exp[f32]((logits[base + j] as f32) - m) * inv_denom;
+            dlogits[base + j] = ((if (j == tgt) (p - 1.0) else p) * scale_rows) as f16;
+        }
+    }
+}

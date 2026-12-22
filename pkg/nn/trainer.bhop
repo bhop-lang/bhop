@@ -60,7 +60,9 @@ pub struct TrainConfig: Plain {
     pub batch_size: usize = 1;
     pub seq_len: usize = 16;
     pub backend: Backend = .Auto;
+    pub precision: Precision = .F32;
     pub adamw: AdamWConfig = AdamWConfig{};
+    pub grad_scaler: GradScalerConfig = GradScalerConfig{};
 }
 
 struct CpuLayerActs {
@@ -155,19 +157,28 @@ struct GpuState {
     rope_sin: gpu.Buffer[f32];
 }
 
-/// Device-resident batched Llama-style Transformer trainer (CPU + Metal).
+/// Device-resident batched Llama-style Transformer trainer (CPU + Metal, FP32 + FP16-FP32 AMP).
 pub struct TransformerTrainer {
     pub cfg: TransformerConfig;
     pub train_cfg: TrainConfig;
     backend: Backend;
+    precision: Precision;
     step_count: usize;
+    loss_scale: f32;
+    growth_tracker: usize;
+    overflow_count: usize;
     param_lens: List[usize];
     param_wd: List[bool];
     cpu: ?CpuState = null;
     gpu: ?GpuState = null;
+    cpu_f16: ?CpuF16State = null;
+    gpu_f16: ?GpuF16State = null;
 }
 
 pub pure fn TransformerTrainer.active_backend(self) Backend { return self.backend; }
+pub pure fn TransformerTrainer.active_precision(self) Precision { return self.precision; }
+pub pure fn TransformerTrainer.current_loss_scale(self) f32 { return self.loss_scale; }
+pub pure fn TransformerTrainer.overflow_steps(self) usize { return self.overflow_count; }
 pub pure fn TransformerTrainer.param_count(self) usize { return self.param_lens.len(); }
 pub pure fn TransformerTrainer.param_len(self, idx: usize) usize { return self.param_lens[idx]; }
 pub pure fn TransformerTrainer.steps(self) usize { return self.step_count; }
@@ -255,16 +266,19 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
     }
 
     var chosen = Backend.Cpu;
+    let is_f16 = tcfg.precision.eq(.F16);
+    let gpu_ok = if (is_f16) nn_gpu_f16_ready() else nn_gpu_ready();
     match (tcfg.backend) {
         .Cpu => { chosen = .Cpu; },
         .Metal => {
-            if (!gpu.active_backend().eq(.Metal) || !nn_gpu_ready()) { fail .GpuUnavailable; }
+            if (!gpu.active_backend().eq(.Metal) || !gpu_ok) { fail .GpuUnavailable; }
             chosen = .Metal;
         },
         .Auto => {
-            if (gpu.active_backend().eq(.Metal) && nn_gpu_ready()) { chosen = .Metal; }
+            if (gpu.active_backend().eq(.Metal) && gpu_ok) { chosen = .Metal; }
         },
     }
+    let init_ls: f32 = if (is_f16) (if (tcfg.grad_scaler.init_scale > 0.0) tcfg.grad_scaler.init_scale else 1.0) else 1.0;
 
     // Build initial host parameter tensors deterministically (identical on CPU and Metal).
     var rng = Rng.new(seed);
@@ -302,6 +316,25 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
     let bt = tcfg.batch_size * tcfg.seq_len;
     let bht = tcfg.batch_size * cfg.n_heads * tcfg.seq_len;
     let trans_cap = max_usize(max_usize(bt * max_usize(d, dff), d * max_usize(d, dff)), d * v);
+
+    if (is_f16) {
+        if (chosen.is_gpu()) {
+            let gst16 = try open_gpu_f16_state(cfg, tcfg, init_params[..], param_lens[..]);
+            return TransformerTrainer{
+                cfg = cfg, train_cfg = tcfg, backend = chosen, precision = .F16,
+                step_count = 0, loss_scale = init_ls, growth_tracker = 0, overflow_count = 0,
+                param_lens = move param_lens, param_wd = move param_wd,
+                gpu_f16 = move gst16,
+            };
+        }
+        let cst16 = open_cpu_f16_state(cfg, tcfg, move init_params, param_lens[..]);
+        return TransformerTrainer{
+            cfg = cfg, train_cfg = tcfg, backend = .Cpu, precision = .F16,
+            step_count = 0, loss_scale = init_ls, growth_tracker = 0, overflow_count = 0,
+            param_lens = move param_lens, param_wd = move param_wd,
+            cpu_f16 = move cst16,
+        };
+    }
 
     if (chosen.is_gpu()) {
         let sess = gpu.Session.open() catch (e) fail NnError.Device(fmt.str("{}", e));
@@ -392,7 +425,8 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
             session = move sess,
         };
         return TransformerTrainer{
-            cfg = cfg, train_cfg = tcfg, backend = chosen, step_count = 0,
+            cfg = cfg, train_cfg = tcfg, backend = chosen, precision = .F32,
+            step_count = 0, loss_scale = 1.0, growth_tracker = 0, overflow_count = 0,
             param_lens = move param_lens, param_wd = move param_wd,
             cpu = null, gpu = move gst,
         };
@@ -429,7 +463,8 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
         trans_buf = init_zeros(trans_cap),
     };
     return TransformerTrainer{
-        cfg = cfg, train_cfg = tcfg, backend = .Cpu, step_count = 0,
+        cfg = cfg, train_cfg = tcfg, backend = .Cpu, precision = .F32,
+        step_count = 0, loss_scale = 1.0, growth_tracker = 0, overflow_count = 0,
         param_lens = move param_lens, param_wd = move param_wd,
         cpu = move cst, gpu = null,
     };
@@ -438,6 +473,20 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
 /// Downloads parameter `idx` into `dst` (works identically on CPU and Metal).
 pub fn TransformerTrainer.download_param(self, idx: usize, dst: []mut f32) void ! NnError {
     if (idx >= self.param_lens.len() || dst.len() != self.param_lens[idx]) { fail .InvalidInput; }
+    if (self.precision.eq(.F16)) {
+        if (self.backend.is_gpu()) {
+            if let (st = self.gpu_f16) {
+                st.params[idx].download(mut dst) catch (e) fail NnError.Device(fmt.str("{}", e));
+                return;
+            }
+            fail .GpuUnavailable;
+        }
+        if let (st = self.cpu_f16) {
+            for (i in 0..dst.len()) { dst[i] = st.params[idx][i]; }
+            return;
+        }
+        fail .InvalidConfig;
+    }
     if (self.backend.is_gpu()) {
         if let (st = self.gpu) {
             st.params[idx].download(mut dst) catch (e) fail NnError.Device(fmt.str("{}", e));
@@ -452,9 +501,33 @@ pub fn TransformerTrainer.download_param(self, idx: usize, dst: []mut f32) void 
     fail .InvalidConfig;
 }
 
-/// Uploads `src` into parameter `idx` (works identically on CPU and Metal).
+/// Uploads `src` into parameter `idx` (works identically on CPU and Metal, syncing FP16 copies).
 pub fn TransformerTrainer.upload_param(mut self, idx: usize, src: []f32) void ! NnError {
     if (idx >= self.param_lens.len() || src.len() != self.param_lens[idx]) { fail .InvalidInput; }
+    if (self.precision.eq(.F16)) {
+        if (self.backend.is_gpu()) {
+            if let (st = self.gpu_f16) {
+                st.params[idx].upload(src) catch (e) fail NnError.Device(fmt.str("{}", e));
+                if (st.param_has_f16[idx]) {
+                    var h16 = init_zeros_f16(src.len());
+                    cpu_cast_f32_to_f16(src, mut h16[..]);
+                    st.params_f16[idx].upload(h16[..]) catch (e) fail NnError.Device(fmt.str("{}", e));
+                }
+                return;
+            }
+            fail .GpuUnavailable;
+        }
+        if let (st_val = take(mut self.cpu_f16)) {
+            var st = move st_val;
+            for (i in 0..src.len()) { st.params[idx][i] = src[i]; }
+            if (st.param_has_f16[idx]) {
+                cpu_cast_f32_to_f16(src, mut st.params_f16[idx][..]);
+            }
+            self.cpu_f16 = move st;
+            return;
+        }
+        fail .InvalidConfig;
+    }
     if (self.backend.is_gpu()) {
         if let (st = self.gpu) {
             st.params[idx].upload(src) catch (e) fail NnError.Device(fmt.str("{}", e));
@@ -474,6 +547,20 @@ pub fn TransformerTrainer.upload_param(mut self, idx: usize, src: []f32) void ! 
 /// Downloads the last computed gradient for parameter `idx` into `dst`.
 pub fn TransformerTrainer.download_grad(self, idx: usize, dst: []mut f32) void ! NnError {
     if (idx >= self.param_lens.len() || dst.len() != self.param_lens[idx]) { fail .InvalidInput; }
+    if (self.precision.eq(.F16)) {
+        if (self.backend.is_gpu()) {
+            if let (st = self.gpu_f16) {
+                st.grads[idx].download(mut dst) catch (e) fail NnError.Device(fmt.str("{}", e));
+                return;
+            }
+            fail .GpuUnavailable;
+        }
+        if let (st = self.cpu_f16) {
+            for (i in 0..dst.len()) { dst[i] = st.grads[idx][i]; }
+            return;
+        }
+        fail .InvalidConfig;
+    }
     if (self.backend.is_gpu()) {
         if let (st = self.gpu) {
             st.grads[idx].download(mut dst) catch (e) fail NnError.Device(fmt.str("{}", e));
@@ -697,6 +784,36 @@ pub fn TransformerTrainer.forward_backward(mut self, input_ids: []u32, target_id
     let hd = d / h;
     let nl = self.cfg.n_layers;
 
+    if (self.precision.eq(.F16)) {
+        if (self.backend.is_gpu()) {
+            if let (st_val = take(mut self.gpu_f16)) {
+                var st = move st_val;
+                st.tokens_in.upload(input_ids) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                st.tokens_tgt.upload(target_ids) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+
+                var batch = gpu.Batch.new();
+                encode_gpu_f16_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..], self.loss_scale);
+                unsafe {
+                    batch.run(st.session) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                }
+                var h_losses = init_zeros(bt);
+                st.losses.download(mut h_losses[..]) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                var sum_loss: f32 = 0.0;
+                for (lv in h_losses) { sum_loss += lv; }
+                self.gpu_f16 = move st;
+                return sum_loss / (bt as f32);
+            }
+            fail .GpuUnavailable;
+        }
+        if let (st_val = take(mut self.cpu_f16)) {
+            var st = move st_val;
+            let mean_loss = cpu_f16_forward_backward(mut st, self.cfg, self.train_cfg, self.param_lens[..], input_ids, target_ids, self.loss_scale);
+            self.cpu_f16 = move st;
+            return mean_loss;
+        }
+        fail .InvalidConfig;
+    }
+
     if (self.backend.is_gpu()) {
         if let (st_val = take(mut self.gpu)) {
             var st = move st_val;
@@ -787,8 +904,65 @@ pub fn TransformerTrainer.forward_backward(mut self, input_ids: []u32, target_id
 
 /// Applies global L2 gradient clipping + AdamW update at learning rate `lr`.
 pub fn TransformerTrainer.optimizer_step(mut self, lr: f32) f32 ! NnError {
-    self.step_count += 1;
     let ac = self.train_cfg.adamw;
+    if (self.precision.eq(.F16)) {
+        let next_step = self.step_count + 1;
+        if (self.backend.is_gpu()) {
+            if let (st_val = take(mut self.gpu_f16)) {
+                var st = move st_val;
+                var batch = gpu.Batch.new();
+                encode_gpu_f16_optimizer_step(mut batch, mut st, self.param_lens[..], self.param_wd[..], ac, next_step, lr, self.loss_scale);
+                unsafe {
+                    batch.run(st.session) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                }
+                var h_ns = [3]f32{ 0.0, 1.0, 0.0 };
+                st.norm_scale.download(mut h_ns[..]) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                let found_inf = h_ns[2] != 0.0;
+                if (!found_inf) { self.step_count = next_step; }
+                update_grad_scaler(mut self.loss_scale, mut self.growth_tracker, mut self.overflow_count, self.train_cfg.grad_scaler, found_inf);
+                self.gpu_f16 = move st;
+                return h_ns[0];
+            }
+            fail .GpuUnavailable;
+        }
+        if let (st_val = take(mut self.cpu_f16)) {
+            var st = move st_val;
+            var sum_sq: f32 = 0.0;
+            for (pi in 0..self.param_lens.len()) { sum_sq += cpu_sum_sq(st.grads[pi][..]); }
+            let is_finite = sum_sq >= 0.0 && sum_sq < 3.4e38;
+            if (!is_finite) {
+                update_grad_scaler(mut self.loss_scale, mut self.growth_tracker, mut self.overflow_count, self.train_cfg.grad_scaler, true);
+                self.cpu_f16 = move st;
+                return 0.0;
+            }
+            self.step_count = next_step;
+            let step_f = next_step as f32;
+            let inv_bc1 = 1.0 / (1.0 - math.pow[f32](ac.beta1, step_f));
+            let inv_bc2 = 1.0 / (1.0 - math.pow[f32](ac.beta2, step_f));
+            let inv_ls = if (self.loss_scale > 0.0) 1.0 / self.loss_scale else 1.0;
+            let pre_norm = math.sqrt[f32](sum_sq) * inv_ls;
+            var clip: f32 = 1.0;
+            if (ac.max_grad_norm > 0.0 && pre_norm > ac.max_grad_norm && pre_norm > 0.0) {
+                clip = ac.max_grad_norm / pre_norm;
+            }
+            let grad_scale = inv_ls * clip;
+            for (pi in 0..self.param_lens.len()) {
+                let n = self.param_lens[pi];
+                let wd: f32 = if (self.param_wd[pi]) ac.weight_decay else 0.0;
+                cpu_adamw_step(mut st.params[pi][..], st.grads[pi][..], mut st.m[pi][..], mut st.v[pi][..],
+                n, lr, ac.beta1, ac.beta2, inv_bc1, inv_bc2, ac.eps, wd, grad_scale);
+                if (st.param_has_f16[pi]) {
+                    cpu_cast_f32_to_f16(st.params[pi][..], mut st.params_f16[pi][..]);
+                }
+            }
+            update_grad_scaler(mut self.loss_scale, mut self.growth_tracker, mut self.overflow_count, self.train_cfg.grad_scaler, false);
+            self.cpu_f16 = move st;
+            return pre_norm;
+        }
+        fail .InvalidConfig;
+    }
+
+    self.step_count += 1;
     let step_f = self.step_count as f32;
     let inv_bc1 = 1.0 / (1.0 - math.pow[f32](ac.beta1, step_f));
     let inv_bc2 = 1.0 / (1.0 - math.pow[f32](ac.beta2, step_f));
@@ -838,6 +1012,32 @@ pub fn TransformerTrainer.train_step(mut self, input_ids: []u32, target_ids: []u
         if (input_ids.len() != bt || target_ids.len() != bt) { fail .InvalidInput; }
         for (tok in input_ids) { if ((tok as usize) >= self.cfg.vocab_size) { fail .InvalidInput; } }
         for (tok in target_ids) { if ((tok as usize) >= self.cfg.vocab_size) { fail .InvalidInput; } }
+        if (self.precision.eq(.F16)) {
+            let next_step = self.step_count + 1;
+            if let (st_val = take(mut self.gpu_f16)) {
+                var st = move st_val;
+                st.tokens_in.upload(input_ids) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                st.tokens_tgt.upload(target_ids) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                var batch = gpu.Batch.new();
+                encode_gpu_f16_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..], self.loss_scale);
+                encode_gpu_f16_optimizer_step(mut batch, mut st, self.param_lens[..], self.param_wd[..], self.train_cfg.adamw, next_step, lr, self.loss_scale);
+                unsafe {
+                    batch.run(st.session) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                }
+                var h_losses = init_zeros(bt);
+                st.losses.download(mut h_losses[..]) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                var h_ns = [3]f32{ 0.0, 1.0, 0.0 };
+                st.norm_scale.download(mut h_ns[..]) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                let found_inf = h_ns[2] != 0.0;
+                if (!found_inf) { self.step_count = next_step; }
+                update_grad_scaler(mut self.loss_scale, mut self.growth_tracker, mut self.overflow_count, self.train_cfg.grad_scaler, found_inf);
+                var sum_loss: f32 = 0.0;
+                for (lv in h_losses) { sum_loss += lv; }
+                self.gpu_f16 = move st;
+                return sum_loss / (bt as f32);
+            }
+            fail .GpuUnavailable;
+        }
         self.step_count += 1;
         if let (st_val = take(mut self.gpu)) {
             var st = move st_val;
@@ -877,13 +1077,7 @@ pub fn TransformerTrainer.predict_next(mut self, prompt: []u32) usize ! NnError 
     _ = try self.forward_backward(padded[..], padded[..]);
     let v = self.cfg.vocab_size;
     var h_logits = init_zeros(bt * v);
-    if (self.backend.is_gpu()) {
-        if let (st = self.gpu) {
-            st.logits.download(mut h_logits[..]) catch (e) fail NnError.Device(fmt.str("{}", e));
-        } else { fail .GpuUnavailable; }
-    } else if let (st = self.cpu) {
-        for (i in 0..(bt * v)) { h_logits[i] = st.logits[i]; }
-    }
+    try self.download_logits(mut h_logits[..]);
     let last_base = (prompt.len() - 1) * v;
     var best_tok: usize = 0;
     var best_val = h_logits[last_base];
@@ -898,6 +1092,22 @@ pub fn TransformerTrainer.predict_next(mut self, prompt: []u32) usize ! NnError 
 pub fn TransformerTrainer.download_logits(self, dst: []mut f32) void ! NnError {
     let total = self.train_cfg.batch_size * self.train_cfg.seq_len * self.cfg.vocab_size;
     if (dst.len() != total) { fail .InvalidInput; }
+    if (self.precision.eq(.F16)) {
+        if (self.backend.is_gpu()) {
+            if let (st = self.gpu_f16) {
+                var h16 = init_zeros_f16(total);
+                st.logits.download(mut h16[..]) catch (e) fail NnError.Device(fmt.str("{}", e));
+                for (i in 0..total) { dst[i] = h16[i] as f32; }
+                return;
+            }
+            fail .GpuUnavailable;
+        }
+        if let (st = self.cpu_f16) {
+            for (i in 0..total) { dst[i] = st.logits[i] as f32; }
+            return;
+        }
+        fail .InvalidConfig;
+    }
     if (self.backend.is_gpu()) {
         if let (st = self.gpu) {
             st.logits.download(mut dst) catch (e) fail NnError.Device(fmt.str("{}", e));
