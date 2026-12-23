@@ -1,0 +1,367 @@
+// Phase-4 Sampled Softmax kernels (Shared-Candidate Vocabulary Subsampling):
+//   - Gathers `W_sub [d, S]` from `lm_head [d, V]` for `S` unique candidate tokens.
+//   - Computes importance-corrected cross-entropy over `S` candidates (with logit soft-capping).
+//   - Scatters `dW_sub [d, S]` back into `grads[lm_head] [d, V]` (100% atomic-free because
+//     all `S` candidates are strictly unique).
+
+import "std/math";
+
+const P4_WG: usize = 128;
+
+// ============================================================================
+// 1. Gather / Scatter Columns of `lm_head [d, V]` <-> `W_sub [d, S]`
+// ============================================================================
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_gather_cols(
+    w_full: []f32, cand_ids: []u32, w_sub: []mut f32,
+    d: usize, v: usize, s: usize,
+) {
+    let idx = workgroup.id_x() * P4_WG + workgroup.local_index();
+    let total = d * s;
+    if (idx < total) {
+        let row = idx / s;
+        let col = idx % s;
+        w_sub[idx] = w_full[row * v + (cand_ids[col] as usize)];
+    }
+}
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_gather_cols_f16(
+    w_full: []f16, cand_ids: []u32, w_sub: []mut f16,
+    d: usize, v: usize, s: usize,
+) {
+    let idx = workgroup.id_x() * P4_WG + workgroup.local_index();
+    let total = d * s;
+    if (idx < total) {
+        let row = idx / s;
+        let col = idx % s;
+        w_sub[idx] = w_full[row * v + (cand_ids[col] as usize)];
+    }
+}
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_scatter_cols_f32(
+    dw_sub: []f32, cand_ids: []u32, dw_full: []mut f32,
+    d: usize, v: usize, s: usize,
+) {
+    let idx = workgroup.id_x() * P4_WG + workgroup.local_index();
+    let total = d * s;
+    if (idx < total) {
+        let row = idx / s;
+        let col = idx % s;
+        dw_full[row * v + (cand_ids[col] as usize)] = dw_sub[idx];
+    }
+}
+
+// ============================================================================
+// 2. Importance-Corrected Sampled Cross-Entropy (FP32 + FP16)
+// ============================================================================
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_sampled_ce_fwd_bwd(
+    logits: []f32, local_targets: []u32,
+    losses: []mut f32, dlogits: []mut f32,
+    rows: usize, s: usize, n_pos: usize, neg_bias: f32, softcap: f32,
+) {
+    let r = workgroup.id_x();
+    if (r >= rows) { return; }
+    let tid = workgroup.local_index();
+    let base = r * s;
+    let tgt = local_targets[r] as usize;
+    let has_cap = softcap > 0.0;
+    let inv_cap: f32 = if (has_cap) (1.0 / softcap) else 0.0;
+
+    var local_max: f32 = -1.0e30;
+    var j = tid;
+    while (j < s) {
+        let raw = logits[base + j];
+        let v_cap = if (has_cap) (softcap * p2_tanh(raw * inv_cap)) else raw;
+        let v = if (j >= n_pos) (v_cap + neg_bias) else v_cap;
+        if (v > local_max) { local_max = v; }
+        j += P4_WG;
+    }
+    let m = workgroup.max(local_max);
+
+    var local_sum: f32 = 0.0;
+    j = tid;
+    while (j < s) {
+        let raw = logits[base + j];
+        let v_cap = if (has_cap) (softcap * p2_tanh(raw * inv_cap)) else raw;
+        let v = if (j >= n_pos) (v_cap + neg_bias) else v_cap;
+        let e = math.exp[f32](v - m);
+        dlogits[base + j] = e;
+        local_sum += e;
+        j += P4_WG;
+    }
+    let denom = workgroup.sum(local_sum);
+    let inv_denom = 1.0 / denom;
+    let inv_rows = 1.0 / (rows as f32);
+
+    if (tid == 0) {
+        let raw_t = logits[base + tgt];
+        let vt = if (has_cap) (softcap * p2_tanh(raw_t * inv_cap)) else raw_t;
+        losses[r] = -(vt - m - math.log[f32](denom));
+    }
+
+    j = tid;
+    while (j < s) {
+        let p = dlogits[base + j] * inv_denom;
+        var dcap: f32 = 1.0;
+        if (has_cap) {
+            let th = p2_tanh(logits[base + j] * inv_cap);
+            dcap = 1.0 - th * th;
+        }
+        dlogits[base + j] = (if (j == tgt) (p - 1.0) else p) * inv_rows * dcap;
+        j += P4_WG;
+    }
+}
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_sampled_ce_fwd_bwd_f16(
+    logits: []f16, local_targets: []u32,
+    losses: []mut f32, dlogits: []mut f16,
+    rows: usize, s: usize, n_pos: usize, neg_bias: f32, loss_scale: f32, softcap: f32,
+) {
+    let r = workgroup.id_x();
+    if (r >= rows) { return; }
+    let tid = workgroup.local_index();
+    let base = r * s;
+    let tgt = local_targets[r] as usize;
+    let has_cap = softcap > 0.0;
+    let inv_cap: f32 = if (has_cap) (1.0 / softcap) else 0.0;
+
+    var local_max: f32 = -1.0e30;
+    var j = tid;
+    while (j < s) {
+        let raw = logits[base + j] as f32;
+        let v_cap = if (has_cap) (softcap * p2_tanh(raw * inv_cap)) else raw;
+        let v = if (j >= n_pos) (v_cap + neg_bias) else v_cap;
+        if (v > local_max) { local_max = v; }
+        j += P4_WG;
+    }
+    let m = workgroup.max(local_max);
+
+    var local_sum: f32 = 0.0;
+    j = tid;
+    while (j < s) {
+        let raw = logits[base + j] as f32;
+        let v_cap = if (has_cap) (softcap * p2_tanh(raw * inv_cap)) else raw;
+        let v = if (j >= n_pos) (v_cap + neg_bias) else v_cap;
+        local_sum += math.exp[f32](v - m);
+        j += P4_WG;
+    }
+    let denom = workgroup.sum(local_sum);
+    let inv_denom = 1.0 / denom;
+    let scale_rows = loss_scale / (rows as f32);
+
+    if (tid == 0) {
+        let raw_t = logits[base + tgt] as f32;
+        let vt = if (has_cap) (softcap * p2_tanh(raw_t * inv_cap)) else raw_t;
+        losses[r] = -(vt - m - math.log[f32](denom));
+    }
+
+    j = tid;
+    while (j < s) {
+        let raw = logits[base + j] as f32;
+        var v_cap = raw;
+        var dcap: f32 = 1.0;
+        if (has_cap) {
+            let th = p2_tanh(raw * inv_cap);
+            v_cap = softcap * th;
+            dcap = 1.0 - th * th;
+        }
+        let v = if (j >= n_pos) (v_cap + neg_bias) else v_cap;
+        let p = math.exp[f32](v - m) * inv_denom;
+        dlogits[base + j] = ((if (j == tgt) (p - 1.0) else p) * scale_rows * dcap) as f16;
+        j += P4_WG;
+    }
+}
+
+// ============================================================================
+// 3. Deterministic O(BT + S) Shared-Candidate Builder & CPU References
+// ============================================================================
+
+/// Builds `s` unique candidate vocabulary IDs (`cand_ids[0..s]`, with all unique
+/// target tokens in `0..n_pos` and uniform pseudo-random negatives in `n_pos..s`)
+/// and maps `target_ids[r]` -> `local_targets[r] in 0..n_pos`.
+/// Returns `n_pos` (or `0` if `n_pos > s`, signalling fallback to full softmax).
+pub fn build_sampled_vocab_candidates(
+    target_ids: []u32, vocab_size: usize, s: usize, step_seed: u64,
+    cand_ids: []mut u32, local_targets: []mut u32,
+) usize {
+    let bt = target_ids.len();
+    let sentinel = vocab_size as u32;
+    var ht_cap: usize = 64;
+    while (ht_cap < (s + bt) * 2) { ht_cap = ht_cap * 2; }
+    let mask = ht_cap - 1;
+    var ht_key = List[u32].with_capacity(ht_cap);
+    var ht_val = List[u32].with_capacity(ht_cap);
+    for (_ in 0..ht_cap) { ht_key.push(sentinel); ht_val.push(0); }
+
+    // 1. Insert all unique target tokens in this batch.
+    var n_pos: usize = 0;
+    for (r in 0..bt) {
+        let tok = target_ids[r];
+        var slot = ((tok *% 2654435761) as usize) & mask;
+        while (ht_key[slot] != sentinel && ht_key[slot] != tok) {
+            slot = (slot + 1) & mask;
+        }
+        if (ht_key[slot] == sentinel) {
+            if (n_pos >= s) { return 0; } // more unique targets than sample_size -> fallback to full
+            ht_key[slot] = tok;
+            ht_val[slot] = n_pos as u32;
+            cand_ids[n_pos] = tok;
+            local_targets[r] = n_pos as u32;
+            n_pos += 1;
+        } else {
+            local_targets[r] = ht_val[slot];
+        }
+    }
+
+    // 2. Fill remaining slots `n_pos..s` with unique pseudo-random negative tokens.
+    var st_rng: u64 = (step_seed +% 0x9E3779B97F4A7C15) *% 0xBF58476D1CE4E5B9;
+    var filled = n_pos;
+    while (filled < s) {
+        st_rng = st_rng *% 6364136223846793005 +% 1442695040888963407;
+        let cand = (((st_rng >> 16) as usize) % vocab_size) as u32;
+        var slot = ((cand *% 2654435761) as usize) & mask;
+        while (ht_key[slot] != sentinel && ht_key[slot] != cand) {
+            slot = (slot + 1) & mask;
+        }
+        if (ht_key[slot] == sentinel) {
+            ht_key[slot] = cand;
+            ht_val[slot] = filled as u32;
+            cand_ids[filled] = cand;
+            filled += 1;
+        }
+    }
+    return n_pos;
+}
+
+pub fn sampled_neg_bias(vocab_size: usize, s: usize, n_pos: usize) f32 {
+    if (s <= n_pos || vocab_size <= n_pos) { return 0.0; }
+    let q = ((s - n_pos) as f32) / ((vocab_size - n_pos) as f32);
+    return -math.log[f32](q);
+}
+
+pub fn cpu_gather_cols(w_full: []f32, cand_ids: []u32, w_sub: []mut f32, d: usize, v: usize, s: usize) {
+    for (r in 0..d) {
+        let rb_f = r * v;
+        let rb_s = r * s;
+        for (c in 0..s) { w_sub[rb_s + c] = w_full[rb_f + (cand_ids[c] as usize)]; }
+    }
+}
+
+pub fn cpu_gather_cols_f16(w_full: []f16, cand_ids: []u32, w_sub: []mut f16, d: usize, v: usize, s: usize) {
+    for (r in 0..d) {
+        let rb_f = r * v;
+        let rb_s = r * s;
+        for (c in 0..s) { w_sub[rb_s + c] = w_full[rb_f + (cand_ids[c] as usize)]; }
+    }
+}
+
+pub fn cpu_scatter_cols_f32(dw_sub: []f32, cand_ids: []u32, dw_full: []mut f32, d: usize, v: usize, s: usize) {
+    for (r in 0..d) {
+        let rb_f = r * v;
+        let rb_s = r * s;
+        for (c in 0..s) { dw_full[rb_f + (cand_ids[c] as usize)] = dw_sub[rb_s + c]; }
+    }
+}
+
+pub fn cpu_sampled_ce_fwd_bwd(
+    logits: []f32, local_targets: []u32, losses: []mut f32, dlogits: []mut f32,
+    rows: usize, s: usize, n_pos: usize, neg_bias: f32, softcap: f32,
+) f32 {
+    let inv_rows = 1.0 / (rows as f32);
+    let has_cap = softcap > 0.0;
+    let inv_cap: f32 = if (has_cap) (1.0 / softcap) else 0.0;
+    var total_loss: f32 = 0.0;
+    for (r in 0..rows) {
+        let base = r * s;
+        let tgt = local_targets[r] as usize;
+        var m: f32 = -1.0e30;
+        for (j in 0..s) {
+            let raw = logits[base + j];
+            let vc = if (has_cap) (softcap * p2_tanh(raw * inv_cap)) else raw;
+            let v = if (j >= n_pos) (vc + neg_bias) else vc;
+            if (v > m) { m = v; }
+        }
+        var denom: f32 = 0.0;
+        for (j in 0..s) {
+            let raw = logits[base + j];
+            let vc = if (has_cap) (softcap * p2_tanh(raw * inv_cap)) else raw;
+            let v = if (j >= n_pos) (vc + neg_bias) else vc;
+            denom += math.exp[f32](v - m);
+        }
+        let inv_denom = 1.0 / denom;
+        let raw_t = logits[base + tgt];
+        let vt = if (has_cap) (softcap * p2_tanh(raw_t * inv_cap)) else raw_t;
+        let lr = -(vt - m - math.log[f32](denom));
+        losses[r] = lr;
+        total_loss += lr;
+        for (j in 0..s) {
+            let raw = logits[base + j];
+            var vc = raw;
+            var dcap: f32 = 1.0;
+            if (has_cap) {
+                let th = p2_tanh(raw * inv_cap);
+                vc = softcap * th;
+                dcap = 1.0 - th * th;
+            }
+            let v = if (j >= n_pos) (vc + neg_bias) else vc;
+            let p = math.exp[f32](v - m) * inv_denom;
+            dlogits[base + j] = (if (j == tgt) (p - 1.0) else p) * inv_rows * dcap;
+        }
+    }
+    return total_loss * inv_rows;
+}
+
+pub fn cpu_sampled_ce_fwd_bwd_f16(
+    logits: []f16, local_targets: []u32, losses: []mut f32, dlogits: []mut f16,
+    rows: usize, s: usize, n_pos: usize, neg_bias: f32, loss_scale: f32, softcap: f32,
+) {
+    let scale_rows = loss_scale / (rows as f32);
+    let has_cap = softcap > 0.0;
+    let inv_cap: f32 = if (has_cap) (1.0 / softcap) else 0.0;
+    for (r in 0..rows) {
+        let base = r * s;
+        let tgt = local_targets[r] as usize;
+        var m: f32 = -1.0e30;
+        for (j in 0..s) {
+            let raw = logits[base + j] as f32;
+            let vc = if (has_cap) (softcap * p2_tanh(raw * inv_cap)) else raw;
+            let v = if (j >= n_pos) (vc + neg_bias) else vc;
+            if (v > m) { m = v; }
+        }
+        var denom: f32 = 0.0;
+        for (j in 0..s) {
+            let raw = logits[base + j] as f32;
+            let vc = if (has_cap) (softcap * p2_tanh(raw * inv_cap)) else raw;
+            let v = if (j >= n_pos) (vc + neg_bias) else vc;
+            denom += math.exp[f32](v - m);
+        }
+        let inv_denom = 1.0 / denom;
+        let raw_t = logits[base + tgt] as f32;
+        let vt = if (has_cap) (softcap * p2_tanh(raw_t * inv_cap)) else raw_t;
+        losses[r] = -(vt - m - math.log[f32](denom));
+        for (j in 0..s) {
+            let raw = logits[base + j] as f32;
+            var vc = raw;
+            var dcap: f32 = 1.0;
+            if (has_cap) {
+                let th = p2_tanh(raw * inv_cap);
+                vc = softcap * th;
+                dcap = 1.0 - th * th;
+            }
+            let v = if (j >= n_pos) (vc + neg_bias) else vc;
+            let p = math.exp[f32](v - m) * inv_denom;
+            dlogits[base + j] = ((if (j == tgt) (p - 1.0) else p) * scale_rows * dcap) as f16;
+        }
+    }
+}

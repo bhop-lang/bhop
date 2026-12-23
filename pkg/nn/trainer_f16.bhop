@@ -104,6 +104,10 @@ struct CpuF16State {
     backout_dx: List[f16];
     ngram_ids: List[u32];
     uniq_buckets: List[u32];
+    cand_ids: List[u32];
+    local_tgt: List[u32];
+    w_sub: List[f16];
+    dw_sub: List[f32];
 }
 
 struct GpuF16State {
@@ -160,6 +164,10 @@ struct GpuF16State {
     ngram_ids: gpu.Buffer[u32];
     uniq_buckets: gpu.Buffer[u32];
     p3_partial: gpu.Buffer[f32];
+    cand_ids: gpu.Buffer[u32];
+    local_tgt: gpu.Buffer[u32];
+    w_sub: gpu.Buffer[f16];
+    dw_sub: gpu.Buffer[f32];
 }
 
 fn init_zeros_u8(n: usize) List[u8] {
@@ -406,6 +414,7 @@ fn open_gpu_f16_state(
         }
     }
     let p3_part_cap: usize = if (cfg.value_residual || cfg.unet_skips || cfg.backout) ((bt * d + P3_WG - 1) / P3_WG) else 1;
+    let s_cap: usize = if (tcfg.vocab_sample_size > 0 && tcfg.vocab_sample_size < v) tcfg.vocab_sample_size else 0;
     return GpuF16State{
         params = move g_params,
         params_f16 = move g_params_f16,
@@ -459,6 +468,10 @@ fn open_gpu_f16_state(
         ngram_ids = sess.alloc_zeros[u32](if (cfg.ngram_buckets > 0) bt else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
         uniq_buckets = sess.alloc_zeros[u32](if (cfg.ngram_buckets > 0) bt else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
         p3_partial = sess.alloc_zeros[f32](p3_part_cap) catch (e) fail NnError.Device(fmt.str("{}", e)),
+        cand_ids = sess.alloc_zeros[u32](if (s_cap > 0) s_cap else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
+        local_tgt = sess.alloc_zeros[u32](if (s_cap > 0) bt else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
+        w_sub = sess.alloc_zeros[f16](if (s_cap > 0) (d * s_cap) else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
+        dw_sub = sess.alloc_zeros[f32](if (s_cap > 0) (d * s_cap) else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
         session = move sess,
     };
 }
@@ -551,6 +564,13 @@ fn open_cpu_f16_state(
     if (cfg.ngram_buckets > 0) {
         for (_ in 0..bt) { c_ng_ids.push(0); c_ng_uniq.push(0); }
     }
+    let s_cap_cpu: usize = if (tcfg.vocab_sample_size > 0 && tcfg.vocab_sample_size < v) tcfg.vocab_sample_size else 0;
+    var c_cand = List[u32].new();
+    var c_ltgt = List[u32].new();
+    if (s_cap_cpu > 0) {
+        for (_ in 0..s_cap_cpu) { c_cand.push(0); }
+        for (_ in 0..bt) { c_ltgt.push(0); }
+    }
     return CpuF16State{
         params = move init_params, params_f16 = move p16, param_has_f16 = move has_f16,
         grads = move c_grads, m = move c_m, v = move c_v, muon_v2 = move c_muon_v2,
@@ -567,13 +587,18 @@ fn open_cpu_f16_state(
         backout_dx = init_zeros_f16(if (cfg.backout) (bt * d) else 1),
         ngram_ids = move c_ng_ids,
         uniq_buckets = move c_ng_uniq,
+        cand_ids = move c_cand,
+        local_tgt = move c_ltgt,
+        w_sub = init_zeros_f16(if (s_cap_cpu > 0) (d * s_cap_cpu) else 1),
+        dw_sub = init_zeros(if (s_cap_cpu > 0) (d * s_cap_cpu) else 1),
     };
 }
 
 fn encode_gpu_f16_forward_backward(
     batch: mut gpu.Batch, st: mut GpuF16State,
     cfg: TransformerConfig, tcfg: TrainConfig, param_lens: []usize,
-    p3: P3ParamIndices, n_uniq_ngram: usize, loss_scale: f32,
+    p3: P3ParamIndices, n_uniq_ngram: usize,
+    sample_s: usize, sample_npos: usize, sample_neg_bias: f32, loss_scale: f32,
 ) {
     let bsz = tcfg.batch_size;
     let seq = tcfg.seq_len;
@@ -707,11 +732,19 @@ fn encode_gpu_f16_forward_backward(
         }
     }
 
-    encode_gemm_f16(mut batch, st.xf_norm, st.params_f16[lm_idx], mut st.logits, bt, v, d, 0);
-
-    // 2. Fused Cross-Entropy (FP32 softmax + loss, scaled FP16 dlogits)
-    dispatch(mut batch, nn_cross_entropy_fwd_bwd_f16, [3]u32{ bt as u32, 1, 1 }, wg,
-    st.logits, st.tokens_tgt, mut st.losses, mut st.dlogits, bt, v, loss_scale, cfg.logit_softcap);
+    let use_sampled = sample_s > 0 && sample_s < v && sample_npos > 0;
+    if (use_sampled) {
+        dispatch(mut batch, nn_gather_cols_f16, wg1d(d * sample_s), wg,
+        st.params_f16[lm_idx], st.cand_ids, mut st.w_sub, d, v, sample_s);
+        encode_gemm_f16(mut batch, st.xf_norm, st.w_sub, mut st.logits, bt, sample_s, d, 0);
+        dispatch(mut batch, nn_sampled_ce_fwd_bwd_f16, [3]u32{ bt as u32, 1, 1 }, wg,
+        st.logits, st.local_tgt, mut st.losses, mut st.dlogits, bt, sample_s, sample_npos, sample_neg_bias, loss_scale, cfg.logit_softcap);
+    } else {
+        encode_gemm_f16(mut batch, st.xf_norm, st.params_f16[lm_idx], mut st.logits, bt, v, d, 0);
+        // 2. Fused Cross-Entropy (FP32 softmax + loss, scaled FP16 dlogits)
+        dispatch(mut batch, nn_cross_entropy_fwd_bwd_f16, [3]u32{ bt as u32, 1, 1 }, wg,
+        st.logits, st.tokens_tgt, mut st.losses, mut st.dlogits, bt, v, loss_scale, cfg.logit_softcap);
+    }
 
     // 3. Zero FP32 parameter gradients
     for (pi in 0..param_lens.len()) {
@@ -720,8 +753,16 @@ fn encode_gpu_f16_forward_backward(
     }
 
     // 4. Backward pass (FP16 dX, FP32 dW)
-    encode_linear_bwd_f16(mut batch, st.xf_norm, st.params_f16[lm_idx], st.dlogits,
-    mut st.dx_tmp, mut st.grads[lm_idx], bt, d, v, 0);
+    if (use_sampled) {
+        dispatch(mut batch, nn_zero, wg1d(d * sample_s), wg, mut st.dw_sub, d * sample_s);
+        encode_linear_bwd_f16(mut batch, st.xf_norm, st.w_sub, st.dlogits,
+        mut st.dx_tmp, mut st.dw_sub, bt, d, sample_s, 0);
+        dispatch(mut batch, nn_scatter_cols_f32, wg1d(d * sample_s), wg,
+        st.dw_sub, st.cand_ids, mut st.grads[lm_idx], d, v, sample_s);
+    } else {
+        encode_linear_bwd_f16(mut batch, st.xf_norm, st.params_f16[lm_idx], st.dlogits,
+        mut st.dx_tmp, mut st.grads[lm_idx], bt, d, v, 0);
+    }
     dispatch(mut batch, nn_rmsnorm_bwd_dx_f16, [3]u32{ bt as u32, 1, 1 }, wg,
     st.x_final, st.params[nf_idx], st.dx_tmp, st.inv_rms_final, mut st.dx, bt, d, 0 as u32);
     dispatch(mut batch, nn_rmsnorm_bwd_dw_f16, [3]u32{ ((d + 31) / 32) as u32, 1, 1 }, wg,
@@ -1061,7 +1102,9 @@ fn encode_gpu_f16_optimizer_step(
 
 fn cpu_f16_forward_backward(
     st: mut CpuF16State, cfg: TransformerConfig, tcfg: TrainConfig,
-    param_lens: []usize, p3: P3ParamIndices, input_ids: []u32, target_ids: []u32, loss_scale: f32,
+    param_lens: []usize, p3: P3ParamIndices,
+    sample_s: usize, step_seed: u64,
+    input_ids: []u32, target_ids: []u32, loss_scale: f32,
 ) f32 {
     let bsz = tcfg.batch_size;
     let seq = tcfg.seq_len;
@@ -1141,14 +1184,32 @@ fn cpu_f16_forward_backward(
     let nf_idx = 1 + 9 * nl;
     let lm_idx = 2 + 9 * nl;
     cpu_rmsnorm_fwd_f16(st.x_final[..], st.params[nf_idx][..], mut st.xf_norm[..], mut st.inv_rms_final[..], bt, d, cfg.rms_eps);
-    cpu_gemm_nn_f16(st.xf_norm[..], st.params_f16[lm_idx][..], mut st.logits[..], bt, v, d, false);
-    cpu_cross_entropy_fwd_bwd_f16(st.logits[..], target_ids, mut st.losses[..], mut st.dlogits[..], bt, v, loss_scale, cfg.logit_softcap);
+    var sample_npos: usize = 0;
+    if (sample_s > 0 && sample_s < v) {
+        sample_npos = build_sampled_vocab_candidates(target_ids, v, sample_s, step_seed, mut st.cand_ids[0..sample_s], mut st.local_tgt[0..bt]);
+    }
+    let use_sampled = sample_s > 0 && sample_s < v && sample_npos > 0;
+    if (use_sampled) {
+        let neg_b = sampled_neg_bias(v, sample_s, sample_npos);
+        cpu_gather_cols_f16(st.params_f16[lm_idx][..], st.cand_ids[0..sample_s], mut st.w_sub[0..(d * sample_s)], d, v, sample_s);
+        cpu_gemm_nn_f16(st.xf_norm[..], st.w_sub[0..(d * sample_s)], mut st.logits[0..(bt * sample_s)], bt, sample_s, d, false);
+        cpu_sampled_ce_fwd_bwd_f16(st.logits[0..(bt * sample_s)], st.local_tgt[0..bt], mut st.losses[..], mut st.dlogits[0..(bt * sample_s)], bt, sample_s, sample_npos, neg_b, loss_scale, cfg.logit_softcap);
+    } else {
+        cpu_gemm_nn_f16(st.xf_norm[..], st.params_f16[lm_idx][..], mut st.logits[..], bt, v, d, false);
+        cpu_cross_entropy_fwd_bwd_f16(st.logits[..], target_ids, mut st.losses[..], mut st.dlogits[..], bt, v, loss_scale, cfg.logit_softcap);
+    }
 
     var sum_loss: f32 = 0.0;
     for (lv in st.losses) { sum_loss += lv; }
 
     for (pi in 0..param_lens.len()) { cpu_zero(mut st.grads[pi][..], param_lens[pi]); }
-    cpu_linear_bwd_f16(st.xf_norm[..], st.params_f16[lm_idx][..], st.dlogits[..], mut st.dx_tmp[..], mut st.grads[lm_idx][..], bt, d, v, false);
+    if (use_sampled) {
+        cpu_zero(mut st.dw_sub[0..(d * sample_s)], d * sample_s);
+        cpu_linear_bwd_f16(st.xf_norm[..], st.w_sub[0..(d * sample_s)], st.dlogits[0..(bt * sample_s)], mut st.dx_tmp[..], mut st.dw_sub[0..(d * sample_s)], bt, d, sample_s, false);
+        cpu_scatter_cols_f32(st.dw_sub[0..(d * sample_s)], st.cand_ids[0..sample_s], mut st.grads[lm_idx][..], d, v, sample_s);
+    } else {
+        cpu_linear_bwd_f16(st.xf_norm[..], st.params_f16[lm_idx][..], st.dlogits[..], mut st.dx_tmp[..], mut st.grads[lm_idx][..], bt, d, v, false);
+    }
     cpu_rmsnorm_bwd_f16(st.x_final[..], st.params[nf_idx][..], st.dx_tmp[..], st.inv_rms_final[..], mut st.dx[..], mut st.grads[nf_idx][..], bt, d, false);
 
     if (cfg.backout) {

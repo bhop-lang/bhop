@@ -99,6 +99,8 @@ pub struct TrainConfig: Plain {
     pub adamw: AdamWConfig = AdamWConfig{};
     pub normuon: NorMuonConfig = NorMuonConfig{};
     pub grad_scaler: GradScalerConfig = GradScalerConfig{};
+    /// Candidate vocabulary size for shared-candidate sampled softmax (`0` = full softmax).
+    pub vocab_sample_size: usize = 0;
 }
 
 struct CpuLayerActs {
@@ -173,6 +175,10 @@ struct CpuState {
     backout_dx: List[f32];
     ngram_ids: List[u32];
     uniq_buckets: List[u32];
+    cand_ids: List[u32];
+    local_tgt: List[u32];
+    w_sub: List[f32];
+    dw_sub: List[f32];
 }
 
 struct GpuState {
@@ -230,6 +236,10 @@ struct GpuState {
     ngram_ids: gpu.Buffer[u32];
     uniq_buckets: gpu.Buffer[u32];
     p3_partial: gpu.Buffer[f32];
+    cand_ids: gpu.Buffer[u32];
+    local_tgt: gpu.Buffer[u32];
+    w_sub: gpu.Buffer[f32];
+    dw_sub: gpu.Buffer[f32];
 }
 
 /// Device-resident batched Llama-style Transformer trainer (CPU + Metal, FP32 + FP16-FP32 AMP).
@@ -242,6 +252,8 @@ pub struct TransformerTrainer {
     loss_scale: f32;
     growth_tracker: usize;
     overflow_count: usize;
+    active_vocab_sample: usize;
+    max_vocab_sample: usize;
     param_lens: List[usize];
     param_wd: List[bool];
     param_rows: List[usize];
@@ -261,6 +273,13 @@ pub pure fn TransformerTrainer.overflow_steps(self) usize { return self.overflow
 pub pure fn TransformerTrainer.param_count(self) usize { return self.param_lens.len(); }
 pub pure fn TransformerTrainer.param_len(self, idx: usize) usize { return self.param_lens[idx]; }
 pub pure fn TransformerTrainer.steps(self) usize { return self.step_count; }
+
+/// Dynamically sets the active sampled-softmax candidate vocabulary size (`0` = full softmax).
+/// Must not exceed the `vocab_sample_size` configured at `TransformerTrainer.open`.
+pub fn TransformerTrainer.set_vocab_sample_size(mut self, sample_size: usize) void ! NnError {
+    if (sample_size > self.max_vocab_sample) { fail .InvalidConfig; }
+    self.active_vocab_sample = sample_size;
+}
 
 fn nn_gpu_ready() bool {
     return gpu.available() &&
@@ -456,6 +475,7 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
     let bt = tcfg.batch_size * tcfg.seq_len;
     let bht = tcfg.batch_size * cfg.n_heads * tcfg.seq_len;
     let trans_cap = max_usize(max_usize(bt * max_usize(d, dff), d * max_usize(d, dff)), d * v);
+    let s_cap: usize = if (tcfg.vocab_sample_size > 0 && tcfg.vocab_sample_size < v) tcfg.vocab_sample_size else 0;
 
     if (is_f16) {
         if (chosen.is_gpu()) {
@@ -463,6 +483,7 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
             return TransformerTrainer{
                 cfg = cfg, train_cfg = tcfg, backend = chosen, precision = .F16,
                 step_count = 0, loss_scale = init_ls, growth_tracker = 0, overflow_count = 0,
+                active_vocab_sample = s_cap, max_vocab_sample = s_cap,
                 param_lens = move param_lens, param_wd = move param_wd,
                 param_rows = move param_rows, param_cols = move param_cols, param_is_muon = move param_is_muon,
                 p3 = p3, gpu_f16 = move gst16,
@@ -472,6 +493,7 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
         return TransformerTrainer{
             cfg = cfg, train_cfg = tcfg, backend = .Cpu, precision = .F16,
             step_count = 0, loss_scale = init_ls, growth_tracker = 0, overflow_count = 0,
+            active_vocab_sample = s_cap, max_vocab_sample = s_cap,
             param_lens = move param_lens, param_wd = move param_wd,
             param_rows = move param_rows, param_cols = move param_cols, param_is_muon = move param_is_muon,
             p3 = p3, cpu_f16 = move cst16,
@@ -637,11 +659,16 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
             ngram_ids = sess.alloc_zeros[u32](if (cfg.ngram_buckets > 0) bt else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
             uniq_buckets = sess.alloc_zeros[u32](if (cfg.ngram_buckets > 0) bt else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
             p3_partial = sess.alloc_zeros[f32](p3_part_cap) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            cand_ids = sess.alloc_zeros[u32](if (s_cap > 0) s_cap else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            local_tgt = sess.alloc_zeros[u32](if (s_cap > 0) bt else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            w_sub = sess.alloc_zeros[f32](if (s_cap > 0) (d * s_cap) else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            dw_sub = sess.alloc_zeros[f32](if (s_cap > 0) (d * s_cap) else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
             session = move sess,
         };
         return TransformerTrainer{
             cfg = cfg, train_cfg = tcfg, backend = chosen, precision = .F32,
             step_count = 0, loss_scale = 1.0, growth_tracker = 0, overflow_count = 0,
+            active_vocab_sample = s_cap, max_vocab_sample = s_cap,
             param_lens = move param_lens, param_wd = move param_wd,
             param_rows = move param_rows, param_cols = move param_cols, param_is_muon = move param_is_muon,
             p3 = p3, cpu = null, gpu = move gst,
@@ -712,6 +739,12 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
     if (cfg.ngram_buckets > 0) {
         for (_ in 0..bt) { c_ng_ids.push(0); c_ng_uniq.push(0); }
     }
+    var c_cand = List[u32].new();
+    var c_ltgt = List[u32].new();
+    if (s_cap > 0) {
+        for (_ in 0..s_cap) { c_cand.push(0); }
+        for (_ in 0..bt) { c_ltgt.push(0); }
+    }
     let cst = CpuState{
         params = move init_params, grads = move c_grads, m = move c_m, v = move c_v, muon_v2 = move c_muon_v2,
         m_q = move c_mq, m_scale = move c_ms, v_q = move c_vq, v_scale = move c_vs,
@@ -729,10 +762,15 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
         backout_dx = init_zeros(if (cfg.backout) (bt * d) else 1),
         ngram_ids = move c_ng_ids,
         uniq_buckets = move c_ng_uniq,
+        cand_ids = move c_cand,
+        local_tgt = move c_ltgt,
+        w_sub = init_zeros(if (s_cap > 0) (d * s_cap) else 1),
+        dw_sub = init_zeros(if (s_cap > 0) (d * s_cap) else 1),
     };
     return TransformerTrainer{
         cfg = cfg, train_cfg = tcfg, backend = .Cpu, precision = .F32,
         step_count = 0, loss_scale = 1.0, growth_tracker = 0, overflow_count = 0,
+        active_vocab_sample = s_cap, max_vocab_sample = s_cap,
         param_lens = move param_lens, param_wd = move param_wd,
         param_rows = move param_rows, param_cols = move param_cols, param_is_muon = move param_is_muon,
         p3 = p3, cpu = move cst, gpu = null,
@@ -850,6 +888,7 @@ fn encode_gpu_forward_backward(
     batch: mut gpu.Batch, st: mut GpuState,
     cfg: TransformerConfig, tcfg: TrainConfig, param_lens: []usize,
     p3: P3ParamIndices, n_uniq_ngram: usize,
+    sample_s: usize, sample_npos: usize, sample_neg_bias: f32,
 ) {
     let bsz = tcfg.batch_size;
     let seq = tcfg.seq_len;
@@ -984,11 +1023,19 @@ fn encode_gpu_forward_backward(
         }
     }
 
-    encode_gemm(mut batch, st.xf_norm, st.params[lm_idx], mut st.logits, bt, v, d, 0);
-
-    // 2. Fused Cross-Entropy loss + dlogits
-    dispatch(mut batch, nn_cross_entropy_fwd_bwd, [3]u32{ bt as u32, 1, 1 }, wg,
-    st.logits, st.tokens_tgt, mut st.losses, mut st.dlogits, bt, v, cfg.logit_softcap);
+    let use_sampled = sample_s > 0 && sample_s < v && sample_npos > 0;
+    if (use_sampled) {
+        dispatch(mut batch, nn_gather_cols, wg1d(d * sample_s), wg,
+        st.params[lm_idx], st.cand_ids, mut st.w_sub, d, v, sample_s);
+        encode_gemm(mut batch, st.xf_norm, st.w_sub, mut st.logits, bt, sample_s, d, 0);
+        dispatch(mut batch, nn_sampled_ce_fwd_bwd, [3]u32{ bt as u32, 1, 1 }, wg,
+        st.logits, st.local_tgt, mut st.losses, mut st.dlogits, bt, sample_s, sample_npos, sample_neg_bias, cfg.logit_softcap);
+    } else {
+        encode_gemm(mut batch, st.xf_norm, st.params[lm_idx], mut st.logits, bt, v, d, 0);
+        // 2. Fused Cross-Entropy loss + dlogits
+        dispatch(mut batch, nn_cross_entropy_fwd_bwd, [3]u32{ bt as u32, 1, 1 }, wg,
+        st.logits, st.tokens_tgt, mut st.losses, mut st.dlogits, bt, v, cfg.logit_softcap);
+    }
 
     // 3. Zero parameter gradients
     for (pi in 0..param_lens.len()) {
@@ -997,8 +1044,16 @@ fn encode_gpu_forward_backward(
     }
 
     // 4. Backward pass
-    encode_linear_bwd(mut batch, st.xf_norm, st.params[lm_idx], st.dlogits,
-    mut st.dx_tmp, mut st.grads[lm_idx], mut st.trans_buf, bt, d, v, 0);
+    if (use_sampled) {
+        dispatch(mut batch, nn_zero, wg1d(d * sample_s), wg, mut st.dw_sub, d * sample_s);
+        encode_linear_bwd(mut batch, st.xf_norm, st.w_sub, st.dlogits,
+        mut st.dx_tmp, mut st.dw_sub, mut st.trans_buf, bt, d, sample_s, 0);
+        dispatch(mut batch, nn_scatter_cols_f32, wg1d(d * sample_s), wg,
+        st.dw_sub, st.cand_ids, mut st.grads[lm_idx], d, v, sample_s);
+    } else {
+        encode_linear_bwd(mut batch, st.xf_norm, st.params[lm_idx], st.dlogits,
+        mut st.dx_tmp, mut st.grads[lm_idx], mut st.trans_buf, bt, d, v, 0);
+    }
     dispatch(mut batch, nn_zero, wg1d(bt * d), wg, mut st.dx, bt * d);
     dispatch(mut batch, nn_rmsnorm_bwd_dx, [3]u32{ bt as u32, 1, 1 }, wg,
     st.dx_tmp, st.x_final, st.params[nf_idx], st.inv_rms_final, mut st.dx, bt, d);
@@ -1284,9 +1339,24 @@ pub fn TransformerTrainer.forward_backward(mut self, input_ids: []u32, target_id
                     st.ngram_ids.upload(h_ng[..]) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
                     st.uniq_buckets.upload(h_uq[..]) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
                 }
+                let s_act = self.active_vocab_sample;
+                var s_npos: usize = 0;
+                var s_negb: f32 = 0.0;
+                if (s_act > 0 && s_act < v) {
+                    var h_cand = List[u32].with_capacity(self.max_vocab_sample);
+                    var h_ltgt = List[u32].with_capacity(bt);
+                    for (_ in 0..self.max_vocab_sample) { h_cand.push(0); }
+                    for (_ in 0..bt) { h_ltgt.push(0); }
+                    s_npos = build_sampled_vocab_candidates(target_ids, v, s_act, (self.step_count + 1) as u64, mut h_cand[0..s_act], mut h_ltgt[..]);
+                    if (s_npos > 0) {
+                        s_negb = sampled_neg_bias(v, s_act, s_npos);
+                        st.cand_ids.upload(h_cand[..]) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                        st.local_tgt.upload(h_ltgt[..]) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                    }
+                }
 
                 var batch = gpu.Batch.new();
-                encode_gpu_f16_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..], self.p3, n_uniq_ng, self.loss_scale);
+                encode_gpu_f16_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..], self.p3, n_uniq_ng, s_act, s_npos, s_negb, self.loss_scale);
                 unsafe {
                     batch.run(st.session) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
                 }
@@ -1301,7 +1371,7 @@ pub fn TransformerTrainer.forward_backward(mut self, input_ids: []u32, target_id
         }
         if let (st_val = take(mut self.cpu_f16)) {
             var st = move st_val;
-            let mean_loss = cpu_f16_forward_backward(mut st, self.cfg, self.train_cfg, self.param_lens[..], self.p3, input_ids, target_ids, self.loss_scale);
+            let mean_loss = cpu_f16_forward_backward(mut st, self.cfg, self.train_cfg, self.param_lens[..], self.p3, self.active_vocab_sample, (self.step_count + 1) as u64, input_ids, target_ids, self.loss_scale);
             self.cpu_f16 = move st;
             return mean_loss;
         }
@@ -1322,9 +1392,24 @@ pub fn TransformerTrainer.forward_backward(mut self, input_ids: []u32, target_id
                 st.ngram_ids.upload(h_ng[..]) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
                 st.uniq_buckets.upload(h_uq[..]) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
             }
+            let s_act = self.active_vocab_sample;
+            var s_npos: usize = 0;
+            var s_negb: f32 = 0.0;
+            if (s_act > 0 && s_act < v) {
+                var h_cand = List[u32].with_capacity(self.max_vocab_sample);
+                var h_ltgt = List[u32].with_capacity(bt);
+                for (_ in 0..self.max_vocab_sample) { h_cand.push(0); }
+                for (_ in 0..bt) { h_ltgt.push(0); }
+                s_npos = build_sampled_vocab_candidates(target_ids, v, s_act, (self.step_count + 1) as u64, mut h_cand[0..s_act], mut h_ltgt[..]);
+                if (s_npos > 0) {
+                    s_negb = sampled_neg_bias(v, s_act, s_npos);
+                    st.cand_ids.upload(h_cand[..]) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+                    st.local_tgt.upload(h_ltgt[..]) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+                }
+            }
 
             var batch = gpu.Batch.new();
-            encode_gpu_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..], self.p3, n_uniq_ng);
+            encode_gpu_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..], self.p3, n_uniq_ng, s_act, s_npos, s_negb);
 
             unsafe {
                 batch.run(st.session) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
@@ -1410,11 +1495,31 @@ pub fn TransformerTrainer.forward_backward(mut self, input_ids: []u32, target_id
         let nf_idx = 1 + 9 * nl;
         let lm_idx = 2 + 9 * nl;
         cpu_rmsnorm_fwd(st.x_final[..], st.params[nf_idx][..], mut st.xf_norm[..], mut st.inv_rms_final[..], bt, d, self.cfg.rms_eps);
-        cpu_gemm_nn(st.xf_norm[..], st.params[lm_idx][..], mut st.logits[..], bt, v, d, false);
-        let mean_loss = cpu_cross_entropy_fwd_bwd(st.logits[..], target_ids, mut st.losses[..], mut st.dlogits[..], bt, v, self.cfg.logit_softcap);
+        let s_act = self.active_vocab_sample;
+        var s_npos: usize = 0;
+        if (s_act > 0 && s_act < v) {
+            s_npos = build_sampled_vocab_candidates(target_ids, v, s_act, (self.step_count + 1) as u64, mut st.cand_ids[0..s_act], mut st.local_tgt[0..bt]);
+        }
+        let use_sampled = s_act > 0 && s_act < v && s_npos > 0;
+        var mean_loss: f32 = 0.0;
+        if (use_sampled) {
+            let neg_b = sampled_neg_bias(v, s_act, s_npos);
+            cpu_gather_cols(st.params[lm_idx][..], st.cand_ids[0..s_act], mut st.w_sub[0..(d * s_act)], d, v, s_act);
+            cpu_gemm_nn(st.xf_norm[..], st.w_sub[0..(d * s_act)], mut st.logits[0..(bt * s_act)], bt, s_act, d, false);
+            mean_loss = cpu_sampled_ce_fwd_bwd(st.logits[0..(bt * s_act)], st.local_tgt[0..bt], mut st.losses[..], mut st.dlogits[0..(bt * s_act)], bt, s_act, s_npos, neg_b, self.cfg.logit_softcap);
+        } else {
+            cpu_gemm_nn(st.xf_norm[..], st.params[lm_idx][..], mut st.logits[..], bt, v, d, false);
+            mean_loss = cpu_cross_entropy_fwd_bwd(st.logits[..], target_ids, mut st.losses[..], mut st.dlogits[..], bt, v, self.cfg.logit_softcap);
+        }
 
         for (pi in 0..self.param_lens.len()) { cpu_zero(mut st.grads[pi][..], self.param_lens[pi]); }
-        cpu_linear_bwd(st.xf_norm[..], st.params[lm_idx][..], st.dlogits[..], mut st.dx_tmp[..], mut st.grads[lm_idx][..], mut st.trans_buf[..], bt, d, v, false);
+        if (use_sampled) {
+            cpu_zero(mut st.dw_sub[0..(d * s_act)], d * s_act);
+            cpu_linear_bwd(st.xf_norm[..], st.w_sub[0..(d * s_act)], st.dlogits[0..(bt * s_act)], mut st.dx_tmp[..], mut st.dw_sub[0..(d * s_act)], mut st.trans_buf[..], bt, d, s_act, false);
+            cpu_scatter_cols_f32(st.dw_sub[0..(d * s_act)], st.cand_ids[0..s_act], mut st.grads[lm_idx][..], d, v, s_act);
+        } else {
+            cpu_linear_bwd(st.xf_norm[..], st.params[lm_idx][..], st.dlogits[..], mut st.dx_tmp[..], mut st.grads[lm_idx][..], mut st.trans_buf[..], bt, d, v, false);
+        }
         cpu_zero(mut st.dx[..], bt * d);
         cpu_rmsnorm_bwd(st.dx_tmp[..], st.x_final[..], st.params[nf_idx][..], st.inv_rms_final[..], mut st.dx[..], mut st.grads[nf_idx][..], bt, d);
 
@@ -1656,8 +1761,23 @@ pub fn TransformerTrainer.train_step(mut self, input_ids: []u32, target_ids: []u
                     st.ngram_ids.upload(h_ng[..]) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
                     st.uniq_buckets.upload(h_uq[..]) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
                 }
+                let s_act = self.active_vocab_sample;
+                var s_npos: usize = 0;
+                var s_negb: f32 = 0.0;
+                if (s_act > 0 && s_act < self.cfg.vocab_size) {
+                    var h_cand = List[u32].with_capacity(self.max_vocab_sample);
+                    var h_ltgt = List[u32].with_capacity(bt);
+                    for (_ in 0..self.max_vocab_sample) { h_cand.push(0); }
+                    for (_ in 0..bt) { h_ltgt.push(0); }
+                    s_npos = build_sampled_vocab_candidates(target_ids, self.cfg.vocab_size, s_act, next_step as u64, mut h_cand[0..s_act], mut h_ltgt[..]);
+                    if (s_npos > 0) {
+                        s_negb = sampled_neg_bias(self.cfg.vocab_size, s_act, s_npos);
+                        st.cand_ids.upload(h_cand[..]) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                        st.local_tgt.upload(h_ltgt[..]) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                    }
+                }
                 var batch = gpu.Batch.new();
-                encode_gpu_f16_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..], self.p3, n_uniq_ng, self.loss_scale);
+                encode_gpu_f16_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..], self.p3, n_uniq_ng, s_act, s_npos, s_negb, self.loss_scale);
                 encode_gpu_f16_optimizer_step(mut batch, mut st, self.param_lens[..], self.param_wd[..],
                 self.param_rows[..], self.param_cols[..], self.param_is_muon[..],
                 self.train_cfg.adamw, self.train_cfg.normuon, next_step, lr, self.loss_scale);
@@ -1692,8 +1812,23 @@ pub fn TransformerTrainer.train_step(mut self, input_ids: []u32, target_ids: []u
                 st.ngram_ids.upload(h_ng[..]) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
                 st.uniq_buckets.upload(h_uq[..]) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
             }
+            let s_act = self.active_vocab_sample;
+            var s_npos: usize = 0;
+            var s_negb: f32 = 0.0;
+            if (s_act > 0 && s_act < self.cfg.vocab_size) {
+                var h_cand = List[u32].with_capacity(self.max_vocab_sample);
+                var h_ltgt = List[u32].with_capacity(bt);
+                for (_ in 0..self.max_vocab_sample) { h_cand.push(0); }
+                for (_ in 0..bt) { h_ltgt.push(0); }
+                s_npos = build_sampled_vocab_candidates(target_ids, self.cfg.vocab_size, s_act, self.step_count as u64, mut h_cand[0..s_act], mut h_ltgt[..]);
+                if (s_npos > 0) {
+                    s_negb = sampled_neg_bias(self.cfg.vocab_size, s_act, s_npos);
+                    st.cand_ids.upload(h_cand[..]) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+                    st.local_tgt.upload(h_ltgt[..]) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+                }
+            }
             var batch = gpu.Batch.new();
-            encode_gpu_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..], self.p3, n_uniq_ng);
+            encode_gpu_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..], self.p3, n_uniq_ng, s_act, s_npos, s_negb);
             encode_gpu_optimizer_step(mut batch, mut st, self.param_lens[..], self.param_wd[..],
             self.param_rows[..], self.param_cols[..], self.param_is_muon[..],
             self.train_cfg.adamw, self.train_cfg.normuon, self.step_count, lr);
