@@ -3570,7 +3570,18 @@ instructions where the target provides them (`dp4a.s32.s32` and
 | `pack_s8x4(a: f32, b: f32, c: f32, d: f32) u32` | rounds (halfway away from zero) and saturates four `f32` values to signed bytes packed little-endian into a `u32` (NaN maps to `0`) |
 | `decode_e4m3x2(packed: u32) f16x2` | decodes two FP8 E4M3FN bytes in the low 16 bits of `packed` into an `f16x2` |
 
-## 14. Order of work
+## 14. `std/hint`
+
+Compiler optimization and branch-predictability hints (freestanding-compatible,
+zero heap allocation):
+
+| Function | Behavior |
+|---|---|
+| `likely(cond: bool) bool` | Returns `cond` and hints that the `true` branch is hot (kept straight-line; `false` path outlined; suppresses speculative if-conversion). |
+| `unlikely(cond: bool) bool` | Returns `cond` and hints that the `false` branch is hot (`true` path outlined; suppresses speculative if-conversion). |
+| `select_unpredictable[T](cond: bool, when_true: T, when_false: T) T` | Evaluates both `when_true` and `when_false` unconditionally and lowers directly to a branchless conditional select (`csel` on ARM64, `cmov` on x86-64). `T` must be a scalar type (integer, `f32`, `f64`, `bool`, `char`, or raw pointer). |
+
+## 15. Order of work
 
 The [small-stdlib migration plan](small-stdlib-plan.md) is the current sequence:
 
