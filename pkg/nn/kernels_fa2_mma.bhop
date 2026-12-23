@@ -12,23 +12,25 @@
 
 import "std/math";
 
-/// Hardware-MMA FP16 FlashAttention-2 forward (`(seq_len % 64) == 0 && hd == 64`).
-/// Launch: groups = (B * H * (seq_len / 64), 1, 1), workgroup = (128, 1, 1).
+/// Hardware-MMA FP16 FlashAttention-2 forward (`(seq_len % 32) == 0 && hd == 64`).
+/// Uses BQ=32 (2 simdgroups = 64 threads, 11.4 KB SRAM -> 2x occupancy) + reverse causal scheduling.
+/// Launch: groups = (B * H * (seq_len / 32), 1, 1), workgroup = (64, 1, 1).
 @device(metal)
-@workgroup_size(128, 4)
+@workgroup_size(64, 2)
 pub kernel fn nn_causal_attn_fwd_f16_mma(
     q: []f16, k: []f16, v: []f16, out: []mut f16, lse_out: []mut f32,
     batch_size: usize, seq_len: usize, n_heads: usize,
 ) {
     @workgroup var smem_kv: [2304]f16;  // shared: K^T [64 x 36] OR V [32 x 72]
-    @workgroup var smem_s: [2048]f32;   // 4 x 512 (per-SG 16x32 FP32 scores)
-    @workgroup var smem_p: [2048]f16;   // 4 x 512 (per-SG 16x32 FP16 probs)
-    @workgroup var smem_alpha: [64]f32; // 4 x 16
+    @workgroup var smem_s: [1024]f32;   // 2 x 512 (per-SG 16x32 FP32 scores)
+    @workgroup var smem_p: [1024]f16;   // 2 x 512 (per-SG 16x32 FP16 probs)
+    @workgroup var smem_alpha: [32]f32; // 2 x 16
 
-    let n_qb = seq_len >> 6;
+    let n_qb = seq_len >> 5;
     let gid = workgroup.id_x();
     if (gid >= batch_size * n_heads * n_qb) { return; }
-    let qb_idx = gid % n_qb;
+    // Reverse causal scheduling: launch longest blocks first to eliminate tail imbalance.
+    let qb_idx = n_qb - 1 - (gid % n_qb);
     let bh = gid / n_qb;
     let h = bh % n_heads;
     let b = bh / n_heads;
@@ -39,7 +41,7 @@ pub kernel fn nn_causal_attn_fwd_f16_mma(
     let d_model = n_heads * 64;
     let scale: f32 = 0.125; // 1 / sqrt(64)
 
-    let wg_q0 = qb_idx << 6;
+    let wg_q0 = qb_idx << 5;
     let q_row0 = wg_q0 + sg * 16;
     let q_base = (b * seq_len + q_row0) * d_model + h * 64;
 
@@ -60,31 +62,30 @@ pub kernel fn nn_causal_attn_fwd_f16_mma(
     var m_row: f32 = -1.0e30;
     var l_row: f32 = 0.0;
 
-    let lr0 = tid >> 4;        // 0..7
+    let lr0 = tid >> 4;        // 0..3
     let lc0 = (tid & 15) << 2; // 0, 4, ..., 60
     let sv0 = lr0 * 72 + lc0;
     let sk0 = lc0 * 36 + lr0;
     let sk1 = (lc0 + 1) * 36 + lr0;
     let sk2 = (lc0 + 2) * 36 + lr0;
     let sk3 = (lc0 + 3) * 36 + lr0;
-    let row8 = 8 * d_model;
+    let row4 = 4 * d_model;
 
     let sg_s = sg * 512;
     let sg_a = sg * 16;
-    let k_end = wg_q0 + 64;
+    let k_end = wg_q0 + 32;
     let sg_k_end = q_row0 + 16;
 
     var k0: usize = 0;
     while (k0 < k_end) {
         let g0 = (b * seq_len + k0 + lr0) * d_model + h * 64 + lc0;
-        let vk0 = f16x4.load(k, g0);
-        let vk1 = f16x4.load(k, g0 + row8);
-        let vk2 = f16x4.load(k, g0 + row8 * 2);
-        let vk3 = f16x4.load(k, g0 + row8 * 3);
-        smem_kv[sk0] = vk0.x; smem_kv[sk1] = vk0.y; smem_kv[sk2] = vk0.z; smem_kv[sk3] = vk0.w;
-        smem_kv[sk0 + 8] = vk1.x; smem_kv[sk1 + 8] = vk1.y; smem_kv[sk2 + 8] = vk1.z; smem_kv[sk3 + 8] = vk1.w;
-        smem_kv[sk0 + 16] = vk2.x; smem_kv[sk1 + 16] = vk2.y; smem_kv[sk2 + 16] = vk2.z; smem_kv[sk3 + 16] = vk2.w;
-        smem_kv[sk0 + 24] = vk3.x; smem_kv[sk1 + 24] = vk3.y; smem_kv[sk2 + 24] = vk3.z; smem_kv[sk3 + 24] = vk3.w;
+        for (p in 0..8) {
+            let pu = p as usize;
+            let vk = f16x4.load(k, g0 + pu * row4);
+            let off = pu * 4;
+            smem_kv[sk0 + off] = vk.x; smem_kv[sk1 + off] = vk.y;
+            smem_kv[sk2 + off] = vk.z; smem_kv[sk3 + off] = vk.w;
+        }
         workgroup.barrier();
 
         if (k0 < sg_k_end) {
@@ -103,14 +104,11 @@ pub kernel fn nn_causal_attn_fwd_f16_mma(
         }
         workgroup.barrier();
 
-        let vv0 = f16x4.load(v, g0);
-        let vv1 = f16x4.load(v, g0 + row8);
-        let vv2 = f16x4.load(v, g0 + row8 * 2);
-        let vv3 = f16x4.load(v, g0 + row8 * 3);
-        vv0.store(mut smem_kv[..], sv0);
-        vv1.store(mut smem_kv[..], sv0 + 576);
-        vv2.store(mut smem_kv[..], sv0 + 1152);
-        vv3.store(mut smem_kv[..], sv0 + 1728);
+        for (p in 0..8) {
+            let pu = p as usize;
+            let vv = f16x4.load(v, g0 + pu * row4);
+            vv.store(mut smem_kv[..], sv0 + pu * 288);
+        }
 
         var need_rescale: u32 = 0;
         if (k0 < sg_k_end) {
@@ -186,24 +184,24 @@ pub kernel fn nn_causal_attn_fwd_f16_mma(
     o3.cast_f16().store(mut out, q_base + 48, d_model);
 }
 
-/// Hardware-MMA FP16 FlashAttention-2 backward dQ (`(seq_len % 64) == 0 && hd == 64`).
-/// Computes S = Q @ K^T, dP = dO @ V^T, dQ += dS @ K with hardware simdgroup MMA.
-/// Launch: groups = (B * H * (seq_len / 64), 1, 1), workgroup = (128, 1, 1).
+/// Hardware-MMA FP16 FlashAttention-2 backward dQ (`(seq_len % 32) == 0 && hd == 64`).
+/// Uses BQ=32 (2 simdgroups = 64 threads, 15.4 KB SRAM -> 2x occupancy) + reverse causal scheduling.
+/// Launch: groups = (B * H * (seq_len / 32), 1, 1), workgroup = (64, 1, 1).
 @device(metal)
-@workgroup_size(128, 4)
+@workgroup_size(64, 2)
 pub kernel fn nn_causal_attn_bwd_dq_f16_mma(
     q: []f16, k: []f16, v: []f16, dout: []f16, lse_buf: []f32, d_buf: []f32,
     dq: []mut f16, batch_size: usize, seq_len: usize, n_heads: usize,
 ) {
     @workgroup var smem_kv: [2304]f16; // shared: K^T [64x36] / V^T [64x36] / K [32x72]
-    @workgroup var smem_s: [2048]f32;  // 4 x 512 (per-SG 16x32 S = Q @ K^T)
-    @workgroup var smem_dp: [2048]f32; // 4 x 512 (per-SG 16x32 dP = dO @ V^T)
-    @workgroup var smem_ds: [2048]f16; // 4 x 512 (per-SG 16x32 FP16 dS)
+    @workgroup var smem_s: [1024]f32;  // 2 x 512
+    @workgroup var smem_dp: [1024]f32; // 2 x 512
+    @workgroup var smem_ds: [1024]f16; // 2 x 512
 
-    let n_qb = seq_len >> 6;
+    let n_qb = seq_len >> 5;
     let gid = workgroup.id_x();
     if (gid >= batch_size * n_heads * n_qb) { return; }
-    let qb_idx = gid % n_qb;
+    let qb_idx = n_qb - 1 - (gid % n_qb);
     let bh = gid / n_qb;
     let h = bh % n_heads;
     let b = bh / n_heads;
@@ -214,7 +212,7 @@ pub kernel fn nn_causal_attn_bwd_dq_f16_mma(
     let d_model = n_heads * 64;
     let scale: f32 = 0.125;
 
-    let wg_q0 = qb_idx << 6;
+    let wg_q0 = qb_idx << 5;
     let q_row0 = wg_q0 + sg * 16;
     let q_base = (b * seq_len + q_row0) * d_model + h * 64;
 
@@ -246,24 +244,22 @@ pub kernel fn nn_causal_attn_bwd_dq_f16_mma(
     let sk1 = (lc0 + 1) * 36 + lr0;
     let sk2 = (lc0 + 2) * 36 + lr0;
     let sk3 = (lc0 + 3) * 36 + lr0;
-    let row8 = 8 * d_model;
+    let row4 = 4 * d_model;
 
     let sg_s = sg * 512;
-    let k_end = wg_q0 + 64;
+    let k_end = wg_q0 + 32;
     let sg_k_end = q_row0 + 16;
 
     var k0: usize = 0;
     while (k0 < k_end) {
         let g0 = (b * seq_len + k0 + lr0) * d_model + h * 64 + lc0;
-        // 1. Load K^T [64 x 36] -> S = Q @ K^T
-        let vk0 = f16x4.load(k, g0);
-        let vk1 = f16x4.load(k, g0 + row8);
-        let vk2 = f16x4.load(k, g0 + row8 * 2);
-        let vk3 = f16x4.load(k, g0 + row8 * 3);
-        smem_kv[sk0] = vk0.x; smem_kv[sk1] = vk0.y; smem_kv[sk2] = vk0.z; smem_kv[sk3] = vk0.w;
-        smem_kv[sk0 + 8] = vk1.x; smem_kv[sk1 + 8] = vk1.y; smem_kv[sk2 + 8] = vk1.z; smem_kv[sk3 + 8] = vk1.w;
-        smem_kv[sk0 + 16] = vk2.x; smem_kv[sk1 + 16] = vk2.y; smem_kv[sk2 + 16] = vk2.z; smem_kv[sk3 + 16] = vk2.w;
-        smem_kv[sk0 + 24] = vk3.x; smem_kv[sk1 + 24] = vk3.y; smem_kv[sk2 + 24] = vk3.z; smem_kv[sk3 + 24] = vk3.w;
+        for (p in 0..8) {
+            let pu = p as usize;
+            let vk = f16x4.load(k, g0 + pu * row4);
+            let off = pu * 4;
+            smem_kv[sk0 + off] = vk.x; smem_kv[sk1 + off] = vk.y;
+            smem_kv[sk2 + off] = vk.z; smem_kv[sk3 + off] = vk.w;
+        }
         workgroup.barrier();
 
         if (k0 < sg_k_end) {
@@ -282,15 +278,13 @@ pub kernel fn nn_causal_attn_bwd_dq_f16_mma(
         }
         workgroup.barrier();
 
-        // 2. Load V^T [64 x 36] -> dP = dO @ V^T
-        let vv0 = f16x4.load(v, g0);
-        let vv1 = f16x4.load(v, g0 + row8);
-        let vv2 = f16x4.load(v, g0 + row8 * 2);
-        let vv3 = f16x4.load(v, g0 + row8 * 3);
-        smem_kv[sk0] = vv0.x; smem_kv[sk1] = vv0.y; smem_kv[sk2] = vv0.z; smem_kv[sk3] = vv0.w;
-        smem_kv[sk0 + 8] = vv1.x; smem_kv[sk1 + 8] = vv1.y; smem_kv[sk2 + 8] = vv1.z; smem_kv[sk3 + 8] = vv1.w;
-        smem_kv[sk0 + 16] = vv2.x; smem_kv[sk1 + 16] = vv2.y; smem_kv[sk2 + 16] = vv2.z; smem_kv[sk3 + 16] = vv2.w;
-        smem_kv[sk0 + 24] = vv3.x; smem_kv[sk1 + 24] = vv3.y; smem_kv[sk2 + 24] = vv3.z; smem_kv[sk3 + 24] = vv3.w;
+        for (p in 0..8) {
+            let pu = p as usize;
+            let vv = f16x4.load(v, g0 + pu * row4);
+            let off = pu * 4;
+            smem_kv[sk0 + off] = vv.x; smem_kv[sk1 + off] = vv.y;
+            smem_kv[sk2 + off] = vv.z; smem_kv[sk3 + off] = vv.w;
+        }
         workgroup.barrier();
 
         if (k0 < sg_k_end) {
@@ -309,12 +303,11 @@ pub kernel fn nn_causal_attn_bwd_dq_f16_mma(
         }
         workgroup.barrier();
 
-        // 3. Store K [32 x 72] row-major (already in registers!) AND form dS [16 x 32]
-        vk0.store(mut smem_kv[..], sv0);
-        vk1.store(mut smem_kv[..], sv0 + 576);
-        vk2.store(mut smem_kv[..], sv0 + 1152);
-        vk3.store(mut smem_kv[..], sv0 + 1728);
-
+        for (p in 0..8) {
+            let pu = p as usize;
+            let vk = f16x4.load(k, g0 + pu * row4);
+            vk.store(mut smem_kv[..], sv0 + pu * 288);
+        }
         if (k0 < sg_k_end) {
             let c_start = h_lane * 16;
             let rbase = sg_s + r_lane * 32 + c_start;
@@ -330,7 +323,6 @@ pub kernel fn nn_causal_attn_bwd_dq_f16_mma(
         }
         workgroup.barrier();
 
-        // 4. dQ += dS @ K
         if (k0 < sg_k_end) {
             let ds0 = tile[f16, 16, 16].load(smem_ds[..], sg_s, 32);
             let ds1 = tile[f16, 16, 16].load(smem_ds[..], sg_s + 16, 32);
