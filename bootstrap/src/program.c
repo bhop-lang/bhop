@@ -1026,8 +1026,8 @@ static uint16_t check_attributes(Compiler *c, const Ast *ast, NodeId item, AttrT
         } else if (strcmp(name, "packed") == 0) {
             flags |= DA_PACKED;
         } else if (strcmp(name, "inline") == 0) {
-            if (nargs > 1 || (nargs == 1 && (ast_node(ast, args[0])->kind != N_IDENT
-                    || strcmp(ast_node(ast, args[0])->name, "always") != 0)))
+            if (nargs > 1 || (nargs == 1 && (ast_node(ast, args[0])->kind != N_NAME
+                    || strcmp(sym_text(&c->names, ast_node(ast, args[0])->a), "always") != 0)))
                 diag_at(c, ast, an, "invalid-attribute-argument", "`@inline` accepts no arguments or `(always)`");
             flags |= DA_INLINE;
         } else if (strcmp(name, "noinline") == 0) {
