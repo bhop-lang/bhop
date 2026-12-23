@@ -28,7 +28,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     windows = os.name == "nt"
     suffix = ".exe" if windows else ""
-    parser.add_argument("--compiler", type=Path, default=ROOT / "build" / ("bhopc" + exe_suffix))
+    parser.add_argument("--compiler", type=Path, default=ROOT / "build" / ("bhopc" + suffix))
     add_build_options(parser, default="native")
     parser.add_argument("--repeats", type=int, default=12, help="measured samples per implementation")
     parser.add_argument("--warmups", type=int, default=2, help="discarded warm-up rounds")
