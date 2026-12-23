@@ -1,0 +1,632 @@
+// NorMuon (Neuron-wise Normalized Muon) with Polar Express orthogonalization
+// and cautious weight decay — pure BunnyHopper `@device(metal)` kernels + 1:1 CPU reference.
+//
+// References:
+//   - Polar Express (Amsel et al., arXiv:2505.16932): minimax-optimal quintic
+//     polynomials for low-precision matrix sign / polar decomposition.
+//   - NorMuon (Li et al., arXiv:2510.05491): neuron-wise (output-column) second-moment
+//     normalization with Frobenius norm preservation after orthogonalization.
+//   - Cautious Weight Decay: applies decoupled weight decay only where update and
+//     weight agree in sign (`u * w >= 0`).
+
+import "std/math";
+
+const NM_WG_SIZE: usize = 128;
+
+// Pre-computed Polar Express 5-step quintic coefficients (a, b, c) for
+// X_{k+1} = a * X_k + (b * A + c * A^2) @ X_k, where A = X_k @ X_k^T.
+fn polar_express_a(iter: usize) f32 {
+    if (iter == 0) { return 8.2872120; }
+    if (iter == 1) { return 4.1070591; }
+    if (iter == 2) { return 3.9486909; }
+    if (iter == 3) { return 3.3184197; }
+    return 2.3006520;
+}
+
+fn polar_express_b(iter: usize) f32 {
+    if (iter == 0) { return -23.5958865; }
+    if (iter == 1) { return -2.9478499; }
+    if (iter == 2) { return -2.9089021; }
+    if (iter == 3) { return -2.4884880; }
+    return -1.6689040;
+}
+
+fn polar_express_c(iter: usize) f32 {
+    if (iter == 0) { return 17.3003873; }
+    if (iter == 1) { return 0.5448431; }
+    if (iter == 2) { return 0.5518191; }
+    if (iter == 3) { return 0.5100489; }
+    return 0.4188073;
+}
+
+// ============================================================================
+// GPU Kernels (shared by FP32 and FP16-AMP trainers)
+// ============================================================================
+
+/// Updates EMA momentum `m`, computes Nesterov (or standard) pre-orthogonalization
+/// matrix `x_f32` in `[R, C]` layout (`trans != 0` transposes `[rows, cols]` -> `[cols, rows]`),
+/// and writes per-workgroup partial sum-of-squares into `partial_sq`.
+/// When `check_amp != 0`, exits immediately if `norm_scale[2] != 0.0` (AMP overflow).
+/// Launch: groups = ((rows*cols + 127) / 128, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_normuon_mom_prep(
+    grad: []f32, m: []mut f32, norm_scale: []f32,
+    x_f32: []mut f32, partial_sq: []mut f32,
+    rows: usize, cols: usize, beta1: f32, nesterov: u32, trans: u32, check_amp: u32,
+) {
+    if (check_amp != 0 && norm_scale[2] != 0.0) { return; }
+    let wg_id = workgroup.id_x();
+    let tid = workgroup.local_index();
+    let idx = wg_id * NM_WG_SIZE + tid;
+    let n = rows * cols;
+    let g_scale = norm_scale[1];
+
+    var u: f32 = 0.0;
+    if (idx < n) {
+        let g = grad[idx] * g_scale;
+        let m_new = beta1 * m[idx] + (1.0 - beta1) * g;
+        m[idx] = m_new;
+        u = if (nesterov != 0) ((1.0 - beta1) * g + beta1 * m_new) else m_new;
+        if (trans == 0) {
+            x_f32[idx] = u;
+        } else {
+            let r = idx / cols;
+            let c = idx % cols;
+            x_f32[c * rows + r] = u;
+        }
+    }
+    let wg_sq = workgroup.sum(u * u);
+    if (tid == 0) {
+        partial_sq[wg_id] = wg_sq;
+    }
+}
+
+/// Reduces `partial_sq[0..n_partials]` to `muon_scalar[0] = 1.0 / (sqrt(sum_sq) * 1.01 + 1e-7)`.
+/// Launch: groups = (1, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_normuon_inv_norm(
+    partial_sq: []f32, norm_scale: []f32, muon_scalar: []mut f32,
+    n_partials: usize, check_amp: u32,
+) {
+    if (check_amp != 0 && norm_scale[2] != 0.0) { return; }
+    let tid = workgroup.local_index();
+    var acc: f32 = 0.0;
+    var i = tid;
+    while (i < n_partials) {
+        acc += partial_sq[i];
+        i += NM_WG_SIZE;
+    }
+    let total = workgroup.sum(acc);
+    if (tid == 0) {
+        muon_scalar[0] = 1.0 / (math.sqrt[f32](total) * 1.01 + 1e-7);
+    }
+}
+
+/// Scales `x_f32[i] * muon_scalar[0]` into `x0_f32[i]`.
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_normuon_scale_f32(
+    x_f32: []f32, muon_scalar: []f32, x0: []mut f32, n: usize,
+) {
+    let i = workgroup.id_x() * NM_WG_SIZE + workgroup.local_index();
+    if (i < n) {
+        x0[i] = x_f32[i] * muon_scalar[0];
+    }
+}
+
+/// Scales `x_f32[i] * muon_scalar[0]` and casts to `x0_f16[dst_off + i]`.
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_normuon_scale_to_f16(
+    x_f32: []f32, muon_scalar: []f32, x0: []mut f16, n: usize, dst_off: usize,
+) {
+    let i = workgroup.id_x() * NM_WG_SIZE + workgroup.local_index();
+    if (i < n) {
+        x0[dst_off + i] = (x_f32[i] * muon_scalar[0]) as f16;
+    }
+}
+
+/// Batched Steel SRAM FP16 GEMM (`C[z] (+)= A[z] @ B[z]`) over `grid.z = batch`.
+/// Requires `m % 64 == 0`, `n % 64 == 0`, `k % 32 == 0`.
+/// Launch: groups = (n / 64, m / 64, batch), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_bgemm_nn_f16_wg64(
+    a: []f16, b: []f16, c: []mut f16,
+    m: usize, n: usize, k: usize, accum: u32,
+) {
+    @workgroup var sa: [2560]f16;
+    @workgroup var sb: [2304]f16;
+    let bid = workgroup.id_z();
+    let a_base = bid * m * k;
+    let b_base = bid * k * n;
+    let c_base = bid * m * n;
+    let br = workgroup.id_y() * 64;
+    let bc = workgroup.id_x() * 64;
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let sgr = (sg >> 1) * 32;
+    let sgc = (sg & 1) * 32;
+    let out_r = br + sgr;
+    let out_c = bc + sgc;
+
+    let ar0 = tid >> 3;
+    let ac = (tid & 7) << 2;
+    let sa0 = ar0 * 40 + ac;
+    var ga0 = a_base + (br + ar0) * k + ac;
+    let a_r16 = 16 * k;
+
+    let br0 = tid >> 4;
+    let bc0 = (tid & 15) << 2;
+    let sb0 = br0 * 72 + bc0;
+    var gb0 = b_base + br0 * n + bc + bc0;
+    let b_r8 = 8 * n;
+    let b_r32 = 32 * n;
+
+    let sgr0 = sgr * 40;
+    let sgr1 = (sgr + 16) * 40;
+    let sgc1 = sgc + 16;
+
+    var c00 = if (accum != 0) tile[f16, 16, 16].load(c, c_base + out_r * n + out_c, n).cast_f32() else tile[f32, 16, 16].zero();
+    var c01 = if (accum != 0) tile[f16, 16, 16].load(c, c_base + out_r * n + out_c + 16, n).cast_f32() else tile[f32, 16, 16].zero();
+    var c10 = if (accum != 0) tile[f16, 16, 16].load(c, c_base + (out_r + 16) * n + out_c, n).cast_f32() else tile[f32, 16, 16].zero();
+    var c11 = if (accum != 0) tile[f16, 16, 16].load(c, c_base + (out_r + 16) * n + out_c + 16, n).cast_f32() else tile[f32, 16, 16].zero();
+
+    var kk: usize = 0;
+    while (kk < k) {
+        let va0 = f16x4.load(a, ga0);
+        let va1 = f16x4.load(a, ga0 + a_r16);
+        let va2 = f16x4.load(a, ga0 + a_r16 * 2);
+        let va3 = f16x4.load(a, ga0 + a_r16 * 3);
+        let vb0 = f16x4.load(b, gb0);
+        let vb1 = f16x4.load(b, gb0 + b_r8);
+        let vb2 = f16x4.load(b, gb0 + b_r8 * 2);
+        let vb3 = f16x4.load(b, gb0 + b_r8 * 3);
+        va0.store(mut sa[..], sa0);
+        va1.store(mut sa[..], sa0 + 640);
+        va2.store(mut sa[..], sa0 + 1280);
+        va3.store(mut sa[..], sa0 + 1920);
+        vb0.store(mut sb[..], sb0);
+        vb1.store(mut sb[..], sb0 + 576);
+        vb2.store(mut sb[..], sb0 + 1152);
+        vb3.store(mut sb[..], sb0 + 1728);
+        ga0 += 32;
+        gb0 += b_r32;
+        workgroup.barrier();
+
+        let a0_0 = tile[f16, 16, 16].load(sa[..], sgr0, 40);
+        let a1_0 = tile[f16, 16, 16].load(sa[..], sgr1, 40);
+        let b0_0 = tile[f16, 16, 16].load(sb[..], sgc, 72);
+        let b1_0 = tile[f16, 16, 16].load(sb[..], sgc1, 72);
+        c00 = subgroup.mma(a0_0, b0_0, c00); c01 = subgroup.mma(a0_0, b1_0, c01);
+        c10 = subgroup.mma(a1_0, b0_0, c10); c11 = subgroup.mma(a1_0, b1_0, c11);
+
+        let a0_1 = tile[f16, 16, 16].load(sa[..], sgr0 + 16, 40);
+        let a1_1 = tile[f16, 16, 16].load(sa[..], sgr1 + 16, 40);
+        let b0_1 = tile[f16, 16, 16].load(sb[..], 1152 + sgc, 72);
+        let b1_1 = tile[f16, 16, 16].load(sb[..], 1152 + sgc1, 72);
+        c00 = subgroup.mma(a0_1, b0_1, c00); c01 = subgroup.mma(a0_1, b1_1, c01);
+        c10 = subgroup.mma(a1_1, b0_1, c10); c11 = subgroup.mma(a1_1, b1_1, c11);
+
+        workgroup.barrier();
+        kk += 32;
+    }
+
+    c00.cast_f16().store(mut c, c_base + out_r * n + out_c, n);
+    c01.cast_f16().store(mut c, c_base + out_r * n + out_c + 16, n);
+    c10.cast_f16().store(mut c, c_base + (out_r + 16) * n + out_c, n);
+    c11.cast_f16().store(mut c, c_base + (out_r + 16) * n + out_c + 16, n);
+}
+
+/// Batched Steel SRAM FP16 GEMM (`C[z] (+)= A[z] @ B[z]^T`) over `grid.z = batch`.
+/// Requires `m % 64 == 0`, `n % 64 == 0`, `k % 32 == 0`.
+/// Launch: groups = (n / 64, m / 64, batch), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_bgemm_nt_f16_wg64(
+    a: []f16, b: []f16, c: []mut f16,
+    m: usize, n: usize, k: usize, accum: u32,
+) {
+    @workgroup var sa: [2560]f16;
+    @workgroup var sb: [2304]f16;
+    let bid = workgroup.id_z();
+    let a_base = bid * m * k;
+    let b_base = bid * n * k;
+    let c_base = bid * m * n;
+    let br = workgroup.id_y() * 64;
+    let bc = workgroup.id_x() * 64;
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let sgr = (sg >> 1) * 32;
+    let sgc = (sg & 1) * 32;
+    let out_r = br + sgr;
+    let out_c = bc + sgc;
+
+    let r0 = tid >> 3;
+    let c0 = (tid & 7) << 2;
+    let sa0 = r0 * 40 + c0;
+    var ga0 = a_base + (br + r0) * k + c0;
+    var gb0 = b_base + (bc + r0) * k + c0;
+    let r16 = 16 * k;
+
+    let sgr0 = sgr * 40;
+    let sgr1 = (sgr + 16) * 40;
+    let sgc1 = sgc + 16;
+
+    var c00 = if (accum != 0) tile[f16, 16, 16].load(c, c_base + out_r * n + out_c, n).cast_f32() else tile[f32, 16, 16].zero();
+    var c01 = if (accum != 0) tile[f16, 16, 16].load(c, c_base + out_r * n + out_c + 16, n).cast_f32() else tile[f32, 16, 16].zero();
+    var c10 = if (accum != 0) tile[f16, 16, 16].load(c, c_base + (out_r + 16) * n + out_c, n).cast_f32() else tile[f32, 16, 16].zero();
+    var c11 = if (accum != 0) tile[f16, 16, 16].load(c, c_base + (out_r + 16) * n + out_c + 16, n).cast_f32() else tile[f32, 16, 16].zero();
+
+    var kk: usize = 0;
+    while (kk < k) {
+        let va0 = f16x4.load(a, ga0);
+        let va1 = f16x4.load(a, ga0 + r16);
+        let va2 = f16x4.load(a, ga0 + r16 * 2);
+        let va3 = f16x4.load(a, ga0 + r16 * 3);
+        let vb0 = f16x4.load(b, gb0);
+        let vb1 = f16x4.load(b, gb0 + r16);
+        let vb2 = f16x4.load(b, gb0 + r16 * 2);
+        let vb3 = f16x4.load(b, gb0 + r16 * 3);
+        va0.store(mut sa[..], sa0);
+        va1.store(mut sa[..], sa0 + 640);
+        va2.store(mut sa[..], sa0 + 1280);
+        va3.store(mut sa[..], sa0 + 1920);
+
+        let sb_c0 = c0 * 72 + r0;
+        let sb_c1 = (c0 + 1) * 72 + r0;
+        let sb_c2 = (c0 + 2) * 72 + r0;
+        let sb_c3 = (c0 + 3) * 72 + r0;
+        sb[sb_c0] = vb0.x; sb[sb_c1] = vb0.y; sb[sb_c2] = vb0.z; sb[sb_c3] = vb0.w;
+        sb[sb_c0 + 16] = vb1.x; sb[sb_c1 + 16] = vb1.y; sb[sb_c2 + 16] = vb1.z; sb[sb_c3 + 16] = vb1.w;
+        sb[sb_c0 + 32] = vb2.x; sb[sb_c1 + 32] = vb2.y; sb[sb_c2 + 32] = vb2.z; sb[sb_c3 + 32] = vb2.w;
+        sb[sb_c0 + 48] = vb3.x; sb[sb_c1 + 48] = vb3.y; sb[sb_c2 + 48] = vb3.z; sb[sb_c3 + 48] = vb3.w;
+
+        ga0 += 32;
+        gb0 += 32;
+        workgroup.barrier();
+
+        let a0_0 = tile[f16, 16, 16].load(sa[..], sgr0, 40);
+        let a1_0 = tile[f16, 16, 16].load(sa[..], sgr1, 40);
+        let b0_0 = tile[f16, 16, 16].load(sb[..], sgc, 72);
+        let b1_0 = tile[f16, 16, 16].load(sb[..], sgc1, 72);
+        c00 = subgroup.mma(a0_0, b0_0, c00); c01 = subgroup.mma(a0_0, b1_0, c01);
+        c10 = subgroup.mma(a1_0, b0_0, c10); c11 = subgroup.mma(a1_0, b1_0, c11);
+
+        let a0_1 = tile[f16, 16, 16].load(sa[..], sgr0 + 16, 40);
+        let a1_1 = tile[f16, 16, 16].load(sa[..], sgr1 + 16, 40);
+        let b0_1 = tile[f16, 16, 16].load(sb[..], 1152 + sgc, 72);
+        let b1_1 = tile[f16, 16, 16].load(sb[..], 1152 + sgc1, 72);
+        c00 = subgroup.mma(a0_1, b0_1, c00); c01 = subgroup.mma(a0_1, b1_1, c01);
+        c10 = subgroup.mma(a1_1, b0_1, c10); c11 = subgroup.mma(a1_1, b1_1, c11);
+
+        workgroup.barrier();
+        kk += 32;
+    }
+
+    c00.cast_f16().store(mut c, c_base + out_r * n + out_c, n);
+    c01.cast_f16().store(mut c, c_base + out_r * n + out_c + 16, n);
+    c10.cast_f16().store(mut c, c_base + (out_r + 16) * n + out_c, n);
+    c11.cast_f16().store(mut c, c_base + (out_r + 16) * n + out_c + 16, n);
+}
+
+/// Computes `out[i] = b * a_mat[i] + c * a2_mat[i]` (FP32).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_normuon_poly_b_f32(
+    a_mat: []f32, a2_mat: []f32, out: []mut f32, n: usize, b: f32, c: f32,
+) {
+    let i = workgroup.id_x() * NM_WG_SIZE + workgroup.local_index();
+    if (i < n) {
+        out[i] = b * a_mat[i] + c * a2_mat[i];
+    }
+}
+
+/// Computes `out[i] = (b * a_mat[i] + c * a2_mat[i]) as f16` (FP16).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_normuon_poly_b_f16(
+    a_mat: []f16, a2_mat: []f16, out: []mut f16, n: usize, b: f32, c: f32,
+) {
+    let i = workgroup.id_x() * NM_WG_SIZE + workgroup.local_index();
+    if (i < n) {
+        out[i] = (b * (a_mat[i] as f32) + c * (a2_mat[i] as f32)) as f16;
+    }
+}
+
+/// Initializes `dst[i] = a * src[i]` before accumulating `B @ X` (FP32).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_normuon_scale_copy_f32(
+    src: []f32, dst: []mut f32, n: usize, a: f32,
+) {
+    let i = workgroup.id_x() * NM_WG_SIZE + workgroup.local_index();
+    if (i < n) {
+        dst[i] = a * src[i];
+    }
+}
+
+/// Initializes `dst[i] = (a * src[i]) as f16` before accumulating `B @ X` (FP16).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_normuon_scale_copy_f16(
+    src: []f16, dst: []mut f16, n: usize, a: f32,
+) {
+    let i = workgroup.id_x() * NM_WG_SIZE + workgroup.local_index();
+    if (i < n) {
+        dst[i] = (a * (src[i] as f32)) as f16;
+    }
+}
+
+/// NorMuon per-neuron (output column `j in 0..cols`) second-moment EMA update +
+/// pre/post-scaling squared norms (FP32 orthogonalized `v_mat`).
+/// Launch: groups = (cols, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_normuon_v2_f32(
+    v_mat: []f32, v2: []mut f32,
+    neuron_scale: []mut f32, before_sq: []mut f32, after_sq: []mut f32,
+    rows: usize, cols: usize, beta2: f32, eps: f32, trans: u32,
+) {
+    let j = workgroup.id_x();
+    let tid = workgroup.local_index();
+    if (j >= cols) { return; }
+
+    var acc: f32 = 0.0;
+    var i = tid;
+    while (i < rows) {
+        let val = if (trans == 0) v_mat[i * cols + j] else v_mat[j * rows + i];
+        acc += val * val;
+        i += NM_WG_SIZE;
+    }
+    let col_sq = workgroup.sum(acc);
+    if (tid == 0) {
+        let v_mean = col_sq / (rows as f32);
+        let v2_new = beta2 * v2[j] + (1.0 - beta2) * v_mean;
+        v2[j] = v2_new;
+        let s = 1.0 / math.sqrt[f32](v2_new + eps);
+        neuron_scale[j] = s;
+        before_sq[j] = col_sq;
+        after_sq[j] = col_sq * s * s;
+    }
+}
+
+/// NorMuon per-neuron (output column `j in 0..cols`) second-moment EMA update +
+/// pre/post-scaling squared norms (FP16 orthogonalized `v_mat`, AMP overflow-safe).
+/// Launch: groups = (cols, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_normuon_v2_amp(
+    v_mat: []f16, v2: []mut f32, norm_scale: []f32,
+    neuron_scale: []mut f32, before_sq: []mut f32, after_sq: []mut f32,
+    rows: usize, cols: usize, beta2: f32, eps: f32, trans: u32, v_off: usize,
+) {
+    if (norm_scale[2] != 0.0) { return; }
+    let j = workgroup.id_x();
+    let tid = workgroup.local_index();
+    if (j >= cols) { return; }
+
+    var acc: f32 = 0.0;
+    var i = tid;
+    while (i < rows) {
+        let val = (if (trans == 0) v_mat[v_off + i * cols + j] else v_mat[v_off + j * rows + i]) as f32;
+        acc += val * val;
+        i += NM_WG_SIZE;
+    }
+    let col_sq = workgroup.sum(acc);
+    if (tid == 0) {
+        let v_mean = col_sq / (rows as f32);
+        let v2_new = beta2 * v2[j] + (1.0 - beta2) * v_mean;
+        v2[j] = v2_new;
+        let s = 1.0 / math.sqrt[f32](v2_new + eps);
+        neuron_scale[j] = s;
+        before_sq[j] = col_sq;
+        after_sq[j] = col_sq * s * s;
+    }
+}
+
+/// Reduces `before_sq[0..cols]` and `after_sq[0..cols]` into global norm-preservation
+/// factor `muon_scalar[1] = sqrt(sum_before) / (sqrt(sum_after) + 1e-10)`.
+/// Launch: groups = (1, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_normuon_restore_scalar(
+    before_sq: []f32, after_sq: []f32, norm_scale: []f32, muon_scalar: []mut f32,
+    cols: usize, check_amp: u32,
+) {
+    if (check_amp != 0 && norm_scale[2] != 0.0) { return; }
+    let tid = workgroup.local_index();
+    var sb: f32 = 0.0;
+    var sa: f32 = 0.0;
+    var j = tid;
+    while (j < cols) {
+        sb += before_sq[j];
+        sa += after_sq[j];
+        j += NM_WG_SIZE;
+    }
+    let tot_b = workgroup.sum(sb);
+    let tot_a = workgroup.sum(sa);
+    if (tid == 0) {
+        muon_scalar[1] = math.sqrt[f32](tot_b) / (math.sqrt[f32](tot_a) + 1e-10);
+    }
+}
+
+/// Applies the NorMuon update + (cautious or standard) weight decay to FP32 weights.
+/// Launch: groups = ((rows*cols + 127) / 128, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_normuon_apply_f32(
+    param: []mut f32, v_mat: []f32, neuron_scale: []f32, muon_scalar: []f32,
+    rows: usize, cols: usize, lr_eff: f32, lr_wd: f32, cautious_wd: u32, trans: u32,
+) {
+    let idx = workgroup.id_x() * NM_WG_SIZE + workgroup.local_index();
+    let n = rows * cols;
+    if (idx < n) {
+        let r = idx / cols;
+        let c = idx % cols;
+        let v_val = if (trans == 0) v_mat[idx] else v_mat[c * rows + r];
+        let u = v_val * neuron_scale[c] * muon_scalar[1];
+        var w = param[idx];
+        if (lr_wd > 0.0) {
+            if (cautious_wd == 0 || (u * w) >= 0.0) {
+                w = w - lr_wd * w;
+            }
+        }
+        param[idx] = w - lr_eff * u;
+    }
+}
+
+/// Applies the NorMuon update + (cautious or standard) weight decay to FP32 master
+/// weights and casts directly to FP16 working weights (AMP overflow-safe).
+/// Launch: groups = ((rows*cols + 127) / 128, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_normuon_apply_amp(
+    param: []mut f32, param_f16: []mut f16, v_mat: []f16,
+    neuron_scale: []f32, muon_scalar: []f32, norm_scale: []f32,
+    rows: usize, cols: usize, lr_eff: f32, lr_wd: f32, cautious_wd: u32, trans: u32, v_off: usize,
+) {
+    if (norm_scale[2] != 0.0) { return; }
+    let idx = workgroup.id_x() * NM_WG_SIZE + workgroup.local_index();
+    let n = rows * cols;
+    if (idx < n) {
+        let r = idx / cols;
+        let c = idx % cols;
+        let v_val = (if (trans == 0) v_mat[v_off + idx] else v_mat[v_off + c * rows + r]) as f32;
+        let u = v_val * neuron_scale[c] * muon_scalar[1];
+        var w = param[idx];
+        if (lr_wd > 0.0) {
+            if (cautious_wd == 0 || (u * w) >= 0.0) {
+                w = w - lr_wd * w;
+            }
+        }
+        let w_new = w - lr_eff * u;
+        param[idx] = w_new;
+        param_f16[idx] = w_new as f16;
+    }
+}
+
+// ============================================================================
+// Exact 1:1 CPU Reference for NorMuon (Polar Express + Neuron-wise Norm + Cautious WD)
+// ============================================================================
+
+/// Computes the aspect-ratio LR scale `sqrt(max(1.0, out_dim / in_dim))` for `W [rows, cols]`.
+pub fn normuon_aspect_scale(rows: usize, cols: usize) f32 {
+    let ratio = (cols as f32) / (rows as f32);
+    return math.sqrt[f32](if (ratio > 1.0) ratio else 1.0);
+}
+
+/// Exact 1:1 CPU reference for one NorMuon step on `param [rows, cols]`.
+pub fn cpu_normuon_step(
+    param: []mut f32, grad: []f32, m: []mut f32, v2: []mut f32,
+    rows: usize, cols: usize, lr_muon: f32, grad_scale: f32, nc: NorMuonConfig,
+) {
+    let n = rows * cols;
+    let trans = rows > cols;
+    let r_dim = if (trans) cols else rows;
+    let c_dim = if (trans) rows else cols;
+
+    var x0 = List[f32].with_capacity(n);
+    var x1 = List[f32].with_capacity(n);
+    for (_ in 0..n) { x0.push(0.0); x1.push(0.0); }
+
+    var sum_sq: f32 = 0.0;
+    for (idx in 0..n) {
+        let g = grad[idx] * grad_scale;
+        let m_new = nc.beta1 * m[idx] + (1.0 - nc.beta1) * g;
+        m[idx] = m_new;
+        let u = if (nc.nesterov) ((1.0 - nc.beta1) * g + nc.beta1 * m_new) else m_new;
+        sum_sq += u * u;
+        if (!trans) {
+            x0[idx] = u;
+        } else {
+            let r = idx / cols;
+            let c = idx % cols;
+            x0[c * rows + r] = u;
+        }
+    }
+
+    let inv_norm = 1.0 / (math.sqrt[f32](sum_sq) * 1.01 + 1e-7);
+    for (i in 0..n) { x0[i] = x0[i] * inv_norm; }
+
+    let rr = r_dim * r_dim;
+    var a_mat = List[f32].with_capacity(rr);
+    var a2_mat = List[f32].with_capacity(rr);
+    var b_mat = List[f32].with_capacity(rr);
+    for (_ in 0..rr) { a_mat.push(0.0); a2_mat.push(0.0); b_mat.push(0.0); }
+
+    let steps = if (nc.ns_steps > 0) nc.ns_steps else 5;
+    var cur_in_x0 = true;
+    for (it in 0..steps) {
+        let ca = polar_express_a(it);
+        let cb = polar_express_b(it);
+        let cc = polar_express_c(it);
+
+        // A [R, R] = X [R, C] @ X^T [C, R]
+        for (i in 0..r_dim) {
+            for (j in 0..r_dim) {
+                var acc: f32 = 0.0;
+                for (k in 0..c_dim) {
+                    let xi = if (cur_in_x0) x0[i * c_dim + k] else x1[i * c_dim + k];
+                    let xj = if (cur_in_x0) x0[j * c_dim + k] else x1[j * c_dim + k];
+                    acc += xi * xj;
+                }
+                a_mat[i * r_dim + j] = acc;
+            }
+        }
+        // A2 [R, R] = A @ A
+        cpu_gemm_nn(a_mat[..], a_mat[..], mut a2_mat[..], r_dim, r_dim, r_dim, false);
+        // B = b*A + c*A2
+        for (i in 0..rr) { b_mat[i] = cb * a_mat[i] + cc * a2_mat[i]; }
+        // X_next = a*X + B @ X
+        if (cur_in_x0) {
+            for (i in 0..n) { x1[i] = ca * x0[i]; }
+            cpu_gemm_nn(b_mat[..], x0[..], mut x1[..], r_dim, c_dim, r_dim, true);
+        } else {
+            for (i in 0..n) { x0[i] = ca * x1[i]; }
+            cpu_gemm_nn(b_mat[..], x1[..], mut x0[..], r_dim, c_dim, r_dim, true);
+        }
+        cur_in_x0 = !cur_in_x0;
+    }
+
+    // NorMuon neuron-wise second moment along output columns j in 0..cols.
+    var nscale = List[f32].with_capacity(cols);
+    for (_ in 0..cols) { nscale.push(0.0); }
+    var tot_before: f32 = 0.0;
+    var tot_after: f32 = 0.0;
+    for (j in 0..cols) {
+        var col_sq: f32 = 0.0;
+        for (i in 0..rows) {
+            let v_idx = if (!trans) (i * cols + j) else (j * rows + i);
+            let vv = if (cur_in_x0) x0[v_idx] else x1[v_idx];
+            col_sq += vv * vv;
+        }
+        let v_mean = col_sq / (rows as f32);
+        let v2_new = nc.beta2 * v2[j] + (1.0 - nc.beta2) * v_mean;
+        v2[j] = v2_new;
+        let s = 1.0 / math.sqrt[f32](v2_new + nc.eps);
+        nscale[j] = s;
+        tot_before += col_sq;
+        tot_after += col_sq * s * s;
+    }
+    let restore = math.sqrt[f32](tot_before) / (math.sqrt[f32](tot_after) + 1e-10);
+    let lr_eff = lr_muon * normuon_aspect_scale(rows, cols);
+    let lr_wd = lr_muon * nc.weight_decay;
+
+    for (idx in 0..n) {
+        let r = idx / cols;
+        let c = idx % cols;
+        let v_idx = if (!trans) idx else (c * rows + r);
+        let vv = if (cur_in_x0) x0[v_idx] else x1[v_idx];
+        let u = vv * nscale[c] * restore;
+        var w = param[idx];
+        if (lr_wd > 0.0) {
+            if (!nc.cautious_wd || (u * w) >= 0.0) {
+                w = w - lr_wd * w;
+            }
+        }
+        param[idx] = w - lr_eff * u;
+    }
+}
