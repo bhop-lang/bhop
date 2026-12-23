@@ -546,10 +546,10 @@ pure fn Tree[T].clone(self) Tree[T] {
     return Tree[T]{ v = self.v.clone(), kids = seq.from[Tree[T]](self.kids) };   // valid
 }
 
-struct Graph[T: Clone] { nodes: List[T]; out: List[shared List[T]]; }
+struct Graph[T: Clone] { nodes: List[T]; out_v: List[shared List[T]]; }
 
 pure fn Graph[T].clone(self) Graph[T] {
-    return Graph[T]{ nodes = seq.from[T](self.nodes), out = seq.from[shared List[T]](self.out) };   // valid
+    return Graph[T]{ nodes = seq.from[T](self.nodes), out_v = seq.from[shared List[T]](self.out_v) };   // valid
 }
 ```
 

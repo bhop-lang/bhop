@@ -70,11 +70,11 @@ fn parse_header(line: str) ?(str, str) {
     let trimmed = line.trim();
     if (!trimmed.contains(":")) { return null; }
     let (k, v) = trimmed.cut(":") ?? return null;
-    var out = StringBuilder.new();
-    out.push(k.trim().to_ascii_lower());
-    out.push("=");
-    out.push(v.trim());
-    return (k.trim(), out.finish());
+    var out_v = StringBuilder.new();
+    out_v.push(k.trim().to_ascii_lower());
+    out_v.push("=");
+    out_v.push(v.trim());
+    return (k.trim(), out_v.finish());
 }
 ```
 

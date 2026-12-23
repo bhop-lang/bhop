@@ -134,7 +134,7 @@ for (i in (0..n).rev()) { ... }  // n-1 down to 0 (see 5.13)
 for (i, x in xs) { ... }         // i counts iterations from 0
 for (mut x in xs) { x += 1; }    // each element as a mutable place
 for (&x in xs) { ... }           // each element as a scoped read reference &T
-for (x in move xs) { out.push(x); }  // consumes xs: each x is owned (below)
+for (x in move xs) { out_v.push(x); }  // consumes xs: each x is owned (below)
 for (k, v in m) { ... }          // a declared type: m.each() do (k, v) { ... }
 for (k, mut v in m) { ... }      // m.each_mut() do (k, mut v) { ... }
 for (k, &v in m) { ... }         // m.each_ref() do (k, v) { ... } (v: &V)

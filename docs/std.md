@@ -1704,8 +1704,8 @@ variants of path functions handle such names when a program must.
 var cmd = os.Command.new("/bin/sh");     // a name without '/' is looked up in PATH
 cmd.arg("-c");
 cmd.arg("echo hello; exit 3");
-let out = try cmd.output();              // stdout and stderr captured
-io.print("{} {}\n", out.status.code() ?? -1, out.stdout.len());   // 3 6
+let out_v = try cmd.output();              // stdout and stderr captured
+io.print("{} {}\n", out_v.status.code() ?? -1, out_v.stdout.len());   // 3 6
 ```
 
   - `Command.new(program: str) Command`, then the builder methods, each
@@ -2544,7 +2544,7 @@ pub interface Decoder {
     fn bfloat16(mut self) bf16 ! DecodeError;
     fn number(mut self) Number ! DecodeError;              // an i64 or decimal text
     fn string(mut self) str ! DecodeError;
-    fn bytes(mut self, out: mut List[u8]) void ! DecodeError;
+    fn bytes(mut self, out_v: mut List[u8]) void ! DecodeError;
     fn begin_seq(mut self) void ! DecodeError;
     fn next_element(mut self) bool ! DecodeError;
     fn begin_map(mut self) void ! DecodeError;
@@ -2554,7 +2554,7 @@ pub interface Decoder {
     fn variant(mut self, schema: Variants) usize ! DecodeError;   // the variant's index
     fn end_variant(mut self) void ! DecodeError;
     fn skip(mut self) void ! DecodeError;
-    fn encoded_value(mut self, format_id: str, out: mut List[u8]) bool ! DecodeError; // false: unchanged
+    fn encoded_value(mut self, format_id: str, out_v: mut List[u8]) bool ! DecodeError; // false: unchanged
     fn error(mut self, kind: DecodeKind, detail: ?str) DecodeError;   // at the current location
 }
 
@@ -2858,14 +2858,14 @@ enum Event: Encode, Decode {
 
 fn examples(text: str, w: mut dyn io.Write, r: mut dyn io.Read, users: List[User]) void ! Error {
     let user = json.decode[User](text, .{}) catch (e) fail Error.from[encoding.DecodeError](e);
-    let out: str = json.encode[User](user, .{ indent = 2 }) catch (e) fail Error.from[encoding.EncodeError](e);
+    let out_v: str = json.encode[User](user, .{ indent = 2 }) catch (e) fail Error.from[encoding.EncodeError](e);
     let ev = json.read[Event](mut r, .{}) catch (e) fail Error.from[encoding.DecodeError](e);
     json.write[Event](mut w, ev, .{}) catch (e) fail Error.from[encoding.EncodeError](e);
 
     var enc = json.Encoder.new(.{});              // a list at the top level
     encoding.encode_seq[User, json.Encoder](users, mut enc) catch (e) fail Error.from[encoding.EncodeError](e);
     let all = enc.finish() catch (e) fail Error.from[encoding.EncodeError](e);
-    io.print("{} {}\n", out, all);
+    io.print("{} {}\n", out_v, all);
 }
 ```
 
@@ -3145,12 +3145,12 @@ call, before any byte is written.
 the width is always visible: `encoding.push_le[u16](mut out, 7)`.
 
 ```c
-fn header(out: mut List[u8], kind: u8, key: str, value: []u8) {
-    encoding.push_le[u32](mut out, key.len() as u32);
-    encoding.push_le[u32](mut out, value.len() as u32);
-    out.push(kind);
-    seq.extend[u8](mut out, key.bytes());
-    seq.extend[u8](mut out, value);
+fn header(out_v: mut List[u8], kind: u8, key: str, value: []u8) {
+    encoding.push_le[u32](mut out_v, key.len() as u32);
+    encoding.push_le[u32](mut out_v, value.len() as u32);
+    out_v.push(kind);
+    seq.extend[u8](mut out_v, key.bytes());
+    seq.extend[u8](mut out_v, value);
 }
 
 fn value_len(record: []u8) u32 {
