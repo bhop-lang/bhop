@@ -227,13 +227,13 @@ fn take_tag(t: move Tag) i64 { return t.id * 2; }
 fn run(flag: bool) i64 {
     let a = Tag{ id = 1 };
     let b = Tag{ id = 2 };
-    var out: i64 = 0;
+    var res: i64 = 0;
     if (flag) {
-        out = take_tag(move a);
+        res = take_tag(move a);
     } else {
-        out = a.id + 10;
+        res = a.id + 10;
     }
-    return out + b.id;
+    return res + b.id;
 }
 pub fn main() {
     io.print("r1={}\\n", run(true));
@@ -248,14 +248,14 @@ fn Tag.drop(mut self) { io.print("drop:{}\\n", self.id); }
 fn run(flag: bool) i64 {
     let a = Tag{ id = 1 };
     let b = Tag{ id = 2 };
-    var out: i64 = 0;
+    var res: i64 = 0;
     if (flag) {
-        out = take_tag(move a);
+        res = take_tag(move a);
     } else {
-        out = read_tag(a);
+        res = read_tag(a);
     }
     let bid = b.id;
-    return out + bid;
+    return res + bid;
 }
 pub fn main() {
     let r1 = run(true);

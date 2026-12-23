@@ -239,14 +239,14 @@ storage, barriers, and subgroup/workgroup collectives across device targets
 // Launch precondition: one 128-invocation workgroup per grid row
 // (grid = (128, num_groups), workgroup = (128, 1)) so `local_i` is
 // the workgroup-local lane 0..127 and `group_i` is the workgroup index.
-kernel fn reduce_tile(src: []f32, out: []mut f32, grid: (usize, usize)) {
+kernel fn reduce_tile(src: []f32, out_v: []mut f32, grid: (usize, usize)) {
     let (local_i, group_i) = grid;
     @workgroup var tile: [128]f32;
     tile[local_i] = src[group_i * 128 + local_i] * 2.0;
     workgroup.barrier();
     let mirrored = tile[127 - local_i];
     let total = workgroup.sum(mirrored);
-    if (local_i == 0) { out[group_i] = total; }
+    if (local_i == 0) { out_v[group_i] = total; }
 }
 ```
 

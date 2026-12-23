@@ -1077,15 +1077,27 @@ loses it (a common Go problem).
 ### 4.3 IoError
 
 ```c
-pub struct IoError: Format {
+pub struct IoErrorData {
     pub kind: IoKind;        // portable classification
     pub op: IoOp;            // the operation that failed
-    pub path: ?str;          // file or address involved, for messages
-    pub os_code: i32;        // errno or Win32 error; 0 if none
-    pub detail: ?str;        // set by protocol layers: "tls: bad certificate"
+    pub path: ?str = null;   // file or address involved, for messages
+    pub os_code: i32 = 0;    // errno or Win32 error; 0 if none
+    pub detail: ?str = null; // set by protocol layers: "tls: bad certificate"
     pub written: u64 = 0;    // bytes a failed write passed on before it failed
 }
+
+pub struct IoError: Format, Cancel {
+    pub inner: shared IoErrorData; // 8-byte counted handle; keeps `T ! IoError` small
+}
 ```
+
+`IoError` stores its payload behind a counted `shared IoErrorData` handle
+so `T ! IoError` fits in registers on the happy path. Construct it with
+`IoError.new(data)`, `IoError.of(kind, op, path)`, `IoError.os(code, op, path)`,
+or `IoError.cancelled()`, and read its fields through the accessor methods
+`kind()`, `op()`, `path()`, `os_code()`, `detail()`, and `written()` (with
+`with_kind`, `with_op`, `with_path`, `with_detail`, and `with_written`
+returning updated copies).
 
 `written` is how many bytes of its data a write passed to its sink before
 it failed, as in a `write_all` cancelled midway, a `BrokenPipe` after part
@@ -1704,8 +1716,8 @@ variants of path functions handle such names when a program must.
 var cmd = os.Command.new("/bin/sh");     // a name without '/' is looked up in PATH
 cmd.arg("-c");
 cmd.arg("echo hello; exit 3");
-let out = try cmd.output();              // stdout and stderr captured
-io.print("{} {}\n", out.status.code() ?? -1, out.stdout.len());   // 3 6
+let out_v = try cmd.output();              // stdout and stderr captured
+io.print("{} {}\n", out_v.status.code() ?? -1, out_v.stdout.len());   // 3 6
 ```
 
   - `Command.new(program: str) Command`, then the builder methods, each
@@ -2544,7 +2556,7 @@ pub interface Decoder {
     fn bfloat16(mut self) bf16 ! DecodeError;
     fn number(mut self) Number ! DecodeError;              // an i64 or decimal text
     fn string(mut self) str ! DecodeError;
-    fn bytes(mut self, out: mut List[u8]) void ! DecodeError;
+    fn bytes(mut self, out_v: mut List[u8]) void ! DecodeError;
     fn begin_seq(mut self) void ! DecodeError;
     fn next_element(mut self) bool ! DecodeError;
     fn begin_map(mut self) void ! DecodeError;
@@ -2554,7 +2566,7 @@ pub interface Decoder {
     fn variant(mut self, schema: Variants) usize ! DecodeError;   // the variant's index
     fn end_variant(mut self) void ! DecodeError;
     fn skip(mut self) void ! DecodeError;
-    fn encoded_value(mut self, format_id: str, out: mut List[u8]) bool ! DecodeError; // false: unchanged
+    fn encoded_value(mut self, format_id: str, out_v: mut List[u8]) bool ! DecodeError; // false: unchanged
     fn error(mut self, kind: DecodeKind, detail: ?str) DecodeError;   // at the current location
 }
 
@@ -2588,7 +2600,7 @@ codec:
 |---|---|
 | `encode_seq[T: Encode, E: Encoder](xs: []T, e: mut E) void ! EncodeError` | an array, a slice or a `List` as a sequence |
 | `decode_list[T: Decode, D: Decoder](d: mut D) List[T] ! DecodeError` | a sequence, into a new list |
-| `decode_into[T: Decode, D: Decoder](d: mut D, out: []mut T) void ! DecodeError` | a sequence of exactly `out.len()` elements, into `out`, such as an array field; another length is `OutOfRange` |
+| `decode_into[T: Decode, D: Decoder](d: mut D, dst: []mut T) void ! DecodeError` | a sequence of exactly `dst.len()` elements, into `dst`, such as an array field; another length is `OutOfRange` |
 | `encode_map[K: Eq + Hash + Encode, V: Encode, E: Encoder](m: Map[K, V], e: mut E) void ! EncodeError`, `decode_map[K: Eq + Hash + Decode, V: Decode, D: Decoder](d: mut D) Map[K, V] ! DecodeError` | a `Map` as a map, in insertion order; a duplicate key is `DuplicateField` |
 | `encode_set[T: Eq + Hash + Encode, E: Encoder](s: Set[T], e: mut E) void ! EncodeError`, `decode_set[T: Eq + Hash + Decode, D: Decoder](d: mut D) Set[T] ! DecodeError` | a `Set` as a sequence, in insertion order, as `encode_seq` writes one; a duplicate element is `DuplicateField` |
 | `encode_opt[T: Encode, E: Encoder](x: ?T, e: mut E) void ! EncodeError`, `decode_opt[T: Decode, D: Decoder](d: mut D) ?T ! DecodeError` | an optional, as its value or null |
@@ -2817,22 +2829,36 @@ including for custom decoders; invalid UTF-8 fails through `d.error(.Invalid, ..
 JSON syntax remains the hook's obligation; `Raw.decode` does not parse it again.
 
 ```c
+pub struct DecodeErrorData {
+    pub kind: DecodeKind;    // Syntax, UnexpectedKind, MissingField, DuplicateField,
+                             // UnknownField, UnknownVariant, OutOfRange, Invalid,
+                             // TooDeep, TooLarge, Io
+    pub at: str = "";        // format-specific location: "line 3, column 14, at /users/2/name"
+    pub detail: ?str = null; // e.g. the field or variant name
+    pub io: ?IoError = null; // set for kind Io
+}
+
 pub struct DecodeError: Format {
-    pub kind: DecodeKind;   // Syntax, UnexpectedKind, MissingField, DuplicateField,
-                            // UnknownField, UnknownVariant, OutOfRange, Invalid,
-                            // TooDeep, TooLarge, Io
-    pub at: str;            // format-specific location: "line 3, column 14, at /users/2/name"
-    pub detail: ?str;       // e.g. the field or variant name
-    pub io: ?IoError;       // set for kind Io
+    pub inner: shared DecodeErrorData; // 8-byte counted handle
+}
+
+pub struct EncodeErrorData {
+    pub kind: EncodeKind;    // Unsupported (a value the format cannot represent,
+                             // such as NaN in strict JSON), TooDeep, TooLarge, Io
+    pub detail: ?str = null;
+    pub io: ?IoError = null; // set for kind Io
 }
 
 pub struct EncodeError: Format {
-    pub kind: EncodeKind;   // Unsupported (a value the format cannot represent,
-                            // such as NaN in strict JSON), TooDeep, TooLarge, Io
-    pub detail: ?str;
-    pub io: ?IoError;       // set for kind Io
+    pub inner: shared EncodeErrorData; // 8-byte counted handle
 }
 ```
+
+Both `DecodeError` and `EncodeError` store their payload behind a counted
+`shared` handle so `T ! DecodeError` and `void ! EncodeError` stay small on
+the happy path. Construct them with `DecodeError.new(data)` /
+`EncodeError.new(data)` and read fields through `kind()`, `at()`,
+`detail()`, and `io()`.
 
 ### 9.3 pkg/json
 
@@ -2858,14 +2884,14 @@ enum Event: Encode, Decode {
 
 fn examples(text: str, w: mut dyn io.Write, r: mut dyn io.Read, users: List[User]) void ! Error {
     let user = json.decode[User](text, .{}) catch (e) fail Error.from[encoding.DecodeError](e);
-    let out: str = json.encode[User](user, .{ indent = 2 }) catch (e) fail Error.from[encoding.EncodeError](e);
+    let out_v: str = json.encode[User](user, .{ indent = 2 }) catch (e) fail Error.from[encoding.EncodeError](e);
     let ev = json.read[Event](mut r, .{}) catch (e) fail Error.from[encoding.DecodeError](e);
     json.write[Event](mut w, ev, .{}) catch (e) fail Error.from[encoding.EncodeError](e);
 
     var enc = json.Encoder.new(.{});              // a list at the top level
     encoding.encode_seq[User, json.Encoder](users, mut enc) catch (e) fail Error.from[encoding.EncodeError](e);
     let all = enc.finish() catch (e) fail Error.from[encoding.EncodeError](e);
-    io.print("{} {}\n", out, all);
+    io.print("{} {}\n", out_v, all);
 }
 ```
 
@@ -3145,12 +3171,12 @@ call, before any byte is written.
 the width is always visible: `encoding.push_le[u16](mut out, 7)`.
 
 ```c
-fn header(out: mut List[u8], kind: u8, key: str, value: []u8) {
-    encoding.push_le[u32](mut out, key.len() as u32);
-    encoding.push_le[u32](mut out, value.len() as u32);
-    out.push(kind);
-    seq.extend[u8](mut out, key.bytes());
-    seq.extend[u8](mut out, value);
+fn header(out_v: mut List[u8], kind: u8, key: str, value: []u8) {
+    encoding.push_le[u32](mut out_v, key.len() as u32);
+    encoding.push_le[u32](mut out_v, value.len() as u32);
+    out_v.push(kind);
+    seq.extend[u8](mut out_v, key.bytes());
+    seq.extend[u8](mut out_v, value);
 }
 
 fn value_len(record: []u8) u32 {

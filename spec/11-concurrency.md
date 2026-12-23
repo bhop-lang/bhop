@@ -211,12 +211,12 @@ at the `spawn` instead if that resolves the conflict, as in 7.3. Uses before
 the spawn and after the scope do not conflict.
 
 ```c
-fn checksums(chunks: List[List[u8]], out: mut List[u64]) {
+fn checksums(chunks: List[List[u8]], out_v: mut List[u64]) {
     scope {
         let a = spawn checksum(chunks[0]);
         let b = spawn checksum(chunks[1]);
-        out.push(a.join());
-        out.push(b.join());
+        out_v.push(a.join());
+        out_v.push(b.join());
     }
 }
 ```

@@ -70,11 +70,11 @@ fn parse_header(line: str) ?(str, str) {
     let trimmed = line.trim();
     if (!trimmed.contains(":")) { return null; }
     let (k, v) = trimmed.cut(":") ?? return null;
-    var out = StringBuilder.new();
-    out.push(k.trim().to_ascii_lower());
-    out.push("=");
-    out.push(v.trim());
-    return (k.trim(), out.finish());
+    var out_v = StringBuilder.new();
+    out_v.push(k.trim().to_ascii_lower());
+    out_v.push("=");
+    out_v.push(v.trim());
+    return (k.trim(), out_v.finish());
 }
 ```
 
@@ -148,7 +148,8 @@ fn ownership(obj: mut Holder, a: mut Node, docs: mut List[Doc]) {
 
 - **Modes**: read `x: T` (default, by reference — never copies), `mut`, `move`. Omitted result is `void`.
 - **Move markers**: write `move x` to move an owned local in assignments, `move` params, literals, `return`, `try`, `??`, `catch`.
-  Method receivers (`out.finish()`) and fresh temporaries need no `move`.
+  Method receivers (`buf.finish()`) and fresh temporaries need no `move`.
+  `out` parameters (`dst: out T`, called `f(out x)`) start uninitialized, must be assigned before normal return, and drop on `fail` if initialized.
 - **Places**: nothing moves directly out of a collection element, read/`mut` param, match binding, `Box`, or `shared`
   (`move-out-of-place`); use `take`, `replace`, or `swap`.
 - **Overlap rule**: call operands must not overlap with `mut`/`move` (sequence elements count as one place; struct fields are separate).

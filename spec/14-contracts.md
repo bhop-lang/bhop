@@ -81,9 +81,9 @@ a list the function made is pure code.
 
 ```c
 pure fn squares(n: i64) List[i64] {
-    var out = List[i64].new();
-    for (i in 1..n + 1) { out.push(i * i); }   // push is hermetic
-    return out;
+    var out_v = List[i64].new();
+    for (i in 1..n + 1) { out_v.push(i * i); }   // push is hermetic
+    return out_v;
 }
 ```
 

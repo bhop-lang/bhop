@@ -133,9 +133,11 @@ for (i in 0..=n) { ... }         // closed integer range
 for (i in (0..n).rev()) { ... }  // n-1 down to 0 (see 5.13)
 for (i, x in xs) { ... }         // i counts iterations from 0
 for (mut x in xs) { x += 1; }    // each element as a mutable place
-for (x in move xs) { out.push(x); }  // consumes xs: each x is owned (below)
+for (&x in xs) { ... }           // each element as a scoped read reference &T
+for (x in move xs) { out_v.push(x); }  // consumes xs: each x is owned (below)
 for (k, v in m) { ... }          // a declared type: m.each() do (k, v) { ... }
 for (k, mut v in m) { ... }      // m.each_mut() do (k, mut v) { ... }
+for (k, &v in m) { ... }         // m.each_ref() do (k, v) { ... } (v: &V)
 ```
 
 There is no three-clause C `for`, and no `do`/`while` loop.
@@ -160,7 +162,9 @@ There is no three-clause C `for`, and no `do`/`while` loop.
 3. If `e` is of a declared type, or of a type `dyn I` whose interface `I`
    declares the method used, the loop is a call of one of its methods
    with the body as a block argument (5.15): `for (x in e) { body }` is
-   `e.each() do (x) { body }`, `for (mut x in e)` calls `e.each_mut()`, and
+   `e.each() do (x) { body }`, `for (mut x in e)` calls `e.each_mut()`,
+   `for (&x in e)` calls `e.each_ref()` (whose block parameter must have type
+   `&T` where `&` is written), and
    `for (x in move e)` calls `e.each_move()`. The form that is written
    chooses the method, and nothing else does; each is an ordinary method,
    which the type declares with a block parameter as its last parameter,
@@ -266,8 +270,8 @@ another type, out is `move-out-of-place`, reported at the move:
 `for (f in files) { archive.add(f); }` is an error, and
 `for (f in move files)` consumes `files`. `move x` of the variable is the
 same error whatever its type, a plain one included (5.14): over a
-`[3]i64`, `for (n in a) { out.push(move n); }` is an error, while
-`out.push(n)` copies.
+`[3]i64`, `for (n in a) { dst.push(move n); }` is an error, while
+`dst.push(n)` copies.
 
 An operand that is a part of a temporary, as in `for (x in tmp().items)`,
 moves that part out of the temporary, which 7.2 allows only when no type

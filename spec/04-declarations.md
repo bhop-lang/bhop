@@ -635,7 +635,7 @@ decorator (4.8); on any other declaration it is an error.
 | `@export("name")` | functions | export with C linkage and the given symbol name |
 | `@packed` | structs | alignment 1 and no padding, between fields or after the last |
 | `@align(n)` | structs, fields | minimum alignment `n` |
-| `@inline` | functions | makes the function's body available for inlining into other modules; a change to the body regenerates the code of the modules that call it. A hint: it never changes what the program does |
+| `@inline`, `@inline(always)` | functions | makes the function's body available for inlining into other modules; a change to the body regenerates the code of the modules that call it. `@inline` is a hint; `@inline(always)` guarantees inlining at every direct call site (and devirtualizes/inlines `do`-blocks passed through it), failing with `inline-always-unsatisfied` if a direct call cannot be inlined (e.g. recursion or `@target_feature` mismatch). `@inline(always)` cannot be combined with `@noinline`, `@naked`, or `@track_caller` |
 | `@noinline` | functions | asks that the function not be inlined. A hint: it never changes what the program does |
 | `@target_feature(.F, ...)` | functions | requires the listed `std/target.CpuFeature` CPU features; never inlined into callers lacking them; calling without them requires `unsafe` |
 | `@track_caller` | functions | a panic in the function is reported at the function's call (below) |
