@@ -74,6 +74,19 @@ pub struct TransformerConfig: Plain {
     pub logit_softcap: f32 = 0.0;
     pub zero_init_residual: bool = false;
     pub attn_window: usize = 0;
+    pub smear_gate: bool = false;
+    pub value_residual: bool = false;
+    pub unet_skips: bool = false;
+    pub backout: bool = false;
+    pub ngram_buckets: usize = 0;
+}
+
+struct P3ParamIndices: Plain {
+    pub smear: usize = 0;
+    pub val_res: usize = 0;
+    pub unet: usize = 0;
+    pub backout: usize = 0;
+    pub ngram: usize = 0;
 }
 
 /// Runtime / training batch configuration.
@@ -154,6 +167,12 @@ struct CpuState {
     dup: List[f32];
     dsw: List[f32];
     trans_buf: List[f32];
+    x_emb: List[f32];
+    dv0_accum: List[f32];
+    unet_dx: List[List[f32]];
+    backout_dx: List[f32];
+    ngram_ids: List[u32];
+    uniq_buckets: List[u32];
 }
 
 struct GpuState {
@@ -203,6 +222,14 @@ struct GpuState {
     norm_scale: gpu.Buffer[f32];
     rope_cos: gpu.Buffer[f32];
     rope_sin: gpu.Buffer[f32];
+    x_emb: gpu.Buffer[f32];
+    v0_buf: gpu.Buffer[f32];
+    dv0_accum: gpu.Buffer[f32];
+    unet_dx: List[gpu.Buffer[f32]];
+    backout_dx: gpu.Buffer[f32];
+    ngram_ids: gpu.Buffer[u32];
+    uniq_buckets: gpu.Buffer[u32];
+    p3_partial: gpu.Buffer[f32];
 }
 
 /// Device-resident batched Llama-style Transformer trainer (CPU + Metal, FP32 + FP16-FP32 AMP).
@@ -220,6 +247,7 @@ pub struct TransformerTrainer {
     param_rows: List[usize];
     param_cols: List[usize];
     param_is_muon: List[bool];
+    p3: P3ParamIndices;
     cpu: ?CpuState = null;
     gpu: ?GpuState = null;
     cpu_f16: ?CpuF16State = null;
@@ -393,6 +421,38 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
     init_params.push(init_ones(d)); param_lens.push(d); param_wd.push(false); param_rows.push(1); param_cols.push(d); param_is_muon.push(false); // norm_final
     init_params.push(init_normal(mut rng, d * v, std_proj)); param_lens.push(d * v); param_wd.push(true); param_rows.push(d); param_cols.push(v); param_is_muon.push(false); // lm_head
 
+    // Phase-3 optional parameters (appended after lm_head; all routed to AdamW, FP32).
+    var p3 = P3ParamIndices{};
+    if (cfg.smear_gate) {
+        p3.smear = param_lens.len();
+        var sw = List[f32].with_capacity(d);
+        for (_ in 0..d) { sw.push(-2.0); } // sigmoid(-2) ~= 0.12 initial look-back
+        init_params.push(move sw);
+        param_lens.push(d); param_wd.push(false); param_rows.push(1); param_cols.push(d); param_is_muon.push(false);
+    }
+    if (cfg.value_residual) {
+        p3.val_res = param_lens.len();
+        init_params.push(init_zeros(cfg.n_layers)); // sigmoid(0) = 0.5 blend with v0
+        param_lens.push(cfg.n_layers); param_wd.push(false); param_rows.push(1); param_cols.push(cfg.n_layers); param_is_muon.push(false);
+    }
+    if (cfg.unet_skips && (cfg.n_layers / 2) > 0) {
+        let half_l = cfg.n_layers / 2;
+        p3.unet = param_lens.len();
+        init_params.push(init_zeros(half_l)); // zero-init skip gate (exact identity at step 0)
+        param_lens.push(half_l); param_wd.push(false); param_rows.push(1); param_cols.push(half_l); param_is_muon.push(false);
+    }
+    if (cfg.backout) {
+        p3.backout = param_lens.len();
+        init_params.push(init_zeros(1)); // zero-init backout weight
+        param_lens.push(1); param_wd.push(false); param_rows.push(1); param_cols.push(1); param_is_muon.push(false);
+    }
+    if (cfg.ngram_buckets > 0) {
+        p3.ngram = param_lens.len();
+        init_params.push(init_zeros(cfg.ngram_buckets * d)); // zero-init bigram memory
+        param_lens.push(cfg.ngram_buckets * d); param_wd.push(true); param_rows.push(cfg.ngram_buckets); param_cols.push(d); param_is_muon.push(false);
+    }
+    let n_total_params = param_lens.len();
+
     let bt = tcfg.batch_size * tcfg.seq_len;
     let bht = tcfg.batch_size * cfg.n_heads * tcfg.seq_len;
     let trans_cap = max_usize(max_usize(bt * max_usize(d, dff), d * max_usize(d, dff)), d * v);
@@ -405,7 +465,7 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
                 step_count = 0, loss_scale = init_ls, growth_tracker = 0, overflow_count = 0,
                 param_lens = move param_lens, param_wd = move param_wd,
                 param_rows = move param_rows, param_cols = move param_cols, param_is_muon = move param_is_muon,
-                gpu_f16 = move gst16,
+                p3 = p3, gpu_f16 = move gst16,
             };
         }
         let cst16 = open_cpu_f16_state(cfg, tcfg, move init_params, param_lens[..], param_cols[..], param_is_muon[..]);
@@ -414,14 +474,14 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
             step_count = 0, loss_scale = init_ls, growth_tracker = 0, overflow_count = 0,
             param_lens = move param_lens, param_wd = move param_wd,
             param_rows = move param_rows, param_cols = move param_cols, param_is_muon = move param_is_muon,
-            cpu_f16 = move cst16,
+            p3 = p3, cpu_f16 = move cst16,
         };
     }
 
     if (chosen.is_gpu()) {
         let sess = gpu.Session.open() catch (e) fail NnError.Device(fmt.str("{}", e));
-        var g_params = List[gpu.Buffer[f32]].with_capacity(n_params);
-        var g_grads = List[gpu.Buffer[f32]].with_capacity(n_params);
+        var g_params = List[gpu.Buffer[f32]].with_capacity(n_total_params);
+        var g_grads = List[gpu.Buffer[f32]].with_capacity(n_total_params);
         var g_m = List[gpu.Buffer[f32]].new();
         var g_v = List[gpu.Buffer[f32]].new();
         var g_muon_v2 = List[gpu.Buffer[f32]].new();
@@ -434,7 +494,7 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
         var max_muon_elem: usize = 1;
         var max_muon_r: usize = 1;
         var max_muon_cols: usize = 1;
-        for (i in 0..n_params) {
+        for (i in 0..n_total_params) {
             let len = param_lens[i];
             let is_m = param_is_muon[i];
             if (len > max_param_len) { max_param_len = len; }
@@ -498,7 +558,7 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
         }
 
         var total_partials: usize = 0;
-        for (i in 0..n_params) {
+        for (i in 0..n_total_params) {
             total_partials += (param_lens[i] + NN_WG_SIZE - 1) / NN_WG_SIZE;
         }
         let half = hd / 2;
@@ -515,6 +575,14 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
         }
         let init_ns = [2]f32{ 0.0, 1.0 };
         let muon_part_cap = (max_muon_elem + NM_WG_SIZE - 1) / NM_WG_SIZE;
+        let half_l = cfg.n_layers / 2;
+        var g_unet_dx = List[gpu.Buffer[f32]].new();
+        if (cfg.unet_skips) {
+            for (_ in 0..half_l) {
+                g_unet_dx.push(sess.alloc_zeros[f32](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)));
+            }
+        }
+        let p3_part_cap: usize = if (cfg.value_residual || cfg.unet_skips || cfg.backout) ((bt * d + P3_WG - 1) / P3_WG) else 1;
         let gst = GpuState{
             params = move g_params,
             grads = move g_grads,
@@ -561,6 +629,14 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
             norm_scale = sess.upload[f32](init_ns[..]) catch (e) fail NnError.Device(fmt.str("{}", e)),
             rope_cos = sess.upload[f32](h_rcos[..]) catch (e) fail NnError.Device(fmt.str("{}", e)),
             rope_sin = sess.upload[f32](h_rsin[..]) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            x_emb = sess.alloc_zeros[f32](if (cfg.smear_gate) (bt * d) else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            v0_buf = sess.alloc_zeros[f32](if (cfg.value_residual) (bt * d) else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            dv0_accum = sess.alloc_zeros[f32](if (cfg.value_residual) (bt * d) else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            unet_dx = move g_unet_dx,
+            backout_dx = sess.alloc_zeros[f32](if (cfg.backout) (bt * d) else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            ngram_ids = sess.alloc_zeros[u32](if (cfg.ngram_buckets > 0) bt else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            uniq_buckets = sess.alloc_zeros[u32](if (cfg.ngram_buckets > 0) bt else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            p3_partial = sess.alloc_zeros[f32](p3_part_cap) catch (e) fail NnError.Device(fmt.str("{}", e)),
             session = move sess,
         };
         return TransformerTrainer{
@@ -568,12 +644,12 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
             step_count = 0, loss_scale = 1.0, growth_tracker = 0, overflow_count = 0,
             param_lens = move param_lens, param_wd = move param_wd,
             param_rows = move param_rows, param_cols = move param_cols, param_is_muon = move param_is_muon,
-            cpu = null, gpu = move gst,
+            p3 = p3, cpu = null, gpu = move gst,
         };
     }
 
     // CPU state
-    var c_grads = List[List[f32]].with_capacity(n_params);
+    var c_grads = List[List[f32]].with_capacity(n_total_params);
     var c_m = List[List[f32]].new();
     var c_v = List[List[f32]].new();
     var c_muon_v2 = List[List[f32]].new();
@@ -582,7 +658,7 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
     var c_vq = List[List[u8]].new();
     var c_vs = List[List[f32]].new();
     let opt8_cpu = tcfg.adamw.state.eq(.Bit8);
-    for (i in 0..n_params) {
+    for (i in 0..n_total_params) {
         let len = param_lens[i];
         let is_m = param_is_muon[i];
         c_grads.push(init_zeros(len));
@@ -626,6 +702,16 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
             gate = init_zeros(swi_cap_cpu), up = init_zeros(swi_cap_cpu), sw = init_zeros(bt * dff),
         });
     }
+    let half_l_cpu = cfg.n_layers / 2;
+    var c_unet_dx = List[List[f32]].new();
+    if (cfg.unet_skips) {
+        for (_ in 0..half_l_cpu) { c_unet_dx.push(init_zeros(bt * d)); }
+    }
+    var c_ng_ids = List[u32].new();
+    var c_ng_uniq = List[u32].new();
+    if (cfg.ngram_buckets > 0) {
+        for (_ in 0..bt) { c_ng_ids.push(0); c_ng_uniq.push(0); }
+    }
     let cst = CpuState{
         params = move init_params, grads = move c_grads, m = move c_m, v = move c_v, muon_v2 = move c_muon_v2,
         m_q = move c_mq, m_scale = move c_ms, v_q = move c_vq, v_scale = move c_vs,
@@ -637,13 +723,19 @@ pub fn TransformerTrainer.open(cfg: TransformerConfig, tcfg: TrainConfig, seed: 
         dq_raw = init_zeros(bt * d), dk_raw = init_zeros(bt * d),
         dgate = init_zeros(bt * dff), dup = init_zeros(bt * dff), dsw = init_zeros(bt * dff),
         trans_buf = init_zeros(trans_cap),
+        x_emb = init_zeros(if (cfg.smear_gate) (bt * d) else 1),
+        dv0_accum = init_zeros(if (cfg.value_residual) (bt * d) else 1),
+        unet_dx = move c_unet_dx,
+        backout_dx = init_zeros(if (cfg.backout) (bt * d) else 1),
+        ngram_ids = move c_ng_ids,
+        uniq_buckets = move c_ng_uniq,
     };
     return TransformerTrainer{
         cfg = cfg, train_cfg = tcfg, backend = .Cpu, precision = .F32,
         step_count = 0, loss_scale = 1.0, growth_tracker = 0, overflow_count = 0,
         param_lens = move param_lens, param_wd = move param_wd,
         param_rows = move param_rows, param_cols = move param_cols, param_is_muon = move param_is_muon,
-        cpu = move cst, gpu = null,
+        p3 = p3, cpu = move cst, gpu = null,
     };
 }
 
@@ -757,6 +849,7 @@ pub fn TransformerTrainer.download_grad(self, idx: usize, dst: []mut f32) void !
 fn encode_gpu_forward_backward(
     batch: mut gpu.Batch, st: mut GpuState,
     cfg: TransformerConfig, tcfg: TrainConfig, param_lens: []usize,
+    p3: P3ParamIndices, n_uniq_ngram: usize,
 ) {
     let bsz = tcfg.batch_size;
     let seq = tcfg.seq_len;
@@ -769,10 +862,29 @@ fn encode_gpu_forward_backward(
     let nl = cfg.n_layers;
     let bht = bsz * h * seq;
     let wg = [3]u32{ NN_WG_SIZE as u32, 1, 1 };
+    let btd = bt * d;
+    let btd_wg = (btd + P3_WG - 1) / P3_WG;
+    let half_l = nl / 2;
+    let bo_layer = (2 * nl) / 3;
 
     // 1. Forward pass (with fused Residual-Add + RMSNorm at every block boundary)
-    dispatch(mut batch, nn_embedding_fwd, wg1d(bt * d), wg,
-    st.params[0], st.tokens_in, mut st.layers[0].x_in, bt, d);
+    if (cfg.smear_gate) {
+        dispatch(mut batch, nn_embedding_fwd, wg1d(btd), wg,
+        st.params[0], st.tokens_in, mut st.x_emb, bt, d);
+        if (cfg.ngram_buckets > 0) {
+            dispatch(mut batch, nn_ngram_add_fwd, wg1d(btd), wg,
+            st.params[p3.ngram], st.ngram_ids, mut st.x_emb, bt, d, cfg.ngram_buckets);
+        }
+        dispatch(mut batch, nn_smear_fwd, wg1d(btd), wg,
+        st.x_emb, st.params[p3.smear], mut st.layers[0].x_in, bsz, seq, d);
+    } else {
+        dispatch(mut batch, nn_embedding_fwd, wg1d(btd), wg,
+        st.params[0], st.tokens_in, mut st.layers[0].x_in, bt, d);
+        if (cfg.ngram_buckets > 0) {
+            dispatch(mut batch, nn_ngram_add_fwd, wg1d(btd), wg,
+            st.params[p3.ngram], st.ngram_ids, mut st.layers[0].x_in, bt, d, cfg.ngram_buckets);
+        }
+    }
     dispatch(mut batch, nn_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
     st.layers[0].x_in, st.params[1], mut st.layers[0].xn_attn, mut st.layers[0].inv_rms_attn,
     bt, d, cfg.rms_eps);
@@ -786,6 +898,14 @@ fn encode_gpu_forward_backward(
         encode_gemm(mut batch, st.layers[li].xn_attn, st.params[pb + 1], mut st.dq_raw, bt, d, d, 0);
         encode_gemm(mut batch, st.layers[li].xn_attn, st.params[pb + 2], mut st.dk_raw, bt, d, d, 0);
         encode_gemm(mut batch, st.layers[li].xn_attn, st.params[pb + 3], mut st.layers[li].v_proj, bt, d, d, 0);
+        if (cfg.value_residual) {
+            if (li == 0) {
+                dispatch(mut batch, nn_p3_copy, wg1d(btd), wg, st.layers[0].v_proj, mut st.v0_buf, btd);
+            } else {
+                dispatch(mut batch, nn_val_res_fwd, wg1d(btd), wg,
+                st.v0_buf, mut st.layers[li].v_proj, st.params[p3.val_res], li, btd);
+            }
+        }
 
         dispatch(mut batch, nn_rope_qk, wg1d(bht * (hd / 2)), wg,
         st.dq_raw, st.dk_raw, mut st.layers[li].q_rot, mut st.layers[li].k_rot,
@@ -829,16 +949,38 @@ fn encode_gpu_forward_backward(
 
         // Fused Residual-Add + next-layer (or final) RMSNorm
         if (li + 1 < nl) {
-            let next_pb = 1 + (li + 1) * 9;
-            dispatch(mut batch, nn_add_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
-            st.layers[li].x_mid, st.dx_tmp, st.params[next_pb + 0],
-            mut st.layers[li + 1].x_in, mut st.layers[li + 1].xn_attn, mut st.layers[li + 1].inv_rms_attn,
-            bt, d, cfg.rms_eps);
+            let next_li = li + 1;
+            let next_pb = 1 + next_li * 9;
+            let is_dec = cfg.unet_skips && half_l > 0 && next_li >= nl - half_l;
+            if (is_dec) {
+                let enc = nl - 1 - next_li;
+                dispatch(mut batch, nn_p3_add_inplace, wg1d(btd), wg, st.layers[li].x_mid, mut st.dx_tmp, btd);
+                dispatch(mut batch, nn_p3_scaled_add, wg1d(btd), wg,
+                st.layers[enc].x_in, mut st.dx_tmp, st.params[p3.unet], enc, 1.0, btd, 1 as u32);
+                dispatch(mut batch, nn_p3_copy, wg1d(btd), wg, st.dx_tmp, mut st.layers[next_li].x_in, btd);
+                dispatch(mut batch, nn_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
+                st.layers[next_li].x_in, st.params[next_pb + 0], mut st.layers[next_li].xn_attn, mut st.layers[next_li].inv_rms_attn,
+                bt, d, cfg.rms_eps);
+            } else {
+                dispatch(mut batch, nn_add_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
+                st.layers[li].x_mid, st.dx_tmp, st.params[next_pb + 0],
+                mut st.layers[next_li].x_in, mut st.layers[next_li].xn_attn, mut st.layers[next_li].inv_rms_attn,
+                bt, d, cfg.rms_eps);
+            }
         } else {
-            dispatch(mut batch, nn_add_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
-            st.layers[li].x_mid, st.dx_tmp, st.params[nf_idx],
-            mut st.x_final, mut st.xf_norm, mut st.inv_rms_final,
-            bt, d, cfg.rms_eps);
+            if (cfg.backout) {
+                dispatch(mut batch, nn_add, wg1d(btd), wg, st.layers[li].x_mid, st.dx_tmp, mut st.x_final, btd);
+                dispatch(mut batch, nn_p3_scaled_add, wg1d(btd), wg,
+                st.layers[bo_layer].x_in, mut st.x_final, st.params[p3.backout], 0 as usize, -1.0, btd, 1 as u32);
+                dispatch(mut batch, nn_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
+                st.x_final, st.params[nf_idx], mut st.xf_norm, mut st.inv_rms_final,
+                bt, d, cfg.rms_eps);
+            } else {
+                dispatch(mut batch, nn_add_rmsnorm_fwd, [3]u32{ bt as u32, 1, 1 }, wg,
+                st.layers[li].x_mid, st.dx_tmp, st.params[nf_idx],
+                mut st.x_final, mut st.xf_norm, mut st.inv_rms_final,
+                bt, d, cfg.rms_eps);
+            }
         }
     }
 
@@ -862,6 +1004,18 @@ fn encode_gpu_forward_backward(
     st.dx_tmp, st.x_final, st.params[nf_idx], st.inv_rms_final, mut st.dx, bt, d);
     dispatch(mut batch, nn_rmsnorm_bwd_dw, [3]u32{ ((d + 31) / 32) as u32, 1, 1 }, wg,
     st.dx_tmp, st.x_final, st.inv_rms_final, mut st.grads[nf_idx], bt, d);
+
+    if (cfg.backout) {
+        dispatch(mut batch, nn_p3_dot_partial, [3]u32{ btd_wg as u32, 1, 1 }, wg,
+        st.dx, st.layers[bo_layer].x_in, mut st.p3_partial, btd);
+        dispatch(mut batch, nn_p3_reduce_scalar_grad, [3]u32{ 1, 1, 1 }, wg,
+        st.p3_partial, mut st.grads[p3.backout], btd_wg, 0 as usize, -1.0);
+        dispatch(mut batch, nn_p3_scaled_add, wg1d(btd), wg,
+        st.dx, mut st.backout_dx, st.params[p3.backout], 0 as usize, -1.0, btd, 0 as u32);
+    }
+    if (cfg.value_residual) {
+        dispatch(mut batch, nn_zero, wg1d(btd), wg, mut st.dv0_accum, btd);
+    }
 
     var rev: usize = 0;
     while (rev < nl) {
@@ -912,6 +1066,17 @@ fn encode_gpu_forward_backward(
             st.dx_tmp, st.layers[li].lse, st.d_buf, mut st.dk, mut st.dv,
             bsz, seq, h, hd, cfg.attn_window);
         }
+        if (cfg.value_residual) {
+            if (li > 0) {
+                dispatch(mut batch, nn_val_res_bwd, [3]u32{ btd_wg as u32, 1, 1 }, wg,
+                st.layers[0].v_proj, st.layers[li].v_proj, st.params[p3.val_res],
+                mut st.dv, mut st.dv0_accum, mut st.p3_partial, li, btd);
+                dispatch(mut batch, nn_p3_reduce_scalar_grad, [3]u32{ 1, 1, 1 }, wg,
+                st.p3_partial, mut st.grads[p3.val_res], btd_wg, li, 1.0);
+            } else {
+                dispatch(mut batch, nn_p3_add_inplace, wg1d(btd), wg, st.dv0_accum, mut st.dv, btd);
+            }
+        }
         if (cfg.qk_norm) {
             dispatch(mut batch, nn_qk_rmsnorm_bwd, [3]u32{ bht as u32, 1, 1 }, [3]u32{ 32, 1, 1 },
             st.layers[li].q_rot, st.layers[li].k_rot,
@@ -932,11 +1097,46 @@ fn encode_gpu_forward_backward(
         dispatch(mut batch, nn_rmsnorm_bwd_dw, [3]u32{ ((d + 31) / 32) as u32, 1, 1 }, wg,
         st.dx_tmp, st.layers[li].x_in, st.layers[li].inv_rms_attn, mut st.grads[pb + 0], bt, d);
 
+        if (cfg.unet_skips && half_l > 0) {
+            if (li >= nl - half_l) {
+                let enc = nl - 1 - li;
+                dispatch(mut batch, nn_p3_dot_partial, [3]u32{ btd_wg as u32, 1, 1 }, wg,
+                st.dx, st.layers[enc].x_in, mut st.p3_partial, btd);
+                dispatch(mut batch, nn_p3_reduce_scalar_grad, [3]u32{ 1, 1, 1 }, wg,
+                st.p3_partial, mut st.grads[p3.unet], btd_wg, enc, 1.0);
+                dispatch(mut batch, nn_p3_scaled_add, wg1d(btd), wg,
+                st.dx, mut st.unet_dx[enc], st.params[p3.unet], enc, 1.0, btd, 0 as u32);
+            }
+            if (li < half_l) {
+                dispatch(mut batch, nn_p3_add_inplace, wg1d(btd), wg, st.unet_dx[li], mut st.dx, btd);
+            }
+        }
+        if (cfg.backout && li == bo_layer) {
+            dispatch(mut batch, nn_p3_add_inplace, wg1d(btd), wg, st.backout_dx, mut st.dx, btd);
+        }
+
         rev += 1;
     }
 
-    dispatch(mut batch, nn_embedding_bwd, [3]u32{ v as u32, 1, 1 }, wg,
-    st.dx, st.tokens_in, mut st.grads[0], bt, v, d);
+    if (cfg.smear_gate) {
+        dispatch(mut batch, nn_smear_bwd_dw, [3]u32{ d as u32, 1, 1 }, wg,
+        st.dx, st.x_emb, st.params[p3.smear], mut st.grads[p3.smear], bsz, seq, d);
+        dispatch(mut batch, nn_smear_bwd_dx, wg1d(btd), wg,
+        st.dx, st.params[p3.smear], mut st.dx_tmp, bsz, seq, d);
+        dispatch(mut batch, nn_embedding_bwd, [3]u32{ v as u32, 1, 1 }, wg,
+        st.dx_tmp, st.tokens_in, mut st.grads[0], bt, v, d);
+        if (cfg.ngram_buckets > 0 && n_uniq_ngram > 0) {
+            dispatch(mut batch, nn_ngram_bwd, [3]u32{ ((d + P3_WG - 1) / P3_WG) as u32, n_uniq_ngram as u32, 1 }, wg,
+            st.ngram_ids, st.uniq_buckets, st.dx_tmp, mut st.grads[p3.ngram], bt, d, n_uniq_ngram);
+        }
+    } else {
+        dispatch(mut batch, nn_embedding_bwd, [3]u32{ v as u32, 1, 1 }, wg,
+        st.dx, st.tokens_in, mut st.grads[0], bt, v, d);
+        if (cfg.ngram_buckets > 0 && n_uniq_ngram > 0) {
+            dispatch(mut batch, nn_ngram_bwd, [3]u32{ ((d + P3_WG - 1) / P3_WG) as u32, n_uniq_ngram as u32, 1 }, wg,
+            st.ngram_ids, st.uniq_buckets, st.dx, mut st.grads[p3.ngram], bt, d, n_uniq_ngram);
+        }
+    }
 }
 
 fn encode_gpu_normuon_param(
@@ -1075,9 +1275,18 @@ pub fn TransformerTrainer.forward_backward(mut self, input_ids: []u32, target_id
                 var st = move st_val;
                 st.tokens_in.upload(input_ids) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
                 st.tokens_tgt.upload(target_ids) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                var n_uniq_ng: usize = 0;
+                if (self.cfg.ngram_buckets > 0) {
+                    var h_ng = List[u32].with_capacity(bt);
+                    var h_uq = List[u32].with_capacity(bt);
+                    for (_ in 0..bt) { h_ng.push(0); h_uq.push(0); }
+                    n_uniq_ng = build_ngram_batch_ids(input_ids, bsz, seq, self.cfg.ngram_buckets, mut h_ng[..], mut h_uq[..]);
+                    st.ngram_ids.upload(h_ng[..]) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                    st.uniq_buckets.upload(h_uq[..]) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                }
 
                 var batch = gpu.Batch.new();
-                encode_gpu_f16_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..], self.loss_scale);
+                encode_gpu_f16_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..], self.p3, n_uniq_ng, self.loss_scale);
                 unsafe {
                     batch.run(st.session) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
                 }
@@ -1092,7 +1301,7 @@ pub fn TransformerTrainer.forward_backward(mut self, input_ids: []u32, target_id
         }
         if let (st_val = take(mut self.cpu_f16)) {
             var st = move st_val;
-            let mean_loss = cpu_f16_forward_backward(mut st, self.cfg, self.train_cfg, self.param_lens[..], input_ids, target_ids, self.loss_scale);
+            let mean_loss = cpu_f16_forward_backward(mut st, self.cfg, self.train_cfg, self.param_lens[..], self.p3, input_ids, target_ids, self.loss_scale);
             self.cpu_f16 = move st;
             return mean_loss;
         }
@@ -1104,9 +1313,18 @@ pub fn TransformerTrainer.forward_backward(mut self, input_ids: []u32, target_id
             var st = move st_val;
             st.tokens_in.upload(input_ids) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
             st.tokens_tgt.upload(target_ids) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+            var n_uniq_ng: usize = 0;
+            if (self.cfg.ngram_buckets > 0) {
+                var h_ng = List[u32].with_capacity(bt);
+                var h_uq = List[u32].with_capacity(bt);
+                for (_ in 0..bt) { h_ng.push(0); h_uq.push(0); }
+                n_uniq_ng = build_ngram_batch_ids(input_ids, bsz, seq, self.cfg.ngram_buckets, mut h_ng[..], mut h_uq[..]);
+                st.ngram_ids.upload(h_ng[..]) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+                st.uniq_buckets.upload(h_uq[..]) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+            }
 
             var batch = gpu.Batch.new();
-            encode_gpu_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..]);
+            encode_gpu_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..], self.p3, n_uniq_ng);
 
             unsafe {
                 batch.run(st.session) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
@@ -1125,13 +1343,34 @@ pub fn TransformerTrainer.forward_backward(mut self, input_ids: []u32, target_id
     // CPU 1:1 path
     if let (st_val = take(mut self.cpu)) {
         var st = move st_val;
-        cpu_embedding_fwd(st.params[0][..], input_ids, mut st.layers[0].x_in[..], bt, d);
+        let btd = bt * d;
+        let half_l = nl / 2;
+        let bo_layer = (2 * nl) / 3;
+        if (self.cfg.ngram_buckets > 0) {
+            _ = build_ngram_batch_ids(input_ids, bsz, seq, self.cfg.ngram_buckets, mut st.ngram_ids[..], mut st.uniq_buckets[..]);
+        }
+        if (self.cfg.smear_gate) {
+            cpu_embedding_fwd(st.params[0][..], input_ids, mut st.x_emb[..], bt, d);
+            if (self.cfg.ngram_buckets > 0) {
+                cpu_ngram_add_fwd(st.params[self.p3.ngram][..], st.ngram_ids[..], mut st.x_emb[..], bt, d, self.cfg.ngram_buckets);
+            }
+            cpu_smear_fwd(st.x_emb[..], st.params[self.p3.smear][..], mut st.layers[0].x_in[..], bsz, seq, d);
+        } else {
+            cpu_embedding_fwd(st.params[0][..], input_ids, mut st.layers[0].x_in[..], bt, d);
+            if (self.cfg.ngram_buckets > 0) {
+                cpu_ngram_add_fwd(st.params[self.p3.ngram][..], st.ngram_ids[..], mut st.layers[0].x_in[..], bt, d, self.cfg.ngram_buckets);
+            }
+        }
         for (li in 0..nl) {
             let pb = 1 + li * 9;
             cpu_rmsnorm_fwd(st.layers[li].x_in[..], st.params[pb + 0][..], mut st.layers[li].xn_attn[..], mut st.layers[li].inv_rms_attn[..], bt, d, self.cfg.rms_eps);
             cpu_gemm_nn(st.layers[li].xn_attn[..], st.params[pb + 1][..], mut st.dq_raw[..], bt, d, d, false);
             cpu_gemm_nn(st.layers[li].xn_attn[..], st.params[pb + 2][..], mut st.dk_raw[..], bt, d, d, false);
             cpu_gemm_nn(st.layers[li].xn_attn[..], st.params[pb + 3][..], mut st.layers[li].v_proj[..], bt, d, d, false);
+            if (self.cfg.value_residual && li > 0) {
+                let lam = 1.0 / (1.0 + math.exp[f32](-st.params[self.p3.val_res][li]));
+                for (i in 0..btd) { st.layers[li].v_proj[i] = (1.0 - lam) * st.layers[li].v_proj[i] + lam * st.layers[0].v_proj[i]; }
+            }
             cpu_rope(st.dq_raw[..], mut st.layers[li].q_rot[..], bsz, seq, h, hd, self.cfg.rope_theta, self.cfg.rope_scale, false);
             cpu_rope(st.dk_raw[..], mut st.layers[li].k_rot[..], bsz, seq, h, hd, self.cfg.rope_theta, self.cfg.rope_scale, false);
             if (self.cfg.qk_norm) {
@@ -1153,9 +1392,19 @@ pub fn TransformerTrainer.forward_backward(mut self, input_ids: []u32, target_id
             }
             cpu_gemm_nn(st.layers[li].sw[..], st.params[pb + 8][..], mut st.dx_tmp[..], bt, d, dff, false);
             if (li + 1 < nl) {
-                cpu_add(st.layers[li].x_mid[..], st.dx_tmp[..], mut st.layers[li + 1].x_in[..], bt * d);
+                let next_li = li + 1;
+                cpu_add(st.layers[li].x_mid[..], st.dx_tmp[..], mut st.layers[next_li].x_in[..], bt * d);
+                if (self.cfg.unet_skips && half_l > 0 && next_li >= nl - half_l) {
+                    let enc = nl - 1 - next_li;
+                    let s = st.params[self.p3.unet][enc];
+                    for (i in 0..btd) { st.layers[next_li].x_in[i] = st.layers[next_li].x_in[i] + s * st.layers[enc].x_in[i]; }
+                }
             } else {
                 cpu_add(st.layers[li].x_mid[..], st.dx_tmp[..], mut st.x_final[..], bt * d);
+                if (self.cfg.backout) {
+                    let s = st.params[self.p3.backout][0];
+                    for (i in 0..btd) { st.x_final[i] = st.x_final[i] - s * st.layers[bo_layer].x_in[i]; }
+                }
             }
         }
         let nf_idx = 1 + 9 * nl;
@@ -1168,6 +1417,17 @@ pub fn TransformerTrainer.forward_backward(mut self, input_ids: []u32, target_id
         cpu_linear_bwd(st.xf_norm[..], st.params[lm_idx][..], st.dlogits[..], mut st.dx_tmp[..], mut st.grads[lm_idx][..], mut st.trans_buf[..], bt, d, v, false);
         cpu_zero(mut st.dx[..], bt * d);
         cpu_rmsnorm_bwd(st.dx_tmp[..], st.x_final[..], st.params[nf_idx][..], st.inv_rms_final[..], mut st.dx[..], mut st.grads[nf_idx][..], bt, d);
+
+        if (self.cfg.backout) {
+            let s = st.params[self.p3.backout][0];
+            var dot_bo: f32 = 0.0;
+            for (i in 0..btd) {
+                dot_bo += st.dx[i] * st.layers[bo_layer].x_in[i];
+                st.backout_dx[i] = -s * st.dx[i];
+            }
+            st.grads[self.p3.backout][0] = -dot_bo;
+        }
+        if (self.cfg.value_residual) { cpu_zero(mut st.dv0_accum[..], btd); }
 
         var rev: usize = 0;
         while (rev < nl) {
@@ -1186,6 +1446,14 @@ pub fn TransformerTrainer.forward_backward(mut self, input_ids: []u32, target_id
 
             cpu_linear_bwd(st.layers[li].attn_out[..], st.params[pb + 4][..], st.dx[..], mut st.dx_tmp[..], mut st.grads[pb + 4][..], mut st.trans_buf[..], bt, d, d, false);
             cpu_causal_attn_bwd(st.layers[li].q_rot[..], st.layers[li].k_rot[..], st.layers[li].v_proj[..], st.layers[li].attn_out[..], st.dx_tmp[..], st.layers[li].lse[..], mut st.dq[..], mut st.dk[..], mut st.dv[..], bsz, seq, h, hd, self.cfg.attn_window);
+            if (self.cfg.value_residual) {
+                if (li > 0) {
+                    cpu_val_res_bwd(st.layers[0].v_proj[..], st.layers[li].v_proj[..], st.params[self.p3.val_res][..],
+                    mut st.dv[..], mut st.dv0_accum[..], mut st.grads[self.p3.val_res][..], li, btd);
+                } else {
+                    for (i in 0..btd) { st.dv[i] = st.dv[i] + st.dv0_accum[i]; }
+                }
+            }
             if (self.cfg.qk_norm) {
                 cpu_qk_rmsnorm_bwd(st.layers[li].q_rot[..], st.layers[li].k_rot[..],
                 st.layers[li].inv_rms_q[..], st.layers[li].inv_rms_k[..], mut st.dq[..], mut st.dk[..], bsz * seq * h, hd);
@@ -1196,9 +1464,39 @@ pub fn TransformerTrainer.forward_backward(mut self, input_ids: []u32, target_id
             cpu_linear_bwd(st.layers[li].xn_attn[..], st.params[pb + 2][..], st.dk_raw[..], mut st.dx_tmp[..], mut st.grads[pb + 2][..], mut st.trans_buf[..], bt, d, d, true);
             cpu_linear_bwd(st.layers[li].xn_attn[..], st.params[pb + 3][..], st.dv[..], mut st.dx_tmp[..], mut st.grads[pb + 3][..], mut st.trans_buf[..], bt, d, d, true);
             cpu_rmsnorm_bwd(st.dx_tmp[..], st.layers[li].x_in[..], st.params[pb + 0][..], st.layers[li].inv_rms_attn[..], mut st.dx[..], mut st.grads[pb + 0][..], bt, d);
+
+            if (self.cfg.unet_skips && half_l > 0) {
+                if (li >= nl - half_l) {
+                    let enc = nl - 1 - li;
+                    let s = st.params[self.p3.unet][enc];
+                    var dot_u: f32 = 0.0;
+                    for (i in 0..btd) {
+                        dot_u += st.dx[i] * st.layers[enc].x_in[i];
+                        st.unet_dx[enc][i] = s * st.dx[i];
+                    }
+                    st.grads[self.p3.unet][enc] = dot_u;
+                }
+                if (li < half_l) {
+                    for (i in 0..btd) { st.dx[i] = st.dx[i] + st.unet_dx[li][i]; }
+                }
+            }
+            if (self.cfg.backout && li == bo_layer) {
+                for (i in 0..btd) { st.dx[i] = st.dx[i] + st.backout_dx[i]; }
+            }
             rev += 1;
         }
-        cpu_embedding_bwd(st.dx[..], input_ids, mut st.grads[0][..], bt, d);
+        if (self.cfg.smear_gate) {
+            cpu_smear_bwd(st.dx[..], st.x_emb[..], st.params[self.p3.smear][..], mut st.dx_tmp[..], mut st.grads[self.p3.smear][..], bsz, seq, d);
+            cpu_embedding_bwd(st.dx_tmp[..], input_ids, mut st.grads[0][..], bt, d);
+            if (self.cfg.ngram_buckets > 0) {
+                cpu_ngram_bwd(st.ngram_ids[..], st.dx_tmp[..], mut st.grads[self.p3.ngram][..], bt, d, self.cfg.ngram_buckets);
+            }
+        } else {
+            cpu_embedding_bwd(st.dx[..], input_ids, mut st.grads[0][..], bt, d);
+            if (self.cfg.ngram_buckets > 0) {
+                cpu_ngram_bwd(st.ngram_ids[..], st.dx[..], mut st.grads[self.p3.ngram][..], bt, d, self.cfg.ngram_buckets);
+            }
+        }
         self.cpu = move st;
         return mean_loss;
     }
@@ -1349,8 +1647,17 @@ pub fn TransformerTrainer.train_step(mut self, input_ids: []u32, target_ids: []u
                 var st = move st_val;
                 st.tokens_in.upload(input_ids) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
                 st.tokens_tgt.upload(target_ids) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                var n_uniq_ng: usize = 0;
+                if (self.cfg.ngram_buckets > 0) {
+                    var h_ng = List[u32].with_capacity(bt);
+                    var h_uq = List[u32].with_capacity(bt);
+                    for (_ in 0..bt) { h_ng.push(0); h_uq.push(0); }
+                    n_uniq_ng = build_ngram_batch_ids(input_ids, self.train_cfg.batch_size, self.train_cfg.seq_len, self.cfg.ngram_buckets, mut h_ng[..], mut h_uq[..]);
+                    st.ngram_ids.upload(h_ng[..]) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                    st.uniq_buckets.upload(h_uq[..]) catch (e) { self.gpu_f16 = move st; fail NnError.Device(fmt.str("{}", e)); };
+                }
                 var batch = gpu.Batch.new();
-                encode_gpu_f16_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..], self.loss_scale);
+                encode_gpu_f16_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..], self.p3, n_uniq_ng, self.loss_scale);
                 encode_gpu_f16_optimizer_step(mut batch, mut st, self.param_lens[..], self.param_wd[..],
                 self.param_rows[..], self.param_cols[..], self.param_is_muon[..],
                 self.train_cfg.adamw, self.train_cfg.normuon, next_step, lr, self.loss_scale);
@@ -1376,8 +1683,17 @@ pub fn TransformerTrainer.train_step(mut self, input_ids: []u32, target_ids: []u
             var st = move st_val;
             st.tokens_in.upload(input_ids) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
             st.tokens_tgt.upload(target_ids) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+            var n_uniq_ng: usize = 0;
+            if (self.cfg.ngram_buckets > 0) {
+                var h_ng = List[u32].with_capacity(bt);
+                var h_uq = List[u32].with_capacity(bt);
+                for (_ in 0..bt) { h_ng.push(0); h_uq.push(0); }
+                n_uniq_ng = build_ngram_batch_ids(input_ids, self.train_cfg.batch_size, self.train_cfg.seq_len, self.cfg.ngram_buckets, mut h_ng[..], mut h_uq[..]);
+                st.ngram_ids.upload(h_ng[..]) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+                st.uniq_buckets.upload(h_uq[..]) catch (e) { self.gpu = move st; fail NnError.Device(fmt.str("{}", e)); };
+            }
             var batch = gpu.Batch.new();
-            encode_gpu_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..]);
+            encode_gpu_forward_backward(mut batch, mut st, self.cfg, self.train_cfg, self.param_lens[..], self.p3, n_uniq_ng);
             encode_gpu_optimizer_step(mut batch, mut st, self.param_lens[..], self.param_wd[..],
             self.param_rows[..], self.param_cols[..], self.param_is_muon[..],
             self.train_cfg.adamw, self.train_cfg.normuon, self.step_count, lr);

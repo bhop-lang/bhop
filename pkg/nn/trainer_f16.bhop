@@ -98,6 +98,12 @@ struct CpuF16State {
     dgate: List[f16];
     dup: List[f16];
     dsw: List[f16];
+    x_emb: List[f16];
+    dv0_accum: List[f16];
+    unet_dx: List[List[f16]];
+    backout_dx: List[f16];
+    ngram_ids: List[u32];
+    uniq_buckets: List[u32];
 }
 
 struct GpuF16State {
@@ -146,6 +152,14 @@ struct GpuF16State {
     norm_scale: gpu.Buffer[f32]; // [pre_norm, effective_scale, found_inf]
     rope_cos: gpu.Buffer[f32];
     rope_sin: gpu.Buffer[f32];
+    x_emb: gpu.Buffer[f16];
+    v0_buf: gpu.Buffer[f16];
+    dv0_accum: gpu.Buffer[f16];
+    unet_dx: List[gpu.Buffer[f16]];
+    backout_dx: gpu.Buffer[f16];
+    ngram_ids: gpu.Buffer[u32];
+    uniq_buckets: gpu.Buffer[u32];
+    p3_partial: gpu.Buffer[f32];
 }
 
 fn init_zeros_u8(n: usize) List[u8] {
@@ -179,6 +193,7 @@ fn param_uses_f16_working_copy(idx: usize, n_layers: usize, is_relu2: bool) bool
     let nf_idx = 1 + 9 * n_layers;
     if (idx == nf_idx) { return false; } // norm_final stays FP32
     if (idx == nf_idx + 1) { return true; } // lm_head uses FP16
+    if (idx > nf_idx + 1) { return false; } // Phase-3 gates, scalars & ngram_emb stay FP32
     let off = (idx - 1) % 9;
     if (is_relu2 && off == 6) { return false; } // unused w_gate slot in ReLU2 mode
     return off != 0 && off != 5; // norm_attn (0) and norm_ffn (5) stay FP32
@@ -383,6 +398,14 @@ fn open_gpu_f16_state(
     let init_ns = [3]f32{ 0.0, 1.0, 0.0 };
     let muon_part_cap = (max_muon_elem + NM_WG_SIZE - 1) / NM_WG_SIZE;
     let muon_bcap: usize = if (use_muon) 16 else 1;
+    let half_l = cfg.n_layers / 2;
+    var g_unet_dx = List[gpu.Buffer[f16]].new();
+    if (cfg.unet_skips) {
+        for (_ in 0..half_l) {
+            g_unet_dx.push(sess.alloc_zeros[f16](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)));
+        }
+    }
+    let p3_part_cap: usize = if (cfg.value_residual || cfg.unet_skips || cfg.backout) ((bt * d + P3_WG - 1) / P3_WG) else 1;
     return GpuF16State{
         params = move g_params,
         params_f16 = move g_params_f16,
@@ -428,6 +451,14 @@ fn open_gpu_f16_state(
         norm_scale = sess.upload[f32](init_ns[..]) catch (e) fail NnError.Device(fmt.str("{}", e)),
         rope_cos = sess.upload[f32](h_rcos[..]) catch (e) fail NnError.Device(fmt.str("{}", e)),
         rope_sin = sess.upload[f32](h_rsin[..]) catch (e) fail NnError.Device(fmt.str("{}", e)),
+        x_emb = sess.alloc_zeros[f16](if (cfg.smear_gate) (bt * d) else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
+        v0_buf = sess.alloc_zeros[f16](if (cfg.value_residual) (bt * d) else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
+        dv0_accum = sess.alloc_zeros[f16](if (cfg.value_residual) (bt * d) else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
+        unet_dx = move g_unet_dx,
+        backout_dx = sess.alloc_zeros[f16](if (cfg.backout) (bt * d) else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
+        ngram_ids = sess.alloc_zeros[u32](if (cfg.ngram_buckets > 0) bt else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
+        uniq_buckets = sess.alloc_zeros[u32](if (cfg.ngram_buckets > 0) bt else 1) catch (e) fail NnError.Device(fmt.str("{}", e)),
+        p3_partial = sess.alloc_zeros[f32](p3_part_cap) catch (e) fail NnError.Device(fmt.str("{}", e)),
         session = move sess,
     };
 }
@@ -510,6 +541,16 @@ fn open_cpu_f16_state(
             gate = init_zeros_f16(swi_cap), up = init_zeros_f16(swi_cap), sw = init_zeros_f16(bt * dff),
         });
     }
+    let half_l_cpu = cfg.n_layers / 2;
+    var c_unet_dx = List[List[f16]].new();
+    if (cfg.unet_skips) {
+        for (_ in 0..half_l_cpu) { c_unet_dx.push(init_zeros_f16(bt * d)); }
+    }
+    var c_ng_ids = List[u32].new();
+    var c_ng_uniq = List[u32].new();
+    if (cfg.ngram_buckets > 0) {
+        for (_ in 0..bt) { c_ng_ids.push(0); c_ng_uniq.push(0); }
+    }
     return CpuF16State{
         params = move init_params, params_f16 = move p16, param_has_f16 = move has_f16,
         grads = move c_grads, m = move c_m, v = move c_v, muon_v2 = move c_muon_v2,
@@ -520,12 +561,19 @@ fn open_cpu_f16_state(
         dx = init_zeros_f16(bt * d), dx_tmp = init_zeros_f16(bt * d),
         dq = init_zeros_f16(bt * d), dk = init_zeros_f16(bt * d), dv = init_zeros_f16(bt * d),
         dgate = init_zeros_f16(bt * dff), dup = init_zeros_f16(bt * dff), dsw = init_zeros_f16(bt * dff),
+        x_emb = init_zeros_f16(if (cfg.smear_gate) (bt * d) else 1),
+        dv0_accum = init_zeros_f16(if (cfg.value_residual) (bt * d) else 1),
+        unet_dx = move c_unet_dx,
+        backout_dx = init_zeros_f16(if (cfg.backout) (bt * d) else 1),
+        ngram_ids = move c_ng_ids,
+        uniq_buckets = move c_ng_uniq,
     };
 }
 
 fn encode_gpu_f16_forward_backward(
     batch: mut gpu.Batch, st: mut GpuF16State,
-    cfg: TransformerConfig, tcfg: TrainConfig, param_lens: []usize, loss_scale: f32,
+    cfg: TransformerConfig, tcfg: TrainConfig, param_lens: []usize,
+    p3: P3ParamIndices, n_uniq_ngram: usize, loss_scale: f32,
 ) {
     let bsz = tcfg.batch_size;
     let seq = tcfg.seq_len;
@@ -538,10 +586,29 @@ fn encode_gpu_f16_forward_backward(
     let nl = cfg.n_layers;
     let bht = bsz * h * seq;
     let wg = [3]u32{ NN_WG_SIZE as u32, 1, 1 };
+    let btd = bt * d;
+    let btd_wg = (btd + P3_WG - 1) / P3_WG;
+    let half_l = nl / 2;
+    let bo_layer = (2 * nl) / 3;
 
     // 1. Forward pass (FP16 activations & Linear weights, FP32 stats/softmax)
-    dispatch(mut batch, nn_embedding_fwd_f16, wg1d(bt * d), wg,
-    st.tokens_in, st.params[0], mut st.layers[0].x_in, bt, d);
+    if (cfg.smear_gate) {
+        dispatch(mut batch, nn_embedding_fwd_f16, wg1d(btd), wg,
+        st.tokens_in, st.params[0], mut st.x_emb, bt, d);
+        if (cfg.ngram_buckets > 0) {
+            dispatch(mut batch, nn_ngram_add_fwd_f16, wg1d(btd), wg,
+            st.params[p3.ngram], st.ngram_ids, mut st.x_emb, bt, d, cfg.ngram_buckets);
+        }
+        dispatch(mut batch, nn_smear_fwd_f16, wg1d(btd), wg,
+        st.x_emb, st.params[p3.smear], mut st.layers[0].x_in, bsz, seq, d);
+    } else {
+        dispatch(mut batch, nn_embedding_fwd_f16, wg1d(btd), wg,
+        st.tokens_in, st.params[0], mut st.layers[0].x_in, bt, d);
+        if (cfg.ngram_buckets > 0) {
+            dispatch(mut batch, nn_ngram_add_fwd_f16, wg1d(btd), wg,
+            st.params[p3.ngram], st.ngram_ids, mut st.layers[0].x_in, bt, d, cfg.ngram_buckets);
+        }
+    }
     dispatch(mut batch, nn_rmsnorm_fwd_f16, [3]u32{ bt as u32, 1, 1 }, wg,
     st.layers[0].x_in, st.params[1], mut st.layers[0].xn_attn, mut st.layers[0].inv_rms_attn,
     bt, d, cfg.rms_eps);
@@ -554,6 +621,14 @@ fn encode_gpu_f16_forward_backward(
         encode_gemm_f16(mut batch, st.layers[li].xn_attn, st.params_f16[pb + 1], mut st.layers[li].q_rot, bt, d, d, 0);
         encode_gemm_f16(mut batch, st.layers[li].xn_attn, st.params_f16[pb + 2], mut st.layers[li].k_rot, bt, d, d, 0);
         encode_gemm_f16(mut batch, st.layers[li].xn_attn, st.params_f16[pb + 3], mut st.layers[li].v_proj, bt, d, d, 0);
+        if (cfg.value_residual) {
+            if (li == 0) {
+                dispatch(mut batch, nn_p3_copy_f16, wg1d(btd), wg, st.layers[0].v_proj, mut st.v0_buf, btd);
+            } else {
+                dispatch(mut batch, nn_val_res_fwd_f16, wg1d(btd), wg,
+                st.v0_buf, mut st.layers[li].v_proj, st.params[p3.val_res], li, btd);
+            }
+        }
 
         dispatch(mut batch, nn_rope_qk_f16, wg1d(bht * (hd / 2)), wg,
         mut st.layers[li].q_rot, mut st.layers[li].k_rot,
@@ -597,16 +672,38 @@ fn encode_gpu_f16_forward_backward(
         encode_gemm_f16(mut batch, st.layers[li].sw, st.params_f16[pb + 8], mut st.dx_tmp, bt, d, dff, 0);
 
         if (li + 1 < nl) {
-            let next_pb = 1 + (li + 1) * 9;
-            dispatch(mut batch, nn_add_rmsnorm_fwd_f16, [3]u32{ bt as u32, 1, 1 }, wg,
-            st.layers[li].x_mid, st.dx_tmp, st.params[next_pb + 0],
-            mut st.layers[li + 1].x_in, mut st.layers[li + 1].xn_attn, mut st.layers[li + 1].inv_rms_attn,
-            bt, d, cfg.rms_eps);
+            let next_li = li + 1;
+            let next_pb = 1 + next_li * 9;
+            let is_dec = cfg.unet_skips && half_l > 0 && next_li >= nl - half_l;
+            if (is_dec) {
+                let enc = nl - 1 - next_li;
+                dispatch(mut batch, nn_p3_add_inplace_f16, wg1d(btd), wg, st.layers[li].x_mid, mut st.dx_tmp, btd);
+                dispatch(mut batch, nn_p3_scaled_add_f16, wg1d(btd), wg,
+                st.layers[enc].x_in, mut st.dx_tmp, st.params[p3.unet], enc, 1.0, btd, 1 as u32);
+                dispatch(mut batch, nn_p3_copy_f16, wg1d(btd), wg, st.dx_tmp, mut st.layers[next_li].x_in, btd);
+                dispatch(mut batch, nn_rmsnorm_fwd_f16, [3]u32{ bt as u32, 1, 1 }, wg,
+                st.layers[next_li].x_in, st.params[next_pb + 0], mut st.layers[next_li].xn_attn, mut st.layers[next_li].inv_rms_attn,
+                bt, d, cfg.rms_eps);
+            } else {
+                dispatch(mut batch, nn_add_rmsnorm_fwd_f16, [3]u32{ bt as u32, 1, 1 }, wg,
+                st.layers[li].x_mid, st.dx_tmp, st.params[next_pb + 0],
+                mut st.layers[next_li].x_in, mut st.layers[next_li].xn_attn, mut st.layers[next_li].inv_rms_attn,
+                bt, d, cfg.rms_eps);
+            }
         } else {
-            dispatch(mut batch, nn_add_rmsnorm_fwd_f16, [3]u32{ bt as u32, 1, 1 }, wg,
-            st.layers[li].x_mid, st.dx_tmp, st.params[nf_idx],
-            mut st.x_final, mut st.xf_norm, mut st.inv_rms_final,
-            bt, d, cfg.rms_eps);
+            if (cfg.backout) {
+                dispatch(mut batch, nn_p3_add_f16, wg1d(btd), wg, st.layers[li].x_mid, st.dx_tmp, mut st.x_final, btd);
+                dispatch(mut batch, nn_p3_scaled_add_f16, wg1d(btd), wg,
+                st.layers[bo_layer].x_in, mut st.x_final, st.params[p3.backout], 0 as usize, -1.0, btd, 1 as u32);
+                dispatch(mut batch, nn_rmsnorm_fwd_f16, [3]u32{ bt as u32, 1, 1 }, wg,
+                st.x_final, st.params[nf_idx], mut st.xf_norm, mut st.inv_rms_final,
+                bt, d, cfg.rms_eps);
+            } else {
+                dispatch(mut batch, nn_add_rmsnorm_fwd_f16, [3]u32{ bt as u32, 1, 1 }, wg,
+                st.layers[li].x_mid, st.dx_tmp, st.params[nf_idx],
+                mut st.x_final, mut st.xf_norm, mut st.inv_rms_final,
+                bt, d, cfg.rms_eps);
+            }
         }
     }
 
@@ -629,6 +726,18 @@ fn encode_gpu_f16_forward_backward(
     st.x_final, st.params[nf_idx], st.dx_tmp, st.inv_rms_final, mut st.dx, bt, d, 0 as u32);
     dispatch(mut batch, nn_rmsnorm_bwd_dw_f16, [3]u32{ ((d + 31) / 32) as u32, 1, 1 }, wg,
     st.x_final, st.dx_tmp, st.inv_rms_final, mut st.grads[nf_idx], bt, d);
+
+    if (cfg.backout) {
+        dispatch(mut batch, nn_p3_dot_partial_f16, [3]u32{ btd_wg as u32, 1, 1 }, wg,
+        st.dx, st.layers[bo_layer].x_in, mut st.p3_partial, btd);
+        dispatch(mut batch, nn_p3_reduce_scalar_grad, [3]u32{ 1, 1, 1 }, wg,
+        st.p3_partial, mut st.grads[p3.backout], btd_wg, 0 as usize, -1.0);
+        dispatch(mut batch, nn_p3_scaled_add_f16, wg1d(btd), wg,
+        st.dx, mut st.backout_dx, st.params[p3.backout], 0 as usize, -1.0, btd, 0 as u32);
+    }
+    if (cfg.value_residual) {
+        dispatch(mut batch, nn_p3_zero_f16, wg1d(btd), wg, mut st.dv0_accum, btd);
+    }
 
     var rev: usize = 0;
     while (rev < nl) {
@@ -694,6 +803,17 @@ fn encode_gpu_f16_forward_backward(
             st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
             st.dx_tmp, st.layers[li].lse, st.d_buf, mut st.dk, mut st.dv, bsz, seq, h, hd, cfg.attn_window);
         }
+        if (cfg.value_residual) {
+            if (li > 0) {
+                dispatch(mut batch, nn_val_res_bwd_f16, [3]u32{ btd_wg as u32, 1, 1 }, wg,
+                st.layers[0].v_proj, st.layers[li].v_proj, st.params[p3.val_res],
+                mut st.dv, mut st.dv0_accum, mut st.p3_partial, li, btd);
+                dispatch(mut batch, nn_p3_reduce_scalar_grad, [3]u32{ 1, 1, 1 }, wg,
+                st.p3_partial, mut st.grads[p3.val_res], btd_wg, li, 1.0);
+            } else {
+                dispatch(mut batch, nn_p3_add_inplace_f16, wg1d(btd), wg, st.dv0_accum, mut st.dv, btd);
+            }
+        }
         if (cfg.qk_norm) {
             dispatch(mut batch, nn_qk_rmsnorm_bwd_f16, [3]u32{ bht as u32, 1, 1 }, [3]u32{ 32, 1, 1 },
             st.layers[li].q_rot, st.layers[li].k_rot,
@@ -713,11 +833,46 @@ fn encode_gpu_f16_forward_backward(
         dispatch(mut batch, nn_rmsnorm_bwd_dw_f16, [3]u32{ ((d + 31) / 32) as u32, 1, 1 }, wg,
         st.layers[li].x_in, st.dx_tmp, st.layers[li].inv_rms_attn, mut st.grads[pb + 0], bt, d);
 
+        if (cfg.unet_skips && half_l > 0) {
+            if (li >= nl - half_l) {
+                let enc = nl - 1 - li;
+                dispatch(mut batch, nn_p3_dot_partial_f16, [3]u32{ btd_wg as u32, 1, 1 }, wg,
+                st.dx, st.layers[enc].x_in, mut st.p3_partial, btd);
+                dispatch(mut batch, nn_p3_reduce_scalar_grad, [3]u32{ 1, 1, 1 }, wg,
+                st.p3_partial, mut st.grads[p3.unet], btd_wg, enc, 1.0);
+                dispatch(mut batch, nn_p3_scaled_add_f16, wg1d(btd), wg,
+                st.dx, mut st.unet_dx[enc], st.params[p3.unet], enc, 1.0, btd, 0 as u32);
+            }
+            if (li < half_l) {
+                dispatch(mut batch, nn_p3_add_inplace_f16, wg1d(btd), wg, st.unet_dx[li], mut st.dx, btd);
+            }
+        }
+        if (cfg.backout && li == bo_layer) {
+            dispatch(mut batch, nn_p3_add_inplace_f16, wg1d(btd), wg, st.backout_dx, mut st.dx, btd);
+        }
+
         rev += 1;
     }
 
-    dispatch(mut batch, nn_embedding_bwd_f16, [3]u32{ ((d + NN_WG_SIZE - 1) / NN_WG_SIZE) as u32, v as u32, 1 }, wg,
-    st.tokens_in, st.dx, mut st.grads[0], bt, d, v);
+    if (cfg.smear_gate) {
+        dispatch(mut batch, nn_smear_bwd_dw_f16, [3]u32{ d as u32, 1, 1 }, wg,
+        st.dx, st.x_emb, st.params[p3.smear], mut st.grads[p3.smear], bsz, seq, d);
+        dispatch(mut batch, nn_smear_bwd_dx_f16, wg1d(btd), wg,
+        st.dx, st.params[p3.smear], mut st.dx_tmp, bsz, seq, d);
+        dispatch(mut batch, nn_embedding_bwd_f16, [3]u32{ ((d + NN_WG_SIZE - 1) / NN_WG_SIZE) as u32, v as u32, 1 }, wg,
+        st.tokens_in, st.dx_tmp, mut st.grads[0], bt, d, v);
+        if (cfg.ngram_buckets > 0 && n_uniq_ngram > 0) {
+            dispatch(mut batch, nn_ngram_bwd_f16, [3]u32{ ((d + P3_WG - 1) / P3_WG) as u32, n_uniq_ngram as u32, 1 }, wg,
+            st.ngram_ids, st.uniq_buckets, st.dx_tmp, mut st.grads[p3.ngram], bt, d, n_uniq_ngram);
+        }
+    } else {
+        dispatch(mut batch, nn_embedding_bwd_f16, [3]u32{ ((d + NN_WG_SIZE - 1) / NN_WG_SIZE) as u32, v as u32, 1 }, wg,
+        st.tokens_in, st.dx, mut st.grads[0], bt, d, v);
+        if (cfg.ngram_buckets > 0 && n_uniq_ngram > 0) {
+            dispatch(mut batch, nn_ngram_bwd_f16, [3]u32{ ((d + P3_WG - 1) / P3_WG) as u32, n_uniq_ngram as u32, 1 }, wg,
+            st.ngram_ids, st.uniq_buckets, st.dx, mut st.grads[p3.ngram], bt, d, n_uniq_ngram);
+        }
+    }
 }
 
 fn encode_gpu_f16_normuon_batch(
@@ -906,7 +1061,7 @@ fn encode_gpu_f16_optimizer_step(
 
 fn cpu_f16_forward_backward(
     st: mut CpuF16State, cfg: TransformerConfig, tcfg: TrainConfig,
-    param_lens: []usize, input_ids: []u32, target_ids: []u32, loss_scale: f32,
+    param_lens: []usize, p3: P3ParamIndices, input_ids: []u32, target_ids: []u32, loss_scale: f32,
 ) f32 {
     let bsz = tcfg.batch_size;
     let seq = tcfg.seq_len;
@@ -917,14 +1072,37 @@ fn cpu_f16_forward_backward(
     let h = cfg.n_heads;
     let hd = d / h;
     let nl = cfg.n_layers;
+    let btd = bt * d;
+    let half_l = nl / 2;
+    let bo_layer = (2 * nl) / 3;
 
-    cpu_embedding_fwd_f16(input_ids, st.params[0][..], mut st.layers[0].x_in[..], bt, d);
+    if (cfg.ngram_buckets > 0) {
+        _ = build_ngram_batch_ids(input_ids, bsz, seq, cfg.ngram_buckets, mut st.ngram_ids[..], mut st.uniq_buckets[..]);
+    }
+    if (cfg.smear_gate) {
+        cpu_embedding_fwd_f16(input_ids, st.params[0][..], mut st.x_emb[..], bt, d);
+        if (cfg.ngram_buckets > 0) {
+            cpu_ngram_add_fwd_f16(st.params[p3.ngram][..], st.ngram_ids[..], mut st.x_emb[..], bt, d, cfg.ngram_buckets);
+        }
+        cpu_smear_fwd_f16(st.x_emb[..], st.params[p3.smear][..], mut st.layers[0].x_in[..], bsz, seq, d);
+    } else {
+        cpu_embedding_fwd_f16(input_ids, st.params[0][..], mut st.layers[0].x_in[..], bt, d);
+        if (cfg.ngram_buckets > 0) {
+            cpu_ngram_add_fwd_f16(st.params[p3.ngram][..], st.ngram_ids[..], mut st.layers[0].x_in[..], bt, d, cfg.ngram_buckets);
+        }
+    }
     for (li in 0..nl) {
         let pb = 1 + li * 9;
         cpu_rmsnorm_fwd_f16(st.layers[li].x_in[..], st.params[pb + 0][..], mut st.layers[li].xn_attn[..], mut st.layers[li].inv_rms_attn[..], bt, d, cfg.rms_eps);
         cpu_gemm_nn_f16(st.layers[li].xn_attn[..], st.params_f16[pb + 1][..], mut st.layers[li].q_rot[..], bt, d, d, false);
         cpu_gemm_nn_f16(st.layers[li].xn_attn[..], st.params_f16[pb + 2][..], mut st.layers[li].k_rot[..], bt, d, d, false);
         cpu_gemm_nn_f16(st.layers[li].xn_attn[..], st.params_f16[pb + 3][..], mut st.layers[li].v_proj[..], bt, d, d, false);
+        if (cfg.value_residual && li > 0) {
+            let lam = 1.0 / (1.0 + math.exp[f32](-st.params[p3.val_res][li]));
+            for (i in 0..btd) {
+                st.layers[li].v_proj[i] = ((1.0 - lam) * (st.layers[li].v_proj[i] as f32) + lam * (st.layers[0].v_proj[i] as f32)) as f16;
+            }
+        }
         cpu_rope_f16(mut st.layers[li].q_rot[..], bsz, seq, h, hd, cfg.rope_theta, cfg.rope_scale, false);
         cpu_rope_f16(mut st.layers[li].k_rot[..], bsz, seq, h, hd, cfg.rope_theta, cfg.rope_scale, false);
         if (cfg.qk_norm) {
@@ -933,7 +1111,7 @@ fn cpu_f16_forward_backward(
         }
         cpu_causal_attn_fwd_f16(st.layers[li].q_rot[..], st.layers[li].k_rot[..], st.layers[li].v_proj[..], mut st.layers[li].attn_out[..], mut st.layers[li].lse[..], bsz, seq, h, hd, cfg.attn_window);
         cpu_gemm_nn_f16(st.layers[li].attn_out[..], st.params_f16[pb + 4][..], mut st.dx_tmp[..], bt, d, d, false);
-        for (i in 0..(bt * d)) { st.layers[li].x_mid[i] = ((st.layers[li].x_in[i] as f32) + (st.dx_tmp[i] as f32)) as f16; }
+        for (i in 0..btd) { st.layers[li].x_mid[i] = ((st.layers[li].x_in[i] as f32) + (st.dx_tmp[i] as f32)) as f16; }
 
         cpu_rmsnorm_fwd_f16(st.layers[li].x_mid[..], st.params[pb + 5][..], mut st.layers[li].xn_ffn[..], mut st.layers[li].inv_rms_ffn[..], bt, d, cfg.rms_eps);
         if (cfg.ffn.eq(.ReLU2)) {
@@ -945,9 +1123,19 @@ fn cpu_f16_forward_backward(
         }
         cpu_gemm_nn_f16(st.layers[li].sw[..], st.params_f16[pb + 8][..], mut st.dx_tmp[..], bt, d, dff, false);
         if (li + 1 < nl) {
-            for (i in 0..(bt * d)) { st.layers[li + 1].x_in[i] = ((st.layers[li].x_mid[i] as f32) + (st.dx_tmp[i] as f32)) as f16; }
+            let next_li = li + 1;
+            for (i in 0..btd) { st.layers[next_li].x_in[i] = ((st.layers[li].x_mid[i] as f32) + (st.dx_tmp[i] as f32)) as f16; }
+            if (cfg.unet_skips && half_l > 0 && next_li >= nl - half_l) {
+                let enc = nl - 1 - next_li;
+                let s = st.params[p3.unet][enc];
+                for (i in 0..btd) { st.layers[next_li].x_in[i] = ((st.layers[next_li].x_in[i] as f32) + s * (st.layers[enc].x_in[i] as f32)) as f16; }
+            }
         } else {
-            for (i in 0..(bt * d)) { st.x_final[i] = ((st.layers[li].x_mid[i] as f32) + (st.dx_tmp[i] as f32)) as f16; }
+            for (i in 0..btd) { st.x_final[i] = ((st.layers[li].x_mid[i] as f32) + (st.dx_tmp[i] as f32)) as f16; }
+            if (cfg.backout) {
+                let s = st.params[p3.backout][0];
+                for (i in 0..btd) { st.x_final[i] = ((st.x_final[i] as f32) - s * (st.layers[bo_layer].x_in[i] as f32)) as f16; }
+            }
         }
     }
     let nf_idx = 1 + 9 * nl;
@@ -962,6 +1150,20 @@ fn cpu_f16_forward_backward(
     for (pi in 0..param_lens.len()) { cpu_zero(mut st.grads[pi][..], param_lens[pi]); }
     cpu_linear_bwd_f16(st.xf_norm[..], st.params_f16[lm_idx][..], st.dlogits[..], mut st.dx_tmp[..], mut st.grads[lm_idx][..], bt, d, v, false);
     cpu_rmsnorm_bwd_f16(st.x_final[..], st.params[nf_idx][..], st.dx_tmp[..], st.inv_rms_final[..], mut st.dx[..], mut st.grads[nf_idx][..], bt, d, false);
+
+    if (cfg.backout) {
+        let s = st.params[p3.backout][0];
+        var dot_bo: f32 = 0.0;
+        for (i in 0..btd) {
+            let dxi = st.dx[i] as f32;
+            dot_bo += dxi * (st.layers[bo_layer].x_in[i] as f32);
+            st.backout_dx[i] = (-s * dxi) as f16;
+        }
+        st.grads[p3.backout][0] = -dot_bo;
+    }
+    if (cfg.value_residual) {
+        for (i in 0..btd) { st.dv0_accum[i] = 0.0 as f16; }
+    }
 
     var rev: usize = 0;
     while (rev < nl) {
@@ -980,6 +1182,14 @@ fn cpu_f16_forward_backward(
 
         cpu_linear_bwd_f16(st.layers[li].attn_out[..], st.params_f16[pb + 4][..], st.dx[..], mut st.dx_tmp[..], mut st.grads[pb + 4][..], bt, d, d, false);
         cpu_causal_attn_bwd_f16(st.layers[li].q_rot[..], st.layers[li].k_rot[..], st.layers[li].v_proj[..], st.layers[li].attn_out[..], st.dx_tmp[..], st.layers[li].lse[..], mut st.dq[..], mut st.dk[..], mut st.dv[..], bsz, seq, h, hd, cfg.attn_window);
+        if (cfg.value_residual) {
+            if (li > 0) {
+                cpu_val_res_bwd_f16(st.layers[0].v_proj[..], st.layers[li].v_proj[..], st.params[p3.val_res][..],
+                mut st.dv[..], mut st.dv0_accum[..], mut st.grads[p3.val_res][..], li, btd);
+            } else {
+                for (i in 0..btd) { st.dv[i] = ((st.dv[i] as f32) + (st.dv0_accum[i] as f32)) as f16; }
+            }
+        }
         if (cfg.qk_norm) {
             cpu_qk_rmsnorm_bwd_f16(st.layers[li].q_rot[..], st.layers[li].k_rot[..],
             st.layers[li].inv_rms_q[..], st.layers[li].inv_rms_k[..], mut st.dq[..], mut st.dk[..], bsz * seq * h, hd);
@@ -990,9 +1200,40 @@ fn cpu_f16_forward_backward(
         cpu_linear_bwd_f16(st.layers[li].xn_attn[..], st.params_f16[pb + 2][..], st.dk[..], mut st.dx_tmp[..], mut st.grads[pb + 2][..], bt, d, d, true);
         cpu_linear_bwd_f16(st.layers[li].xn_attn[..], st.params_f16[pb + 3][..], st.dv[..], mut st.dx_tmp[..], mut st.grads[pb + 3][..], bt, d, d, true);
         cpu_rmsnorm_bwd_f16(st.layers[li].x_in[..], st.params[pb + 0][..], st.dx_tmp[..], st.layers[li].inv_rms_attn[..], mut st.dx[..], mut st.grads[pb + 0][..], bt, d, true);
+
+        if (cfg.unet_skips && half_l > 0) {
+            if (li >= nl - half_l) {
+                let enc = nl - 1 - li;
+                let s = st.params[p3.unet][enc];
+                var dot_u: f32 = 0.0;
+                for (i in 0..btd) {
+                    let dxi = st.dx[i] as f32;
+                    dot_u += dxi * (st.layers[enc].x_in[i] as f32);
+                    st.unet_dx[enc][i] = (s * dxi) as f16;
+                }
+                st.grads[p3.unet][enc] = dot_u;
+            }
+            if (li < half_l) {
+                for (i in 0..btd) { st.dx[i] = ((st.dx[i] as f32) + (st.unet_dx[li][i] as f32)) as f16; }
+            }
+        }
+        if (cfg.backout && li == bo_layer) {
+            for (i in 0..btd) { st.dx[i] = ((st.dx[i] as f32) + (st.backout_dx[i] as f32)) as f16; }
+        }
         rev += 1;
     }
-    cpu_embedding_bwd_f16(input_ids, st.dx[..], mut st.grads[0][..], bt, d);
+    if (cfg.smear_gate) {
+        cpu_smear_bwd_f16(st.dx[..], st.x_emb[..], st.params[p3.smear][..], mut st.dx_tmp[..], mut st.grads[p3.smear][..], bsz, seq, d);
+        cpu_embedding_bwd_f16(input_ids, st.dx_tmp[..], mut st.grads[0][..], bt, d);
+        if (cfg.ngram_buckets > 0) {
+            cpu_ngram_bwd_f16(st.ngram_ids[..], st.dx_tmp[..], mut st.grads[p3.ngram][..], bt, d, cfg.ngram_buckets);
+        }
+    } else {
+        cpu_embedding_bwd_f16(input_ids, st.dx[..], mut st.grads[0][..], bt, d);
+        if (cfg.ngram_buckets > 0) {
+            cpu_ngram_bwd_f16(st.ngram_ids[..], st.dx[..], mut st.grads[p3.ngram][..], bt, d, cfg.ngram_buckets);
+        }
+    }
     return sum_loss / (bt as f32);
 }
 
