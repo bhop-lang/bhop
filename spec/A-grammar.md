@@ -219,7 +219,7 @@ else_part       = "else" block | "else" if_stmt ;
 while_stmt      = label? "while" "(" expr ")" block ;
 for_stmt        = label? "try"? "for" "(" for_vars "in" expr ")" block ;
 for_vars        = for_var ( "," for_var )? ;
-for_var         = "mut"? IDENT | "(" for_var ( "," for_var )+ ")" ;
+for_var         = ( "mut" | "&" )? IDENT | "(" for_var ( "," for_var )+ ")" ;
 label           = IDENT ":" ;
 
 match_stmt      = "match" "(" "mut"? expr ")" "{" match_arms "}" ;
