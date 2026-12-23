@@ -1,0 +1,198 @@
+// Convergence & wall-clock benchmark for `pkg/nn` Transformer training upgrades.
+//
+// Builds a deterministic ~1 MB byte-level (vocab=256) corpus from the repository's
+// `spec/*.md`, `docs/*.md`, and `CHEATSHEET.md`, splits 90% train / 10% val, and
+// compares:
+//   1. Vanilla Baseline: AdamW + Cosine + SwiGLU
+//   2. Phase 1: NorMuon (Polar Express + neuron-wise norm + cautious WD) + SwiGLU
+//   3. Phase 1+2: + Fused ReLU^2 + QK-Norm + Logit Softcap + Zero-Init Residual
+//   4. Phase 1+2+3: + SmearGate + ValueResidual + U-Net Skips + Backout + Hashed Bigram
+//
+// Run from repository root:
+//   ./build/bhopc run pkg/nn/cmd/bench_converge
+
+import "std/fmt";
+import "std/fs";
+import "std/io";
+import "std/time";
+import "pkg/nn";
+
+fn append_md_dir(dir: str, out: mut List[u8]) void {
+    let entries = fs.list_dir(dir) catch (_) { return; };
+    var names = List[str].new();
+    for (e in entries) {
+        let nm = e.name() catch (_) { continue; };
+        if (nm.ends_with(".md")) {
+            names.push(nm);
+        }
+    }
+    // Simple deterministic insertion sort so corpus order is identical across OSes.
+    var i: usize = 1;
+    while (i < names.len()) {
+        var j = i;
+        while (j > 0 && names[j - 1] > names[j]) {
+            let tmp = names[j - 1];
+            names[j - 1] = names[j];
+            names[j] = tmp;
+            j -= 1;
+        }
+        i += 1;
+    }
+    for (nm in names) {
+        let path = fmt.str("{}/{}", dir, nm);
+        let bytes = fs.read(path) catch (_) { continue; };
+        for (b in bytes) { out.push(b); }
+    }
+}
+
+fn load_repo_corpus() List[u8] {
+    var out = List[u8].new();
+    append_md_dir("spec", mut out);
+    append_md_dir("docs", mut out);
+    let cs = fs.read("CHEATSHEET.md") catch (_) { return move out; };
+    for (b in cs) { out.push(b); }
+    return move out;
+}
+
+fn fill_batch(data: []u8, start_offset: usize, stride: usize, bsz: usize, seq: usize, inp: []mut u32, tgt: []mut u32) void {
+    let n = data.len();
+    for (b in 0..bsz) {
+        let base = (start_offset + b * stride) % (n - seq - 1);
+        for (t in 0..seq) {
+            let idx = b * seq + t;
+            inp[idx] = data[base + t] as u32;
+            tgt[idx] = data[base + t + 1] as u32;
+        }
+    }
+}
+
+fn eval_val_loss(tr: mut nn.TransformerTrainer, val_data: []u8, bsz: usize, seq: usize, n_batches: usize) f32 ! nn.NnError {
+    let bt = bsz * seq;
+    var inp = List[u32].with_capacity(bt);
+    var tgt = List[u32].with_capacity(bt);
+    for (_ in 0..bt) { inp.push(0); tgt.push(0); }
+    let stride = (val_data.len() - seq - 1) / (n_batches * bsz);
+    var sum: f32 = 0.0;
+    for (bi in 0..n_batches) {
+        fill_batch(val_data, bi * bsz * stride, stride, bsz, seq, mut inp[..], mut tgt[..]);
+        sum += try tr.forward_backward(inp[..], tgt[..]);
+    }
+    return sum / (n_batches as f32);
+}
+
+fn run_experiment(
+    name: str, raw: []u8, n_train: usize, n_total: usize,
+    cfg: nn.TransformerConfig, tcfg: nn.TrainConfig,
+    max_lr: f32, min_lr: f32, total_steps: usize,
+) void {
+    let bsz = tcfg.batch_size;
+    let seq = tcfg.seq_len;
+    let bt = bsz * seq;
+    let eval_every: usize = 50;
+
+    var tr = nn.TransformerTrainer.open(cfg, tcfg, 42) catch (e) {
+        io.print("{}: init failed: {}\n", name, e);
+        return;
+    };
+
+    var inp = List[u32].with_capacity(bt);
+    var tgt = List[u32].with_capacity(bt);
+    for (_ in 0..bt) { inp.push(0); tgt.push(0); }
+
+    let v0 = eval_val_loss(mut tr, raw[n_train..n_total], bsz, seq, 8) catch (e) {
+        io.print("{}: val failed: {}\n", name, e);
+        return;
+    };
+    io.print("\n=== {} ===\n", name);
+    io.print("step=0  val={}  train_ms=0.0\n", v0);
+
+    var train_ms: f64 = 0.0;
+    var rng_pos: usize = 0;
+    let step_stride: usize = 1999;
+
+    for (step in 0..total_steps) {
+        let lr = nn.cosine_lr(step, 25, total_steps, max_lr, min_lr);
+        fill_batch(raw[0..n_train], rng_pos, 4093, bsz, seq, mut inp[..], mut tgt[..]);
+        rng_pos = (rng_pos + step_stride) % (n_train - seq - 1);
+
+        let t0 = time.now().monotonic_ns();
+        let loss = tr.train_step(inp[..], tgt[..], lr) catch (e) {
+            io.print("{}: step failed: {}\n", name, e);
+            return;
+        };
+        let dt = ((time.now().monotonic_ns() - t0) as f64) / 1.0e6;
+        train_ms += dt;
+
+        if ((step + 1) % eval_every == 0) {
+            let vl = eval_val_loss(mut tr, raw[n_train..n_total], bsz, seq, 8) catch (e) {
+                io.print("{}: val failed: {}\n", name, e);
+                return;
+            };
+            io.print("step={}  train={}  val={}  train_ms={}  ms_per_step={}\n",
+                step + 1, loss, vl, train_ms, train_ms / ((step + 1) as f64));
+        }
+    }
+}
+
+pub fn main() void {
+    let raw = load_repo_corpus();
+    if (raw.len() < 4096) {
+        io.print("bench_converge: run from repository root (found only {} bytes)\n", raw.len());
+        return;
+    }
+    let n_total = raw.len();
+    let n_train = (n_total * 9) / 10;
+    io.print("Corpus: {} bytes (train={}, val={})\n", n_total, n_train, n_total - n_train);
+
+    let cfg = nn.TransformerConfig{
+        vocab_size = 256,
+        d_model = 256,
+        n_heads = 4,
+        d_ff = 768,
+        n_layers = 4,
+    };
+    let base_tcfg = nn.TrainConfig{
+        batch_size = 16,
+        seq_len = 128,
+        backend = .Auto,
+        precision = .F16,
+        optimizer = .AdamW,
+        adamw = nn.AdamWConfig{
+            lr = 3.0e-3,
+            beta1 = 0.9,
+            beta2 = 0.95,
+            weight_decay = 0.05,
+            max_grad_norm = 1.0,
+        },
+    };
+
+    run_experiment("1. Vanilla AdamW + Cosine + SwiGLU", raw[..], n_train, n_total, cfg, base_tcfg, 3.0e-3, 3.0e-4, 500);
+
+    var nm_tcfg = base_tcfg;
+    nm_tcfg.optimizer = .NorMuon;
+    nm_tcfg.normuon = nn.NorMuonConfig{
+        lr_mult = 8.0,
+        beta1 = 0.95,
+        beta2 = 0.95,
+        weight_decay = 0.05,
+        cautious_wd = true,
+        nesterov = true,
+        ns_steps = 5,
+    };
+    run_experiment("2. Phase 1: NorMuon + SwiGLU", raw[..], n_train, n_total, cfg, nm_tcfg, 3.0e-3, 3.0e-4, 500);
+
+    var p2_cfg = cfg;
+    p2_cfg.ffn = .ReLU2;
+    p2_cfg.qk_norm = true;
+    p2_cfg.logit_softcap = 30.0;
+    p2_cfg.zero_init_residual = true;
+    run_experiment("3. Phase 1+2: NorMuon + Fused ReLU2 + QKNorm + Softcap + ZeroInit", raw[..], n_train, n_total, p2_cfg, nm_tcfg, 3.0e-3, 3.0e-4, 500);
+
+    var p3_cfg = p2_cfg;
+    p3_cfg.smear_gate = true;
+    p3_cfg.value_residual = true;
+    p3_cfg.unet_skips = true;
+    p3_cfg.backout = true;
+    p3_cfg.ngram_buckets = 4096;
+    run_experiment("4. Phase 1+2+3: + SmearGate + ValueRes + UNet + Backout + Ngram(4096)", raw[..], n_train, n_total, p3_cfg, nm_tcfg, 3.0e-3, 3.0e-4, 500);
+}
