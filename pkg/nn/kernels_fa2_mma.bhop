@@ -1,0 +1,565 @@
+// Hardware-MMA FlashAttention-2 (FP16 Q/K/V/O, FP32 Softmax/Accum) for `pkg/nn`.
+//
+// Uses 4 simdgroups (128 threads, 64 rows/workgroup) with `BK = 32` blocks in
+// `@workgroup` FP16 SRAM and hardware `tile[f16, 16, 16]` `subgroup.mma` for
+// all attention matmuls:
+//   - Forward:  S = Q @ K^T, O = alpha * O + P @ V
+//   - Backward: atomic-free split (dQ and dK/dV in separate parallel passes):
+//       dQ:  S = Q @ K^T, dP = dO @ V^T, dQ += dS @ K
+//       dKV: S^T = K @ Q^T, dP^T = V @ dO^T, dV += P^T @ dO, dK += dS^T @ Q
+//
+// Requires `(seq_len % 64) == 0` and `hd == 64`.
+
+import "std/math";
+
+/// Hardware-MMA FP16 FlashAttention-2 forward (`(seq_len % 32) == 0 && hd == 64`).
+/// Uses BQ=32 (2 simdgroups = 64 threads, 11.4 KB SRAM -> 2x occupancy) + reverse causal scheduling.
+/// Launch: groups = (B * H * (seq_len / 32), 1, 1), workgroup = (64, 1, 1).
+@device(metal)
+@workgroup_size(64, 2)
+pub kernel fn nn_causal_attn_fwd_f16_mma(
+    q: []f16, k: []f16, v: []f16, out: []mut f16, lse_out: []mut f32,
+    batch_size: usize, seq_len: usize, n_heads: usize,
+) {
+    @workgroup var smem_kv: [2304]f16;  // shared: K^T [64 x 36] OR V [32 x 72]
+    @workgroup var smem_s: [1024]f32;   // 2 x 512 (per-SG 16x32 FP32 scores)
+    @workgroup var smem_p: [1024]f16;   // 2 x 512 (per-SG 16x32 FP16 probs)
+    @workgroup var smem_alpha: [32]f32; // 2 x 16
+
+    let n_qb = seq_len >> 5;
+    let gid = workgroup.id_x();
+    if (gid >= batch_size * n_heads * n_qb) { return; }
+    // Reverse causal scheduling: launch longest blocks first to eliminate tail imbalance.
+    let qb_idx = n_qb - 1 - (gid % n_qb);
+    let bh = gid / n_qb;
+    let h = bh % n_heads;
+    let b = bh / n_heads;
+
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane() as usize;
+    let d_model = n_heads * 64;
+    let scale: f32 = 0.125; // 1 / sqrt(64)
+
+    let wg_q0 = qb_idx << 5;
+    let q_row0 = wg_q0 + sg * 16;
+    let q_base = (b * seq_len + q_row0) * d_model + h * 64;
+
+    let q0 = tile[f16, 16, 16].load(q, q_base, d_model);
+    let q1 = tile[f16, 16, 16].load(q, q_base + 16, d_model);
+    let q2 = tile[f16, 16, 16].load(q, q_base + 32, d_model);
+    let q3 = tile[f16, 16, 16].load(q, q_base + 48, d_model);
+
+    var o0 = tile[f32, 16, 16].zero();
+    var o1 = tile[f32, 16, 16].zero();
+    var o2 = tile[f32, 16, 16].zero();
+    var o3 = tile[f32, 16, 16].zero();
+
+    // 2 lanes per row: row = lane >> 1 (0..15), half = lane & 1 (0..1)
+    let r_lane = lane >> 1;
+    let h_lane = lane & 1;
+    let peer_lane = (lane ^ 1) as u32;
+    var m_row: f32 = -1.0e30;
+    var l_row: f32 = 0.0;
+
+    let lr0 = tid >> 4;        // 0..3
+    let lc0 = (tid & 15) << 2; // 0, 4, ..., 60
+    let sv0 = lr0 * 72 + lc0;
+    let sk0 = lc0 * 36 + lr0;
+    let sk1 = (lc0 + 1) * 36 + lr0;
+    let sk2 = (lc0 + 2) * 36 + lr0;
+    let sk3 = (lc0 + 3) * 36 + lr0;
+    let row4 = 4 * d_model;
+
+    let sg_s = sg * 512;
+    let sg_a = sg * 16;
+    let k_end = wg_q0 + 32;
+    let sg_k_end = q_row0 + 16;
+
+    var k0: usize = 0;
+    while (k0 < k_end) {
+        let g0 = (b * seq_len + k0 + lr0) * d_model + h * 64 + lc0;
+        for (p in 0..8) {
+            let pu = p as usize;
+            let vk = f16x4.load(k, g0 + pu * row4);
+            let off = pu * 4;
+            smem_kv[sk0 + off] = vk.x; smem_kv[sk1 + off] = vk.y;
+            smem_kv[sk2 + off] = vk.z; smem_kv[sk3 + off] = vk.w;
+        }
+        workgroup.barrier();
+
+        if (k0 < sg_k_end) {
+            var s0 = tile[f32, 16, 16].zero();
+            var s1 = tile[f32, 16, 16].zero();
+            s0 = subgroup.mma(q0, tile[f16, 16, 16].load(smem_kv[..], 0, 36), s0);
+            s1 = subgroup.mma(q0, tile[f16, 16, 16].load(smem_kv[..], 16, 36), s1);
+            s0 = subgroup.mma(q1, tile[f16, 16, 16].load(smem_kv[..], 576, 36), s0);
+            s1 = subgroup.mma(q1, tile[f16, 16, 16].load(smem_kv[..], 592, 36), s1);
+            s0 = subgroup.mma(q2, tile[f16, 16, 16].load(smem_kv[..], 1152, 36), s0);
+            s1 = subgroup.mma(q2, tile[f16, 16, 16].load(smem_kv[..], 1168, 36), s1);
+            s0 = subgroup.mma(q3, tile[f16, 16, 16].load(smem_kv[..], 1728, 36), s0);
+            s1 = subgroup.mma(q3, tile[f16, 16, 16].load(smem_kv[..], 1744, 36), s1);
+            s0.store(mut smem_s[..], sg_s, 32);
+            s1.store(mut smem_s[..], sg_s + 16, 32);
+        }
+        workgroup.barrier();
+
+        for (p in 0..8) {
+            let pu = p as usize;
+            let vv = f16x4.load(v, g0 + pu * row4);
+            vv.store(mut smem_kv[..], sv0 + pu * 288);
+        }
+
+        var need_rescale: u32 = 0;
+        if (k0 < sg_k_end) {
+            let qr = q_row0 + r_lane;
+            let c_start = h_lane * 16;
+            let rbase = sg_s + r_lane * 32 + c_start;
+            var half_m: f32 = -1.0e30;
+            for (c in 0..16) {
+                let cu = c as usize;
+                let sc = if (k0 + c_start + cu <= qr) smem_s[rbase + cu] * scale else -1.0e30;
+                smem_s[rbase + cu] = sc;
+                if (sc > half_m) { half_m = sc; }
+            }
+            let peer_m = subgroup.broadcast(half_m, peer_lane);
+            let blk_m = if (half_m > peer_m) half_m else peer_m;
+            let m_new = if (blk_m > m_row) blk_m else m_row;
+            let alpha = math.exp[f32](m_row - m_new);
+            if (h_lane == 0) { smem_alpha[sg_a + r_lane] = alpha; }
+            let changed: u32 = if (alpha < 0.999999) 1 else 0;
+            need_rescale = subgroup.sum(changed);
+
+            var half_l: f32 = 0.0;
+            for (c in 0..16) {
+                let cu = c as usize;
+                let sc = smem_s[rbase + cu];
+                let p = if (k0 + c_start + cu <= qr) math.exp[f32](sc - m_new) else 0.0;
+                smem_p[rbase + cu] = p as f16;
+                half_l += p;
+            }
+            let peer_l = subgroup.broadcast(half_l, peer_lane);
+            l_row = l_row * alpha + half_l + peer_l;
+            m_row = m_new;
+        }
+        workgroup.barrier();
+
+        if (k0 < sg_k_end) {
+            if (k0 > 0 && need_rescale > 0) {
+                o0 = o0.mul_rows_slice(smem_alpha[..], sg_a);
+                o1 = o1.mul_rows_slice(smem_alpha[..], sg_a);
+                o2 = o2.mul_rows_slice(smem_alpha[..], sg_a);
+                o3 = o3.mul_rows_slice(smem_alpha[..], sg_a);
+            }
+            let p0 = tile[f16, 16, 16].load(smem_p[..], sg_s, 32);
+            let p1 = tile[f16, 16, 16].load(smem_p[..], sg_s + 16, 32);
+            o0 = subgroup.mma(p0, tile[f16, 16, 16].load(smem_kv[..], 0, 72), o0);
+            o1 = subgroup.mma(p0, tile[f16, 16, 16].load(smem_kv[..], 16, 72), o1);
+            o2 = subgroup.mma(p0, tile[f16, 16, 16].load(smem_kv[..], 32, 72), o2);
+            o3 = subgroup.mma(p0, tile[f16, 16, 16].load(smem_kv[..], 48, 72), o3);
+
+            o0 = subgroup.mma(p1, tile[f16, 16, 16].load(smem_kv[..], 1152, 72), o0);
+            o1 = subgroup.mma(p1, tile[f16, 16, 16].load(smem_kv[..], 1168, 72), o1);
+            o2 = subgroup.mma(p1, tile[f16, 16, 16].load(smem_kv[..], 1184, 72), o2);
+            o3 = subgroup.mma(p1, tile[f16, 16, 16].load(smem_kv[..], 1200, 72), o3);
+        }
+        workgroup.barrier();
+        k0 += 32;
+    }
+
+    if (h_lane == 0) {
+        smem_alpha[sg_a + r_lane] = 1.0 / l_row;
+        lse_out[bh * seq_len + q_row0 + r_lane] = m_row + math.log[f32](l_row);
+    }
+    workgroup.barrier();
+
+    o0 = o0.mul_rows_slice(smem_alpha[..], sg_a);
+    o1 = o1.mul_rows_slice(smem_alpha[..], sg_a);
+    o2 = o2.mul_rows_slice(smem_alpha[..], sg_a);
+    o3 = o3.mul_rows_slice(smem_alpha[..], sg_a);
+
+    o0.cast_f16().store(mut out, q_base, d_model);
+    o1.cast_f16().store(mut out, q_base + 16, d_model);
+    o2.cast_f16().store(mut out, q_base + 32, d_model);
+    o3.cast_f16().store(mut out, q_base + 48, d_model);
+}
+
+/// Hardware-MMA FP16 FlashAttention-2 backward dQ (`(seq_len % 32) == 0 && hd == 64`).
+/// Uses BQ=32 (2 simdgroups = 64 threads, 15.4 KB SRAM -> 2x occupancy) + reverse causal scheduling.
+/// Launch: groups = (B * H * (seq_len / 32), 1, 1), workgroup = (64, 1, 1).
+@device(metal)
+@workgroup_size(64, 2)
+pub kernel fn nn_causal_attn_bwd_dq_f16_mma(
+    q: []f16, k: []f16, v: []f16, dout: []f16, lse_buf: []f32, d_buf: []f32,
+    dq: []mut f16, batch_size: usize, seq_len: usize, n_heads: usize,
+) {
+    @workgroup var smem_kv: [2304]f16; // shared: K^T [64x36] / V^T [64x36] / K [32x72]
+    @workgroup var smem_s: [1024]f32;  // 2 x 512
+    @workgroup var smem_dp: [1024]f32; // 2 x 512
+    @workgroup var smem_ds: [1024]f16; // 2 x 512
+
+    let n_qb = seq_len >> 5;
+    let gid = workgroup.id_x();
+    if (gid >= batch_size * n_heads * n_qb) { return; }
+    let qb_idx = n_qb - 1 - (gid % n_qb);
+    let bh = gid / n_qb;
+    let h = bh % n_heads;
+    let b = bh / n_heads;
+
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane() as usize;
+    let d_model = n_heads * 64;
+    let scale: f32 = 0.125;
+
+    let wg_q0 = qb_idx << 5;
+    let q_row0 = wg_q0 + sg * 16;
+    let q_base = (b * seq_len + q_row0) * d_model + h * 64;
+
+    let q0 = tile[f16, 16, 16].load(q, q_base, d_model);
+    let q1 = tile[f16, 16, 16].load(q, q_base + 16, d_model);
+    let q2 = tile[f16, 16, 16].load(q, q_base + 32, d_model);
+    let q3 = tile[f16, 16, 16].load(q, q_base + 48, d_model);
+
+    let do0 = tile[f16, 16, 16].load(dout, q_base, d_model);
+    let do1 = tile[f16, 16, 16].load(dout, q_base + 16, d_model);
+    let do2 = tile[f16, 16, 16].load(dout, q_base + 32, d_model);
+    let do3 = tile[f16, 16, 16].load(dout, q_base + 48, d_model);
+
+    var dq0 = tile[f32, 16, 16].zero();
+    var dq1 = tile[f32, 16, 16].zero();
+    var dq2 = tile[f32, 16, 16].zero();
+    var dq3 = tile[f32, 16, 16].zero();
+
+    let r_lane = lane >> 1;
+    let h_lane = lane & 1;
+    let qr = q_row0 + r_lane;
+    let lse_row = lse_buf[bh * seq_len + qr];
+    let d_row = d_buf[bh * seq_len + qr];
+
+    let lr0 = tid >> 4;
+    let lc0 = (tid & 15) << 2;
+    let sv0 = lr0 * 72 + lc0;
+    let sk0 = lc0 * 36 + lr0;
+    let sk1 = (lc0 + 1) * 36 + lr0;
+    let sk2 = (lc0 + 2) * 36 + lr0;
+    let sk3 = (lc0 + 3) * 36 + lr0;
+    let row4 = 4 * d_model;
+
+    let sg_s = sg * 512;
+    let k_end = wg_q0 + 32;
+    let sg_k_end = q_row0 + 16;
+
+    var k0: usize = 0;
+    while (k0 < k_end) {
+        let g0 = (b * seq_len + k0 + lr0) * d_model + h * 64 + lc0;
+        for (p in 0..8) {
+            let pu = p as usize;
+            let vk = f16x4.load(k, g0 + pu * row4);
+            let off = pu * 4;
+            smem_kv[sk0 + off] = vk.x; smem_kv[sk1 + off] = vk.y;
+            smem_kv[sk2 + off] = vk.z; smem_kv[sk3 + off] = vk.w;
+        }
+        workgroup.barrier();
+
+        if (k0 < sg_k_end) {
+            var s0 = tile[f32, 16, 16].zero();
+            var s1 = tile[f32, 16, 16].zero();
+            s0 = subgroup.mma(q0, tile[f16, 16, 16].load(smem_kv[..], 0, 36), s0);
+            s1 = subgroup.mma(q0, tile[f16, 16, 16].load(smem_kv[..], 16, 36), s1);
+            s0 = subgroup.mma(q1, tile[f16, 16, 16].load(smem_kv[..], 576, 36), s0);
+            s1 = subgroup.mma(q1, tile[f16, 16, 16].load(smem_kv[..], 592, 36), s1);
+            s0 = subgroup.mma(q2, tile[f16, 16, 16].load(smem_kv[..], 1152, 36), s0);
+            s1 = subgroup.mma(q2, tile[f16, 16, 16].load(smem_kv[..], 1168, 36), s1);
+            s0 = subgroup.mma(q3, tile[f16, 16, 16].load(smem_kv[..], 1728, 36), s0);
+            s1 = subgroup.mma(q3, tile[f16, 16, 16].load(smem_kv[..], 1744, 36), s1);
+            s0.store(mut smem_s[..], sg_s, 32);
+            s1.store(mut smem_s[..], sg_s + 16, 32);
+        }
+        workgroup.barrier();
+
+        for (p in 0..8) {
+            let pu = p as usize;
+            let vv = f16x4.load(v, g0 + pu * row4);
+            let off = pu * 4;
+            smem_kv[sk0 + off] = vv.x; smem_kv[sk1 + off] = vv.y;
+            smem_kv[sk2 + off] = vv.z; smem_kv[sk3 + off] = vv.w;
+        }
+        workgroup.barrier();
+
+        if (k0 < sg_k_end) {
+            var dp0 = tile[f32, 16, 16].zero();
+            var dp1 = tile[f32, 16, 16].zero();
+            dp0 = subgroup.mma(do0, tile[f16, 16, 16].load(smem_kv[..], 0, 36), dp0);
+            dp1 = subgroup.mma(do0, tile[f16, 16, 16].load(smem_kv[..], 16, 36), dp1);
+            dp0 = subgroup.mma(do1, tile[f16, 16, 16].load(smem_kv[..], 576, 36), dp0);
+            dp1 = subgroup.mma(do1, tile[f16, 16, 16].load(smem_kv[..], 592, 36), dp1);
+            dp0 = subgroup.mma(do2, tile[f16, 16, 16].load(smem_kv[..], 1152, 36), dp0);
+            dp1 = subgroup.mma(do2, tile[f16, 16, 16].load(smem_kv[..], 1168, 36), dp1);
+            dp0 = subgroup.mma(do3, tile[f16, 16, 16].load(smem_kv[..], 1728, 36), dp0);
+            dp1 = subgroup.mma(do3, tile[f16, 16, 16].load(smem_kv[..], 1744, 36), dp1);
+            dp0.store(mut smem_dp[..], sg_s, 32);
+            dp1.store(mut smem_dp[..], sg_s + 16, 32);
+        }
+        workgroup.barrier();
+
+        for (p in 0..8) {
+            let pu = p as usize;
+            let vk = f16x4.load(k, g0 + pu * row4);
+            vk.store(mut smem_kv[..], sv0 + pu * 288);
+        }
+        if (k0 < sg_k_end) {
+            let c_start = h_lane * 16;
+            let rbase = sg_s + r_lane * 32 + c_start;
+            for (c in 0..16) {
+                let cu = c as usize;
+                var ds_val: f32 = 0.0;
+                if (k0 + c_start + cu <= qr) {
+                    let p = math.exp[f32](smem_s[rbase + cu] * scale - lse_row);
+                    ds_val = p * (smem_dp[rbase + cu] - d_row) * scale;
+                }
+                smem_ds[rbase + cu] = ds_val as f16;
+            }
+        }
+        workgroup.barrier();
+
+        if (k0 < sg_k_end) {
+            let ds0 = tile[f16, 16, 16].load(smem_ds[..], sg_s, 32);
+            let ds1 = tile[f16, 16, 16].load(smem_ds[..], sg_s + 16, 32);
+            dq0 = subgroup.mma(ds0, tile[f16, 16, 16].load(smem_kv[..], 0, 72), dq0);
+            dq1 = subgroup.mma(ds0, tile[f16, 16, 16].load(smem_kv[..], 16, 72), dq1);
+            dq2 = subgroup.mma(ds0, tile[f16, 16, 16].load(smem_kv[..], 32, 72), dq2);
+            dq3 = subgroup.mma(ds0, tile[f16, 16, 16].load(smem_kv[..], 48, 72), dq3);
+
+            dq0 = subgroup.mma(ds1, tile[f16, 16, 16].load(smem_kv[..], 1152, 72), dq0);
+            dq1 = subgroup.mma(ds1, tile[f16, 16, 16].load(smem_kv[..], 1168, 72), dq1);
+            dq2 = subgroup.mma(ds1, tile[f16, 16, 16].load(smem_kv[..], 1184, 72), dq2);
+            dq3 = subgroup.mma(ds1, tile[f16, 16, 16].load(smem_kv[..], 1200, 72), dq3);
+        }
+        workgroup.barrier();
+        k0 += 32;
+    }
+
+    dq0.cast_f16().store(mut dq, q_base, d_model);
+    dq1.cast_f16().store(mut dq, q_base + 16, d_model);
+    dq2.cast_f16().store(mut dq, q_base + 32, d_model);
+    dq3.cast_f16().store(mut dq, q_base + 48, d_model);
+}
+
+/// Hardware-MMA FP16 FlashAttention-2 backward dK & dV (`(seq_len % 64) == 0 && hd == 64`).
+/// Computes S^T = K @ Q^T, dP^T = V @ dO^T, dV += P^T @ dO, dK += dS^T @ Q via simdgroup MMA.
+/// Launch: groups = (B * H * (seq_len / 64), 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_causal_attn_bwd_dkv_f16_mma(
+    q: []f16, k: []f16, v: []f16, dout: []f16, lse_buf: []f32, d_buf: []f32,
+    dk: []mut f16, dv: []mut f16,
+    batch_size: usize, seq_len: usize, n_heads: usize,
+) {
+    @workgroup var smem_qd: [2304]f16; // shared: Q^T [64x36] / dO^T [64x36] / dO [32x72] / Q [32x72]
+    @workgroup var smem_s: [2048]f32;  // 4 x 512 (per-SG 16x32 S^T = K @ Q^T)
+    @workgroup var smem_dp: [2048]f32; // 4 x 512 (per-SG 16x32 dP^T = V @ dO^T)
+    @workgroup var smem_p: [2048]f16;  // 4 x 512 (reused: first P^T, then dS^T)
+    @workgroup var smem_lse: [32]f32;
+    @workgroup var smem_d: [32]f32;
+
+    let n_kb = seq_len >> 6;
+    let gid = workgroup.id_x();
+    if (gid >= batch_size * n_heads * n_kb) { return; }
+    let kb_idx = gid % n_kb;
+    let bh = gid / n_kb;
+    let h = bh % n_heads;
+    let b = bh / n_heads;
+
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane() as usize;
+    let d_model = n_heads * 64;
+    let scale: f32 = 0.125;
+
+    let wg_k0 = kb_idx << 6;
+    let k_row0 = wg_k0 + sg * 16;
+    let k_base = (b * seq_len + k_row0) * d_model + h * 64;
+
+    let k0_t = tile[f16, 16, 16].load(k, k_base, d_model);
+    let k1_t = tile[f16, 16, 16].load(k, k_base + 16, d_model);
+    let k2_t = tile[f16, 16, 16].load(k, k_base + 32, d_model);
+    let k3_t = tile[f16, 16, 16].load(k, k_base + 48, d_model);
+
+    let v0_t = tile[f16, 16, 16].load(v, k_base, d_model);
+    let v1_t = tile[f16, 16, 16].load(v, k_base + 16, d_model);
+    let v2_t = tile[f16, 16, 16].load(v, k_base + 32, d_model);
+    let v3_t = tile[f16, 16, 16].load(v, k_base + 48, d_model);
+
+    var dk0 = tile[f32, 16, 16].zero();
+    var dk1 = tile[f32, 16, 16].zero();
+    var dk2 = tile[f32, 16, 16].zero();
+    var dk3 = tile[f32, 16, 16].zero();
+
+    var dv0 = tile[f32, 16, 16].zero();
+    var dv1 = tile[f32, 16, 16].zero();
+    var dv2 = tile[f32, 16, 16].zero();
+    var dv3 = tile[f32, 16, 16].zero();
+
+    let r_lane = lane >> 1;
+    let h_lane = lane & 1;
+    let kr = k_row0 + r_lane;
+
+    let lr0 = tid >> 4;
+    let lc0 = (tid & 15) << 2;
+    let sv0 = lr0 * 72 + lc0;
+    let sk0 = lc0 * 36 + lr0;
+    let sk1 = (lc0 + 1) * 36 + lr0;
+    let sk2 = (lc0 + 2) * 36 + lr0;
+    let sk3 = (lc0 + 3) * 36 + lr0;
+    let row8 = 8 * d_model;
+
+    let sg_s = sg * 512;
+
+    var q0 = wg_k0;
+    while (q0 < seq_len) {
+        let g0 = (b * seq_len + q0 + lr0) * d_model + h * 64 + lc0;
+        if (tid < 32) {
+            smem_lse[tid] = lse_buf[bh * seq_len + q0 + tid];
+            smem_d[tid] = d_buf[bh * seq_len + q0 + tid];
+        }
+        // 1. Load Q^T [64 x 36] -> S^T = K @ Q^T
+        let vq0 = f16x4.load(q, g0);
+        let vq1 = f16x4.load(q, g0 + row8);
+        let vq2 = f16x4.load(q, g0 + row8 * 2);
+        let vq3 = f16x4.load(q, g0 + row8 * 3);
+        smem_qd[sk0] = vq0.x; smem_qd[sk1] = vq0.y; smem_qd[sk2] = vq0.z; smem_qd[sk3] = vq0.w;
+        smem_qd[sk0 + 8] = vq1.x; smem_qd[sk1 + 8] = vq1.y; smem_qd[sk2 + 8] = vq1.z; smem_qd[sk3 + 8] = vq1.w;
+        smem_qd[sk0 + 16] = vq2.x; smem_qd[sk1 + 16] = vq2.y; smem_qd[sk2 + 16] = vq2.z; smem_qd[sk3 + 16] = vq2.w;
+        smem_qd[sk0 + 24] = vq3.x; smem_qd[sk1 + 24] = vq3.y; smem_qd[sk2 + 24] = vq3.z; smem_qd[sk3 + 24] = vq3.w;
+        workgroup.barrier();
+
+        let sg_active = q0 + 32 > k_row0;
+        if (sg_active) {
+            var s0 = tile[f32, 16, 16].zero();
+            var s1 = tile[f32, 16, 16].zero();
+            s0 = subgroup.mma(k0_t, tile[f16, 16, 16].load(smem_qd[..], 0, 36), s0);
+            s1 = subgroup.mma(k0_t, tile[f16, 16, 16].load(smem_qd[..], 16, 36), s1);
+            s0 = subgroup.mma(k1_t, tile[f16, 16, 16].load(smem_qd[..], 576, 36), s0);
+            s1 = subgroup.mma(k1_t, tile[f16, 16, 16].load(smem_qd[..], 592, 36), s1);
+            s0 = subgroup.mma(k2_t, tile[f16, 16, 16].load(smem_qd[..], 1152, 36), s0);
+            s1 = subgroup.mma(k2_t, tile[f16, 16, 16].load(smem_qd[..], 1168, 36), s1);
+            s0 = subgroup.mma(k3_t, tile[f16, 16, 16].load(smem_qd[..], 1728, 36), s0);
+            s1 = subgroup.mma(k3_t, tile[f16, 16, 16].load(smem_qd[..], 1744, 36), s1);
+            s0.store(mut smem_s[..], sg_s, 32);
+            s1.store(mut smem_s[..], sg_s + 16, 32);
+        }
+        workgroup.barrier();
+
+        // 2. Load dO^T [64 x 36] -> dP^T = V @ dO^T
+        let vd0 = f16x4.load(dout, g0);
+        let vd1 = f16x4.load(dout, g0 + row8);
+        let vd2 = f16x4.load(dout, g0 + row8 * 2);
+        let vd3 = f16x4.load(dout, g0 + row8 * 3);
+        smem_qd[sk0] = vd0.x; smem_qd[sk1] = vd0.y; smem_qd[sk2] = vd0.z; smem_qd[sk3] = vd0.w;
+        smem_qd[sk0 + 8] = vd1.x; smem_qd[sk1 + 8] = vd1.y; smem_qd[sk2 + 8] = vd1.z; smem_qd[sk3 + 8] = vd1.w;
+        smem_qd[sk0 + 16] = vd2.x; smem_qd[sk1 + 16] = vd2.y; smem_qd[sk2 + 16] = vd2.z; smem_qd[sk3 + 16] = vd2.w;
+        smem_qd[sk0 + 24] = vd3.x; smem_qd[sk1 + 24] = vd3.y; smem_qd[sk2 + 24] = vd3.z; smem_qd[sk3 + 24] = vd3.w;
+        workgroup.barrier();
+
+        if (sg_active) {
+            var dp0 = tile[f32, 16, 16].zero();
+            var dp1 = tile[f32, 16, 16].zero();
+            dp0 = subgroup.mma(v0_t, tile[f16, 16, 16].load(smem_qd[..], 0, 36), dp0);
+            dp1 = subgroup.mma(v0_t, tile[f16, 16, 16].load(smem_qd[..], 16, 36), dp1);
+            dp0 = subgroup.mma(v1_t, tile[f16, 16, 16].load(smem_qd[..], 576, 36), dp0);
+            dp1 = subgroup.mma(v1_t, tile[f16, 16, 16].load(smem_qd[..], 592, 36), dp1);
+            dp0 = subgroup.mma(v2_t, tile[f16, 16, 16].load(smem_qd[..], 1152, 36), dp0);
+            dp1 = subgroup.mma(v2_t, tile[f16, 16, 16].load(smem_qd[..], 1168, 36), dp1);
+            dp0 = subgroup.mma(v3_t, tile[f16, 16, 16].load(smem_qd[..], 1728, 36), dp0);
+            dp1 = subgroup.mma(v3_t, tile[f16, 16, 16].load(smem_qd[..], 1744, 36), dp1);
+            dp0.store(mut smem_dp[..], sg_s, 32);
+            dp1.store(mut smem_dp[..], sg_s + 16, 32);
+        }
+        workgroup.barrier();
+
+        // 3. Store dO [32 x 72] row-major (already in registers!) AND form P^T [16 x 32]
+        // Also overwrite smem_dp with dS^T (float) so we don't recompute exp()!
+        vd0.store(mut smem_qd[..], sv0);
+        vd1.store(mut smem_qd[..], sv0 + 576);
+        vd2.store(mut smem_qd[..], sv0 + 1152);
+        vd3.store(mut smem_qd[..], sv0 + 1728);
+
+        if (sg_active) {
+            let c_start = h_lane * 16;
+            let rbase = sg_s + r_lane * 32 + c_start;
+            for (c in 0..16) {
+                let cu = c as usize;
+                let qc = c_start + cu;
+                if (q0 + qc >= kr) {
+                    let p = math.exp[f32](smem_s[rbase + cu] * scale - smem_lse[qc]);
+                    smem_p[rbase + cu] = p as f16;
+                    smem_dp[rbase + cu] = p * (smem_dp[rbase + cu] - smem_d[qc]) * scale;
+                } else {
+                    smem_p[rbase + cu] = 0.0 as f16;
+                    smem_dp[rbase + cu] = 0.0;
+                }
+            }
+        }
+        workgroup.barrier();
+
+        // 4. dV += P^T @ dO
+        if (sg_active) {
+            let pt0 = tile[f16, 16, 16].load(smem_p[..], sg_s, 32);
+            let pt1 = tile[f16, 16, 16].load(smem_p[..], sg_s + 16, 32);
+            dv0 = subgroup.mma(pt0, tile[f16, 16, 16].load(smem_qd[..], 0, 72), dv0);
+            dv1 = subgroup.mma(pt0, tile[f16, 16, 16].load(smem_qd[..], 16, 72), dv1);
+            dv2 = subgroup.mma(pt0, tile[f16, 16, 16].load(smem_qd[..], 32, 72), dv2);
+            dv3 = subgroup.mma(pt0, tile[f16, 16, 16].load(smem_qd[..], 48, 72), dv3);
+
+            dv0 = subgroup.mma(pt1, tile[f16, 16, 16].load(smem_qd[..], 1152, 72), dv0);
+            dv1 = subgroup.mma(pt1, tile[f16, 16, 16].load(smem_qd[..], 1168, 72), dv1);
+            dv2 = subgroup.mma(pt1, tile[f16, 16, 16].load(smem_qd[..], 1184, 72), dv2);
+            dv3 = subgroup.mma(pt1, tile[f16, 16, 16].load(smem_qd[..], 1200, 72), dv3);
+        }
+        workgroup.barrier();
+
+        // 5. Store Q [32 x 72] row-major (already in registers!) AND cast dS^T -> smem_p
+        vq0.store(mut smem_qd[..], sv0);
+        vq1.store(mut smem_qd[..], sv0 + 576);
+        vq2.store(mut smem_qd[..], sv0 + 1152);
+        vq3.store(mut smem_qd[..], sv0 + 1728);
+
+        if (sg_active) {
+            let c_start = h_lane * 16;
+            let rbase = sg_s + r_lane * 32 + c_start;
+            for (c in 0..16) {
+                let cu = c as usize;
+                smem_p[rbase + cu] = smem_dp[rbase + cu] as f16;
+            }
+        }
+        workgroup.barrier();
+
+        // 6. dK += dS^T @ Q
+        if (sg_active) {
+            let dst0 = tile[f16, 16, 16].load(smem_p[..], sg_s, 32);
+            let dst1 = tile[f16, 16, 16].load(smem_p[..], sg_s + 16, 32);
+            dk0 = subgroup.mma(dst0, tile[f16, 16, 16].load(smem_qd[..], 0, 72), dk0);
+            dk1 = subgroup.mma(dst0, tile[f16, 16, 16].load(smem_qd[..], 16, 72), dk1);
+            dk2 = subgroup.mma(dst0, tile[f16, 16, 16].load(smem_qd[..], 32, 72), dk2);
+            dk3 = subgroup.mma(dst0, tile[f16, 16, 16].load(smem_qd[..], 48, 72), dk3);
+
+            dk0 = subgroup.mma(dst1, tile[f16, 16, 16].load(smem_qd[..], 1152, 72), dk0);
+            dk1 = subgroup.mma(dst1, tile[f16, 16, 16].load(smem_qd[..], 1168, 72), dk1);
+            dk2 = subgroup.mma(dst1, tile[f16, 16, 16].load(smem_qd[..], 1184, 72), dk2);
+            dk3 = subgroup.mma(dst1, tile[f16, 16, 16].load(smem_qd[..], 1200, 72), dk3);
+        }
+        workgroup.barrier();
+        q0 += 32;
+    }
+
+    dk0.cast_f16().store(mut dk, k_base, d_model);
+    dk1.cast_f16().store(mut dk, k_base + 16, d_model);
+    dk2.cast_f16().store(mut dk, k_base + 32, d_model);
+    dk3.cast_f16().store(mut dk, k_base + 48, d_model);
+
+    dv0.cast_f16().store(mut dv, k_base, d_model);
+    dv1.cast_f16().store(mut dv, k_base + 16, d_model);
+    dv2.cast_f16().store(mut dv, k_base + 32, d_model);
+    dv3.cast_f16().store(mut dv, k_base + 48, d_model);
+}
