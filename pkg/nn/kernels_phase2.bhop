@@ -1,0 +1,537 @@
+// Phase-2 generalizing speedrun kernels:
+//   1. Fused Linear + ReLU^2 (`nn_gemm_nn_f16_wg64_relu2`, `nn_gemm_nn_f16_general_relu2`)
+//      and activation-free backward (`du = dy * 2 * sqrt(y)`).
+//   2. Parameter-free per-head QK-RMSNorm (`nn_qk_rmsnorm_{fwd,bwd}{,_f16}`).
+//   3. Numerically-stable `tanh` helper for fused cross-entropy logit soft-capping.
+
+import "std/math";
+
+const P2_WG: usize = 128;
+
+// Numerically-stable tanh(x) safe for all finite x without exp overflow.
+kernel fn p2_tanh(x: f32) f32 {
+    if (x >= 0.0) {
+        let e = math.exp[f32](-2.0 * x);
+        return (1.0 - e) / (1.0 + e);
+    }
+    let e = math.exp[f32](2.0 * x);
+    return (e - 1.0) / (e + 1.0);
+}
+
+// ============================================================================
+// 1. Fused Linear + ReLU^2 (FP16 Steel SRAM GEMM + General + Backward + CPU)
+// ============================================================================
+
+/// Steel SRAM FP16 GEMM with fused `ReLU^2` epilogue: `C = max(0, A @ B)^2`.
+/// Applies `ReLU^2` in FP32 inside `@workgroup` staging before casting to `f16`
+/// (zero extra global memory round-trip, zero pre-activation buffer needed).
+/// Requires `m % 64 == 0`, `n % 64 == 0`, `k % 32 == 0`.
+/// Launch: groups = (n / 64, m / 64, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_gemm_nn_f16_wg64_relu2(
+    a: []f16, b: []f16, c: []mut f16,
+    m: usize, n: usize, k: usize,
+) {
+    @workgroup var sa: [2560]f16; // 64 x 40
+    @workgroup var sb: [2304]f16; // 32 x 72
+    @workgroup var sc: [1024]f32; // 4 simdgroups x 16x16 staging for FP32 ReLU^2 epilogue
+    let br = workgroup.id_y() * 64;
+    let bc = workgroup.id_x() * 64;
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane() as usize;
+    let sgr = (sg >> 1) * 32;
+    let sgc = (sg & 1) * 32;
+    let out_r = br + sgr;
+    let out_c = bc + sgc;
+
+    let ar0 = tid >> 3;
+    let ac = (tid & 7) << 2;
+    let sa0 = ar0 * 40 + ac;
+    var ga0 = (br + ar0) * k + ac;
+    let a_r16 = 16 * k;
+
+    let br0 = tid >> 4;
+    let bc0 = (tid & 15) << 2;
+    let sb0 = br0 * 72 + bc0;
+    var gb0 = br0 * n + bc + bc0;
+    let b_r8 = 8 * n;
+    let b_r32 = 32 * n;
+
+    let sgr0 = sgr * 40;
+    let sgr1 = (sgr + 16) * 40;
+    let sgc1 = sgc + 16;
+
+    var c00 = tile[f32, 16, 16].zero();
+    var c01 = tile[f32, 16, 16].zero();
+    var c10 = tile[f32, 16, 16].zero();
+    var c11 = tile[f32, 16, 16].zero();
+
+    var kk: usize = 0;
+    while (kk < k) {
+        let va0 = f16x4.load(a, ga0);
+        let va1 = f16x4.load(a, ga0 + a_r16);
+        let va2 = f16x4.load(a, ga0 + a_r16 * 2);
+        let va3 = f16x4.load(a, ga0 + a_r16 * 3);
+        let vb0 = f16x4.load(b, gb0);
+        let vb1 = f16x4.load(b, gb0 + b_r8);
+        let vb2 = f16x4.load(b, gb0 + b_r8 * 2);
+        let vb3 = f16x4.load(b, gb0 + b_r8 * 3);
+        va0.store(mut sa[..], sa0);
+        va1.store(mut sa[..], sa0 + 640);
+        va2.store(mut sa[..], sa0 + 1280);
+        va3.store(mut sa[..], sa0 + 1920);
+        vb0.store(mut sb[..], sb0);
+        vb1.store(mut sb[..], sb0 + 576);
+        vb2.store(mut sb[..], sb0 + 1152);
+        vb3.store(mut sb[..], sb0 + 1728);
+        ga0 += 32;
+        gb0 += b_r32;
+        workgroup.barrier();
+
+        let a0_0 = tile[f16, 16, 16].load(sa[..], sgr0, 40);
+        let a1_0 = tile[f16, 16, 16].load(sa[..], sgr1, 40);
+        let b0_0 = tile[f16, 16, 16].load(sb[..], sgc, 72);
+        let b1_0 = tile[f16, 16, 16].load(sb[..], sgc1, 72);
+        c00 = subgroup.mma(a0_0, b0_0, c00); c01 = subgroup.mma(a0_0, b1_0, c01);
+        c10 = subgroup.mma(a1_0, b0_0, c10); c11 = subgroup.mma(a1_0, b1_0, c11);
+
+        let a0_1 = tile[f16, 16, 16].load(sa[..], sgr0 + 16, 40);
+        let a1_1 = tile[f16, 16, 16].load(sa[..], sgr1 + 16, 40);
+        let b0_1 = tile[f16, 16, 16].load(sb[..], 1152 + sgc, 72);
+        let b1_1 = tile[f16, 16, 16].load(sb[..], 1152 + sgc1, 72);
+        c00 = subgroup.mma(a0_1, b0_1, c00); c01 = subgroup.mma(a0_1, b1_1, c01);
+        c10 = subgroup.mma(a1_1, b0_1, c10); c11 = subgroup.mma(a1_1, b1_1, c11);
+
+        workgroup.barrier();
+        kk += 32;
+    }
+
+    // Fused FP32 ReLU^2 epilogue via 4x 16x16 staging tiles (coalesced stores).
+    let sg_sc = sg * 256;
+    let lr = lane >> 2;      // 0..7
+    let lc = (lane & 3) * 4; // 0, 4, 8, 12
+
+    // Tile c00
+    c00.store(mut sc[..], sg_sc, 16);
+    workgroup.barrier();
+    for (p in 0..2) {
+        let rr = lr + (p as usize) * 8;
+        let sb_i = sg_sc + rr * 16 + lc;
+        let gb_i = (out_r + rr) * n + out_c + lc;
+        for (q in 0..4) {
+            let qu = q as usize;
+            let v = sc[sb_i + qu];
+            let r = if (v > 0.0) v else 0.0;
+            c[gb_i + qu] = (r * r) as f16;
+        }
+    }
+    workgroup.barrier();
+
+    // Tile c01
+    c01.store(mut sc[..], sg_sc, 16);
+    workgroup.barrier();
+    for (p in 0..2) {
+        let rr = lr + (p as usize) * 8;
+        let sb_i = sg_sc + rr * 16 + lc;
+        let gb_i = (out_r + rr) * n + out_c + 16 + lc;
+        for (q in 0..4) {
+            let qu = q as usize;
+            let v = sc[sb_i + qu];
+            let r = if (v > 0.0) v else 0.0;
+            c[gb_i + qu] = (r * r) as f16;
+        }
+    }
+    workgroup.barrier();
+
+    // Tile c10
+    c10.store(mut sc[..], sg_sc, 16);
+    workgroup.barrier();
+    for (p in 0..2) {
+        let rr = lr + (p as usize) * 8;
+        let sb_i = sg_sc + rr * 16 + lc;
+        let gb_i = (out_r + 16 + rr) * n + out_c + lc;
+        for (q in 0..4) {
+            let qu = q as usize;
+            let v = sc[sb_i + qu];
+            let r = if (v > 0.0) v else 0.0;
+            c[gb_i + qu] = (r * r) as f16;
+        }
+    }
+    workgroup.barrier();
+
+    // Tile c11
+    c11.store(mut sc[..], sg_sc, 16);
+    workgroup.barrier();
+    for (p in 0..2) {
+        let rr = lr + (p as usize) * 8;
+        let sb_i = sg_sc + rr * 16 + lc;
+        let gb_i = (out_r + 16 + rr) * n + out_c + 16 + lc;
+        for (q in 0..4) {
+            let qu = q as usize;
+            let v = sc[sb_i + qu];
+            let r = if (v > 0.0) v else 0.0;
+            c[gb_i + qu] = (r * r) as f16;
+        }
+    }
+}
+
+/// General-size FP16 GEMM with fused `ReLU^2` epilogue: `C = max(0, A @ B)^2`.
+/// Launch: groups = ((n + 15) / 16, (m + 15) / 16, 1), workgroup = (256, 1, 1).
+@device(metal)
+@workgroup_size(256, 8)
+pub kernel fn nn_gemm_nn_f16_general_relu2(
+    a: []f16, b: []f16, c: []mut f16,
+    m: usize, n: usize, k: usize,
+) {
+    let tid = workgroup.local_index();
+    let row = workgroup.id_y() * 16 + (tid >> 4);
+    let col = workgroup.id_x() * 16 + (tid & 15);
+    if (row >= m || col >= n) { return; }
+    var acc: f32 = 0.0;
+    for (kk in 0..k) {
+        acc += (a[row * k + kk] as f32) * (b[kk * n + col] as f32);
+    }
+    let r = if (acc > 0.0) acc else 0.0;
+    c[row * n + col] = (r * r) as f16;
+}
+
+/// FP32 `ReLU^2` forward in-place: `x[i] = max(0, x[i])^2`.
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_relu2_fwd(x: []mut f32, n: usize) {
+    let i = workgroup.id_x() * P2_WG + workgroup.local_index();
+    if (i < n) {
+        let v = x[i];
+        let r = if (v > 0.0) v else 0.0;
+        x[i] = r * r;
+    }
+}
+
+/// FP32 `ReLU^2` backward from post-activation `y = max(0, x)^2`: `dx = dy * 2 * sqrt(y)`.
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_relu2_bwd(dy: []f32, y: []f32, dx: []mut f32, n: usize) {
+    let i = workgroup.id_x() * P2_WG + workgroup.local_index();
+    if (i < n) {
+        let yv = y[i];
+        dx[i] = if (yv > 0.0) (dy[i] * 2.0 * math.sqrt[f32](yv)) else 0.0;
+    }
+}
+
+/// FP16 `ReLU^2` backward from post-activation `y = max(0, x)^2`: `dx = dy * 2 * sqrt(y)`.
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_relu2_bwd_f16(dy: []f16, y: []f16, dx: []mut f16, n: usize) {
+    let i = workgroup.id_x() * P2_WG + workgroup.local_index();
+    if (i < n) {
+        let yv = y[i] as f32;
+        let g = if (yv > 0.0) ((dy[i] as f32) * 2.0 * math.sqrt[f32](yv)) else 0.0;
+        dx[i] = g as f16;
+    }
+}
+
+pub fn cpu_relu2_fwd(x: []mut f32, n: usize) {
+    for (i in 0..n) {
+        let v = x[i];
+        let r = if (v > 0.0) v else 0.0;
+        x[i] = r * r;
+    }
+}
+
+pub fn cpu_relu2_bwd(dy: []f32, y: []f32, dx: []mut f32, n: usize) {
+    for (i in 0..n) {
+        let yv = y[i];
+        dx[i] = if (yv > 0.0) (dy[i] * 2.0 * math.sqrt[f32](yv)) else 0.0;
+    }
+}
+
+pub fn cpu_relu2_fwd_f16(x: []mut f16, n: usize) {
+    for (i in 0..n) {
+        let v = x[i] as f32;
+        let r = if (v > 0.0) v else 0.0;
+        x[i] = (r * r) as f16;
+    }
+}
+
+pub fn cpu_gemm_nn_f16_relu2(a: []f16, b: []f16, c: []mut f16, m: usize, n: usize, k: usize) {
+    for (i in 0..m) {
+        for (j in 0..n) {
+            var acc: f32 = 0.0;
+            for (kk in 0..k) {
+                acc += (a[i * k + kk] as f32) * (b[kk * n + j] as f32);
+            }
+            let r = if (acc > 0.0) acc else 0.0;
+            c[i * n + j] = (r * r) as f16;
+        }
+    }
+}
+
+pub fn cpu_relu2_bwd_f16(dy: []f16, y: []f16, dx: []mut f16, n: usize) {
+    for (i in 0..n) {
+        let yv = y[i] as f32;
+        let g = if (yv > 0.0) ((dy[i] as f32) * 2.0 * math.sqrt[f32](yv)) else 0.0;
+        dx[i] = g as f16;
+    }
+}
+
+// ============================================================================
+// 2. Parameter-Free Per-Head QK-RMSNorm (In-Place Forward & Backward, FP32 + FP16)
+// ============================================================================
+
+/// Fused in-place per-head QK-RMSNorm forward (FP32): normalizes `q` and `k`
+/// across `hd` and saves `inv_rms_q`, `inv_rms_k` (length `B * T * H`).
+/// Launch: groups = (B * T * H, 1, 1), workgroup = (32, 1, 1).
+@device(metal)
+@workgroup_size(32, 1)
+pub kernel fn nn_qk_rmsnorm_fwd(
+    q: []mut f32, k: []mut f32,
+    inv_rms_q: []mut f32, inv_rms_k: []mut f32,
+    bth: usize, hd: usize, eps: f32,
+) {
+    let idx = workgroup.id_x();
+    if (idx >= bth) { return; }
+    let lane = workgroup.local_index();
+    let base = idx * hd;
+
+    var sq_q: f32 = 0.0;
+    var sq_k: f32 = 0.0;
+    var j = lane;
+    while (j < hd) {
+        let qv = q[base + j];
+        let kv = k[base + j];
+        sq_q += qv * qv;
+        sq_k += kv * kv;
+        j += 32;
+    }
+    let iq = 1.0 / math.sqrt[f32](workgroup.sum(sq_q) / (hd as f32) + eps);
+    let ik = 1.0 / math.sqrt[f32](workgroup.sum(sq_k) / (hd as f32) + eps);
+    if (lane == 0) {
+        inv_rms_q[idx] = iq;
+        inv_rms_k[idx] = ik;
+    }
+    j = lane;
+    while (j < hd) {
+        q[base + j] = q[base + j] * iq;
+        k[base + j] = k[base + j] * ik;
+        j += 32;
+    }
+}
+
+/// Fused in-place per-head QK-RMSNorm backward (FP32).
+/// Given normalized `q_norm`, `k_norm` and upstream `dq`, `dk`, overwrites `dq`, `dk`
+/// with gradients w.r.t. pre-norm Q/K:
+///   `dq_in = inv_rms_q * (dq - q_norm * mean(dq * q_norm))`
+/// Launch: groups = (B * T * H, 1, 1), workgroup = (32, 1, 1).
+@device(metal)
+@workgroup_size(32, 1)
+pub kernel fn nn_qk_rmsnorm_bwd(
+    q_norm: []f32, k_norm: []f32,
+    inv_rms_q: []f32, inv_rms_k: []f32,
+    dq: []mut f32, dk: []mut f32,
+    bth: usize, hd: usize,
+) {
+    let idx = workgroup.id_x();
+    if (idx >= bth) { return; }
+    let lane = workgroup.local_index();
+    let base = idx * hd;
+
+    var dot_q: f32 = 0.0;
+    var dot_k: f32 = 0.0;
+    var j = lane;
+    while (j < hd) {
+        dot_q += dq[base + j] * q_norm[base + j];
+        dot_k += dk[base + j] * k_norm[base + j];
+        j += 32;
+    }
+    let mq = workgroup.sum(dot_q) / (hd as f32);
+    let mk = workgroup.sum(dot_k) / (hd as f32);
+    let iq = inv_rms_q[idx];
+    let ik = inv_rms_k[idx];
+    j = lane;
+    while (j < hd) {
+        dq[base + j] = iq * (dq[base + j] - q_norm[base + j] * mq);
+        dk[base + j] = ik * (dk[base + j] - k_norm[base + j] * mk);
+        j += 32;
+    }
+}
+
+/// Fused in-place per-head QK-RMSNorm forward (FP16).
+/// Launch: groups = (B * T * H, 1, 1), workgroup = (32, 1, 1).
+@device(metal)
+@workgroup_size(32, 1)
+pub kernel fn nn_qk_rmsnorm_fwd_f16(
+    q: []mut f16, k: []mut f16,
+    inv_rms_q: []mut f32, inv_rms_k: []mut f32,
+    bth: usize, hd: usize, eps: f32,
+) {
+    let idx = workgroup.id_x();
+    if (idx >= bth) { return; }
+    let lane = workgroup.local_index();
+    let base = idx * hd;
+
+    var sq_q: f32 = 0.0;
+    var sq_k: f32 = 0.0;
+    var j = lane;
+    while (j < hd) {
+        let qv = q[base + j] as f32;
+        let kv = k[base + j] as f32;
+        sq_q += qv * qv;
+        sq_k += kv * kv;
+        j += 32;
+    }
+    let iq = 1.0 / math.sqrt[f32](workgroup.sum(sq_q) / (hd as f32) + eps);
+    let ik = 1.0 / math.sqrt[f32](workgroup.sum(sq_k) / (hd as f32) + eps);
+    if (lane == 0) {
+        inv_rms_q[idx] = iq;
+        inv_rms_k[idx] = ik;
+    }
+    j = lane;
+    while (j < hd) {
+        q[base + j] = ((q[base + j] as f32) * iq) as f16;
+        k[base + j] = ((k[base + j] as f32) * ik) as f16;
+        j += 32;
+    }
+}
+
+/// Fused in-place per-head QK-RMSNorm backward (FP16).
+/// Launch: groups = (B * T * H, 1, 1), workgroup = (32, 1, 1).
+@device(metal)
+@workgroup_size(32, 1)
+pub kernel fn nn_qk_rmsnorm_bwd_f16(
+    q_norm: []f16, k_norm: []f16,
+    inv_rms_q: []f32, inv_rms_k: []f32,
+    dq: []mut f16, dk: []mut f16,
+    bth: usize, hd: usize,
+) {
+    let idx = workgroup.id_x();
+    if (idx >= bth) { return; }
+    let lane = workgroup.local_index();
+    let base = idx * hd;
+
+    var dot_q: f32 = 0.0;
+    var dot_k: f32 = 0.0;
+    var j = lane;
+    while (j < hd) {
+        dot_q += (dq[base + j] as f32) * (q_norm[base + j] as f32);
+        dot_k += (dk[base + j] as f32) * (k_norm[base + j] as f32);
+        j += 32;
+    }
+    let mq = workgroup.sum(dot_q) / (hd as f32);
+    let mk = workgroup.sum(dot_k) / (hd as f32);
+    let iq = inv_rms_q[idx];
+    let ik = inv_rms_k[idx];
+    j = lane;
+    while (j < hd) {
+        let qn = q_norm[base + j] as f32;
+        let kn = k_norm[base + j] as f32;
+        dq[base + j] = (iq * ((dq[base + j] as f32) - qn * mq)) as f16;
+        dk[base + j] = (ik * ((dk[base + j] as f32) - kn * mk)) as f16;
+        j += 32;
+    }
+}
+
+pub fn cpu_qk_rmsnorm_fwd(
+    q: []mut f32, k: []mut f32,
+    inv_rms_q: []mut f32, inv_rms_k: []mut f32,
+    bth: usize, hd: usize, eps: f32,
+) {
+    for (idx in 0..bth) {
+        let base = idx * hd;
+        var sq_q: f32 = 0.0;
+        var sq_k: f32 = 0.0;
+        for (j in 0..hd) {
+            let qv = q[base + j];
+            let kv = k[base + j];
+            sq_q += qv * qv;
+            sq_k += kv * kv;
+        }
+        let iq = 1.0 / math.sqrt[f32](sq_q / (hd as f32) + eps);
+        let ik = 1.0 / math.sqrt[f32](sq_k / (hd as f32) + eps);
+        inv_rms_q[idx] = iq;
+        inv_rms_k[idx] = ik;
+        for (j in 0..hd) {
+            q[base + j] = q[base + j] * iq;
+            k[base + j] = k[base + j] * ik;
+        }
+    }
+}
+
+pub fn cpu_qk_rmsnorm_bwd(
+    q_norm: []f32, k_norm: []f32,
+    inv_rms_q: []f32, inv_rms_k: []f32,
+    dq: []mut f32, dk: []mut f32,
+    bth: usize, hd: usize,
+) {
+    for (idx in 0..bth) {
+        let base = idx * hd;
+        var dot_q: f32 = 0.0;
+        var dot_k: f32 = 0.0;
+        for (j in 0..hd) {
+            dot_q += dq[base + j] * q_norm[base + j];
+            dot_k += dk[base + j] * k_norm[base + j];
+        }
+        let mq = dot_q / (hd as f32);
+        let mk = dot_k / (hd as f32);
+        let iq = inv_rms_q[idx];
+        let ik = inv_rms_k[idx];
+        for (j in 0..hd) {
+            dq[base + j] = iq * (dq[base + j] - q_norm[base + j] * mq);
+            dk[base + j] = ik * (dk[base + j] - k_norm[base + j] * mk);
+        }
+    }
+}
+
+pub fn cpu_qk_rmsnorm_fwd_f16(
+    q: []mut f16, k: []mut f16,
+    inv_rms_q: []mut f32, inv_rms_k: []mut f32,
+    bth: usize, hd: usize, eps: f32,
+) {
+    for (idx in 0..bth) {
+        let base = idx * hd;
+        var sq_q: f32 = 0.0;
+        var sq_k: f32 = 0.0;
+        for (j in 0..hd) {
+            let qv = q[base + j] as f32;
+            let kv = k[base + j] as f32;
+            sq_q += qv * qv;
+            sq_k += kv * kv;
+        }
+        let iq = 1.0 / math.sqrt[f32](sq_q / (hd as f32) + eps);
+        let ik = 1.0 / math.sqrt[f32](sq_k / (hd as f32) + eps);
+        inv_rms_q[idx] = iq;
+        inv_rms_k[idx] = ik;
+        for (j in 0..hd) {
+            q[base + j] = ((q[base + j] as f32) * iq) as f16;
+            k[base + j] = ((k[base + j] as f32) * ik) as f16;
+        }
+    }
+}
+
+pub fn cpu_qk_rmsnorm_bwd_f16(
+    q_norm: []f16, k_norm: []f16,
+    inv_rms_q: []f32, inv_rms_k: []f32,
+    dq: []mut f16, dk: []mut f16,
+    bth: usize, hd: usize,
+) {
+    for (idx in 0..bth) {
+        let base = idx * hd;
+        var dot_q: f32 = 0.0;
+        var dot_k: f32 = 0.0;
+        for (j in 0..hd) {
+            dot_q += (dq[base + j] as f32) * (q_norm[base + j] as f32);
+            dot_k += (dk[base + j] as f32) * (k_norm[base + j] as f32);
+        }
+        let mq = dot_q / (hd as f32);
+        let mk = dot_k / (hd as f32);
+        let iq = inv_rms_q[idx];
+        let ik = inv_rms_k[idx];
+        for (j in 0..hd) {
+            let qn = q_norm[base + j] as f32;
+            let kn = k_norm[base + j] as f32;
+            dq[base + j] = (iq * ((dq[base + j] as f32) - qn * mq)) as f16;
+            dk[base + j] = (ik * ((dk[base + j] as f32) - kn * mk)) as f16;
+        }
+    }
+}

@@ -39,6 +39,8 @@ struct CpuF16LayerActs {
     inv_rms_attn: List[f32];
     q_rot: List[f16];
     k_rot: List[f16];
+    inv_rms_q: List[f32];
+    inv_rms_k: List[f32];
     v_proj: List[f16];
     attn_out: List[f16];
     lse: List[f32];
@@ -56,6 +58,8 @@ struct GpuF16LayerActs {
     inv_rms_attn: gpu.Buffer[f32];
     q_rot: gpu.Buffer[f16];
     k_rot: gpu.Buffer[f16];
+    inv_rms_q: gpu.Buffer[f32];
+    inv_rms_k: gpu.Buffer[f32];
     v_proj: gpu.Buffer[f16];
     attn_out: gpu.Buffer[f16];
     lse: gpu.Buffer[f32];
@@ -170,13 +174,28 @@ fn nn_gpu_f16_ready() bool {
         gpu.has_kernel("nn_adamw_step_amp");
 }
 
-fn param_uses_f16_working_copy(idx: usize, n_layers: usize) bool {
+fn param_uses_f16_working_copy(idx: usize, n_layers: usize, is_relu2: bool) bool {
     if (idx == 0) { return false; } // tok_emb stays FP32
     let nf_idx = 1 + 9 * n_layers;
     if (idx == nf_idx) { return false; } // norm_final stays FP32
     if (idx == nf_idx + 1) { return true; } // lm_head uses FP16
     let off = (idx - 1) % 9;
+    if (is_relu2 && off == 6) { return false; } // unused w_gate slot in ReLU2 mode
     return off != 0 && off != 5; // norm_attn (0) and norm_ffn (5) stay FP32
+}
+
+fn encode_gemm_f16_relu2(
+    batch: mut gpu.Batch,
+    a: gpu.Buffer[f16], b: gpu.Buffer[f16], c: mut gpu.Buffer[f16],
+    m: usize, n: usize, k: usize,
+) {
+    if (m >= 64 && n >= 64 && k >= 32 && (m % 64) == 0 && (n % 64) == 0 && (k % 32) == 0) {
+        let g = [3]u32{ (n / 64) as u32, (m / 64) as u32, 1 };
+        dispatch(mut batch, nn_gemm_nn_f16_wg64_relu2, g, [3]u32{ 128, 1, 1 }, a, b, mut c, m, n, k);
+    } else {
+        let g = [3]u32{ ((n + 15) / 16) as u32, ((m + 15) / 16) as u32, 1 };
+        dispatch(mut batch, nn_gemm_nn_f16_general_relu2, g, [3]u32{ 256, 1, 1 }, a, b, mut c, m, n, k);
+    }
 }
 
 fn encode_gemm_f16(
@@ -270,11 +289,12 @@ fn open_gpu_f16_state(
     var max_muon_elem: usize = 1;
     var max_muon_r: usize = 1;
     var max_muon_cols: usize = 1;
+    let is_relu2 = cfg.ffn.eq(.ReLU2);
 
     for (i in 0..n_params) {
         let len = param_lens[i];
         let is_m = param_is_muon[i];
-        let use_f16 = param_uses_f16_working_copy(i, cfg.n_layers);
+        let use_f16 = param_uses_f16_working_copy(i, cfg.n_layers, is_relu2);
         has_f16.push(use_f16);
         let bp = sess.upload[f32](init_params[i][..]) catch (e) fail NnError.Device(fmt.str("{}", e));
         if (use_f16) {
@@ -321,6 +341,8 @@ fn open_gpu_f16_state(
         }
     }
 
+    let qk_cap: usize = if (cfg.qk_norm) bht else 1;
+    let swi_cap: usize = if (is_relu2) 1 else (bt * dff);
     var g_layers = List[GpuF16LayerActs].with_capacity(cfg.n_layers);
     for (_ in 0..cfg.n_layers) {
         g_layers.push(GpuF16LayerActs{
@@ -329,14 +351,16 @@ fn open_gpu_f16_state(
             inv_rms_attn = sess.alloc_zeros[f32](bt) catch (e) fail NnError.Device(fmt.str("{}", e)),
             q_rot = sess.alloc_zeros[f16](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
             k_rot = sess.alloc_zeros[f16](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            inv_rms_q = sess.alloc_zeros[f32](qk_cap) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            inv_rms_k = sess.alloc_zeros[f32](qk_cap) catch (e) fail NnError.Device(fmt.str("{}", e)),
             v_proj = sess.alloc_zeros[f16](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
             attn_out = sess.alloc_zeros[f16](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
             lse = sess.alloc_zeros[f32](bht) catch (e) fail NnError.Device(fmt.str("{}", e)),
             x_mid = sess.alloc_zeros[f16](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
             xn_ffn = sess.alloc_zeros[f16](bt * d) catch (e) fail NnError.Device(fmt.str("{}", e)),
             inv_rms_ffn = sess.alloc_zeros[f32](bt) catch (e) fail NnError.Device(fmt.str("{}", e)),
-            gate = sess.alloc_zeros[f16](bt * dff) catch (e) fail NnError.Device(fmt.str("{}", e)),
-            up = sess.alloc_zeros[f16](bt * dff) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            gate = sess.alloc_zeros[f16](swi_cap) catch (e) fail NnError.Device(fmt.str("{}", e)),
+            up = sess.alloc_zeros[f16](swi_cap) catch (e) fail NnError.Device(fmt.str("{}", e)),
             sw = sess.alloc_zeros[f16](bt * dff) catch (e) fail NnError.Device(fmt.str("{}", e)),
         });
     }
@@ -345,12 +369,13 @@ fn open_gpu_f16_state(
     for (i in 0..n_params) { total_partials += (param_lens[i] + NN_WG_SIZE - 1) / NN_WG_SIZE; }
 
     let half = hd / 2;
+    let inv_rs = if (cfg.rope_scale > 0.0) (1.0 / cfg.rope_scale) else 1.0;
     var h_rcos = List[f32].with_capacity(tcfg.seq_len * half);
     var h_rsin = List[f32].with_capacity(tcfg.seq_len * half);
     for (pos in 0..tcfg.seq_len) {
         for (pair in 0..half) {
             let exponent = (2.0 * (pair as f32)) / (hd as f32);
-            let angle = (pos as f32) / math.pow[f32](cfg.rope_theta, exponent);
+            let angle = ((pos as f32) * inv_rs) / math.pow[f32](cfg.rope_theta, exponent);
             h_rcos.push(math.cos[f32](angle));
             h_rsin.push(math.sin[f32](angle));
         }
@@ -431,10 +456,11 @@ fn open_cpu_f16_state(
     var c_vs = List[List[f32]].new();
     let opt8 = tcfg.adamw.state.eq(.Bit8);
     let use_muon = tcfg.optimizer.eq(.NorMuon);
+    let is_relu2 = cfg.ffn.eq(.ReLU2);
     for (i in 0..n_params) {
         let len = param_lens[i];
         let is_m = param_is_muon[i];
-        let use_f16 = param_uses_f16_working_copy(i, cfg.n_layers);
+        let use_f16 = param_uses_f16_working_copy(i, cfg.n_layers, is_relu2);
         has_f16.push(use_f16);
         if (use_f16) {
             var h16 = init_zeros_f16(len);
@@ -470,14 +496,18 @@ fn open_cpu_f16_state(
             }
         }
     }
+    let qk_cap: usize = if (cfg.qk_norm) bht else 1;
+    let swi_cap: usize = if (is_relu2) 1 else (bt * dff);
     var c_layers = List[CpuF16LayerActs].with_capacity(cfg.n_layers);
     for (_ in 0..cfg.n_layers) {
         c_layers.push(CpuF16LayerActs{
             x_in = init_zeros_f16(bt * d), xn_attn = init_zeros_f16(bt * d), inv_rms_attn = init_zeros(bt),
-            q_rot = init_zeros_f16(bt * d), k_rot = init_zeros_f16(bt * d), v_proj = init_zeros_f16(bt * d),
+            q_rot = init_zeros_f16(bt * d), k_rot = init_zeros_f16(bt * d),
+            inv_rms_q = init_zeros(qk_cap), inv_rms_k = init_zeros(qk_cap),
+            v_proj = init_zeros_f16(bt * d),
             attn_out = init_zeros_f16(bt * d), lse = init_zeros(bht), x_mid = init_zeros_f16(bt * d),
             xn_ffn = init_zeros_f16(bt * d), inv_rms_ffn = init_zeros(bt),
-            gate = init_zeros_f16(bt * dff), up = init_zeros_f16(bt * dff), sw = init_zeros_f16(bt * dff),
+            gate = init_zeros_f16(swi_cap), up = init_zeros_f16(swi_cap), sw = init_zeros_f16(bt * dff),
         });
     }
     return CpuF16State{
@@ -529,18 +559,24 @@ fn encode_gpu_f16_forward_backward(
         mut st.layers[li].q_rot, mut st.layers[li].k_rot,
         st.rope_cos, st.rope_sin, bsz, seq, h, hd, 0 as u32);
 
+        if (cfg.qk_norm) {
+            dispatch(mut batch, nn_qk_rmsnorm_fwd_f16, [3]u32{ bht as u32, 1, 1 }, [3]u32{ 32, 1, 1 },
+            mut st.layers[li].q_rot, mut st.layers[li].k_rot,
+            mut st.layers[li].inv_rms_q, mut st.layers[li].inv_rms_k, bht, hd, cfg.rms_eps);
+        }
+
         if ((seq % 32) == 0 && hd == 64) {
             dispatch(mut batch, nn_causal_attn_fwd_f16_mma, [3]u32{ (bsz * h * (seq >> 5)) as u32, 1, 1 }, [3]u32{ 64, 1, 1 },
             st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
-            mut st.layers[li].attn_out, mut st.layers[li].lse, bsz, seq, h);
-        } else if ((seq % 8) == 0 && hd <= 64) {
+            mut st.layers[li].attn_out, mut st.layers[li].lse, bsz, seq, h, cfg.attn_window);
+        } else if (cfg.attn_window == 0 && (seq % 8) == 0 && hd <= 64) {
             dispatch(mut batch, nn_causal_attn_fwd_f16_tiled, [3]u32{ (bsz * h * (seq >> 3)) as u32, 1, 1 }, wg,
             st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
             mut st.layers[li].attn_out, mut st.layers[li].lse, bsz, seq, h, hd);
         } else {
             dispatch(mut batch, nn_causal_attn_fwd_f16, [3]u32{ bht as u32, 1, 1 }, [3]u32{ 32, 1, 1 },
             st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
-            mut st.layers[li].attn_out, mut st.layers[li].lse, bsz, seq, h, hd);
+            mut st.layers[li].attn_out, mut st.layers[li].lse, bsz, seq, h, hd, cfg.attn_window);
         }
 
         encode_gemm_f16(mut batch, st.layers[li].attn_out, st.params_f16[pb + 4], mut st.dx_tmp, bt, d, d, 0);
@@ -550,10 +586,14 @@ fn encode_gpu_f16_forward_backward(
         mut st.layers[li].x_mid, mut st.layers[li].xn_ffn, mut st.layers[li].inv_rms_ffn,
         bt, d, cfg.rms_eps);
 
-        encode_gemm_f16(mut batch, st.layers[li].xn_ffn, st.params_f16[pb + 6], mut st.layers[li].gate, bt, dff, d, 0);
-        encode_gemm_f16(mut batch, st.layers[li].xn_ffn, st.params_f16[pb + 7], mut st.layers[li].up, bt, dff, d, 0);
-        dispatch(mut batch, nn_swiglu_fwd_f16, wg1d(bt * dff), wg,
-        st.layers[li].gate, st.layers[li].up, mut st.layers[li].sw, bt * dff);
+        if (cfg.ffn.eq(.ReLU2)) {
+            encode_gemm_f16_relu2(mut batch, st.layers[li].xn_ffn, st.params_f16[pb + 7], mut st.layers[li].sw, bt, dff, d);
+        } else {
+            encode_gemm_f16(mut batch, st.layers[li].xn_ffn, st.params_f16[pb + 6], mut st.layers[li].gate, bt, dff, d, 0);
+            encode_gemm_f16(mut batch, st.layers[li].xn_ffn, st.params_f16[pb + 7], mut st.layers[li].up, bt, dff, d, 0);
+            dispatch(mut batch, nn_swiglu_fwd_f16, wg1d(bt * dff), wg,
+            st.layers[li].gate, st.layers[li].up, mut st.layers[li].sw, bt * dff);
+        }
         encode_gemm_f16(mut batch, st.layers[li].sw, st.params_f16[pb + 8], mut st.dx_tmp, bt, d, dff, 0);
 
         if (li + 1 < nl) {
@@ -574,7 +614,7 @@ fn encode_gpu_f16_forward_backward(
 
     // 2. Fused Cross-Entropy (FP32 softmax + loss, scaled FP16 dlogits)
     dispatch(mut batch, nn_cross_entropy_fwd_bwd_f16, [3]u32{ bt as u32, 1, 1 }, wg,
-    st.logits, st.tokens_tgt, mut st.losses, mut st.dlogits, bt, v, loss_scale);
+    st.logits, st.tokens_tgt, mut st.losses, mut st.dlogits, bt, v, loss_scale, cfg.logit_softcap);
 
     // 3. Zero FP32 parameter gradients
     for (pi in 0..param_lens.len()) {
@@ -598,12 +638,19 @@ fn encode_gpu_f16_forward_backward(
         // FFN backward
         encode_linear_bwd_f16(mut batch, st.layers[li].sw, st.params_f16[pb + 8], st.dx,
         mut st.dsw, mut st.grads[pb + 8], bt, dff, d, 0);
-        dispatch(mut batch, nn_swiglu_bwd_f16, wg1d(bt * dff), wg,
-        st.dsw, st.layers[li].gate, st.layers[li].up, mut st.dgate, mut st.dup, bt * dff);
-        encode_linear_bwd_f16(mut batch, st.layers[li].xn_ffn, st.params_f16[pb + 6], st.dgate,
-        mut st.dx_tmp, mut st.grads[pb + 6], bt, d, dff, 0);
-        encode_linear_bwd_f16(mut batch, st.layers[li].xn_ffn, st.params_f16[pb + 7], st.dup,
-        mut st.dx_tmp, mut st.grads[pb + 7], bt, d, dff, 1);
+        if (cfg.ffn.eq(.ReLU2)) {
+            dispatch(mut batch, nn_relu2_bwd_f16, wg1d(bt * dff), wg,
+            st.dsw, st.layers[li].sw, mut st.dup, bt * dff);
+            encode_linear_bwd_f16(mut batch, st.layers[li].xn_ffn, st.params_f16[pb + 7], st.dup,
+            mut st.dx_tmp, mut st.grads[pb + 7], bt, d, dff, 0);
+        } else {
+            dispatch(mut batch, nn_swiglu_bwd_f16, wg1d(bt * dff), wg,
+            st.dsw, st.layers[li].gate, st.layers[li].up, mut st.dgate, mut st.dup, bt * dff);
+            encode_linear_bwd_f16(mut batch, st.layers[li].xn_ffn, st.params_f16[pb + 6], st.dgate,
+            mut st.dx_tmp, mut st.grads[pb + 6], bt, d, dff, 0);
+            encode_linear_bwd_f16(mut batch, st.layers[li].xn_ffn, st.params_f16[pb + 7], st.dup,
+            mut st.dx_tmp, mut st.grads[pb + 7], bt, d, dff, 1);
+        }
         dispatch(mut batch, nn_rmsnorm_bwd_dx_f16, [3]u32{ bt as u32, 1, 1 }, wg,
         st.layers[li].x_mid, st.params[pb + 5], st.dx_tmp, st.layers[li].inv_rms_ffn, mut st.dx, bt, d, 1 as u32);
         dispatch(mut batch, nn_rmsnorm_bwd_dw_f16, [3]u32{ ((d + 31) / 32) as u32, 1, 1 }, wg,
@@ -617,17 +664,21 @@ fn encode_gpu_f16_forward_backward(
         if ((seq % 32) == 0 && hd == 64) {
             dispatch(mut batch, nn_causal_attn_bwd_dq_f16_mma, [3]u32{ (bsz * h * (seq >> 5)) as u32, 1, 1 }, [3]u32{ 64, 1, 1 },
             st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
-            st.dx_tmp, st.layers[li].lse, st.d_buf, mut st.dq, bsz, seq, h);
+            st.dx_tmp, st.layers[li].lse, st.d_buf, mut st.dq, bsz, seq, h, cfg.attn_window);
             if ((seq % 64) == 0) {
                 dispatch(mut batch, nn_causal_attn_bwd_dkv_f16_mma, [3]u32{ (bsz * h * (seq >> 6)) as u32, 1, 1 }, wg,
                 st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
-                st.dx_tmp, st.layers[li].lse, st.d_buf, mut st.dk, mut st.dv, bsz, seq, h);
-            } else {
+                st.dx_tmp, st.layers[li].lse, st.d_buf, mut st.dk, mut st.dv, bsz, seq, h, cfg.attn_window);
+            } else if (cfg.attn_window == 0) {
                 dispatch(mut batch, nn_causal_attn_bwd_dkv_f16_tiled, [3]u32{ (bsz * h * (seq >> 3)) as u32, 1, 1 }, wg,
                 st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
                 st.dx_tmp, st.layers[li].lse, st.d_buf, mut st.dk, mut st.dv, bsz, seq, h, hd);
+            } else {
+                dispatch(mut batch, nn_causal_attn_bwd_dkv_f16, [3]u32{ bht as u32, 1, 1 }, [3]u32{ 32, 1, 1 },
+                st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
+                st.dx_tmp, st.layers[li].lse, st.d_buf, mut st.dk, mut st.dv, bsz, seq, h, hd, cfg.attn_window);
             }
-        } else if ((seq % 8) == 0 && hd <= 64) {
+        } else if (cfg.attn_window == 0 && (seq % 8) == 0 && hd <= 64) {
             let g_ab = [3]u32{ (bsz * h * (seq >> 3)) as u32, 1, 1 };
             dispatch(mut batch, nn_causal_attn_bwd_dq_f16_tiled, g_ab, wg,
             st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
@@ -638,10 +689,15 @@ fn encode_gpu_f16_forward_backward(
         } else {
             dispatch(mut batch, nn_causal_attn_bwd_dq_f16, [3]u32{ bht as u32, 1, 1 }, [3]u32{ 32, 1, 1 },
             st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
-            st.dx_tmp, st.layers[li].lse, st.d_buf, mut st.dq, bsz, seq, h, hd);
+            st.dx_tmp, st.layers[li].lse, st.d_buf, mut st.dq, bsz, seq, h, hd, cfg.attn_window);
             dispatch(mut batch, nn_causal_attn_bwd_dkv_f16, [3]u32{ bht as u32, 1, 1 }, [3]u32{ 32, 1, 1 },
             st.layers[li].q_rot, st.layers[li].k_rot, st.layers[li].v_proj,
-            st.dx_tmp, st.layers[li].lse, st.d_buf, mut st.dk, mut st.dv, bsz, seq, h, hd);
+            st.dx_tmp, st.layers[li].lse, st.d_buf, mut st.dk, mut st.dv, bsz, seq, h, hd, cfg.attn_window);
+        }
+        if (cfg.qk_norm) {
+            dispatch(mut batch, nn_qk_rmsnorm_bwd_f16, [3]u32{ bht as u32, 1, 1 }, [3]u32{ 32, 1, 1 },
+            st.layers[li].q_rot, st.layers[li].k_rot,
+            st.layers[li].inv_rms_q, st.layers[li].inv_rms_k, mut st.dq, mut st.dk, bht, hd);
         }
         dispatch(mut batch, nn_rope_qk_f16, wg1d(bht * (hd / 2)), wg,
         mut st.dq, mut st.dk, st.rope_cos, st.rope_sin, bsz, seq, h, hd, 1 as u32);
@@ -869,16 +925,24 @@ fn cpu_f16_forward_backward(
         cpu_gemm_nn_f16(st.layers[li].xn_attn[..], st.params_f16[pb + 1][..], mut st.layers[li].q_rot[..], bt, d, d, false);
         cpu_gemm_nn_f16(st.layers[li].xn_attn[..], st.params_f16[pb + 2][..], mut st.layers[li].k_rot[..], bt, d, d, false);
         cpu_gemm_nn_f16(st.layers[li].xn_attn[..], st.params_f16[pb + 3][..], mut st.layers[li].v_proj[..], bt, d, d, false);
-        cpu_rope_f16(mut st.layers[li].q_rot[..], bsz, seq, h, hd, cfg.rope_theta, false);
-        cpu_rope_f16(mut st.layers[li].k_rot[..], bsz, seq, h, hd, cfg.rope_theta, false);
-        cpu_causal_attn_fwd_f16(st.layers[li].q_rot[..], st.layers[li].k_rot[..], st.layers[li].v_proj[..], mut st.layers[li].attn_out[..], mut st.layers[li].lse[..], bsz, seq, h, hd);
+        cpu_rope_f16(mut st.layers[li].q_rot[..], bsz, seq, h, hd, cfg.rope_theta, cfg.rope_scale, false);
+        cpu_rope_f16(mut st.layers[li].k_rot[..], bsz, seq, h, hd, cfg.rope_theta, cfg.rope_scale, false);
+        if (cfg.qk_norm) {
+            cpu_qk_rmsnorm_fwd_f16(mut st.layers[li].q_rot[..], mut st.layers[li].k_rot[..],
+            mut st.layers[li].inv_rms_q[..], mut st.layers[li].inv_rms_k[..], bsz * seq * h, hd, cfg.rms_eps);
+        }
+        cpu_causal_attn_fwd_f16(st.layers[li].q_rot[..], st.layers[li].k_rot[..], st.layers[li].v_proj[..], mut st.layers[li].attn_out[..], mut st.layers[li].lse[..], bsz, seq, h, hd, cfg.attn_window);
         cpu_gemm_nn_f16(st.layers[li].attn_out[..], st.params_f16[pb + 4][..], mut st.dx_tmp[..], bt, d, d, false);
         for (i in 0..(bt * d)) { st.layers[li].x_mid[i] = ((st.layers[li].x_in[i] as f32) + (st.dx_tmp[i] as f32)) as f16; }
 
         cpu_rmsnorm_fwd_f16(st.layers[li].x_mid[..], st.params[pb + 5][..], mut st.layers[li].xn_ffn[..], mut st.layers[li].inv_rms_ffn[..], bt, d, cfg.rms_eps);
-        cpu_gemm_nn_f16(st.layers[li].xn_ffn[..], st.params_f16[pb + 6][..], mut st.layers[li].gate[..], bt, dff, d, false);
-        cpu_gemm_nn_f16(st.layers[li].xn_ffn[..], st.params_f16[pb + 7][..], mut st.layers[li].up[..], bt, dff, d, false);
-        cpu_swiglu_fwd_f16(st.layers[li].gate[..], st.layers[li].up[..], mut st.layers[li].sw[..]);
+        if (cfg.ffn.eq(.ReLU2)) {
+            cpu_gemm_nn_f16_relu2(st.layers[li].xn_ffn[..], st.params_f16[pb + 7][..], mut st.layers[li].sw[..], bt, dff, d);
+        } else {
+            cpu_gemm_nn_f16(st.layers[li].xn_ffn[..], st.params_f16[pb + 6][..], mut st.layers[li].gate[..], bt, dff, d, false);
+            cpu_gemm_nn_f16(st.layers[li].xn_ffn[..], st.params_f16[pb + 7][..], mut st.layers[li].up[..], bt, dff, d, false);
+            cpu_swiglu_fwd_f16(st.layers[li].gate[..], st.layers[li].up[..], mut st.layers[li].sw[..]);
+        }
         cpu_gemm_nn_f16(st.layers[li].sw[..], st.params_f16[pb + 8][..], mut st.dx_tmp[..], bt, d, dff, false);
         if (li + 1 < nl) {
             for (i in 0..(bt * d)) { st.layers[li + 1].x_in[i] = ((st.layers[li].x_mid[i] as f32) + (st.dx_tmp[i] as f32)) as f16; }
@@ -890,7 +954,7 @@ fn cpu_f16_forward_backward(
     let lm_idx = 2 + 9 * nl;
     cpu_rmsnorm_fwd_f16(st.x_final[..], st.params[nf_idx][..], mut st.xf_norm[..], mut st.inv_rms_final[..], bt, d, cfg.rms_eps);
     cpu_gemm_nn_f16(st.xf_norm[..], st.params_f16[lm_idx][..], mut st.logits[..], bt, v, d, false);
-    cpu_cross_entropy_fwd_bwd_f16(st.logits[..], target_ids, mut st.losses[..], mut st.dlogits[..], bt, v, loss_scale);
+    cpu_cross_entropy_fwd_bwd_f16(st.logits[..], target_ids, mut st.losses[..], mut st.dlogits[..], bt, v, loss_scale, cfg.logit_softcap);
 
     var sum_loss: f32 = 0.0;
     for (lv in st.losses) { sum_loss += lv; }
@@ -904,15 +968,24 @@ fn cpu_f16_forward_backward(
         let li = nl - 1 - rev;
         let pb = 1 + li * 9;
         cpu_linear_bwd_f16(st.layers[li].sw[..], st.params_f16[pb + 8][..], st.dx[..], mut st.dsw[..], mut st.grads[pb + 8][..], bt, dff, d, false);
-        cpu_swiglu_bwd_f16(st.dsw[..], st.layers[li].gate[..], st.layers[li].up[..], mut st.dgate[..], mut st.dup[..]);
-        cpu_linear_bwd_f16(st.layers[li].xn_ffn[..], st.params_f16[pb + 6][..], st.dgate[..], mut st.dx_tmp[..], mut st.grads[pb + 6][..], bt, d, dff, false);
-        cpu_linear_bwd_f16(st.layers[li].xn_ffn[..], st.params_f16[pb + 7][..], st.dup[..], mut st.dx_tmp[..], mut st.grads[pb + 7][..], bt, d, dff, true);
+        if (cfg.ffn.eq(.ReLU2)) {
+            cpu_relu2_bwd_f16(st.dsw[..], st.layers[li].sw[..], mut st.dup[..], bt * dff);
+            cpu_linear_bwd_f16(st.layers[li].xn_ffn[..], st.params_f16[pb + 7][..], st.dup[..], mut st.dx_tmp[..], mut st.grads[pb + 7][..], bt, d, dff, false);
+        } else {
+            cpu_swiglu_bwd_f16(st.dsw[..], st.layers[li].gate[..], st.layers[li].up[..], mut st.dgate[..], mut st.dup[..]);
+            cpu_linear_bwd_f16(st.layers[li].xn_ffn[..], st.params_f16[pb + 6][..], st.dgate[..], mut st.dx_tmp[..], mut st.grads[pb + 6][..], bt, d, dff, false);
+            cpu_linear_bwd_f16(st.layers[li].xn_ffn[..], st.params_f16[pb + 7][..], st.dup[..], mut st.dx_tmp[..], mut st.grads[pb + 7][..], bt, d, dff, true);
+        }
         cpu_rmsnorm_bwd_f16(st.layers[li].x_mid[..], st.params[pb + 5][..], st.dx_tmp[..], st.layers[li].inv_rms_ffn[..], mut st.dx[..], mut st.grads[pb + 5][..], bt, d, true);
 
         cpu_linear_bwd_f16(st.layers[li].attn_out[..], st.params_f16[pb + 4][..], st.dx[..], mut st.dx_tmp[..], mut st.grads[pb + 4][..], bt, d, d, false);
-        cpu_causal_attn_bwd_f16(st.layers[li].q_rot[..], st.layers[li].k_rot[..], st.layers[li].v_proj[..], st.layers[li].attn_out[..], st.dx_tmp[..], st.layers[li].lse[..], mut st.dq[..], mut st.dk[..], mut st.dv[..], bsz, seq, h, hd);
-        cpu_rope_f16(mut st.dq[..], bsz, seq, h, hd, cfg.rope_theta, true);
-        cpu_rope_f16(mut st.dk[..], bsz, seq, h, hd, cfg.rope_theta, true);
+        cpu_causal_attn_bwd_f16(st.layers[li].q_rot[..], st.layers[li].k_rot[..], st.layers[li].v_proj[..], st.layers[li].attn_out[..], st.dx_tmp[..], st.layers[li].lse[..], mut st.dq[..], mut st.dk[..], mut st.dv[..], bsz, seq, h, hd, cfg.attn_window);
+        if (cfg.qk_norm) {
+            cpu_qk_rmsnorm_bwd_f16(st.layers[li].q_rot[..], st.layers[li].k_rot[..],
+            st.layers[li].inv_rms_q[..], st.layers[li].inv_rms_k[..], mut st.dq[..], mut st.dk[..], bsz * seq * h, hd);
+        }
+        cpu_rope_f16(mut st.dq[..], bsz, seq, h, hd, cfg.rope_theta, cfg.rope_scale, true);
+        cpu_rope_f16(mut st.dk[..], bsz, seq, h, hd, cfg.rope_theta, cfg.rope_scale, true);
         cpu_linear_bwd_f16(st.layers[li].xn_attn[..], st.params_f16[pb + 1][..], st.dq[..], mut st.dx_tmp[..], mut st.grads[pb + 1][..], bt, d, d, false);
         cpu_linear_bwd_f16(st.layers[li].xn_attn[..], st.params_f16[pb + 2][..], st.dk[..], mut st.dx_tmp[..], mut st.grads[pb + 2][..], bt, d, d, true);
         cpu_linear_bwd_f16(st.layers[li].xn_attn[..], st.params_f16[pb + 3][..], st.dv[..], mut st.dx_tmp[..], mut st.grads[pb + 3][..], bt, d, d, true);
