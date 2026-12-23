@@ -1077,15 +1077,27 @@ loses it (a common Go problem).
 ### 4.3 IoError
 
 ```c
-pub struct IoError: Format {
+pub struct IoErrorData {
     pub kind: IoKind;        // portable classification
     pub op: IoOp;            // the operation that failed
-    pub path: ?str;          // file or address involved, for messages
-    pub os_code: i32;        // errno or Win32 error; 0 if none
-    pub detail: ?str;        // set by protocol layers: "tls: bad certificate"
+    pub path: ?str = null;   // file or address involved, for messages
+    pub os_code: i32 = 0;    // errno or Win32 error; 0 if none
+    pub detail: ?str = null; // set by protocol layers: "tls: bad certificate"
     pub written: u64 = 0;    // bytes a failed write passed on before it failed
 }
+
+pub struct IoError: Format, Cancel {
+    pub inner: shared IoErrorData; // 8-byte counted handle; keeps `T ! IoError` small
+}
 ```
+
+`IoError` stores its payload behind a counted `shared IoErrorData` handle
+so `T ! IoError` fits in registers on the happy path. Construct it with
+`IoError.new(data)`, `IoError.of(kind, op, path)`, `IoError.os(code, op, path)`,
+or `IoError.cancelled()`, and read its fields through the accessor methods
+`kind()`, `op()`, `path()`, `os_code()`, `detail()`, and `written()` (with
+`with_kind`, `with_op`, `with_path`, `with_detail`, and `with_written`
+returning updated copies).
 
 `written` is how many bytes of its data a write passed to its sink before
 it failed, as in a `write_all` cancelled midway, a `BrokenPipe` after part
@@ -2817,22 +2829,36 @@ including for custom decoders; invalid UTF-8 fails through `d.error(.Invalid, ..
 JSON syntax remains the hook's obligation; `Raw.decode` does not parse it again.
 
 ```c
+pub struct DecodeErrorData {
+    pub kind: DecodeKind;    // Syntax, UnexpectedKind, MissingField, DuplicateField,
+                             // UnknownField, UnknownVariant, OutOfRange, Invalid,
+                             // TooDeep, TooLarge, Io
+    pub at: str = "";        // format-specific location: "line 3, column 14, at /users/2/name"
+    pub detail: ?str = null; // e.g. the field or variant name
+    pub io: ?IoError = null; // set for kind Io
+}
+
 pub struct DecodeError: Format {
-    pub kind: DecodeKind;   // Syntax, UnexpectedKind, MissingField, DuplicateField,
-                            // UnknownField, UnknownVariant, OutOfRange, Invalid,
-                            // TooDeep, TooLarge, Io
-    pub at: str;            // format-specific location: "line 3, column 14, at /users/2/name"
-    pub detail: ?str;       // e.g. the field or variant name
-    pub io: ?IoError;       // set for kind Io
+    pub inner: shared DecodeErrorData; // 8-byte counted handle
+}
+
+pub struct EncodeErrorData {
+    pub kind: EncodeKind;    // Unsupported (a value the format cannot represent,
+                             // such as NaN in strict JSON), TooDeep, TooLarge, Io
+    pub detail: ?str = null;
+    pub io: ?IoError = null; // set for kind Io
 }
 
 pub struct EncodeError: Format {
-    pub kind: EncodeKind;   // Unsupported (a value the format cannot represent,
-                            // such as NaN in strict JSON), TooDeep, TooLarge, Io
-    pub detail: ?str;
-    pub io: ?IoError;       // set for kind Io
+    pub inner: shared EncodeErrorData; // 8-byte counted handle
 }
 ```
+
+Both `DecodeError` and `EncodeError` store their payload behind a counted
+`shared` handle so `T ! DecodeError` and `void ! EncodeError` stay small on
+the happy path. Construct them with `DecodeError.new(data)` /
+`EncodeError.new(data)` and read fields through `kind()`, `at()`,
+`detail()`, and `io()`.
 
 ### 9.3 pkg/json
 
