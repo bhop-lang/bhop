@@ -56,7 +56,8 @@ as        asm       assert    break     catch     const     continue  defer
 distinct  do        dyn       else      enum      errdefer  extern    fail
 false     fn        for       hermetic  if        import    in        interface
 is        kernel    let       match     move      mut       not       null
-parallel  pub       pure      return    scope     select    self      Self
+out       parallel  pub       pure      return    scope     select    self
+Self
 shared    spawn     struct    true      try       type      union     unsafe
 var       while
 ```

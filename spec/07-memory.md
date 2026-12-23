@@ -610,7 +610,7 @@ exclusive mutable reference of type `&mut T`.
   until the inner block exits without ending `r`'s own outer loan.
 - **Dereference is a place.** `*r` and `*s.f` are places under 7.3 whose path
   begins at `r` / `s.f`. Calling `f(mut *r, mut *r)` or
-  `f(mut *s.out, mut *s.out)` is therefore rejected as `overlapping-arguments`.
+  `f(mut *s.dst, mut *s.dst)` is therefore rejected as `overlapping-arguments`.
   A value cannot be moved out through `*r` (`move-out-of-place`, 7.2).
 - **Restricted contexts.** A lexical loan cannot be created inside a
   `defer`/`errdefer` statement, a block that contains a `defer`/`errdefer`, a

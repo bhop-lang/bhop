@@ -96,10 +96,10 @@ function_name   = IDENT generic_params? ( "." IDENT generic_params? )?
                   ( ":" ":" type_args )? ;
 
 params          = param ( "," param )* ;
-param           = mode? "self"
+param           = ( "mut" | "move" )? "self"
                 | IDENT ":" mode? type
                 | IDENT ":" ".." "dyn" type ;
-mode            = "mut" | "move" ;
+mode            = "mut" | "move" | "out" ;
 
 extern_function = "extern" "fn" IDENT
                   "(" ( param ( "," param )* ( "," ".." )? | ".." )? ")"
@@ -242,10 +242,12 @@ parallel_bind   = "mut" IDENT "in" expr ;
 
 asm_stmt        = "asm" IDENT? "(" STRING ( "," asm_clause )* ","? ")" ";" ;
 asm_clause      = "in" "(" asm_reg ")" expr
+                | "out" "(" asm_reg ")" asm_operand
                 | "const" expr
                 | IDENT "=" asm_named_rhs
                 | IDENT "(" asm_reg ")" asm_operand? ;
 asm_named_rhs   = "in" "(" asm_reg ")" expr
+                | "out" "(" asm_reg ")" asm_operand
                 | "const" expr
                 | IDENT "(" asm_reg ")" asm_operand ;
 asm_operand     = "mut" expr
@@ -315,7 +317,7 @@ postfix_op      = postfix "." IDENT
                 | primary ;
 tuple_expr      = "(" index_arg "," index_arg ( "," index_arg )* ")" ;
 
-argument        = "mut" expr
+argument        = ( "mut" | "out" ) expr
                 | ".." bit_or
                 | index_arg \ ".." ;
 index_arg       = expr | type_only ;

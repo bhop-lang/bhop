@@ -270,8 +270,8 @@ another type, out is `move-out-of-place`, reported at the move:
 `for (f in files) { archive.add(f); }` is an error, and
 `for (f in move files)` consumes `files`. `move x` of the variable is the
 same error whatever its type, a plain one included (5.14): over a
-`[3]i64`, `for (n in a) { out.push(move n); }` is an error, while
-`out.push(n)` copies.
+`[3]i64`, `for (n in a) { dst.push(move n); }` is an error, while
+`dst.push(n)` copies.
 
 An operand that is a part of a temporary, as in `for (x in tmp().items)`,
 moves that part out of the temporary, which 7.2 allows only when no type

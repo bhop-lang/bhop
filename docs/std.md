@@ -2588,7 +2588,7 @@ codec:
 |---|---|
 | `encode_seq[T: Encode, E: Encoder](xs: []T, e: mut E) void ! EncodeError` | an array, a slice or a `List` as a sequence |
 | `decode_list[T: Decode, D: Decoder](d: mut D) List[T] ! DecodeError` | a sequence, into a new list |
-| `decode_into[T: Decode, D: Decoder](d: mut D, out: []mut T) void ! DecodeError` | a sequence of exactly `out.len()` elements, into `out`, such as an array field; another length is `OutOfRange` |
+| `decode_into[T: Decode, D: Decoder](d: mut D, dst: []mut T) void ! DecodeError` | a sequence of exactly `dst.len()` elements, into `dst`, such as an array field; another length is `OutOfRange` |
 | `encode_map[K: Eq + Hash + Encode, V: Encode, E: Encoder](m: Map[K, V], e: mut E) void ! EncodeError`, `decode_map[K: Eq + Hash + Decode, V: Decode, D: Decoder](d: mut D) Map[K, V] ! DecodeError` | a `Map` as a map, in insertion order; a duplicate key is `DuplicateField` |
 | `encode_set[T: Eq + Hash + Encode, E: Encoder](s: Set[T], e: mut E) void ! EncodeError`, `decode_set[T: Eq + Hash + Decode, D: Decoder](d: mut D) Set[T] ! DecodeError` | a `Set` as a sequence, in insertion order, as `encode_seq` writes one; a duplicate element is `DuplicateField` |
 | `encode_opt[T: Encode, E: Encoder](x: ?T, e: mut E) void ! EncodeError`, `decode_opt[T: Decode, D: Decoder](d: mut D) ?T ! DecodeError` | an optional, as its value or null |
