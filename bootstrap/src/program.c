@@ -1942,6 +1942,8 @@ Builtin std_builtin(Compiler *c, uint32_t file, Sym name)
         { "str_bytes", BI_STR_BYTES }, { "str_take_bytes", BI_STR_TAKE_BYTES }, { "fmt_str", BI_FMT_STR },
         { "fmt_append", BI_FMT_APPEND }, { "case_map", BI_CASE_MAP },
         { "pending", BI_PENDING }, { "clock_ns", BI_CLOCK_NS },
+        { "expect_bool_raw", BI_EXPECT_BOOL_RAW },
+        { "select_unpredictable_raw", BI_SELECT_UNPREDICTABLE_RAW },
         { "sleep_ns", BI_SLEEP_NS }, { "is_cancelled", BI_IS_CANCELLED },
         { "yield_now", BI_YIELD },
         { "set_pinned_limit", BI_SET_PINNED_LIMIT },

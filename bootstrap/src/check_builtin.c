@@ -507,6 +507,32 @@ TypeId check_builtin_call(Checker *k, NodeId e, Builtin b, TypeId expected)
         purity_call(k, e, 0);
         return set_type(k, e, TY_VOID);
     }
+    case BI_EXPECT_BOOL_RAW: {
+        if (na != 2) {
+            for (uint32_t i = 0; i < na; i++)
+                check_expr(k, args[i], TY_NONE);
+            kerr(k, e, "type-mismatch", "`expect_bool_raw` takes 2 arguments");
+            return bad(k, e);
+        }
+        check_expect(k, args[0], TY_BOOL);
+        check_expect(k, args[1], TY_BOOL);
+        return set_type(k, e, TY_BOOL);
+    }
+    case BI_SELECT_UNPREDICTABLE_RAW: {
+        if (na != 3) {
+            for (uint32_t i = 0; i < na; i++)
+                check_expr(k, args[i], TY_NONE);
+            kerr(k, e, "type-mismatch", "`select_unpredictable_raw` takes 3 arguments");
+            return bad(k, e);
+        }
+        check_expect(k, args[0], TY_BOOL);
+        TypeId t = check_expr(k, args[1], expected);
+        if (t != TY_ERROR)
+            check_expect(k, args[2], t);
+        else
+            check_expr(k, args[2], TY_NONE);
+        return set_type(k, e, t);
+    }
     case BI_PENDING: case BI_CLOCK_NS: case BI_SLEEP_NS: case BI_IS_CANCELLED: {
         /* The task runtime's entry points (std/time, std/runtime and the
          * prelude's synchronizing types). */
