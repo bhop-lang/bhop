@@ -1,0 +1,670 @@
+// Phase-3 generalizing speedrun kernels (Local Mixing & Structured Residual Routing):
+//   1. Hashed Bigram N-gram Memory (`nn_ngram_add_fwd{,_f16}`, `nn_ngram_bwd{,_f16}`)
+//   2. SmearGate (`nn_smear_fwd{,_f16}`, `nn_smear_bwd_dx{,_f16}`, `nn_smear_bwd_dw{,_f16}`)
+//   3. Value Residual (`nn_val_res_fwd{,_f16}`, `nn_val_res_bwd{,_f16}`, `nn_val_res_reduce_dw`)
+//   4. U-Net Skip Connections & Backout (`nn_scaled_add{,_f16}`, `nn_dot_partial{,_f16}`, `nn_dot_finalize`)
+
+import "std/math";
+
+const P3_WG: usize = 128;
+
+kernel fn p3_sigmoid(x: f32) f32 {
+    return 1.0 / (1.0 + math.exp[f32](-x));
+}
+
+/// Deterministic bigram hash for `(prev_tok, cur_tok)` into `[0, buckets)`.
+pub pure fn ngram_hash_bucket(prev_tok: u32, cur_tok: u32, buckets: usize) u32 {
+    let h = (prev_tok *% 2654435761) ^ (cur_tok *% 2246822519);
+    return ((h as usize) % buckets) as u32;
+}
+
+// ============================================================================
+// 1. Hashed Bigram N-gram Embedding Memory (Atomic-Free, O(BT) Backward)
+// ============================================================================
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_ngram_add_fwd(
+    ngram_emb: []f32, ngram_ids: []u32, x: []mut f32,
+    bt: usize, d_model: usize, buckets: usize,
+) {
+    let idx = workgroup.id_x() * P3_WG + workgroup.local_index();
+    let total = bt * d_model;
+    if (idx < total) {
+        let t = idx / d_model;
+        let j = idx % d_model;
+        let bkt = ngram_ids[t] as usize;
+        if (bkt < buckets) {
+            x[idx] = x[idx] + ngram_emb[bkt * d_model + j];
+        }
+    }
+}
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_ngram_add_fwd_f16(
+    ngram_emb: []f32, ngram_ids: []u32, x: []mut f16,
+    bt: usize, d_model: usize, buckets: usize,
+) {
+    let idx = workgroup.id_x() * P3_WG + workgroup.local_index();
+    let total = bt * d_model;
+    if (idx < total) {
+        let t = idx / d_model;
+        let j = idx % d_model;
+        let bkt = ngram_ids[t] as usize;
+        if (bkt < buckets) {
+            x[idx] = ((x[idx] as f32) + ngram_emb[bkt * d_model + j]) as f16;
+        }
+    }
+}
+
+/// Atomic-free O(n_uniq * BT) bigram embedding backward (FP32).
+/// Launch: groups = ((d_model + 127) / 128, n_uniq, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_ngram_bwd(
+    ngram_ids: []u32, uniq_buckets: []u32, dx: []f32, dw_ngram: []mut f32,
+    bt: usize, d_model: usize, n_uniq: usize,
+) {
+    @workgroup var smatch: [128]u32;
+    let d = workgroup.id_x() * P3_WG + workgroup.local_index();
+    let ui = workgroup.id_y();
+    if (ui >= n_uniq) { return; }
+    let tid = workgroup.local_index();
+    let bkt = uniq_buckets[ui];
+    var acc: f32 = 0.0;
+    var t0: usize = 0;
+    while (t0 < bt) {
+        let ti = t0 + tid;
+        let hit: u32 = if (ti < bt && ngram_ids[ti] == bkt) 1 else 0;
+        smatch[tid] = hit;
+        let any_hit = workgroup.sum(hit);
+        if (any_hit > 0) {
+            workgroup.barrier();
+            if (d < d_model) {
+                let lim = if (t0 + 128 <= bt) 128 as usize else (bt - t0);
+                for (j in 0..lim) {
+                    if (smatch[j] != 0) {
+                        acc += dx[(t0 + j) * d_model + d];
+                    }
+                }
+            }
+        }
+        workgroup.barrier();
+        t0 += 128;
+    }
+    if (d < d_model) {
+        dw_ngram[(bkt as usize) * d_model + d] = acc;
+    }
+}
+
+/// Atomic-free O(n_uniq * BT) bigram embedding backward (FP16 `dx` -> FP32 `dw_ngram`).
+/// Launch: groups = ((d_model + 127) / 128, n_uniq, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_ngram_bwd_f16(
+    ngram_ids: []u32, uniq_buckets: []u32, dx: []f16, dw_ngram: []mut f32,
+    bt: usize, d_model: usize, n_uniq: usize,
+) {
+    @workgroup var smatch: [128]u32;
+    let d = workgroup.id_x() * P3_WG + workgroup.local_index();
+    let ui = workgroup.id_y();
+    if (ui >= n_uniq) { return; }
+    let tid = workgroup.local_index();
+    let bkt = uniq_buckets[ui];
+    var acc: f32 = 0.0;
+    var t0: usize = 0;
+    while (t0 < bt) {
+        let ti = t0 + tid;
+        let hit: u32 = if (ti < bt && ngram_ids[ti] == bkt) 1 else 0;
+        smatch[tid] = hit;
+        let any_hit = workgroup.sum(hit);
+        if (any_hit > 0) {
+            workgroup.barrier();
+            if (d < d_model) {
+                let lim = if (t0 + 128 <= bt) 128 as usize else (bt - t0);
+                for (j in 0..lim) {
+                    if (smatch[j] != 0) {
+                        acc += dx[(t0 + j) * d_model + d] as f32;
+                    }
+                }
+            }
+        }
+        workgroup.barrier();
+        t0 += 128;
+    }
+    if (d < d_model) {
+        dw_ngram[(bkt as usize) * d_model + d] = acc;
+    }
+}
+
+pub fn cpu_ngram_add_fwd(ngram_emb: []f32, ngram_ids: []u32, x: []mut f32, bt: usize, d_model: usize, buckets: usize) {
+    for (t in 0..bt) {
+        let bkt = ngram_ids[t] as usize;
+        if (bkt < buckets) {
+            let xb = t * d_model;
+            let eb = bkt * d_model;
+            for (j in 0..d_model) { x[xb + j] = x[xb + j] + ngram_emb[eb + j]; }
+        }
+    }
+}
+
+pub fn cpu_ngram_add_fwd_f16(ngram_emb: []f32, ngram_ids: []u32, x: []mut f16, bt: usize, d_model: usize, buckets: usize) {
+    for (t in 0..bt) {
+        let bkt = ngram_ids[t] as usize;
+        if (bkt < buckets) {
+            let xb = t * d_model;
+            let eb = bkt * d_model;
+            for (j in 0..d_model) { x[xb + j] = ((x[xb + j] as f32) + ngram_emb[eb + j]) as f16; }
+        }
+    }
+}
+
+pub fn cpu_ngram_bwd(ngram_ids: []u32, dx: []f32, dw_ngram: []mut f32, bt: usize, d_model: usize, buckets: usize) {
+    for (t in 0..bt) {
+        let bkt = ngram_ids[t] as usize;
+        if (bkt < buckets) {
+            let xb = t * d_model;
+            let eb = bkt * d_model;
+            for (j in 0..d_model) { dw_ngram[eb + j] = dw_ngram[eb + j] + dx[xb + j]; }
+        }
+    }
+}
+
+pub fn cpu_ngram_bwd_f16(ngram_ids: []u32, dx: []f16, dw_ngram: []mut f32, bt: usize, d_model: usize, buckets: usize) {
+    for (t in 0..bt) {
+        let bkt = ngram_ids[t] as usize;
+        if (bkt < buckets) {
+            let xb = t * d_model;
+            let eb = bkt * d_model;
+            for (j in 0..d_model) { dw_ngram[eb + j] = dw_ngram[eb + j] + (dx[xb + j] as f32); }
+        }
+    }
+}
+
+// ============================================================================
+// 2. SmearGate: Learned Per-Channel 1-Token Look-Back Mixing (FP32 + FP16)
+// ============================================================================
+
+/// Forward: `x_out[b, t, j] = x_in[b, t, j] + (t > 0 ? sigmoid(w[j]) * x_in[b, t-1, j] : 0)`.
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_smear_fwd(
+    x_in: []f32, smear_w: []f32, x_out: []mut f32,
+    bsz: usize, seq: usize, d_model: usize,
+) {
+    let idx = workgroup.id_x() * P3_WG + workgroup.local_index();
+    let total = bsz * seq * d_model;
+    if (idx < total) {
+        let j = idx % d_model;
+        let bt_idx = idx / d_model;
+        let t = bt_idx % seq;
+        var v = x_in[idx];
+        if (t > 0) {
+            v += p3_sigmoid(smear_w[j]) * x_in[idx - d_model];
+        }
+        x_out[idx] = v;
+    }
+}
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_smear_fwd_f16(
+    x_in: []f16, smear_w: []f32, x_out: []mut f16,
+    bsz: usize, seq: usize, d_model: usize,
+) {
+    let idx = workgroup.id_x() * P3_WG + workgroup.local_index();
+    let total = bsz * seq * d_model;
+    if (idx < total) {
+        let j = idx % d_model;
+        let bt_idx = idx / d_model;
+        let t = bt_idx % seq;
+        var v = x_in[idx] as f32;
+        if (t > 0) {
+            v += p3_sigmoid(smear_w[j]) * (x_in[idx - d_model] as f32);
+        }
+        x_out[idx] = v as f16;
+    }
+}
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_smear_bwd_dx(
+    dx_out: []f32, smear_w: []f32, dx_in: []mut f32,
+    bsz: usize, seq: usize, d_model: usize,
+) {
+    let idx = workgroup.id_x() * P3_WG + workgroup.local_index();
+    let total = bsz * seq * d_model;
+    if (idx < total) {
+        let j = idx % d_model;
+        let bt_idx = idx / d_model;
+        let t = bt_idx % seq;
+        var g = dx_out[idx];
+        if (t + 1 < seq) {
+            g += p3_sigmoid(smear_w[j]) * dx_out[idx + d_model];
+        }
+        dx_in[idx] = g;
+    }
+}
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_smear_bwd_dx_f16(
+    dx_out: []f16, smear_w: []f32, dx_in: []mut f16,
+    bsz: usize, seq: usize, d_model: usize,
+) {
+    let idx = workgroup.id_x() * P3_WG + workgroup.local_index();
+    let total = bsz * seq * d_model;
+    if (idx < total) {
+        let j = idx % d_model;
+        let bt_idx = idx / d_model;
+        let t = bt_idx % seq;
+        var g = dx_out[idx] as f32;
+        if (t + 1 < seq) {
+            g += p3_sigmoid(smear_w[j]) * (dx_out[idx + d_model] as f32);
+        }
+        dx_in[idx] = g as f16;
+    }
+}
+
+/// Backward for `smear_w[j]` (1 workgroup per channel `j in 0..d_model`).
+/// Launch: groups = (d_model, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_smear_bwd_dw(
+    dx_out: []f32, x_in: []f32, smear_w: []f32, dw: []mut f32,
+    bsz: usize, seq: usize, d_model: usize,
+) {
+    let j = workgroup.id_x();
+    if (j >= d_model) { return; }
+    let tid = workgroup.local_index();
+    let bt = bsz * seq;
+    var acc: f32 = 0.0;
+    var bt_i = tid;
+    while (bt_i < bt) {
+        if ((bt_i % seq) > 0) {
+            acc += dx_out[bt_i * d_model + j] * x_in[(bt_i - 1) * d_model + j];
+        }
+        bt_i += P3_WG;
+    }
+    let total = workgroup.sum(acc);
+    if (tid == 0) {
+        let s = p3_sigmoid(smear_w[j]);
+        dw[j] = total * s * (1.0 - s);
+    }
+}
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_smear_bwd_dw_f16(
+    dx_out: []f16, x_in: []f16, smear_w: []f32, dw: []mut f32,
+    bsz: usize, seq: usize, d_model: usize,
+) {
+    let j = workgroup.id_x();
+    if (j >= d_model) { return; }
+    let tid = workgroup.local_index();
+    let bt = bsz * seq;
+    var acc: f32 = 0.0;
+    var bt_i = tid;
+    while (bt_i < bt) {
+        if ((bt_i % seq) > 0) {
+            acc += (dx_out[bt_i * d_model + j] as f32) * (x_in[(bt_i - 1) * d_model + j] as f32);
+        }
+        bt_i += P3_WG;
+    }
+    let total = workgroup.sum(acc);
+    if (tid == 0) {
+        let s = p3_sigmoid(smear_w[j]);
+        dw[j] = total * s * (1.0 - s);
+    }
+}
+
+pub fn cpu_smear_fwd(x_in: []f32, smear_w: []f32, x_out: []mut f32, bsz: usize, seq: usize, d_model: usize) {
+    for (b in 0..bsz) {
+        for (t in 0..seq) {
+            let base = (b * seq + t) * d_model;
+            for (j in 0..d_model) {
+                var v = x_in[base + j];
+                if (t > 0) { v += p3_sigmoid(smear_w[j]) * x_in[base - d_model + j]; }
+                x_out[base + j] = v;
+            }
+        }
+    }
+}
+
+pub fn cpu_smear_fwd_f16(x_in: []f16, smear_w: []f32, x_out: []mut f16, bsz: usize, seq: usize, d_model: usize) {
+    for (b in 0..bsz) {
+        for (t in 0..seq) {
+            let base = (b * seq + t) * d_model;
+            for (j in 0..d_model) {
+                var v = x_in[base + j] as f32;
+                if (t > 0) { v += p3_sigmoid(smear_w[j]) * (x_in[base - d_model + j] as f32); }
+                x_out[base + j] = v as f16;
+            }
+        }
+    }
+}
+
+pub fn cpu_smear_bwd(
+    dx_out: []f32, x_in: []f32, smear_w: []f32, dx_in: []mut f32, dw: []mut f32,
+    bsz: usize, seq: usize, d_model: usize,
+) {
+    for (j in 0..d_model) { dw[j] = 0.0; }
+    for (b in 0..bsz) {
+        for (t in 0..seq) {
+            let base = (b * seq + t) * d_model;
+            for (j in 0..d_model) {
+                let s = p3_sigmoid(smear_w[j]);
+                var g = dx_out[base + j];
+                if (t + 1 < seq) { g += s * dx_out[base + d_model + j]; }
+                dx_in[base + j] = g;
+                if (t > 0) { dw[j] = dw[j] + dx_out[base + j] * x_in[base - d_model + j]; }
+            }
+        }
+    }
+    for (j in 0..d_model) {
+        let s = p3_sigmoid(smear_w[j]);
+        dw[j] = dw[j] * s * (1.0 - s);
+    }
+}
+
+pub fn cpu_smear_bwd_f16(
+    dx_out: []f16, x_in: []f16, smear_w: []f32, dx_in: []mut f16, dw: []mut f32,
+    bsz: usize, seq: usize, d_model: usize,
+) {
+    for (j in 0..d_model) { dw[j] = 0.0; }
+    for (b in 0..bsz) {
+        for (t in 0..seq) {
+            let base = (b * seq + t) * d_model;
+            for (j in 0..d_model) {
+                let s = p3_sigmoid(smear_w[j]);
+                var g = dx_out[base + j] as f32;
+                if (t + 1 < seq) { g += s * (dx_out[base + d_model + j] as f32); }
+                dx_in[base + j] = g as f16;
+                if (t > 0) { dw[j] = dw[j] + (dx_out[base + j] as f32) * (x_in[base - d_model + j] as f32); }
+            }
+        }
+    }
+    for (j in 0..d_model) {
+        let s = p3_sigmoid(smear_w[j]);
+        dw[j] = dw[j] * s * (1.0 - s);
+    }
+}
+
+// ============================================================================
+// 3. Value Residual (ResFormer: In-Place V Blending with Exact Buffer-Free Bwd)
+// ============================================================================
+
+/// Forward in-place: `v_l = (1 - lam) * v_l + lam * v0`, where `lam = sigmoid(val_res_w[li])`.
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_val_res_fwd(
+    v0: []f32, v_l: []mut f32, val_res_w: []f32, li: usize, n: usize,
+) {
+    let i = workgroup.id_x() * P3_WG + workgroup.local_index();
+    if (i < n) {
+        let lam = p3_sigmoid(val_res_w[li]);
+        v_l[i] = (1.0 - lam) * v_l[i] + lam * v0[i];
+    }
+}
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_val_res_fwd_f16(
+    v0: []f16, v_l: []mut f16, val_res_w: []f32, li: usize, n: usize,
+) {
+    let i = workgroup.id_x() * P3_WG + workgroup.local_index();
+    if (i < n) {
+        let lam = p3_sigmoid(val_res_w[li]);
+        v_l[i] = ((1.0 - lam) * (v_l[i] as f32) + lam * (v0[i] as f32)) as f16;
+    }
+}
+
+/// Backward for Value Residual:
+///   - Accumulates `dv0_accum += lam * dv`
+///   - Scales `dv *= (1 - lam)` in-place
+///   - Writes partial sum of `-lam * dv * (v_eff - v0)` into `partial[wg_id]`
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_val_res_bwd(
+    v0: []f32, v_eff: []f32, val_res_w: []f32,
+    dv: []mut f32, dv0_accum: []mut f32, partial: []mut f32,
+    li: usize, n: usize,
+) {
+    let wg_id = workgroup.id_x();
+    let tid = workgroup.local_index();
+    let i = wg_id * P3_WG + tid;
+    let lam = p3_sigmoid(val_res_w[li]);
+    var contrib: f32 = 0.0;
+    if (i < n) {
+        let dv_val = dv[i];
+        contrib = -lam * dv_val * (v_eff[i] - v0[i]);
+        dv0_accum[i] = dv0_accum[i] + lam * dv_val;
+        dv[i] = (1.0 - lam) * dv_val;
+    }
+    let s = workgroup.sum(contrib);
+    if (tid == 0) { partial[wg_id] = s; }
+}
+
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_val_res_bwd_f16(
+    v0: []f16, v_eff: []f16, val_res_w: []f32,
+    dv: []mut f16, dv0_accum: []mut f16, partial: []mut f32,
+    li: usize, n: usize,
+) {
+    let wg_id = workgroup.id_x();
+    let tid = workgroup.local_index();
+    let i = wg_id * P3_WG + tid;
+    let lam = p3_sigmoid(val_res_w[li]);
+    var contrib: f32 = 0.0;
+    if (i < n) {
+        let dv_val = dv[i] as f32;
+        contrib = -lam * dv_val * ((v_eff[i] as f32) - (v0[i] as f32));
+        dv0_accum[i] = ((dv0_accum[i] as f32) + lam * dv_val) as f16;
+        dv[i] = ((1.0 - lam) * dv_val) as f16;
+    }
+    let s = workgroup.sum(contrib);
+    if (tid == 0) { partial[wg_id] = s; }
+}
+
+/// Reduces `partial[0..n_partials]` into `out_grad[out_idx] = sum * sign_scale`.
+/// Launch: groups = (1, 1, 1), workgroup = (128, 1, 1).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_p3_reduce_scalar_grad(
+    partial: []f32, out_grad: []mut f32, n_partials: usize, out_idx: usize, sign_scale: f32,
+) {
+    let tid = workgroup.local_index();
+    var acc: f32 = 0.0;
+    var i = tid;
+    while (i < n_partials) {
+        acc += partial[i];
+        i += P3_WG;
+    }
+    let total = workgroup.sum(acc);
+    if (tid == 0) {
+        out_grad[out_idx] = total * sign_scale;
+    }
+}
+
+pub fn cpu_val_res_fwd(v0: []f32, v_l: []mut f32, val_res_w: []f32, li: usize, n: usize) {
+    let lam = p3_sigmoid(val_res_w[li]);
+    for (i in 0..n) { v_l[i] = (1.0 - lam) * v_l[i] + lam * v0[i]; }
+}
+
+pub fn cpu_val_res_fwd_f16(v0: []f16, v_l: []mut f16, val_res_w: []f32, li: usize, n: usize) {
+    let lam = p3_sigmoid(val_res_w[li]);
+    for (i in 0..n) { v_l[i] = ((1.0 - lam) * (v_l[i] as f32) + lam * (v0[i] as f32)) as f16; }
+}
+
+pub fn cpu_val_res_bwd(
+    v0: []f32, v_eff: []f32, val_res_w: []f32,
+    dv: []mut f32, dv0_accum: []mut f32, d_val_res_w: []mut f32, li: usize, n: usize,
+) {
+    let lam = p3_sigmoid(val_res_w[li]);
+    var acc: f32 = 0.0;
+    for (i in 0..n) {
+        let dv_val = dv[i];
+        acc += -lam * dv_val * (v_eff[i] - v0[i]);
+        dv0_accum[i] = dv0_accum[i] + lam * dv_val;
+        dv[i] = (1.0 - lam) * dv_val;
+    }
+    d_val_res_w[li] = acc;
+}
+
+pub fn cpu_val_res_bwd_f16(
+    v0: []f16, v_eff: []f16, val_res_w: []f32,
+    dv: []mut f16, dv0_accum: []mut f16, d_val_res_w: []mut f32, li: usize, n: usize,
+) {
+    let lam = p3_sigmoid(val_res_w[li]);
+    var acc: f32 = 0.0;
+    for (i in 0..n) {
+        let dv_val = dv[i] as f32;
+        acc += -lam * dv_val * ((v_eff[i] as f32) - (v0[i] as f32));
+        dv0_accum[i] = ((dv0_accum[i] as f32) + lam * dv_val) as f16;
+        dv[i] = ((1.0 - lam) * dv_val) as f16;
+    }
+    d_val_res_w[li] = acc;
+}
+
+// ============================================================================
+// 4. U-Net Skips & Backout Helpers (Scaled Add + Dot Product Reduction)
+// ============================================================================
+
+/// `dst[i] = (accum != 0 ? dst[i] : 0) + (sign_scale * scale_buf[s_idx]) * src[i]` (FP32).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_p3_scaled_add(
+    src: []f32, dst: []mut f32, scale_buf: []f32, s_idx: usize, sign_scale: f32, n: usize, accum: u32,
+) {
+    let i = workgroup.id_x() * P3_WG + workgroup.local_index();
+    if (i < n) {
+        let s = sign_scale * scale_buf[s_idx];
+        let base = if (accum != 0) dst[i] else 0.0;
+        dst[i] = base + s * src[i];
+    }
+}
+
+/// `dst[i] = (accum != 0 ? dst[i] : 0) + (sign_scale * scale_buf[s_idx]) * src[i]` (FP16).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_p3_scaled_add_f16(
+    src: []f16, dst: []mut f16, scale_buf: []f32, s_idx: usize, sign_scale: f32, n: usize, accum: u32,
+) {
+    let i = workgroup.id_x() * P3_WG + workgroup.local_index();
+    if (i < n) {
+        let s = sign_scale * scale_buf[s_idx];
+        let base = if (accum != 0) (dst[i] as f32) else 0.0;
+        dst[i] = (base + s * (src[i] as f32)) as f16;
+    }
+}
+
+/// `dst[i] += src[i]` in-place (FP16).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_p3_add_inplace_f16(src: []f16, dst: []mut f16, n: usize) {
+    let i = workgroup.id_x() * P3_WG + workgroup.local_index();
+    if (i < n) { dst[i] = ((dst[i] as f32) + (src[i] as f32)) as f16; }
+}
+
+/// `dst[i] += src[i]` in-place (FP32).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_p3_add_inplace(src: []f32, dst: []mut f32, n: usize) {
+    let i = workgroup.id_x() * P3_WG + workgroup.local_index();
+    if (i < n) { dst[i] = dst[i] + src[i]; }
+}
+
+/// Partial dot product `sum(a[i] * b[i])` into `partial[wg_id]` (FP32).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_p3_dot_partial(a: []f32, b: []f32, partial: []mut f32, n: usize) {
+    let wg_id = workgroup.id_x();
+    let tid = workgroup.local_index();
+    let i = wg_id * P3_WG + tid;
+    let prod: f32 = if (i < n) (a[i] * b[i]) else 0.0;
+    let s = workgroup.sum(prod);
+    if (tid == 0) { partial[wg_id] = s; }
+}
+
+/// Partial dot product `sum(a[i] * b[i])` into `partial[wg_id]` (FP16).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_p3_dot_partial_f16(a: []f16, b: []f16, partial: []mut f32, n: usize) {
+    let wg_id = workgroup.id_x();
+    let tid = workgroup.local_index();
+    let i = wg_id * P3_WG + tid;
+    let prod: f32 = if (i < n) ((a[i] as f32) * (b[i] as f32)) else 0.0;
+    let s = workgroup.sum(prod);
+    if (tid == 0) { partial[wg_id] = s; }
+}
+
+/// `out[i] = a[i] + b[i]` (FP16).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_p3_add_f16(a: []f16, b: []f16, out: []mut f16, n: usize) {
+    let i = workgroup.id_x() * P3_WG + workgroup.local_index();
+    if (i < n) { out[i] = ((a[i] as f32) + (b[i] as f32)) as f16; }
+}
+
+/// `dst[i] = src[i]` (FP32).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_p3_copy(src: []f32, dst: []mut f32, n: usize) {
+    let i = workgroup.id_x() * P3_WG + workgroup.local_index();
+    if (i < n) { dst[i] = src[i]; }
+}
+
+/// `dst[i] = src[i]` (FP16).
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_p3_copy_f16(src: []f16, dst: []mut f16, n: usize) {
+    let i = workgroup.id_x() * P3_WG + workgroup.local_index();
+    if (i < n) { dst[i] = src[i]; }
+}
+
+/// Zeroes an FP16 buffer.
+@device(metal)
+@workgroup_size(128, 4)
+pub kernel fn nn_p3_zero_f16(buf: []mut f16, n: usize) {
+    let i = workgroup.id_x() * P3_WG + workgroup.local_index();
+    if (i < n) { buf[i] = 0.0 as f16; }
+}
+
+/// Builds `ngram_ids[0..bt]` and deduplicated `uniq_buckets` on host in O(BT).
+pub fn build_ngram_batch_ids(
+    input_ids: []u32, bsz: usize, seq: usize, buckets: usize,
+    ngram_ids: []mut u32, uniq_buckets: []mut u32,
+) usize {
+    let bt = bsz * seq;
+    let sentinel = buckets as u32;
+    var ht_cap: usize = 64;
+    while (ht_cap < bt * 2) { ht_cap = ht_cap * 2; }
+    let mask = ht_cap - 1;
+    var ht = List[u32].with_capacity(ht_cap);
+    for (_ in 0..ht_cap) { ht.push(sentinel); }
+
+    var n_uniq: usize = 0;
+    for (b in 0..bsz) {
+        for (t in 0..seq) {
+            let idx = b * seq + t;
+            if (t == 0) {
+                ngram_ids[idx] = sentinel;
+            } else {
+                let h = ngram_hash_bucket(input_ids[idx - 1], input_ids[idx], buckets);
+                ngram_ids[idx] = h;
+                var slot = (h as usize) & mask;
+                while (ht[slot] != sentinel && ht[slot] != h) {
+                    slot = (slot + 1) & mask;
+                }
+                if (ht[slot] == sentinel) {
+                    ht[slot] = h;
+                    uniq_buckets[n_uniq] = h;
+                    n_uniq += 1;
+                }
+            }
+        }
+    }
+    return n_uniq;
+}
