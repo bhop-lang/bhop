@@ -8,10 +8,15 @@ edges. Workers load the bodies needed to realize a decision, produce independent
 reusable results, and release the bodies. A final planner places code and data
 using the actual emitted sizes and relationships, not the order workers finish.
 
-The first proposed milestone is narrower: **compile the compiler without a
-resident whole-program LIR, preserving the existing native object byte for byte.**
-It tests the separation of global knowledge from local work before committing to
-a persistent IR format, a distributed scheduler or new optimization policies.
+Separate two questions and test them in order:
+
+1. **Milestone 0 — technical viability demonstrator.** Can the existing resident
+   compiler restrict what each pass can read without changing generated code?
+2. **Milestone 1 — bounded host LIR.** Using those same interfaces, can we compile
+   the compiler without keeping its whole LIR resident?
+
+Both require byte-identical native objects. Prove the information flow before
+investing in storage, scheduling or cache machinery.
 
 ## Goals and constraints
 
@@ -37,7 +42,7 @@ The constraints come from [module interfaces and separate compilation](../../spe
 The bootstrap's `bootstrap/src/incr_unit.c` is a reference for recording reads
 and early cutoff, not a requirement to reproduce its in-memory representation.
 
-## Why start at LIR?
+## Why start at the host LIR boundary?
 
 Today `program.bhop` loads ASTs, `sema.bhop:check_files` produces a unified
 `CheckedProgram`, and `kir_lower.bhop` and `backend.bhop` build a `KirModule`
@@ -189,7 +194,7 @@ measure touched pages and bound active shards, queues and decoded records.
    unless an encoding actually depends on placement. Object layout is under our
    control; final executable placement also depends on the platform linker.
    Preserve the current linker boundary initially. Profile-guided hot/cold and
-   startup clustering are future policies, not part of the equivalence milestone.
+   startup clustering are future policies, not part of either equivalence milestone.
 
 ### Scaling global analysis and output
 
@@ -205,7 +210,7 @@ conservative answer is safe only where the policy permits it; changing shard
 size must not silently change a transformation or lose a root. Compare against
 a flat reference planner on tractable graphs.
 
-The single object is an equivalence target for the first milestone, not the
+The single object is an equivalence target for Milestones 0 and 1, not the
 end state for large hosted builds. [Parallel builds](../../docs/parallel-builds.md)
 proposes module objects, separate instance shards and a `LINK_GROUP` tree of
 partial links (`ld -r`). Use those groups as a starting point. The placement
@@ -277,7 +282,93 @@ and concurrency changes. If a distinct whole-program policy needs different
 invalidation guarantees, review that policy explicitly. The streaming milestone
 changes neither optimization choices nor the build contract.
 
-## First milestone: stream host LIR without changing output
+## Milestone 0: technical viability demonstrator in the resident compiler
+
+**Hypothesis:** after host KIR optimization, lowering one function needs its own
+body and facts about other functions, not their implementations. Native emission
+has the same property for optimized LIR. Global pruning and layout need edges
+and roots, not arbitrary instruction access. Test this in the existing pipeline,
+with the same algorithms, traversal order, optimization decisions and lifetimes.
+
+The coordinator still owns `KirModule` and `LirModule`. It projects the facts
+for each consumer at the stage that consumer observes today. Enforce the
+boundary in signatures, including transitive helpers: a view containing a module
+reference or a callback that can fetch any body does not count. Use build-local
+IDs and small, consumer-specific tables, not a universal program index. Do not
+introduce a spool, persistent keys, a scheduler or an alternate compiler path.
+
+### Demonstration sequence
+
+1. **Establish the differential test first.** Save a reference compiler from
+   before the refactor. Have reference and candidate binaries compile **the same
+   fixed source tree**, including `pkg/compiler/cmd/bhopc-ng`, under matching
+   paths, target and options. Comparing each compiler's own changed sources
+   would confound a codegen difference with a program change.
+2. **Isolate native emission.** In `aot.bhop`, pass one `LirFunc`, target,
+   debug policy and a table of original names and native symbols to the ARM64
+   and x86-64 emitters. Include `color_stack_slots` and `sc_call_may_retain`:
+   the latter recognizes drop/retain glue by original name. Keep the existing
+   per-function emission results and serial/parallel assembly coordinators.
+3. **Separate graph extraction from decisions.** First make `order_functions_dfs`
+   consume ordered post-optimization calls and seed information. Then split
+   `backend.bhop:prune_dead_lir_functions` into pre-optimization reference
+   collection, a body-free reachability/remap calculation and application to
+   the resident module. Compare the exact DFS sequence, live functions and
+   statics, and old-to-new IDs against the original traversals. The two graphs
+   represent different moments in the pipeline and are not interchangeable.
+4. **Isolate KIR → LIR lowering.** Project the facts below from the actual KIR
+   presented to `lower_kir_with_sources_for_target`, not reconstructed frontend
+   signatures. Pass one `KirBody` and the projection into `lower_lir_body` and
+   its helpers. Keep shared type, symbol and source inputs explicit for now.
+5. **Separate reads from discovery.** Keep immutable facts distinct from mutable
+   requests for wrapping variants, glue, vtables, statics and debug records.
+   The resident coordinator preserves first-discovery order, deduplication and
+   final indices. It can supply the same KIR body again for a wrapping variant.
+   Compare the discovery sequence and resulting LIR before changing scheduling.
+
+### What the lowering projection must preserve
+
+| Consumer | Facts to supply instead of other KIR bodies |
+| --- | --- |
+| Direct calls in `kir_to_lir.bhop` | Return type, symbol identity, effects and ordered parameter type, by-pointer and move flags. Preserve `param_locals` mapping, positional fallback and missing-entry behavior. |
+| Spawn and `arithmetic_callee` | Target name and overflow inheritance; distinguish original KIR identity from the requested LIR variant. |
+| `lir_drop.bhop:find_user_method_body` | Symbol-to-function mapping and concrete type arguments for generic method lookup, including `Map`. Preserve first-match order. |
+| `lir_builtins.bhop` | Lookup by emitted name and the same parameter facts for slice passing and shared-value ownership. |
+| Lowering coordinator | Host closure and order, concurrency result, static inputs, ABI and debug policy. Keep device-only bodies out of host emission. |
+
+### Decision gate
+
+Run the comparison after each extraction. Start with hosted ARM64 `--opt=3`
+`--emit-obj`; expand to debug, unoptimized, default and advanced policies,
+serial and parallel jobs, and both native emitters where supported. Include
+fixtures for generic drops, moves, slices, wrapping, spawn, static-only roots
+and invalid assembly. Check intermediate decisions as well as object bytes:
+dead functions can mask a lowering discrepancy. Compare diagnostics and exit
+status on failures, and retain the independent Stage 2/3 fixed-point check.
+Report descriptor bytes, compile time and peak memory; this experiment may
+add temporary duplication and does not claim bounded residency.
+
+**Proceed to streaming only when** the restricted signatures hold through the
+helper chains and the comparisons match. If an output differs, locate the first
+divergent fact or decision. Supply the precise missing fact or document a real
+body dependency and revise the boundary. Do not restore unrestricted module
+access, disable an optimization or accept a smaller benchmark suite to pass.
+
+### Follow-on boundaries, not prerequisites for host streaming
+
+- Replace `[]LoadedModule` reads with source path and position queries. Audit
+  type/layout and symbol reads before introducing another copy of those tables.
+- Split `effects.bhop` into local masks and edges, a body-free fixed-point solver
+  and writeback. Compare every mask, including cycles, unknowns and host hooks.
+- In `kir_opt.bhop`, distinguish local rewrites, decisions based on summaries
+  and actual imports. Record which revision of a callee an inliner observes:
+  importing B after it has inlined C is not equivalent to importing original B.
+  Audit constant propagation and recursion decisions before changing order.
+
+Success here establishes a host backend boundary, not that every KIR optimization
+can run from summaries or that the full compiler scales to a billion lines.
+
+## Milestone 1: stream host LIR without changing output
 
 Start with the hosted ARM64 Mach-O self-build, `--opt=3 --emit-obj`, behind an
 internal experimental path. Keep whole-program checking and optimized KIR for
@@ -289,13 +380,9 @@ variants, statics and glue. Pruning needs the complete pre-optimization referenc
 graph and remaps function indices. Layout needs the *post*-optimization direct
 calls. Simply emitting each function on its first visit would get both wrong.
 
-1. **Extract read-only views.** Audit `kir_to_lir.bhop`, `backend.bhop`,
-   `lir_pipeline.bhop`, `lir_verify.bhop` and `aot.bhop` for reads of other
-   functions. Replace body lookups used only for names, ABI, origins, bounds or
-   placement with a descriptor table. First run this on the existing resident
-   module. Compare the projected graph and remap against the existing traversals.
-   Audit transitive helpers too: `aot.bhop:sc_call_may_retain` reads the original
-   callee name to recognize drop/retain glue, not just the native symbol.
+1. **Reuse the resident interfaces.** Keep the Milestone 0 projections and
+   decision procedures unchanged. Move the point where records are collected
+   and bodies released, not the facts available to each consumer.
 2. **Lower once into a bounded spool.** Follow `lower_kir_with_sources_for_target`'s
    existing host order and append rules. Keep the variant worklist, deduplication
    tables, statics and debug identity maps in the coordinator. Record each raw
@@ -329,7 +416,7 @@ calls. Simply emitting each function on its first visit would get both wrong.
 A spool trades temporary I/O for a simple correctness boundary. Compare it with
 re-lowering after a cheap discovery pass **only** if measured I/O warrants that
 complexity. A future planner may remove most temporary writes once it can prove
-complete references before lowering. The first milestone must not silently
+complete references before lowering. Milestone 1 must not silently
 fall back to the resident path on a supported test and claim bounded memory.
 
 ### Descriptor and publication contracts
@@ -364,7 +451,7 @@ emission would expose messages the reference path suppresses.
 ### Resource model and failure behavior
 
 Steady-state target: resident index windows + coordinator state + admitted
-workers' bodies and scratch + bounded output buffers. The first milestone still
+workers' bodies and scratch + bounded output buffers. Milestone 1 still
 adds the resident frontend, KIR and final object. Track these terms separately.
 Reserve estimated bytes before admitting jobs; `--jobs` is a ceiling, not a
 memory budget. Charge imports, optimizer scratch, serialized buffers and queued
@@ -395,7 +482,7 @@ per-build scratch on success and failure.
   live bytes by stage, maximum in-flight decoded LIR bytes and body count,
   coordinator and output bytes, temporary bytes read/written, wall time and CPU.
   Compare multiple clean runs. A useful self-build goal is below 512 MiB RSS,
-  **not** a first-milestone gate: the reference run already exceeds that before
+  **not** a Milestone 1 gate: the reference run already exceeds that before
   LIR lowering. Require a demonstrated reduction and quantify the time tradeoff.
 - **Scaling:** grow independent functions at fixed maximum body size and fixed
   budget. Decoded LIR residency must plateau; report separately any linear graph,
@@ -417,7 +504,7 @@ policies should land separately from representation changes.
 
 ## Scale workloads and review gates
 
-For the first self-build experiment, aim for at most 10% wall-time regression
+For the Milestone 1 streaming self-build, aim for at most 10% wall-time regression
 (about 8.9 s against the historical 8.1 s run), peak live heap near or below
 450 MiB, and at most 350 MiB peak temporary storage including fragments. Treat
 these as provisional targets, not promises. Compare matched runs on the same
@@ -427,6 +514,7 @@ are required regardless of timing.
 
 | Stage | Generated workload | Evidence to collect |
 | --- | --- | --- |
+| Resident demonstrator | Fixed compiler sources and targeted ABI, discovery and graph fixtures | Restricted signatures, identical decisions, objects and diagnostics |
 | Host streaming | Grow independent reachable functions through 50K; separately stress one giant function | Decoded LIR plateau at fixed budget; largest-body scratch and failure behavior |
 | Graph planning | Deep chain, high fanout, large recursive SCC, static-only paths | Traversal depth, propagation work, retained set and agreement with flat analysis |
 | Persistent reuse | Generic-heavy target, one-body edits, reverted edits, changes to global assumptions | Unique instances, exact invalidation set and §7 work log |
