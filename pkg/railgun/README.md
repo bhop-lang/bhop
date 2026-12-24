@@ -113,10 +113,23 @@ rejected. Restore reads at most 256 MiB. For older text-only sessions use
 
 Edit the Markdown files in `prompts/` and rebuild Railgun. `@embed_str` includes
 these files in the binary; they are not read from the workspace at runtime.
-The agent joins `intro.md` (`{{cwd}}`), `system.md`, and optional
-`workspace.md` (`{{workspace}}`) with blank lines. Compaction uses
+The agent joins `intro.md` (`{{cwd}}`), optional `workspace.md` (`{{workspace}}`),
+and `system.md` with blank lines so the approach comes last. Compaction uses
 `handover-system.md` (`{{cwd}}`) and appends the transcript to
 `handover-request.md`.
+
+### Wire tracing
+
+Set `RAILGUN_TRACE_WIRE` to inspect Responses API wire metadata (JSONL, no
+credentials or tokens):
+
+- `RAILGUN_TRACE_WIRE=stderr` (or `1`) for headless `--prompt` runs.
+- `RAILGUN_TRACE_WIRE=/path/to/wire.jsonl` for TUI-safe file logging.
+
+Each line records request/stream metadata including `layout_used`,
+`layout_source` (`completed` vs `output_item_done`), `encrypted_content_sent`,
+`encrypted_received`, `phase_commentary_sent`, `phase_final_sent`, and API
+`input_tokens` / `output_tokens`.
 
 ### Local Bash guardrails
 
