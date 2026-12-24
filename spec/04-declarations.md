@@ -636,6 +636,8 @@ decorator (4.8); on any other declaration it is an error.
 | `@packed` | structs | alignment 1 and no padding, between fields or after the last |
 | `@align(n)` | structs, fields | minimum alignment `n` |
 | `@inline`, `@inline(always)` | functions | makes the function's body available for inlining into other modules; a change to the body regenerates the code of the modules that call it. `@inline` is a hint; `@inline(always)` guarantees inlining at every direct call site (and devirtualizes/inlines `do`-blocks passed through it), failing with `inline-always-unsatisfied` if a direct call cannot be inlined (e.g. recursion or `@target_feature` mismatch). `@inline(always)` cannot be combined with `@noinline`, `@naked`, or `@track_caller` |
+| `@optimize(...)` | functions | best-effort native optimization preferences; never changes program semantics |
+| `@expect_codegen(...)` | functions | checks native codegen metrics after emission; does not influence optimization |
 | `@noinline` | functions | asks that the function not be inlined. A hint: it never changes what the program does |
 | `@target_feature(.F, ...)` | functions | requires the listed `std/target.CpuFeature` CPU features; never inlined into callers lacking them; calling without them requires `unsafe` |
 | `@track_caller` | functions | a panic in the function is reported at the function's call (below) |
@@ -647,6 +649,28 @@ decorator (4.8); on any other declaration it is an error.
 | `@skip` | fields with a default | not encoded; always decoded as the default (8.8) |
 | `@tag("name")` | enums | encode the variant name as a field of the record (8.8) |
 | `@bytes` | `List[u8]` fields | encode as bytes rather than a sequence of integers (8.8) |
+
+`@optimize` and `@expect_codegen` take a nonempty comma-separated list of
+distinct identifiers. An empty list, an unknown or repeated option, or a
+conflicting combination is `invalid-attribute-argument`. They apply to each
+separately emitted body, not to copies inlined into callers. Neither changes
+which expressions are evaluated, nor permits eliding required safety checks.
+
+`@optimize` accepts `prefer_branches` (discourage replacing branches with
+conditional selects), `prefer_selects` (favor that transformation when safe)
+and `no_unroll` (discourage loop unrolling). The first two conflict. These are
+preferences, not guarantees about the resulting instructions.
+
+`@expect_codegen` checks the same static metrics as native `--stats`, even
+when the report is not requested. `no_spills`, `no_calls`, `no_bounds_checks`
+and `no_branches` require zero spilled virtual registers, call operations,
+bounds-check sites and conditional branches, respectively. `has_select`
+requires at least one conditional select. Each failed check produces a
+`codegen-expectation` warning. Adding `strict` promotes failures to errors;
+`strict` alone is `invalid-attribute-argument`. Checks run only for emitted
+bodies on backends providing these metrics (native ARM64 and x86-64).
+`bhopc check` and the bootstrap compiler validate the attributes without
+evaluating expectations.
 
 An attribute appears at most once on a declaration (`duplicate-attribute`).
 The attributes `@key`, `@alias`, `@positional`, `@skip`, `@tag` and `@bytes`
