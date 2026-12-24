@@ -213,6 +213,17 @@ struct LirMagicS64 {
     add_self: bool;
 }
 
+// Recognize only representable signed divisors of magnitude >= 2. In
+// particular, -1 must still check MIN overflow. Avoid negating i64.MIN.
+fn signed_pow2_shift(d: ?i64, width: u32) u32 {
+    if (d == null || (d! >= -1 && d! <= 1)) { return 0; }
+    let mag: u64 = if (d! < 0) i64_bits(~d!) + 1 else d! as u64;
+    if ((mag & (mag - 1)) != 0) { return 0; }
+    let k = mag.trailing_zeros() as u32;
+    if (k >= width || (k + 1 == width && d! > 0)) { return 0; }
+    return k;
+}
+
 fn lir_magic_u64(d: u64) ?LirMagicU64 {
     if (d < 2 || d > 0x7FFFFFFFFFFFFFFF || (d & (d - 1)) == 0) { return null; }
     var pre: u32 = 0;
@@ -264,6 +275,66 @@ fn a64_bitmask_ones(v: i64) u32 {
     var t = u;
     while (t != 0) { k += 1; t >>= 1; }
     return if (k >= 1 && k <= 63) k else 0;
+}
+
+// Fold Vsrc into Vdst. NEON has no integer MIN/MAX for 64-bit lanes:
+// compare into V6 and insert the winning lanes with BIT/BIF instead.
+fn Arm64Asm.fold_pair(mut self, op: u32, dst: u32, src: u32, blend: u32) {
+    if (blend == 0) { self.emit(op | (src << 16) | (dst << 5) | dst); }
+    else {
+        self.emit(op | (src << 16) | (dst << 5) | 6);
+        self.emit(blend | (src << 5) | dst);
+    }
+}
+
+// X9 points to X10 positive 64-byte chunks. Seed from the first chunk so
+// AND and both signed and unsigned extrema need no special identity values.
+fn Arm64Asm.fold_chunks(mut self, name: str, inst: LirInst, rd: u32) {
+    let size = (inst.width as u8) as u32;
+    let minimum = name == "__bhop_simd_fold_min";
+    let extrema = minimum || name == "__bhop_simd_fold_max";
+    let unsigned: u32 = if (inst.signed_load) 0 else 0x20000000;
+    var blend: u32 = 0;
+    var op: u32 = if (name == "__bhop_simd_fold_and") 0x4E201C00 else if (name == "__bhop_simd_fold_or") 0x4EA01C00 else 0x6E201C00;
+    if (extrema) {
+        if (size == 3) {
+            op = 0x4EE03400 | unsigned; // CMGT / CMHI
+            blend = if (minimum) 0x6EA61C00 else 0x6EE61C00;
+        } else { op = 0x4E206400 | unsigned | (size << 22) | (if (minimum) 0x800 else 0); }
+    }
+    self.emit(0xACC10520); // LDP Q0, Q1, [X9], #32
+    self.emit(0xACC10D22); // LDP Q2, Q3, [X9], #32
+    let done = self.new_label();
+    let loop = self.new_label();
+    self.emit(0xF100054A); // SUBS X10, X10, #1
+    self.b_cond(A64_EQ, done);
+    self.bind(loop);
+    for (i in 0..2 as u32) {
+        self.emit(0xACC11524); // LDP Q4, Q5, [X9], #32
+        self.fold_pair(op, 2 * i, 4, blend);
+        self.fold_pair(op, 2 * i + 1, 5, blend);
+    }
+    self.emit(0xF100054A);
+    self.b_cond(A64_NE, loop);
+    self.bind(done);
+    self.fold_pair(op, 0, 2, blend);
+    self.fold_pair(op, 1, 3, blend);
+    self.fold_pair(op, 0, 1, blend);
+    if (extrema && size < 3) {
+        self.emit(0x4E30A800 | unsigned | (size << 22) | (if (minimum) 0x10000 else 0)); // MINV/MAXV
+    } else {
+        var bytes: u32 = 8;
+        while (bytes >= (1 as u32) << size) {
+            self.emit(0x6E000001 | (bytes << 11)); // EXT V1.16B, V0.16B, V0.16B, #bytes
+            self.fold_pair(op, 0, 1, blend);
+            bytes >>= 1;
+        }
+    }
+    if (size == 3) { self.fmov_x_from_d(rd, 0); }
+    else {
+        let extract: u32 = if (inst.signed_load) 0x4E002C00 else 0x0E003C00;
+        self.emit(extract | ((0x10000 as u32) << size) | rd); // SMOV / UMOV lane 0
+    }
 }
 
 fn Arm64Asm.emit_scalar_arith(mut self, inst: LirInst, mode: u64, rd: u32, rn: u32, rm: u32, const_b: ?i64, traps: mut List[Arm64TrapStub]) {
@@ -529,6 +600,22 @@ fn Arm64Asm.emit_scalar_arith(mut self, inst: LirInst, mode: u64, rd: u32, rn: u
     }
 
     // Division '/' and Remainder '%'
+    // Narrow signed inputs need extra extension; retain SDIV for those.
+    let k_signed: u32 = if (is_signed && width == 64) signed_pow2_shift(const_b, width) else 0;
+    if (k_signed != 0) {
+        // Bias negatives by 2^k - 1 so the arithmetic shift truncates toward zero.
+        let right = 64 - k_signed;
+        self.emit(0x937FFC0A | (rn << 5)); // ASR X10, Xn, #63
+        self.emit(0x8B4A000B | (rn << 5) | (right << 10)); // ADD X11, Xn, X10, LSR #right
+        if (op == b'%') {
+            self.emit(0x9240016B | (right << 16) | ((right - 1) << 10)); // AND X11, X11, #-2^k
+            self.sub_reg(rd, rn, 11);
+        } else {
+            self.emit(0x9340FD60 | (k_signed << 16) | rd); // ASR Xd, X11, #k
+            if (const_b! < 0) { self.sub_reg(rd, 31, rd); }
+        }
+        return;
+    }
     if (rn != 9) { self.mov_reg(9, rn); }
     self.normalize_int(9, width, is_signed);
     if (!is_signed && const_b != null) {
@@ -1135,6 +1222,17 @@ fn a64_allocate_q_slots(f: LirFunc, ra: RegAllocResult, is_leaf: bool, q_pool: [
                 let astart = inst.extra_a as usize;
                 let acnt = inst.extra_b as usize;
                 if (cn.starts_with("__bhop_a64_")) {
+                    for (ai in 0..acnt) {
+                        let vr = f.call_args[astart + ai];
+                        a64_count_q_vreg(vr, pos, w, ra, mut q_wt, mut q_seen, mut q_start, mut q_end);
+                        if ((vr as usize) < ra.remat_slot.len()) {
+                            if let (sr = ra.remat_slot[vr as usize]) { if ((sr.slot as usize) < ns) { q_has_vec[sr.slot as usize] = true; } }
+                        }
+                    }
+                    pos += 1;
+                    continue;
+                }
+                if (is_packed_name(cn)) {       // its vectors all have 16 bytes; other arguments are not addresses
                     for (ai in 0..acnt) {
                         let vr = f.call_args[astart + ai];
                         a64_count_q_vreg(vr, pos, w, ra, mut q_wt, mut q_seen, mut q_start, mut q_end);
@@ -3737,18 +3835,31 @@ fn emit_arm64_single_fn(m: LirModule, f: LirFunc, target: TargetSpec) Arm64FnEmi
                         vb = inst.a;
                         cb = ca;
                     }
+                    // x * 2 and x + x have identical overflow conditions. Reuse
+                    // checked addition so the trap retains its source location.
+                    let doubling = op == .MulOvf && (a_w == 32 || a_w == 64) &&
+                        ((ca != null && ca! == 2) || (cb != null && cb! == 2));
+                    if (doubling) {
+                        if (ca != null && ca! == 2) { va = inst.b; }
+                        cb = null;
+                    }
                     let a_wrapping = (arithmetic & 512) != 0;
-                    let rn = asmb.vreg_in(9, va, ra);
-                    let skip_rm = ((a_op == b'+' || a_op == b'-') && (a_w == 32 || a_w == 64 || a_wrapping) && cb != null && cb! >= 0 && cb! < 4096) ||
+                    // Register SUB(S) reads register 31 as zero (NEG/NEGS).
+                    // Immediate SUB(S) reads SP instead, so never use it here.
+                    let negate = a_op == b'-' && (a_w == 32 || a_w == 64) && ca != null && ca! == 0 && cb == null;
+                    let rn: u32 = if (negate) 31 else asmb.vreg_in(9, va, ra);
+                    let skip_rm = ((a_op == b'/' || a_op == b'%') && a_w == 64 && (arithmetic & 256) == 0 && signed_pow2_shift(cb, a_w) != 0) ||
+                        ((a_op == b'+' || a_op == b'-') && (a_w == 32 || a_w == 64 || a_wrapping) && cb != null && cb! >= 0 && cb! < 4096) ||
                         (a_op == b'*' && a_w == 64 && a_wrapping && cb != null && (cb! == 3 || cb! == 5 || cb! == 7 || cb! == 9 || cb! == 10)) ||
                         ((a_op == b'<' || a_op == b'>') && cb != null && cb! >= 0 && cb! < (a_w as i64)) ||
                         (a_op == b'&' && cb != null && a64_bitmask_ones(cb!) != 0) ||
                         (a_op == b'^' && cb != null && (cb! == -1 || (a_w == 32 && (arithmetic & 256) != 0 && cb! == 0xFFFFFFFF)));
-                    let rm: u32 = if (skip_rm) 10 else asmb.vreg_in(10, vb, ra);
+                    let rm: u32 = if (doubling) rn else if (skip_rm) 10 else asmb.vreg_in(10, vb, ra);
                     let rd = asmb.vreg_dst(inst.dst, 9, ra);
                     let skip_sxtw = a_w == 32 && (arithmetic & 256) == 0 && (a_op == b'+' || a_op == b'-' || a_op == b'*') &&
                         a_wrapping && inst.dst != VREG_NONE && (inst.dst as usize) < nv && is_w32[inst.dst as usize];
-                    let eff_arith: u64 = if (skip_sxtw) (arithmetic | 256) else arithmetic;
+                    let eff_arith: u64 = if (doubling) (arithmetic & 0xFFFF) | ((b'+' as u64) << 16)
+                        else if (skip_sxtw) (arithmetic | 256) else arithmetic;
                     asmb.emit_scalar_arith(inst, eff_arith, rd, rn, rm, cb, mut traps);
                     asmb.finish_dst(rd, inst.dst, ra);
                 } else if (op == .Add || op == .AddOvf) {
@@ -4826,6 +4937,83 @@ fn emit_arm64_single_fn(m: LirModule, f: LirFunc, target: TargetSpec) Arm64FnEmi
                                 asmb.emit(0x4EA16C00); // SMIN V0.4S, V0.4S, V1.4S
                             }
                             asmb.emit(0x3D800000 | ((dp & 31) << 5) | 0); // STR Q0, [dp]
+                        } else if ((callee_name == "__bhop_simd_dot" || callee_name == "__bhop_simd_dot_wide") && acnt == 3) {
+                            asmb.load_vreg(9, f.call_args[astart], ra);
+                            asmb.load_vreg(10, f.call_args[astart + 1], ra);
+                            asmb.load_vreg(11, f.call_args[astart + 2], ra);
+                            let wide = callee_name == "__bhop_simd_dot_wide";
+                            let size = (inst.width as u8) as u32;
+                            let dest = if (wide) size + 1 else size;
+                            asmb.emit(0x4F00E400); // MOVI V0.16B, #0
+                            asmb.emit(0x4F00E401); // MOVI V1.16B, #0
+                            let loop = asmb.new_label();
+                            asmb.bind(loop);
+                            for (_ in 0..2) {
+                                asmb.emit(0xACC10D22); // LDP Q2, Q3, [X9], #32
+                                asmb.emit(0xACC11564); // LDP Q4, Q5, [X11], #32
+                                if (wide) {
+                                    let mac: u32 = (if (inst.signed_load) 0x0E208000 else 0x2E208000) | (size << 22);
+                                    for (r in 0..2 as u32) {
+                                        let pair = mac | ((4 + r) << 16) | ((2 + r) << 5);
+                                        asmb.emit(pair); // [SU]MLAL V0, low halves
+                                        asmb.emit(pair | 0x40000001); // [SU]MLAL2 V1, high halves
+                                    }
+                                } else {
+                                    asmb.emit(0x4E249440 | (size << 22)); // MLA V0, V2, V4
+                                    asmb.emit(0x4E259461 | (size << 22)); // MLA V1, V3, V5
+                                }
+                            }
+                            asmb.emit(0xF100054A); // SUBS X10, X10, #1
+                            asmb.b_cond(A64_NE, loop);
+                            asmb.emit(0x4E218400 | (dest << 22)); // ADD V0, V0, V1
+                            asmb.emit(if (dest == 3) 0x5EF1B800 else 0x4E31B800 | (dest << 22));
+                            let rd = asmb.vreg_dst(inst.dst, 9, ra);
+                            asmb.fmov_x_from_d(rd, 0);
+                            asmb.finish_dst(rd, inst.dst, ra);
+                        } else if (callee_name.starts_with("__bhop_simd_fold_") && acnt == 2) {
+                            asmb.load_vreg(9, f.call_args[astart], ra);
+                            asmb.load_vreg(10, f.call_args[astart + 1], ra);
+                            let rd = asmb.vreg_dst(inst.dst, 9, ra);
+                            asmb.fold_chunks(callee_name, inst, rd);
+                            asmb.finish_dst(rd, inst.dst, ra);
+                        } else if (callee_name.starts_with("__bhop_simd_sum_64bytes_") && acnt == 2) {
+                            // (ptr, positive chunk count) -> modular lane sum.
+                            asmb.load_vreg(9, f.call_args[astart], ra);
+                            asmb.load_vreg(10, f.call_args[astart + 1], ra);
+                            let source = (inst.width as u8) as u32;
+                            let dest: u32 = if (callee_name == "__bhop_simd_sum_64bytes_64") 3 else if (callee_name == "__bhop_simd_sum_64bytes_32") 2
+                                else if (callee_name == "__bhop_simd_sum_64bytes_16") 1 else 0;
+                            let size = dest << 22;
+                            let add = 0x4E208400 | size;
+                            for (r in 0..4 as u32) { asmb.emit(0x4F00E400 | r); } // MOVI Vn.16B, #0
+                            let loop = asmb.new_label();
+                            asmb.bind(loop);
+                            asmb.emit(0xACC11524); // LDP Q4, Q5, [X9], #32
+                            asmb.emit(0xACC11D26); // LDP Q6, Q7, [X9], #32
+                            if (source == dest) {
+                                for (r in 0..4 as u32) { asmb.emit(add | ((r + 4) << 16) | (r << 5) | r); }
+                            } else {
+                                // Pairwise widening never wraps at the input width. Fuse
+                                // the final stage with accumulation into V0..V3.
+                                let pair: u32 = if (inst.signed_load) 0x4E202800 else 0x6E202800;
+                                for (w in source..dest) {
+                                    let final_step = w + 1 == dest;
+                                    let op = pair | (w << 22) | (if (final_step) 0x4000 else 0); // [SU]ADALP / [SU]ADDLP
+                                    for (r in 4..8 as u32) {
+                                        asmb.emit(op | (r << 5) | (if (final_step) r - 4 else r));
+                                    }
+                                }
+                            }
+                            asmb.emit(0xF100054A); // SUBS X10, X10, #1
+                            asmb.b_cond(A64_NE, loop);
+                            asmb.emit(add | (2 << 16)); // V0 += V2
+                            asmb.emit(add | (3 << 16) | 33); // V1 += V3
+                            asmb.emit(add | (1 << 16)); // V0 += V1
+                            // ADDV for B/H/S, ADDP D0, V0.2D for 64-bit lanes.
+                            asmb.emit(if (dest == 3) 0x5EF1B800 else 0x4E31B800 | size);
+                            let rd = asmb.vreg_dst(inst.dst, 9, ra);
+                            asmb.fmov_x_from_d(rd, 0);
+                            asmb.finish_dst(rd, inst.dst, ra);
                         } else if (callee_name == "__bhop_simd_i32x4_min_3load_loop" && acnt == 7) {
                             // (pa, pb, pc, stride, inv_mul, n4, best) -> best
                             asmb.load_vreg(9, f.call_args[astart], ra);
@@ -4839,18 +5027,14 @@ fn emit_arm64_single_fn(m: LirModule, f: LirFunc, target: TargetSpec) Arm64FnEmi
                             asmb.load_vreg(13, f.call_args[astart + 5], ra); // n4 >= 1
                             let lp_lbl = asmb.new_label();
                             asmb.bind(lp_lbl);
-                            asmb.emit(0x3DC00000 | (9 << 5) | 0); // LDR Q0, [X9]
-                            asmb.add_imm(9, 9, 16);
-                            asmb.emit(0x3DC00000 | (10 << 5) | 1); // LDR Q1, [X10]
-                            asmb.add_imm(10, 10, 16);
-                            for (lane in 0..(4 as u32)) {
-                                asmb.emit(0xB9400000 | (11 << 5) | 16); // LDR W16, [X11]
-                                asmb.add_reg(11, 11, 12);
-                                asmb.emit(0x4E041C02 | (lane << 19) | (16 << 5)); // INS V2.S[lane], W16
-                            }
-                            asmb.emit(0x4EA39C21); // MUL V1.4S, V1.4S, V3.4S
+                            asmb.emit(0x3CC10520); // LDR Q0, [X9], #16
+                            asmb.emit(0x3CC10541); // LDR Q1, [X10], #16
+                            asmb.emit(0x0DCC8162); // LD1 {V2.S}[0], [X11], X12
+                            asmb.emit(0x0DCC9162); // LD1 {V2.S}[1], [X11], X12
+                            asmb.emit(0x4DCC8162); // LD1 {V2.S}[2], [X11], X12
+                            asmb.emit(0x4DCC9162); // LD1 {V2.S}[3], [X11], X12
+                            asmb.emit(0x4EA39420); // MLA V0.4S, V1.4S, V3.4S
                             asmb.emit(0x4EA28400); // ADD V0.4S, V0.4S, V2.4S
-                            asmb.emit(0x4EA18400); // ADD V0.4S, V0.4S, V1.4S
                             asmb.emit(0x4EA06C84); // SMIN V4.4S, V4.4S, V0.4S
                             asmb.emit(0xF10005AD); // SUBS X13, X13, #1
                             asmb.b_cond(A64_NE, lp_lbl);
@@ -5909,11 +6093,19 @@ fn X64Asm.x64_xmm_store_mem(mut self, base: u8, disp: i32, src_x: u8) {
     self.b(0xF3); self.x64_opt_rex(src_x, base); self.b(0x0F); self.b(0x7F); self.x64_mem_disp(src_x, base, disp);
 }
 
+// The register and displacement that reach a vector in memory; scratch is for an address that is in no register.
+fn X64Asm.x64_vector_address(mut self, ptr_vr: u32, scratch: u8, ra: RegAllocResult) (u8, i32) {
+    if ((ptr_vr as usize) < ra.preg.len() && ra.preg[ptr_vr as usize] == REG_SPILLED && (ptr_vr as usize) < ra.remat_slot_off.len()) {
+        if let (off = ra.remat_slot_off[ptr_vr as usize]) { return (X_RBP, off as i32); }
+    }
+    return (self.x64_vreg_in(scratch, ptr_vr, ra), 0);
+}
+
 fn X64Asm.x64_xmm_in(mut self, scratch_x: u8, ptr_vr: u32, scratch_gpr: u8, ra: RegAllocResult, slot_qreg: []u8) u8 {
     let q = a64_q_slot(ptr_vr, ra, slot_qreg) as u8;
     if (q != 0) { return q; }
-    let base = self.x64_vreg_in(scratch_gpr, ptr_vr, ra);
-    self.x64_xmm_load_mem(scratch_x, base, 0);
+    let (base, disp) = self.x64_vector_address(ptr_vr, scratch_gpr, ra);
+    self.x64_xmm_load_mem(scratch_x, base, disp);
     return scratch_x;
 }
 
@@ -5923,8 +6115,132 @@ fn X64Asm.x64_xmm_store(mut self, src_x: u8, ptr_vr: u32, scratch_gpr: u8, ra: R
         self.x64_xmm_mov(q, src_x);
         return;
     }
-    let base = self.x64_vreg_in(scratch_gpr, ptr_vr, ra);
-    self.x64_xmm_store_mem(base, 0, src_x);
+    let (base, disp) = self.x64_vector_address(ptr_vr, scratch_gpr, ra);
+    self.x64_xmm_store_mem(base, disp, src_x);
+}
+
+fn X64Asm.x64_ps_op2(mut self, op_b: u8, dst: u8, src: u8) {
+    self.x64_opt_rex(dst, src); self.b(0x0F); self.b(op_b); self.b(x64_modrm(3, dst, src));
+}
+
+// One of the operations of KirLower.packed_op. args are the address of the result, unless that is
+// a mask, and the operands. XMM0-2 and RAX, RCX, RDX, R11 are free for its use.
+fn X64Asm.x64_packed(mut self, op: str, inst: LirInst, args: []u32, ra: RegAllocResult, slot_qreg: []u8) {
+    if (op == "lt" || op == "le" || op == "eq" || op == "ne") {
+        let a = self.x64_xmm_in(0, args[0], X_RCX, ra, slot_qreg);
+        let b = self.x64_xmm_in(1, args[1], X_RDX, ra, slot_qreg);
+        self.x64_xmm_mov(0, a);
+        self.x64_ps_op2(0xC2, 0, b);                                // CMPPS
+        self.b(if (op == "eq") 0 else if (op == "lt") 1 else if (op == "le") 2 else 4);
+        self.x64_xmm_op2(0x6B, 0, 0);                               // PACKSSDW
+        self.x64_xmm_op2(0x63, 0, 0);                               // PACKSSWB
+        self.b(0x66); self.b(0x0F); self.b(0x7E); self.b(0xC0);     // MOVD EAX, XMM0
+        self.b(0x25); self.i32_le(0x01010101);                      // AND EAX, 1 in each byte
+        self.x64_store_vreg(X_RAX, inst.dst, ra);
+        return;
+    }
+    let home = a64_q_slot(args[0], ra, slot_qreg) as u8;
+    if (op == "splat") {
+        let to = if (home != 0) home else 0;
+        let known: ?i64 = if ((args[1] as usize) < ra.remat_const.len()) ra.remat_const[args[1] as usize] else null;
+        if (known != null && (known! & 0xFFFFFFFF) == 0) {
+            self.x64_xmm_op2(0xEF, to, to);                         // PXOR
+        } else {
+            self.x64_load_vreg(X_RAX, args[1], ra);
+            self.b(0x66); self.x64_opt_rex(to, 0); self.b(0x0F); self.b(0x6E); self.b(x64_modrm(3, to, X_RAX)); // MOVD
+            self.x64_xmm_pshufd(to, to, 0);
+        }
+        if (home == 0) { self.x64_xmm_store(0, args[0], X_RDX, ra, slot_qreg); }
+        return;
+    }
+    if (op == "blend") {
+        self.x64_load_vreg(X_RAX, args[1], ra);
+        self.b(0x66); self.b(0x0F); self.b(0x6E); self.b(0xC0);     // MOVD XMM0, EAX
+        self.x64_xmm_op2(0x60, 0, 0);                               // PUNPCKLBW
+        self.x64_xmm_op2(0x61, 0, 0);                               // PUNPCKLWD
+        self.x64_xmm_shift_imm(6, 0, 31);                           // PSLLD
+        self.x64_xmm_shift_imm(4, 0, 31);                           // PSRAD: all or no bits of the lane
+        let t = self.x64_xmm_in(2, args[2], X_RCX, ra, slot_qreg);
+        let e = self.x64_xmm_in(1, args[3], X_RDX, ra, slot_qreg);
+        self.x64_xmm_mov(2, t);
+        self.x64_xmm_op2(0xDB, 2, 0);                               // PAND
+        self.x64_xmm_op2(0xDF, 0, e);                               // PANDN
+        self.x64_xmm_op2(0xEB, 0, 2);                               // POR
+        self.x64_xmm_store(0, args[0], X_R11, ra, slot_qreg);
+        return;
+    }
+    if (op == "wblend") {                                           // the mask has all or no bits of each lane
+        let m = self.x64_xmm_in(0, args[1], X_RCX, ra, slot_qreg);
+        self.x64_xmm_mov(0, m);
+        let t = self.x64_xmm_in(2, args[2], X_RCX, ra, slot_qreg);
+        let e = self.x64_xmm_in(1, args[3], X_RDX, ra, slot_qreg);
+        self.x64_xmm_mov(2, t);
+        self.x64_xmm_op2(0xDB, 2, 0);
+        self.x64_xmm_op2(0xDF, 0, e);
+        self.x64_xmm_op2(0xEB, 0, 2);
+        self.x64_xmm_store(0, args[0], X_R11, ra, slot_qreg);
+        return;
+    }
+    // The left operand is overwritten, so work in XMM0 when the result's register holds the right one.
+    let is_binary = args.len() == 3 && op != "shl" && op != "shr" && op != "sar";
+    let to: u8 = if (home != 0 && !(is_binary && a64_q_slot(args[2], ra, slot_qreg) as u8 == home)) home else 0;
+    let a = self.x64_xmm_in(if (op == "mul" || op == "negf") 0 else to, args[1], X_RCX, ra, slot_qreg);
+    if (op == "itof" || op == "sqrtf") {
+        self.x64_ps_op2(if (op == "itof") 0x5B else 0x51, to, a);   // CVTDQ2PS, SQRTPS
+        if (to == 0) { self.x64_xmm_store(0, args[0], X_R11, ra, slot_qreg); }
+        return;
+    }
+    if (op == "negf") {
+        self.x64_xmm_mov(0, a);
+        self.x64_xmm_op2(0x76, 1, 1);                               // PCMPEQD: all ones
+        self.x64_xmm_shift_imm(6, 1, 31);                           // PSLLD: the sign bits
+        self.x64_xmm_op2(0xEF, 0, 1);
+        self.x64_xmm_store(0, args[0], X_R11, ra, slot_qreg);
+        return;
+    }
+    if (op == "shl" || op == "shr" || op == "sar") {
+        self.x64_xmm_mov(to, a);
+        let known: ?i64 = if ((args[2] as usize) < ra.remat_const.len()) ra.remat_const[args[2] as usize] else null;
+        if (known != null) {
+            self.x64_xmm_shift_imm(if (op == "shl") 6 else if (op == "shr") 2 else 4, to, known! as u8);
+        } else {
+            self.x64_load_vreg(X_RAX, args[2], ra);
+            self.b(0x66); self.b(0x0F); self.b(0x6E); self.b(0xC8); // MOVD XMM1, EAX
+            self.x64_xmm_op2(if (op == "shl") 0xF2 else if (op == "shr") 0xD2 else 0xE2, to, 1);
+        }
+        if (to == 0) { self.x64_xmm_store(0, args[0], X_R11, ra, slot_qreg); }
+        return;
+    }
+    let b = self.x64_xmm_in(1, args[2], X_RDX, ra, slot_qreg);
+    if (op == "mul") {
+        // SSE2 multiplies lanes 0 and 2 only, to 64 bits: do them, then 1 and 3, and join the low halves.
+        self.x64_xmm_mov(2, a);
+        self.x64_xmm_op2(0xF4, 2, b);                               // PMULUDQ
+        self.x64_xmm_pshufd(0, a, 0xF5);
+        self.x64_xmm_pshufd(1, b, 0xF5);
+        self.x64_xmm_op2(0xF4, 0, 1);
+        self.x64_xmm_pshufd(2, 2, 0x08);
+        self.x64_xmm_pshufd(0, 0, 0x08);
+        self.x64_xmm_op2(0x62, 2, 0);                               // PUNPCKLDQ
+        self.x64_xmm_store(2, args[0], X_R11, ra, slot_qreg);
+        return;
+    }
+    self.x64_xmm_mov(to, a);
+    if (op == "addf") { self.x64_ps_op2(0x58, to, b); }
+    else if (op == "subf") { self.x64_ps_op2(0x5C, to, b); }
+    else if (op == "mulf") { self.x64_ps_op2(0x59, to, b); }
+    else if (op == "divf") { self.x64_ps_op2(0x5E, to, b); }
+    else if (op == "wlt") { self.x64_ps_op2(0xC2, to, b); self.b(1); }
+    else if (op == "wle") { self.x64_ps_op2(0xC2, to, b); self.b(2); }
+    else if (op == "weq") { self.x64_ps_op2(0xC2, to, b); self.b(0); }
+    else if (op == "wne") { self.x64_ps_op2(0xC2, to, b); self.b(4); }
+    else if (op == "add") { self.x64_xmm_op2(0xFE, to, b); }
+    else if (op == "sub") { self.x64_xmm_op2(0xFA, to, b); }
+    else if (op == "and") { self.x64_xmm_op2(0xDB, to, b); }
+    else if (op == "or") { self.x64_xmm_op2(0xEB, to, b); }
+    else if (op == "xor") { self.x64_xmm_op2(0xEF, to, b); }
+    else { panic(fmt.str("unknown packed operation {}", op)); }
+    if (to == 0) { self.x64_xmm_store(0, args[0], X_R11, ra, slot_qreg); }
 }
 
 fn X64Asm.x64_mem_disp(mut self, reg: u8, base: u8, disp: i32) {
@@ -6163,6 +6479,228 @@ fn X64Asm.x64_finish_dst(mut self, rd: u8, vr: u32, ra: RegAllocResult) {
     self.store_mem(X_RBP, x64_slot_disp(vr), rd);
 }
 
+// RAX and RDX point to equal-length vector prefixes. RCX counts 64-byte
+// chunks. PMADDWD produces dword pair sums; the scalar merge keeps the
+// required low bits, including the signed MIN * MIN pair overflow case.
+fn X64Asm.dot_chunks(mut self, inst: LirInst, wide: bool) {
+    let byte = inst.width == .Byte;
+    let dword = inst.width == .Word;
+    let add: u8 = if (dword) 0xD4 else 0xFE;
+    self.x64_xmm_op2(0xEF, 0, 0);
+    self.shl_imm8(X_RCX, 2);
+    let loop = self.new_label();
+    self.bind(loop);
+    if (byte || dword) {
+        for (high in [_]bool{ false, true }) {
+            self.x64_xmm_load_mem(1, X_RAX, 0);
+            self.x64_xmm_load_mem(2, X_RDX, 0);
+            if (byte) {
+                // Duplicate each byte into a word, then extend the upper byte.
+                for (r in 1..3 as u8) {
+                    self.x64_xmm_op2(if (high) 0x68 else 0x60, r, r);
+                    self.b(0x66); self.b(0x0F); self.b(0x71);
+                    self.b((if (inst.signed_load) 0xE0 else 0xD0) | r); self.b(8); // PSRAW / PSRLW
+                }
+                self.x64_xmm_op2(0xF5, 1, 2);
+            } else {
+                // PMULUDQ multiplies lanes 0 and 2. Unsigned multiplication
+                // also gives the correct low dword for signed products.
+                if (high) {
+                    self.x64_xmm_pshufd(1, 1, 0xB1);
+                    self.x64_xmm_pshufd(2, 2, 0xB1);
+                }
+                self.x64_xmm_op2(0xF4, 1, 2);
+            }
+            self.x64_xmm_op2(add, 0, 1);
+        }
+    } else {
+        self.x64_xmm_load_mem(1, X_RAX, 0);
+        self.x64_xmm_load_mem(2, X_RDX, 0);
+        if (wide && !inst.signed_load) {
+            // Reconstruct each unsigned product before accumulating.
+            self.x64_xmm_mov(3, 1);
+            self.x64_xmm_op2(0xD5, 1, 2); // PMULLW
+            self.x64_xmm_op2(0xE4, 3, 2); // PMULHUW
+            self.x64_xmm_mov(2, 1);
+            self.x64_xmm_op2(0x61, 1, 3); // PUNPCKLWD
+            self.x64_xmm_op2(0x69, 2, 3); // PUNPCKHWD
+            self.x64_xmm_op2(add, 0, 2);
+        } else { self.x64_xmm_op2(0xF5, 1, 2); }
+        self.x64_xmm_op2(add, 0, 1);
+    }
+    self.b(0x48); self.b(0x83); self.b(0xC0); self.b(16); // ADD RAX, 16
+    self.b(0x48); self.b(0x83); self.b(0xC2); self.b(16); // ADD RDX, 16
+    self.b(0x48); self.b(0xFF); self.b(0xC9);
+    self.jcc(XCC_NE, loop);
+    self.x64_xmm_pshufd(1, 0, 0x4E);
+    self.x64_xmm_op2(add, 0, 1);
+    if (!dword) {
+        self.x64_xmm_pshufd(1, 0, 0xB1);
+        self.x64_xmm_op2(add, 0, 1);
+    }
+    self.movq_r64_xmm(X_RAX, 0);
+}
+
+// RAX = input, RCX = positive count of 64-byte chunks. Keep all vector
+// temporaries in XMM0..3 so promoted slots survive the inline loop.
+fn X64Asm.widen_sum(mut self, inst: LirInst, dest: u32) {
+    let byte = inst.width == .Byte;
+    self.x64_xmm_op2(0xEF, 0, 0); // PXOR accumulator
+    if (byte) {
+        self.x64_xmm_op2(0xEF, 2, 2); // zero for PSADBW
+        if (inst.signed_load) {
+            // Toggle the sign bit, then subtract 64 * 128 per chunk once.
+            self.mov_rr(X_RDX, X_RCX);
+            self.mov_imm64(X_R11, 0x80808080);
+            self.movq_xmm_r64(3, X_R11);
+            self.x64_xmm_pshufd(3, 3, 0);
+        }
+    }
+    if (dest == 3 && !byte) {
+        self.x64_xmm_op2(0xEF, 3, 3);
+    }
+    self.b(0x48); self.b(0x01); self.b(0xC9); // ADD RCX, RCX
+    let loop = self.new_label();
+    self.bind(loop);
+    for (i in 0..2 as i32) {
+        self.x64_xmm_load_mem(1, X_RAX, i * 16);
+        if (byte) {
+            if (inst.signed_load) { self.x64_xmm_op2(0xEF, 1, 3); }
+            self.x64_xmm_op2(0xF6, 1, 2); // PSADBW: two exact sums of eight bytes
+        } else {
+            if (inst.width == .Half) {
+                // Split each dword into two extended words before adding.
+                let right: u8 = if (inst.signed_load) 4 else 2; // PSRAD / PSRLD
+                self.x64_xmm_mov(2, 1);
+                self.x64_xmm_shift_imm(6, 1, 16);
+                self.x64_xmm_shift_imm(right, 1, 16);
+                self.x64_xmm_shift_imm(right, 2, 16);
+                self.x64_xmm_op2(0xFE, 1, 2); // PADDD
+            }
+            if (dest == 3) {
+                self.x64_xmm_mov(2, 1);
+                if (inst.signed_load) {
+                    self.x64_xmm_mov(3, 1);
+                    self.x64_xmm_shift_imm(4, 3, 31);
+                }
+                self.x64_xmm_op2(0x62, 1, 3); // PUNPCKLDQ
+                self.x64_xmm_op2(0x6A, 2, 3); // PUNPCKHDQ
+                self.x64_xmm_op2(0xD4, 0, 2);
+            }
+        }
+        self.x64_xmm_op2(if (byte || dest == 3) 0xD4 else 0xFE, 0, 1);
+    }
+    self.b(0x48); self.b(0x83); self.b(0xC0); self.b(32); // ADD RAX, 32
+    self.b(0x48); self.b(0xFF); self.b(0xC9); // DEC RCX
+    self.jcc(XCC_NE, loop);
+    self.x64_xmm_pshufd(1, 0, 0x4E);
+    self.x64_xmm_op2(if (byte || dest == 3) 0xD4 else 0xFE, 0, 1);
+    if (!byte && dest == 2) {
+        self.x64_xmm_pshufd(1, 0, 0xB1);
+        self.x64_xmm_op2(0xFE, 0, 1);
+    }
+    self.movq_r64_xmm(X_RAX, 0);
+    if (byte && inst.signed_load) {
+        self.shl_imm8(X_RDX, 13);
+        self.sub_rr(X_RAX, X_RDX);
+    }
+    // The following typed scalar addition truncates to the result width.
+}
+
+// Fold XMM1 into XMM0. SSE2 lacks packed dword extrema, so select
+// the winning lanes with a signed comparison and an XOR difference.
+fn X64Asm.extrema_pair(mut self, size: u32, minimum: bool) {
+    if (size == 2) {
+        self.x64_xmm_mov(2, if (minimum) 0 else 1);
+        self.x64_xmm_op2(0x66, 2, if (minimum) 1 else 0); // PCMPGTD
+        self.x64_xmm_op2(0xEF, 1, 0);
+        self.x64_xmm_op2(0xDB, 1, 2);
+        self.x64_xmm_op2(0xEF, 0, 1);
+    } else {
+        let op: u8 = if (size == 0) (if (minimum) 0xDA else 0xDE) else (if (minimum) 0xEA else 0xEE);
+        self.x64_xmm_op2(op, 0, 1);
+    }
+}
+
+// Flip the sign bit once per input lane to use unsigned byte or signed
+// word/dword comparisons. Undo it before merging the scalar seed.
+fn X64Asm.extrema_chunks(mut self, size: u32, signed: bool, minimum: bool) {
+    let bias = (size == 0) == signed;
+    if (bias) {
+        self.mov_imm64(X_RDX, if (size == 0) 0x80808080 else if (size == 1) 0x80008000 else 0x80000000);
+        self.movq_xmm_r64(3, X_RDX);
+        self.x64_xmm_pshufd(3, 3, 0);
+    }
+    self.x64_xmm_load_mem(0, X_RAX, 0);
+    if (bias) { self.x64_xmm_op2(0xEF, 0, 3); }
+    self.shl_imm8(X_RCX, 2);
+    self.b(0x48); self.b(0xFF); self.b(0xC9); // DEC RCX (4*chunks - 1)
+    let loop = self.new_label();
+    self.bind(loop);
+    self.b(0x48); self.b(0x83); self.b(0xC0); self.b(16);
+    self.x64_xmm_load_mem(1, X_RAX, 0);
+    if (bias) { self.x64_xmm_op2(0xEF, 1, 3); }
+    self.extrema_pair(size, minimum);
+    self.b(0x48); self.b(0xFF); self.b(0xC9);
+    self.jcc(XCC_NE, loop);
+    var bytes: u32 = 8;
+    while (bytes >= (1 as u32) << size) {
+        self.x64_xmm_mov(1, 0);
+        self.b(0x66); self.b(0x0F); self.b(0x73); self.b(0xD9); self.b(bytes as u8);
+        self.extrema_pair(size, minimum);
+        bytes >>= 1;
+    }
+    if (bias) { self.x64_xmm_op2(0xEF, 0, 3); }
+    self.movq_r64_xmm(X_RAX, 0);
+    self.x64_normalize_int(X_RAX, (8 as u32) << size, signed);
+}
+
+// Two independent SSE2 accumulators. XMM4 and above may contain live
+// promoted slots. MOVDQU is required because a slice can start at any lane.
+fn X64Asm.reduce_chunks(mut self, name: str, inst: LirInst) {
+    let size = (inst.width as u8) as u32;
+    if (name.starts_with("__bhop_simd_sum_64bytes_")) {
+        let dest: u32 = if (name == "__bhop_simd_sum_64bytes_64") 3 else if (name == "__bhop_simd_sum_64bytes_32") 2
+            else if (name == "__bhop_simd_sum_64bytes_16") 1 else 0;
+        if (dest > size) { self.widen_sum(inst, dest); return; }
+    }
+    if ((name == "__bhop_simd_fold_min" || name == "__bhop_simd_fold_max") &&
+        (size == 2 || (size == 0) == inst.signed_load)) {
+        self.extrema_chunks(size, inst.signed_load, name == "__bhop_simd_fold_min");
+        return;
+    }
+    let opcode: u8 = if (name == "__bhop_simd_fold_and") 0xDB else if (name == "__bhop_simd_fold_or") 0xEB
+        else if (name == "__bhop_simd_fold_xor") 0xEF
+        else if (name == "__bhop_simd_fold_min") (if (size == 0) 0xDA else 0xEA)
+        else if (name == "__bhop_simd_fold_max") (if (size == 0) 0xDE else 0xEE)
+        else if (size == 3) 0xD4 else 0xFC + (size as u8); // PADDQ or PADDB/W/D
+    // Seed from the first two vectors, then fold the rest in 32-byte pairs.
+    for (r in 0..2 as u8) {
+        self.b(0xF3); self.b(0x0F); self.b(0x6F); self.x64_mem_disp(r, X_RAX, (r as i32) * 16);
+    }
+    self.b(0x48); self.b(0x01); self.b(0xC9); // ADD RCX, RCX
+    self.b(0x48); self.b(0xFF); self.b(0xC9); // DEC RCX (positive: 2*chunks - 1)
+    let loop = self.new_label();
+    self.bind(loop);
+    self.b(0x48); self.b(0x83); self.b(0xC0); self.b(32); // ADD RAX, 32
+    for (r in 0..2 as u8) {
+        self.b(0xF3); self.b(0x0F); self.b(0x6F); self.x64_mem_disp(r + 2, X_RAX, (r as i32) * 16);
+        self.b(0x66); self.b(0x0F); self.b(opcode); self.b(if (r == 0) 0xC2 else 0xCB);
+    }
+    self.b(0x48); self.b(0xFF); self.b(0xC9); // DEC RCX
+    self.jcc(XCC_NE, loop);
+    self.b(0x66); self.b(0x0F); self.b(opcode); self.b(0xC1); // XMM0 op XMM1
+    var bytes: u32 = 8;
+    while (bytes >= (1 as u32) << size) {
+        self.b(0x66); self.b(0x0F); self.b(0x6F); self.b(0xC8); // MOVDQA XMM1, XMM0
+        self.b(0x66); self.b(0x0F); self.b(0x73); self.b(0xD9); self.b(bytes as u8); // PSRLDQ
+        self.b(0x66); self.b(0x0F); self.b(opcode); self.b(0xC1);
+        bytes >>= 1;
+    }
+    self.movq_r64_xmm(X_RAX, 0);
+    self.x64_normalize_int(X_RAX, (8 as u32) << size, inst.signed_load);
+}
+
 fn X64Asm.x64_normalize_int(mut self, r: u8, width: u32, is_signed: bool) {
     if (width == 64) { return; }
     let rex_hi: u8 = if (r >= 8) 5 else 0;
@@ -6381,6 +6919,22 @@ fn X64Asm.emit_x64_scalar_arith(mut self, inst: LirInst, mode: u64, const_b: ?i6
 
     // Division '/' and Remainder '%'
     self.x64_normalize_int(X_RAX, width, is_signed);
+    let k_signed: u32 = if (is_signed) signed_pow2_shift(const_b, width) else 0;
+    if (k_signed != 0) {
+        // CQO supplies a sign mask. Keep the dividend for the remainder.
+        self.b(0x48); self.b(0x99);
+        self.shr_imm8(X_RDX, (64 - k_signed) as u8);
+        self.add_rr(X_RDX, X_RAX);
+        self.sar_imm8(X_RDX, k_signed as u8);
+        if (op == b'%') {
+            self.shl_imm8(X_RDX, k_signed as u8);
+            self.sub_rr(X_RAX, X_RDX);
+        } else {
+            self.mov_rr(X_RAX, X_RDX);
+            if (const_b! < 0) { self.neg_r(X_RAX); }
+        }
+        return;
+    }
     if (!is_signed && const_b != null && const_b! > 0 && (width == 32 || width == 64)) {
         let cv = const_b! as u64;
         if (cv == 1) {
@@ -7914,7 +8468,9 @@ fn emit_x86_64_single_fn(m: LirModule, f: LirFunc, target: TargetSpec) X64FnEmit
                     let callee_name = if (op == .CallExternal) f.extern_names[inst.imm as usize] else native_symbol(m.fns[inst.imm as usize]);
                     let astart = inst.extra_a as usize;
                     let acnt = inst.extra_b as usize;
-                    if (op == .CallExternal && callee_name.starts_with("__bhop_simd_")) {
+                    if (op == .CallExternal && is_packed_name(callee_name)) {
+                        asmb.x64_packed(callee_name.slice_bytes("__bhop_simd_x64_".byte_len(), callee_name.byte_len()), inst, f.call_args[astart..(astart + acnt)], ra, x64_slot_qreg[..]);
+                    } else if (op == .CallExternal && callee_name.starts_with("__bhop_simd_")) {
                         if ((callee_name == "__bhop_simd_u8x16_eq_s" || callee_name == "__bhop_simd_u8x32_eq_s" ||
                              callee_name == "__bhop_simd_u8x16_lt_s" || callee_name == "__bhop_simd_u8x32_lt_s") && acnt == 3) {
                             let is32 = callee_name == "__bhop_simd_u8x32_eq_s" || callee_name == "__bhop_simd_u8x32_lt_s";
@@ -8111,6 +8667,17 @@ fn emit_x86_64_single_fn(m: LirModule, f: LirFunc, target: TargetSpec) X64FnEmit
                             asmb.b(0x66); asmb.b(0x0F); asmb.b(0xDF); asmb.b(0xD9); // PANDN XMM3, XMM1
                             asmb.b(0x66); asmb.b(0x0F); asmb.b(0xEB); asmb.b(0xC3); // POR XMM0, XMM3
                             asmb.b(0xF3); if (dp >= 8) { asmb.b(0x41); } asmb.b(0x0F); asmb.b(0x7F); asmb.x64_mem_disp(0, dp, 0); // MOVDQU [dp], XMM0
+                        } else if ((callee_name == "__bhop_simd_dot" || callee_name == "__bhop_simd_dot_wide") && acnt == 3) {
+                            asmb.x64_load_vreg(X_RAX, f.call_args[astart], ra);
+                            asmb.x64_load_vreg(X_RCX, f.call_args[astart + 1], ra);
+                            asmb.x64_load_vreg(X_RDX, f.call_args[astart + 2], ra);
+                            asmb.dot_chunks(inst, callee_name == "__bhop_simd_dot_wide");
+                            asmb.x64_store_vreg(X_RAX, inst.dst, ra);
+                        } else if ((callee_name.starts_with("__bhop_simd_sum_64bytes_") || callee_name.starts_with("__bhop_simd_fold_")) && acnt == 2) {
+                            asmb.x64_load_vreg(X_RAX, f.call_args[astart], ra);
+                            asmb.x64_load_vreg(X_RCX, f.call_args[astart + 1], ra);
+                            asmb.reduce_chunks(callee_name, inst);
+                            asmb.x64_store_vreg(X_RAX, inst.dst, ra);
                         } else if (callee_name == "__bhop_simd_i32x4_min_3load_loop" && acnt == 7) {
                             // (pa, pb, pc, stride, inv_mul, n4, best) -> best
                             asmb.x64_load_vreg(X_RAX, f.call_args[astart + 4], ra); // inv_mul

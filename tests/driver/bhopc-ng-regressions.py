@@ -590,6 +590,32 @@ int main(void) {
                     assert found, (target, what, "the check finds nothing")
 
 
+def test_x64_packed_vectors(compiler):
+    """x86-64 works on wide vectors in SSE registers, but never where SIMD is off."""
+    source = (
+        "@export(\"scramble\") fn scramble(v: *u32x8) {\n"
+        "    unsafe {\n"
+        "        let h = *v *% 0x9E3779B1;\n"
+        "        *v = h ^ (h >> 15);\n"
+        "    }\n"
+        "}\n"
+    )
+    multiply, shift = b"\x0f\xf4", b"\x0f\x72"           # PMULUDQ; PSRLD by a constant (REX may precede)
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "main.bhop").write_text(source, encoding="utf-8")
+        for option, packed in (("--allow-simd", True), ("--no-simd", False)):
+            obj = d / f"out{option}.o"
+            r = subprocess.run([
+                str(compiler), "build", "--target=x86_64-none", "--opt=3", option,
+                "--emit-obj", str(obj), str(d / "main.bhop"),
+            ], cwd=str(d), capture_output=True, text=True)
+            assert r.returncode == 0, (option, r.stdout, r.stderr)
+            code = obj.read_bytes()
+            for name, opcode in (("PMULUDQ", multiply), ("PSRLD", shift)):
+                assert (opcode in code) == packed, (option, name, "expected" if packed else "unexpected")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", required=True)
@@ -603,6 +629,7 @@ def main():
     test_issue_77_backend_selection(compiler)
     test_bench_stats_and_profiler(compiler)
     test_no_simd_machine_code(compiler)
+    test_x64_packed_vectors(compiler)
     print("bhopc-ng-regressions: all passed")
 
 
