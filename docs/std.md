@@ -3577,9 +3577,27 @@ zero heap allocation):
 
 | Function | Behavior |
 |---|---|
-| `likely(cond: bool) bool` | Returns `cond` and hints that the `true` branch is hot (kept straight-line; `false` path outlined; suppresses speculative if-conversion). |
-| `unlikely(cond: bool) bool` | Returns `cond` and hints that the `false` branch is hot (`true` path outlined; suppresses speculative if-conversion). |
+| `likely(cond: bool) bool` | Returns `cond` and hints that the `true` branch is hot (prefer straight-line execution). |
+| `unlikely(cond: bool) bool` | Returns `cond` and hints that the `false` branch is hot (prefer straight-line execution). |
 | `select_unpredictable[T](cond: bool, when_true: T, when_false: T) T` | Evaluates both `when_true` and `when_false` unconditionally and lowers directly to a branchless conditional select (`csel` on ARM64, `cmov` on x86-64). `T` must be a scalar type (integer, `f32`, `f64`, `bool`, `char`, or raw pointer). |
+
+Use `if (hint.unlikely(x > limit))` when measurements show that excursions
+are rare. A balanced distribution may favor a select instead. A hint never
+makes an unsafe operation safe: use `if` rather than `select_unpredictable`
+when only one arm may be evaluated.
+
+For a whole function, compare `@optimize(prefer_branches)` and
+`@optimize(prefer_selects)` on representative inputs. The former skips
+native automatic if-conversion; the latter allows larger pure arms but still
+respects explicit branch hints. `@optimize(no_unroll)` currently disables
+the strided byte-store unroller. These controls do not force inlining.
+
+Use `bhopc build --opt=3 --stats=json` to inspect the result. For example,
+`@expect_codegen(no_spills, no_bounds_checks)` warns if the emitted function
+spills virtual registers or retains bounds-check sites. Add `strict` to fail
+the build on a regression. The counters describe register allocation and
+low-level IR, not disassembly or dynamic execution counts. Compare like targets
+and optimization levels. See [spec 4.7](../spec/04-declarations.md).
 
 ## 15. Order of work
 

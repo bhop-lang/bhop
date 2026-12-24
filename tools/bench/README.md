@@ -444,3 +444,21 @@ time**. It is a phase share, not a paired speedup or evidence that symbol
 generation should be removed. File/OS caches are not flushed, fixture order is
 fixed, and the fixtures are small. Do not estimate wrapper overhead by subtracting
 ordinary and instrumented medians, or generalize a local result to larger builds.
+
+## Native codegen steering
+
+After `make compiler`, run these from the repository root:
+
+```sh
+python3 tools/bench/codegen_compare.py --repeats 31
+python3 tools/bench/steering_compare.py --repeats 21
+```
+
+The first command compares individual `@optimize` preferences against the
+unannotated algorithms suite and checks that answers agree. The second runs
+three threshold kernels with roughly 0.1% and 50% excursions. It compares
+the default, `prefer_branches`, `prefer_selects` and `hint.unlikely` using
+the same samples within each trial, checking every answer against Python.
+Both randomize execution order and exclude warmups. The second reports the
+median of paired speedups, not the ratio of the two median times. Use the
+branch/select counts to tell whether a preference changed the generated code.

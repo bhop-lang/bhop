@@ -890,6 +890,8 @@ static const struct { const char *name; uint32_t targets; } attr_table[] = {
     { "align", ATB(AT_STRUCT) | ATB(AT_FIELD) | ATB(AT_PAYLOAD_FIELD) },
     { "inline", ATB(AT_FN) },
     { "noinline", ATB(AT_FN) },
+    { "optimize", ATB(AT_FN) },
+    { "expect_codegen", ATB(AT_FN) },
     { "deprecated", AT_ANY },
     { "extensible", ATB(AT_ENUM) },
     { "key", ATB(AT_FIELD) | ATB(AT_PAYLOAD_FIELD) | ATB(AT_VARIANT) },
@@ -1030,6 +1032,25 @@ static uint16_t check_attributes(Compiler *c, const Ast *ast, NodeId item, AttrT
                     || strcmp(sym_text(&c->names, ast_node(ast, args[0])->a), "always") != 0)))
                 diag_at(c, ast, an, "invalid-attribute-argument", "`@inline` accepts no arguments or `(always)`");
             flags |= DA_INLINE;
+        } else if (!strcmp(name, "optimize") || !strcmp(name, "expect_codegen")) {
+            /* Stage 0 validates the syntax; native codegen policy is stage 1+. */
+            static const char *const steer[] = { "prefer_branches", "prefer_selects", "no_unroll", NULL };
+            static const char *const expect[] = { "strict", "no_spills", "no_calls", "no_bounds_checks",
+                                                  "no_branches", "has_select", NULL };
+            bool opt = !strcmp(name, "optimize");
+            const char *const *options = opt ? steer : expect;
+            uint32_t mask = 0;
+            for (uint32_t j = 0; j < nargs; ++j) {
+                const Node *arg = ast_node(ast, args[j]);
+                const char *word = arg->kind == N_NAME ? sym_text(&c->names, arg->a) : "";
+                unsigned k = 0;
+                while (options[k] && strcmp(options[k], word)) ++k;
+                if (!options[k] || (mask & (1u << k)))
+                    diag_at(c, ast, args[j], "invalid-attribute-argument", "invalid or duplicate option for @%s", name);
+                mask |= 1u << k;
+            }
+            if (!nargs || (opt ? (mask & 3) == 3 : mask == 1))
+                diag_at(c, ast, an, "invalid-attribute-argument", "missing or conflicting options for @%s", name);
         } else if (strcmp(name, "noinline") == 0) {
             flags |= DA_NOINLINE;
         } else if (strcmp(name, "track_caller") == 0) {
