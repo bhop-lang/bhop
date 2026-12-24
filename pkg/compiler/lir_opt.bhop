@@ -846,6 +846,7 @@ fn opt_late_passes(f: mut LirFunc, simd: ReductionSimd) {
     opt_rotate_loops(mut f, true);
     if ((f.codegen_flags & CG_NO_UNROLL) == 0) {
         opt_unroll_strided_store(mut f);
+        if (vectorize && simd is .Neon) { opt_neon_dot(mut f); }
         opt_unroll_reductions(mut f, if (vectorize) simd else .None);
     }
     opt_local_byte_or(mut f);
@@ -3022,9 +3023,96 @@ fn opt_local_byte_or(f: mut LirFunc) {
     }
 }
 
+// Match the two-slice loop left by rotation. The first load is followed
+// by an unsigned bounds check for the second slice. Keep that entire loop
+// for tails and any input where the full range cannot be proved safe.
+fn opt_neon_dot(f: mut LirFunc) {
+    if (f.asm_sites.len() != 0 || f.codegen_limits.unroll != 4) { return; }
+    let nb = f.blocks.len();
+    for (bi in (1 as usize)..nb) {
+        let n = f.blocks[bi].insts.len();
+        if (n != 2 && n != 3) { continue; }
+        let lhs = f.blocks[bi].insts[n - 1];
+        if (lhs.op != .Load || lhs.imm != 0 || lhs.width == .Double) { continue; }
+        var idx = VREG_NONE;
+        var bound = VREG_NONE;
+        var next = nb;
+        if let (.BrCond(b) = f.blocks[bi].term) {
+            if (b.cond != .Ult) { continue; }
+            idx = b.a; bound = b.b; next = b.true_bb as usize;
+        } else { continue; }
+        if (next >= nb || f.blocks[next].insts.len() != n + 2) { continue; }
+        let rhs = f.blocks[next].insts[n - 1];
+        let mul = f.blocks[next].insts[n];
+        let sum = f.blocks[next].insts[n + 1];
+        if (rhs.op != .Load || rhs.imm != 0 || rhs.width != lhs.width || rhs.signed_load != lhs.signed_load ||
+            mul.op != .Mul || mul.a != lhs.dst || mul.b != rhs.dst || sum.op != .Add ||
+            sum.a != sum.dst || sum.b != mul.dst || (mul.imm != 0 && sum.imm != mul.imm)) { continue; }
+        let shift = (lhs.width as u8) as i64;
+        let bits = sum.imm & 255;
+        if (bits != (8 << shift) && bits != (16 << shift)) { continue; }
+        let left = f.blocks[bi].insts[n - 2];
+        let right = f.blocks[next].insts[n - 2];
+        if (left.op != .Add || right.op != .Add || left.imm != 0 || right.imm != 0 ||
+            left.dst != lhs.a || right.dst != rhs.a) { continue; }
+        if (n == 2) {
+            if (shift != 0 || left.b != idx || right.b != idx) { continue; }
+        } else {
+            let x = f.blocks[bi].insts[0];
+            let y = f.blocks[next].insts[0];
+            if (x.op != .ShlImm || y.op != .ShlImm || x.imm != shift || y.imm != shift ||
+                x.a != idx || y.a != idx || x.dst != left.b || y.dst != right.b) { continue; }
+        }
+        var last = VREG_NONE;
+        var latch = nb;
+        if let (.BrCond(b) = f.blocks[next].term) {
+            if (b.cond != .Eq || b.a != idx) { continue; }
+            last = b.b; latch = b.false_bb as usize;
+        } else { continue; }
+        if (latch >= nb || f.blocks[latch].insts.len() != 1) { continue; }
+        if let (.Br(b) = f.blocks[latch].term) {
+            if (b.target != bi as u32) { continue; }
+        } else { continue; }
+        let inc = f.blocks[latch].insts[0];
+        if (inc.op != .Add || inc.imm != 320 || inc.a != idx || inc.dst != idx) { continue; }
+        // Only the accumulator and index may be loop-carried. Invariant
+        // inputs (including the two bases) may alias one another.
+        let regs = [_]u32{ left.a, right.a, last, bound, inc.b, idx, sum.dst, left.dst, right.dst,
+            lhs.dst, rhs.dst, mul.dst, left.b, right.b };
+        var safe = true;
+        let end: usize = if (n == 2) 12 else 14;
+        for (i in 5..end) {
+            for (j in 0..i) { if (regs[j] == regs[i]) { safe = false; } }
+        }
+        if (!safe) { continue; }
+        var pre = nb;
+        for (pi in 0..nb) {
+            if let (.Br(b) = f.blocks[pi].term) {
+                if (b.target != bi as u32 || pi == latch) { continue; }
+                for (x in f.blocks[pi].insts) {
+                    if (x.dst == inc.b) { pre = if (x.op == .ConstI64 && x.imm == 1) pi else nb; }
+                }
+                if (pre != nb) { break; }
+            }
+        }
+        if (pre == nb) { continue; }
+        let guard = f.blocks.len() as u32;
+        f.blocks[pre].term = .BrCond{ cond = .Ule, a = idx, b = last, true_bb = guard, false_bb = bi as u32 };
+        var check = LirBlock.new(guard);
+        check.term = .BrCond{ cond = .Ult, a = last, b = bound, true_bb = guard + 1, false_bb = bi as u32 };
+        f.blocks.push(move check);
+        var setup = LirBlock.new(guard + 1);
+        let remaining = f.num_vregs; f.num_vregs += 1;
+        setup.insts.push(LirInst.make(.Sub, remaining, last, idx, 320));
+        f.blocks.push(move setup);
+        let tail = simd_reduce_prefix(mut f, (guard + 1) as usize, idx, left.a, remaining, lhs, sum, bits, right.a);
+        f.blocks[tail].term = .Br{ target = bi as u32 };
+    }
+}
+
 // Peel complete 64-byte chunks, then reuse the scalar batch and tail.
 // remaining excludes the final element, so count is positive on the SIMD edge.
-fn simd_reduce_prefix(f: mut LirFunc, pre: usize, idx: u32, base: u32, remaining: u32, load: LirInst, sum: LirInst, bits: i64) usize {
+fn simd_reduce_prefix(f: mut LirFunc, pre: usize, idx: u32, base: u32, remaining: u32, load: LirInst, sum: LirInst, bits: i64, other: u32) usize {
     let shift = (load.width as u8) as i64;
     let vec = f.blocks.len() as u32;
     let log = f.num_vregs; f.num_vregs += 1;
@@ -3048,13 +3136,19 @@ fn simd_reduce_prefix(f: mut LirFunc, pre: usize, idx: u32, base: u32, remaining
         _ => if (bits == 64) "__bhop_simd_sum_64bytes_64" else if (bits == 32) "__bhop_simd_sum_64bytes_32"
             else if (bits == 16) "__bhop_simd_sum_64bytes_16" else "__bhop_simd_sum_64bytes_8",
     };
-    f.extern_names.push(name);
+    f.extern_names.push(if (other == VREG_NONE) name else if (bits == (8 << shift)) "__bhop_simd_dot" else "__bhop_simd_dot_wide");
     call.extra_a = f.call_args.len() as u32;
     call.extra_b = 2;
     call.width = load.width;
     call.signed_load = load.signed_load;
     f.call_args.push(ptr);
     f.call_args.push(count);
+    if (other != VREG_NONE) {
+        let second = f.num_vregs; f.num_vregs += 1;
+        body.insts.push(LirInst.make(.Add, second, other, offset, 0));
+        f.call_args.push(second);
+        call.extra_b = 3;
+    }
     body.insts.push(call);
     var merge = sum;
     if (sum.op == .Select) {
@@ -3152,7 +3246,7 @@ fn opt_unroll_reductions(f: mut LirFunc, simd: ReductionSimd) {
         f.blocks[pre].insts.push(LirInst.make(.Sub, remaining, last, idx, 320));
         // Accumulate at the result width, extending according to the load.
         if (sum.op != .Add) {
-            let tail = simd_reduce_prefix(mut f, pre, idx, addr.a, remaining, load, sum, bits);
+            let tail = simd_reduce_prefix(mut f, pre, idx, addr.a, remaining, load, sum, bits, VREG_NONE);
             f.blocks[tail].term = .Br{ target = bi as u32 };
             continue;
         }
@@ -3160,7 +3254,7 @@ fn opt_unroll_reductions(f: mut LirFunc, simd: ReductionSimd) {
         f.blocks[pre].insts.push(LirInst.make(.ConstI64, step, VREG_NONE, VREG_NONE, factor));
         var entry = pre;
         if (vector && (same_width || (simd is .Neon && bits > (8 << shift) && (bits == 16 || bits == 32 || bits == 64)))) {
-            entry = simd_reduce_prefix(mut f, pre, idx, addr.a, remaining, load, sum, bits);
+            entry = simd_reduce_prefix(mut f, pre, idx, addr.a, remaining, load, sum, bits, VREG_NONE);
         }
         let batch = f.blocks.len() as u32;
         f.blocks[entry].term = .BrCond{ cond = .Uge, a = remaining, b = step, true_bb = batch, false_bb = bi as u32 };
