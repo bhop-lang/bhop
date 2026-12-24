@@ -6,7 +6,19 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
+def add_style_option(parser):
+    parser.add_argument("--style", choices=("baseline", "functional", "enterprise"), default="baseline",
+                        help="BunnyHopper implementation (default: baseline)")
+
+
+def styled_source(family, baseline, style):
+    if style == "baseline":
+        return baseline
+    return Path(__file__).with_name("styles") / family / f"{style}.bhop"
+
+
 def add_build_options(parser, default="native"):
+    add_style_option(parser)
     parser.add_argument("--backend", choices=("c", "native", "both"), default=default,
                         help="BunnyHopper backend(s) to compare with Rust")
     parser.add_argument("--build-only", type=Path, metavar="DIR",

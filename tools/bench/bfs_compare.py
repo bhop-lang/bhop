@@ -9,7 +9,7 @@ import shutil
 import statistics
 import subprocess
 
-from backends import add_build_options, benchmark_directory, bhop_commands, selected_backends
+from backends import styled_source, add_build_options, benchmark_directory, bhop_commands, selected_backends
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -52,7 +52,7 @@ def main():
             "rust": ["rustc", "--edition=2021", "-C", "opt-level=3",
                      str(SOURCE / "main.rs"), "-o", str(work / ("rust" + suffix))],
         }
-        commands.update(bhop_commands(args.compiler.resolve(), SOURCE / "main.bhop", work, backends))
+        commands.update(bhop_commands(args.compiler.resolve(), styled_source("bfs", SOURCE / "main.bhop", args.style), work, backends))
         for name, command in commands.items():
             if not shutil.which(str(command[0])):
                 parser.error(f"{name} requires {command[0]}")
@@ -94,6 +94,7 @@ def main():
 
         if args.json:
             print(json.dumps({
+                "style": args.style,
                 "solves": args.solves,
                 "warmups": args.warmups,
                 "repeats": args.repeats,
