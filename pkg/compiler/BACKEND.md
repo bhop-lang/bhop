@@ -77,6 +77,45 @@ stable instance and dependency fingerprints, including arithmetic policy, target
 and relevant options. A device variant also depends on reachable helpers,
 version and exactness. Never reuse a host-optimized body as the device input.
 
+## Extending the resident host boundary
+
+The [partitioning demonstrator](PARTITIONING.md) separates information flow,
+not storage. The coordinator still owns both modules. `lower_lir_body` sees one
+body, shared type/symbol/source tables, policy and the immutable `LoweringFacts`
+projection. Mutable variant discovery (`HostLoweringWork`), glue, statics and
+debug records are outputs. Native emission gets one `LirFunc`, a
+`NativeEmissionContext` and debug sources. `LirReferences` is a pre-optimization
+function/static graph; `PlacementGraph` is a separate post-optimization ordered
+call graph. Do not substitute one for the other.
+
+When a new LIR optimization needs KIR information:
+
+1. Identify the producer, validity stage and conservative unknown case. For a
+   callee property, project it in `lowering_facts.bhop` from the exact KIR
+   revision being lowered. Keep purely local facts on the current body.
+2. Transfer the needed result to LIR before releasing KIR. For example,
+   `lower_lir_body` copies `effects` into `call_effects` and augments it for
+   indirect returns. For a large or rarely used fact, prefer a dedicated table
+   over widening every instruction. Never treat a remapped LIR ID as a KIR ID.
+3. Define what cloning, call replacement, variants and missing origins do to the
+   fact. If a rewrite cannot preserve it, invalidate it or recompute it. Test
+   both the positive case and the conservative fallback. Do not pass an entire
+   module or a body-fetch callback through to a local pass.
+
+For representation-only changes, save the old compiler before editing. Compare
+both compilers on identical inputs from the repository root:
+
+```sh
+python3 tools/compare_native.py build/reference build/bhopc pkg/compiler/cmd/bhopc-ng
+python3 tools/compare_native.py build/reference build/bhopc \
+  --target aarch64-macos --target x86_64-linux --jobs 1 --jobs 4 \
+  --opt none --opt 1 --opt 2 --opt 3 --opt debug \
+  tests/conformance/11-concurrency/spawn-arguments-evaluated-in-spawner.bhop \
+  tests/conformance/13-c-interop/asm-basic.bhop \
+  tests/conformance/08-generics/clone-implicit-copy-run.bhop \
+  tests/conformance/05-expressions/wrapping-operators.bhop
+```
+
 ## Bootstrap map and integration order
 
 The following describes the **C reference**, not features already ported. File
