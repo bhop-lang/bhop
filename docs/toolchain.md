@@ -55,7 +55,7 @@ linux: kernel ptx:sm_89 my_fp8_kernel
 
 The self-hosted compiler accepts `define KEY value` (one non-whitespace value
 before any `#` comment). `check`, `build`, `run`, `test` and `bench` also accept
-`-DKEY=value` or `--define=KEY=value`. The CLI takes everything after the first
+`-DKEY=value` or `--define=KEY=value`. Bare `-DKEY` means `-DKEY=1`. The CLI takes everything after the first
 `=` in `KEY=value` verbatim, including an empty string. Quote the whole flag in
 the shell for spaces. For example, `bhopc build -DCHANNEL=release --define=GIT_HASH=abc123`.
 
@@ -71,6 +71,22 @@ fallback. Duplicate keys at the same level are errors. Keys are case-sensitive
 ASCII identifiers. Overrides affect values only, not package identity or import
 paths. CLI values apply only to the root package; dependencies read their own
 manifests. Standalone files can use CLI values without a manifest.
+
+Use the same inputs to select declarations and imports before dependency loading:
+
+```c
+@when(@defined("DEBUG"))
+import "debug";
+
+@when(@version("PACKAGE_VERSION") >= "1.9.0" && @define("API_LEVEL", "0") >= 3)
+const MODERN = true;
+```
+
+All six comparisons work. `@version` uses SemVer precedence (`1.10` means
+`1.10.0` and sorts above `1.9.0`). `@define` compares strings lexicographically
+unless paired with an integer literal, which requests signed `i64` comparison.
+`@defined` tests presence, not truthiness. Both sides of a boolean expression
+are validated; use a fallback for optional values.
 
 - `target lib <dir>` declares a library root (no `main()` required). Running
   `bhopc check` or `bhopc build` checks every module under `<dir>` (automatically

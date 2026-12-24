@@ -11,6 +11,9 @@
   `-DKEY=value` or `--define=KEY=value` overrides `define KEY value` in
   `bhop.manifest`, then `PACKAGE_NAME` / `PACKAGE_VERSION` from `package`.
   A missing key without a fallback is an error.
+- Inside `@when`, use `@defined("DEBUG")` for presence (`-DDEBUG` sets `1`),
+  `@define("LEVEL", "0") >= 3` for integers, `@define("MODE") == "dev"` for
+  strings, or `@version("PACKAGE_VERSION") >= "1.9.0"` for version precedence.
 - `@inline` hints that a function should be inlined across call sites.
 
 ## `tools/derive`

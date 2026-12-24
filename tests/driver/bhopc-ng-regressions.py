@@ -683,8 +683,10 @@ pub fn main() {
             assert subprocess.check_output([root / 'app-exe'], text=True) == f'demo 3 release {value} 2.0 stable'
         for mode in ('test', 'bench'):
             (src / f'case_{mode}.bhop').write_text('const ID = @define("ID");\n'
-                f'pub fn {mode}_id() {{ assert(ID == "ok"); }}\n')
-            assert f'{mode}_id' in invoke(mode, '-DID=ok')
+                f'@when(@defined("ID")) pub fn {mode}_id() {{ assert(ID == "ok"); }}\n'
+                f'@when(@version("PACKAGE_VERSION") > "1.0") pub fn {mode}_inactive() {{}}\n')
+            output = invoke(mode, '-DID=ok')
+            assert f'{mode}_id' in output and f'{mode}_inactive' not in output, output
         # The root library alias still denotes the root package, even when
         # PACKAGE_NAME is overridden. Both binary targets get the same inputs.
         lib = root / 'lib'
@@ -697,7 +699,36 @@ pub fn main() {
         assert subprocess.check_output([root / 'build' / 'app'], text=True).startswith('ci ')
         invoke('check', '-DK=a', '--define=K=b', error='duplicate')
         invoke('check', '-D1K=a', error='invalid')
-        invoke('check', '-DK', error='expected')
+        invoke('check', '-DK')
+        invoke('check', '-D', error='invalid')
+        invoke('check', '--define=K', error='expected')
+        conditions = root / 'conditions.bhop'
+        conditions.write_text('''@when(!@defined("FLAG") || @version("PACKAGE_VERSION") < "1.9.0")
+import "nonexistent";
+@when(@defined("EMPTY") && !@defined("ABSENT") && @define("FLAG") == "1")
+const OK = @define("FLAG");
+@when(@define("N") >= 10 && @define("N") < "2" && 11 > @define("N"))
+pure fn selected() str { return OK; }
+@when(@define("N") != 10) fn selected() str { return invalid; }
+@when(@version("PACKAGE_VERSION") >= "1.10.0" && target.POINTER_BITS == 64)
+pub fn main() { assert(selected() == "1"); }
+''')
+        invoke('run', conditions, '-DFLAG', '-DEMPTY=', '-DN=10', '-DPACKAGE_VERSION=1.10.0')
+        for expr in ['@version("V") > "1.9.99"', '"1.10.0" <= @version("V")',
+                     '@version("V") == "1.10.0+build.2"', '@version("V") != "1.10.0-rc.1"',
+                     '@version("M", "1.2.3-rc.10") > "1.2.3-rc.2"',
+                     '@version("M", "1.2.3-alpha.1") < "1.2.3-alpha.beta"',
+                     '@version("M", "1.2.3-alpha") < "1.2.3-alpha.1"',
+                     '@define("M", "-12") <= -2', '@define("M", "a") < "b"']:
+            conditions.write_text(f'@when(!({expr})) import "nonexistent";\npub fn main() {{}}\n')
+            invoke('check', conditions, '-DV=1.10+build.1')
+        for expr in ['@version("V") > "1.2.03"', '@version("V") == "1.0.0-01"',
+                     '@version("V") == "1.0.0+"', '@version("V") > 2',
+                     '@define("V") < 2', '@define("V")', '@defined("V", "x")']:
+            conditions.write_text(f'@when(false && ({expr})) fn ignored() {{}}\npub fn main() {{}}\n')
+            invoke('check', conditions, '-DV=1.10', error='invalid-attribute-argument')
+        conditions.write_text('@when(@version("MISSING") > "1.0.0") import "nonexistent";\n')
+        invoke('check', conditions, error='missing-define')
         manifest.write_text(manifest.read_text() + 'define CHANNEL other\n')
         invoke('check', error='duplicate')
         single = root / 'single.bhop'

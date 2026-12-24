@@ -45,6 +45,8 @@ pub fn main() {
 
 - `const VERSION = @define("PACKAGE_VERSION", "dev");` reads a compile-time string.
   `-DKEY=value` overrides `define KEY value` in `bhop.manifest`, then package metadata.
+- In `@when`, use `@defined("DEBUG")` (`-DDEBUG` sets `1`), `@define("LEVEL", "0") >= 3`
+  for integers, `@define("MODE") == "dev"` for strings, or `@version("PACKAGE_VERSION") >= "1.9.0"` for versions.
 
 ## Types and kinds
 

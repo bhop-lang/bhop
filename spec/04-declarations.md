@@ -754,6 +754,25 @@ Equality operands must have compatible types; integer literals used with
 enum. Conditions cannot call functions, reference imported or user constants, use
 strings as target values, or probe the environment or filesystem. Invalid names,
 operators, types, cases, or argument shapes are `invalid-attribute-argument`.
+Package predicates use the declaring package's definitions (4.1). `@defined("KEY")`
+tests presence, including an empty value. `@define` and `@version` require a
+comparison and take a literal key and optional literal fallback. Missing values
+without a fallback are `missing-define`. Comparisons admit `==`, `!=`, `<`,
+`<=`, `>` and `>=` in either operand order:
+
+- `@define` against a string literal or another `@define` compares decoded
+  strings lexicographically, without case folding or numeric inference.
+- `@define` against an integer literal (optionally negated) parses the definition
+  as signed decimal. Both operands must fit `i64`.
+- `@version` against a string literal or another `@version` compares by SemVer
+  2.0.0 precedence. `major.minor` is shorthand for `major.minor.0`. Core fields
+  are numeric. A prerelease sorts below the corresponding release. Prerelease
+  identifiers compare in order: numeric before nonnumeric, numerically for two
+  numeric identifiers and by ASCII otherwise, with a shorter equal prefix first.
+  Build metadata is validated but ignored even for equality. No `v` prefix,
+  empty identifiers or leading zeros in numeric core or numeric prerelease
+  components are allowed. Invalid conversions are `invalid-attribute-argument`.
+
 The compiler validates the entire condition before evaluation: an invalid name in
 `false && target.OS == .Linxu` is still an error, not an excluded declaration.
 
