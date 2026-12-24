@@ -1,6 +1,7 @@
 // pkg/compiler: AST -> KIR lowering for structured concurrency:
 // `scope`, `spawn`, `select`, and host `parallel` loops.
 import "std/fmt";
+import "std/math";
 
 struct KirTaskScope {
     handle_lid: u32;
@@ -524,6 +525,185 @@ fn KirLower.lower_select_arm_body(
     _ = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, body_eid);
 }
 
+// Lifts the body of a `parallel` statement into `fn(env, chunk index)` and hands it to the
+// runtime's thread pool, which returns when every chunk is done (11.6). The environment is an
+// array of words in this frame: the address of each captured local, then the address of each
+// target's whole slice and its chunk size. The statement joins before the frame can go away,
+// and the checker has rejected writes to captures and control flow out of the body.
+fn KirLower.lower_parallel_dispatch(
+    mut self,
+    ast: AstModule,
+    types: mut TypeStore,
+    syms: []Symbol,
+    fn_params: []TypeId,
+    fn_param_modes: []ParamMode,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    expressions: []CheckedExpr,
+    stmt_locals: []u32,
+    insts: mut InstTable,
+    s: AstStmt,
+    idx_lid: u32,
+    bind_lids: []u32,
+    targets: []KirPlace,
+    lens: []KirPlace,
+    sizes: []KirPlace,
+    count: KirPlace
+) void ! KirLowerError {
+    let span = s.span;
+    let cname = fmt.str("__bhop_par_{}_{}_{}_{}", self.body.mod_id, self.body.fn_idx, span.start, insts.extra_bodies.len());
+
+    var own = List[u32].new();
+    if (idx_lid != LOCAL_NONE) { own.push(idx_lid); }
+    for (lid in bind_lids) { if (lid != LOCAL_NONE) { own.push(lid); } }
+    var cap_seen = Map[u32, bool].new();
+    var captures = List[u32].new();
+    collect_lambda_captures_stmt(ast, expressions, s.body, self.body.locals.len(), own[..], mut cap_seen, mut captures);
+    let body_sp = ast.stmts[s.body as usize].span;
+    var outer_caps = List[u32].new();
+    for (clid in captures) {
+        let at = self.body.locals[clid as usize].span.start;
+        if (at < body_sp.start || at >= body_sp.start + body_sp.len) { outer_caps.push(clid); }
+    }
+
+    var cl_locals = List[KirLocal].with_capacity(self.body.locals.len() + 2);
+    for (li in 0..self.body.locals.len()) {
+        var loc = self.body.locals[li];
+        loc.is_param = false;
+        loc.by_pointer = false;
+        loc.is_move_param = false;
+        if (li == 0) { loc.ty = TY_VOID; }
+        cl_locals.push(loc);
+    }
+    for (clid in outer_caps) { cl_locals[clid as usize].by_pointer = true; }
+    var param_order = List[u32].new();
+    for (name in [_]str{ "__env", "__chunk" }) {
+        let lid = cl_locals.len() as u32;
+        cl_locals.push(KirLocal{
+            id = lid, name = name, ty = TY_USIZE,
+            is_param = true, is_mut = false, by_pointer = false, is_move_param = false,
+            is_user = false, is_workgroup = false, is_flag = false, span = span,
+        });
+        param_order.push(lid);
+    }
+    let env_lid = param_order[0];
+    let chunk = KirPlace.local(param_order[1], TY_USIZE);
+
+    var cl_blocks = List[KirBlock].new();
+    cl_blocks.push(KirBlock.new(0));
+    var cl = KirLower{
+        body = KirBody{
+            fn_idx = 0, sym_id = self.body.sym_id, mod_id = self.body.mod_id, targs = self.body.targs,
+            name = cname, ret_ty = TY_VOID, num_params = 2,
+            is_kernel = false, inherits_overflow = self.body.inherits_overflow, is_pure = false, is_unsafe = false, is_hermetic = false,
+            locals = move cl_locals, param_locals = move param_order,
+            projs = List[KirProj].new(), asm_operands = List[AsmOperand].new(),
+            blocks = move cl_blocks, call_args = List[KirOperand].new(), enum_tags = List[u64].new(),
+        },
+        cur_bb = 0, loops = List[KirLoop].new(), defers = List[KirDefer].new(), task_scopes = List[KirTaskScope].new(), cur_targs = List[TypeId].new(), stmt_temps = List[u32].new(),
+    };
+    for (ta in self.cur_targs) { cl.cur_targs.push(ta); }
+
+    let env_count = outer_caps.len() + 2 * bind_lids.len();
+    let env_arr_ty = types.mk_array(TY_USIZE, math.max[usize](env_count, 1) as u64);
+    let env_base = cl.project(KirPlace.local(env_lid, TY_USIZE), KirProj{ kind = .Deref, a = 0, b = 0 }, env_arr_ty);
+    for (ci in 0..outer_caps.len()) {
+        let word = cl.parallel_env_word(env_base, ci, span);
+        cl.emit_assign(KirPlace.local(outer_caps[ci], TY_USIZE), .Use{ op = .Copy{ place = word } }, span);
+    }
+    if (idx_lid != LOCAL_NONE) { cl.emit_assign(KirPlace.local(idx_lid, TY_USIZE), .Use{ op = .Copy{ place = chunk } }, span); }
+
+    var words = List[KirOperand].new();
+    for (clid in outer_caps) {
+        let oloc = self.body.locals[clid as usize];
+        let place = if (oloc.by_pointer) self.project(KirPlace.local(clid, TY_USIZE), KirProj{ kind = .Deref, a = 0, b = 0 }, oloc.ty)
+            else KirPlace.local(clid, oloc.ty);
+        words.push(self.parallel_address(place, span));
+    }
+    for (bi in 0..bind_lids.len()) {
+        let lid = bind_lids[bi];
+        if (lid == LOCAL_NONE) {
+            words.push(.ConstInt{ val = 0, ty = TY_USIZE });
+            words.push(.ConstInt{ val = 0, ty = TY_USIZE });
+            continue;
+        }
+        let sty = self.body.locals[lid as usize].ty;
+        let whole = KirPlace.local(self.new_temp(sty), sty);
+        self.emit_assign(whole, .Slice{ place = targets[bi], lo = .ConstInt{ val = 0, ty = TY_USIZE }, hi = .Copy{ place = lens[bi] }, inclusive = false }, span);
+        words.push(self.parallel_address(whole, span));
+        words.push(.Copy{ place = sizes[bi] });
+
+        // The chunk: target[k * size .. min((k + 1) * size, len)]. The last one may be short, and
+        // len - lo cannot wrap, where lo + size could.
+        let addr = KirPlace.local(cl.new_temp(TY_USIZE), TY_USIZE);
+        let addr_word = cl.parallel_env_word(env_base, outer_caps.len() + 2 * bi, span);
+        cl.emit_assign(addr, .Use{ op = .Copy{ place = addr_word } }, span);
+        let target = cl.project(addr, KirProj{ kind = .Deref, a = 0, b = 0 }, sty);
+        let size = KirPlace.local(cl.new_temp(TY_USIZE), TY_USIZE);
+        let size_word = cl.parallel_env_word(env_base, outer_caps.len() + 2 * bi + 1, span);
+        cl.emit_assign(size, .Use{ op = .Copy{ place = size_word } }, span);
+        let len = KirPlace.local(cl.new_temp(TY_USIZE), TY_USIZE);
+        cl.emit_assign(len, .Len{ op = .Copy{ place = target } }, span);
+        let lo = KirPlace.local(cl.new_temp(TY_USIZE), TY_USIZE);
+        cl.emit_assign(lo, .Binary{ op = .StarPct, lhs = .Copy{ place = chunk }, rhs = .Copy{ place = size }, ty = TY_USIZE }, span);
+        let left = KirPlace.local(cl.new_temp(TY_USIZE), TY_USIZE);
+        cl.emit_assign(left, .Binary{ op = .MinusPct, lhs = .Copy{ place = len }, rhs = .Copy{ place = lo }, ty = TY_USIZE }, span);
+        let hi = KirPlace.local(cl.new_temp(TY_USIZE), TY_USIZE);
+        let short = KirPlace.local(cl.new_temp(TY_BOOL), TY_BOOL);
+        cl.emit_assign(short, .Binary{ op = .Lt, lhs = .Copy{ place = left }, rhs = .Copy{ place = size }, ty = TY_BOOL }, span);
+        let short_bb = cl.new_block();
+        let full_bb = cl.new_block();
+        let join_bb = cl.new_block();
+        cl.set_term(.Branch{ cond = .Copy{ place = short }, true_bb = short_bb, false_bb = full_bb });
+        cl.cur_bb = short_bb;
+        cl.emit_assign(hi, .Use{ op = .Copy{ place = len } }, span);
+        cl.set_term(.Goto{ target = join_bb });
+        cl.cur_bb = full_bb;
+        cl.emit_assign(hi, .Binary{ op = .PlusPct, lhs = .Copy{ place = lo }, rhs = .Copy{ place = size }, ty = TY_USIZE }, span);
+        cl.set_term(.Goto{ target = join_bb });
+        cl.cur_bb = join_bb;
+        cl.emit_assign(KirPlace.local(lid, sty), .Slice{ place = target, lo = .Copy{ place = lo }, hi = .Copy{ place = hi }, inclusive = false }, span);
+    }
+
+    let done_bb = cl.new_block();
+    cl.loops.push(KirLoop{ label = "", exit = done_bb, advance = done_bb, defer_mark = 0 });
+    try cl.lower_stmt(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, s.body);
+    _ = cl.loops.pop();
+    if (cl.term_is_open()) { cl.set_term(.Goto{ target = done_bb }); }
+    cl.cur_bb = done_bb;
+    cl.set_term(.Return);
+    insts.extra_bodies.push(move cl.body);
+
+    if (words.len() == 0) { words.push(.ConstInt{ val = 0, ty = TY_USIZE }); }
+    let fstart = self.body.call_args.len() as u32;
+    for (w in words) { self.body.call_args.push(w); }
+    let env = KirPlace.local(self.new_temp(env_arr_ty), env_arr_ty);
+    self.emit_assign(env, .Aggregate{ ty = env_arr_ty, fields_start = fstart, fields_len = words.len() as u32 }, span);
+    let code = KirPlace.local(self.new_temp(TY_USIZE), TY_USIZE);
+    self.emit_assign(code, .FnValue{ fn_name = cname, env = null, ty = TY_USIZE }, span);
+    let env_op = self.parallel_address(env, span);
+    let astart = self.body.call_args.len() as u32;
+    self.body.call_args.push(.Copy{ place = count });
+    self.body.call_args.push(.Copy{ place = code });
+    self.body.call_args.push(env_op);
+    let next_bb = self.new_block();
+    let none = KirPlace.local(self.new_temp(TY_VOID), TY_VOID);
+    self.set_term(.Call{ callee_fn = 0, callee_extern = "bhop_par_for", args_start = astart, args_len = 3, dst = none, next_bb = next_bb, span = span });
+    self.cur_bb = next_bb;
+}
+
+fn KirLower.parallel_env_word(mut self, env: KirPlace, index: usize, span: Span) KirPlace {
+    let i = self.new_temp(TY_USIZE);
+    self.emit_assign(KirPlace.local(i, TY_USIZE), .Use{ op = .ConstInt{ val = index as i64, ty = TY_USIZE } }, span);
+    return self.project(env, KirProj{ kind = .Index, a = i, b = 0 }, TY_USIZE);
+}
+
+fn KirLower.parallel_address(mut self, place: KirPlace, span: Span) KirOperand {
+    let p = KirPlace.local(self.new_temp(TY_USIZE), TY_USIZE);
+    self.emit_assign(p, .Ref{ place = place, is_mut = true }, span);
+    return .Copy{ place = p };
+}
+
 fn KirLower.lower_parallel_stmt(
     mut self,
     ast: AstModule,
@@ -543,7 +723,6 @@ fn KirLower.lower_parallel_stmt(
         try self.lower_stmt(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, s.body);
         return;
     }
-    // Lower parallel loop sequentially on host over the first binding (and zip any additional slice bindings).
     let b0 = ast.parallel_binds[s.range.start as usize];
     let r0 = ast.exprs[ast.unparenthesized(b0.expr) as usize];
     let n_binds = s.range.len as usize;
@@ -635,6 +814,12 @@ fn KirLower.lower_parallel_stmt(
                 n_chunks_list.push(nc_p);
             }
 
+            if (!self.body.is_kernel && !insts.is_freestanding) {
+                try self.lower_parallel_dispatch(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts,
+                    s, idx_var_lid, bind_lids[..], seq_places[..], seq_lens[..], chunk_szs[..], n_chunks_list[0]);
+                return;
+            }
+            // Without the hosted runtime there is no thread pool: run the chunks in order.
             let cidx_p = KirPlace.local(self.new_temp(TY_USIZE), TY_USIZE);
             self.emit_assign(cidx_p, .Use{ op = .ConstInt{ val = 0, ty = TY_USIZE } }, s.span);
             let hdr = self.new_block();

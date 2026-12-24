@@ -11,6 +11,7 @@ Covers:
   - #70: `bhopc lsp` translates UTF-8 byte spans to/from negotiated position
     encodings (UTF-16 default, UTF-8 when negotiated), including emoji,
     surrogate-pair JSON escapes, accented/CJK/combining marks, and CRLF.
+  - `parallel` statements call the runtime thread pool.
 """
 import argparse
 import json
@@ -425,6 +426,30 @@ def test_bench_stats_and_profiler(compiler):
         assert "work_step" in ev_names and "busy_leaf" in ev_names, ev_names
 
 
+def test_parallel_uses_thread_pool(compiler):
+    """Spec 11.6: a hosted `parallel` statement runs on the runtime thread pool.
+
+    A program cannot tell from its own results, so look for the call in the object.
+    """
+    with tempfile.TemporaryDirectory(prefix="bhop-par-pool-") as td:
+        d = Path(td)
+        (d / "main.bhop").write_text(
+            "pub fn main() {\n"
+            "    var xs = [8]i64{};\n"
+            "    parallel (k, mut one in xs.chunks(1)) { one[0] = k as i64; }\n"
+            "    assert(xs[7] == 7);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        for opt in ("debug", "3"):
+            obj = d / f"main-{opt}.o"
+            r = subprocess.run(
+                [str(compiler), "build", str(d), f"--opt={opt}", "--emit-obj", str(obj)],
+                capture_output=True, text=True, timeout=60)
+            assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+            assert b"bhop_par_for" in obj.read_bytes(), f"--opt={opt}: `parallel` does not call the pool"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", required=True)
@@ -437,6 +462,7 @@ def main():
     test_issue_70_lsp_positions(compiler)
     test_issue_77_backend_selection(compiler)
     test_bench_stats_and_profiler(compiler)
+    test_parallel_uses_thread_pool(compiler)
     print("bhopc-ng-regressions: all passed")
 
 
