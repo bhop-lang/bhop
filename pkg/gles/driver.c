@@ -29,7 +29,7 @@ enum {
     GL_MAX_BLOCKS = 0x90DB, GL_MAX_BINDINGS = 0x90DD, GL_MAX_BLOCK_SIZE = 0x90DE,
     GL_MAX_GROUPS = 0x91BE, GL_MAX_GROUP_SIZE = 0x91BF, GL_MAX_INVOCATIONS = 0x90EB, GL_MAX_SHARED = 0x8262,
     GL_COPY_WRITE = 0x8F37, GL_DYNAMIC_COPY = 0x88EA, GL_MAP_READ = 1,
-    GL_BUFFER_VARIABLE = 0x92E5, GL_TYPE = 0x92FA, GL_OUT_OF_MEMORY = 0x0505,
+    GL_BUFFER_VARIABLE = 0x92E5, GL_TYPE = 0x92FA, GL_BUFFER_SIZE = 0x8764,
     GL_BARRIER_STORAGE = 0x2000, GL_BARRIER_UPDATE = 0x200
 };
 
@@ -51,7 +51,7 @@ typedef struct {
     unsigned (*DestroyContext)(void *, void *);
     unsigned (*ReleaseThread)(void);
 
-    unsigned (*GetError)(void);
+    void (*GetBufferParameteri64v)(unsigned, unsigned, int64_t *);
     void (*GetIntegerv)(unsigned, int *);
     void (*GetInteger64v)(unsigned, int64_t *);
     void (*GetIntegeri_v)(unsigned, unsigned, int *);
@@ -135,7 +135,7 @@ static int resolve(Device *d)
 #define GL(f) if (!(*(void **)&d->f = dlsym(d->gles, "gl" #f)) && !(*(void **)&d->f = d->GetProcAddress("gl" #f))) return UNAVAILABLE
     EGL(GetProcAddress); EGL(GetCurrentContext); EGL(GetCurrentDisplay); EGL(GetCurrentSurface);
     EGL(MakeCurrent); EGL(DestroyContext); EGL(ReleaseThread);
-    GL(GetError); GL(GetIntegerv); GL(GetInteger64v); GL(GetIntegeri_v); GL(GetInteger64i_v);
+    GL(GetBufferParameteri64v); GL(GetIntegerv); GL(GetInteger64v); GL(GetIntegeri_v); GL(GetInteger64i_v);
     GL(GenBuffers); GL(DeleteBuffers); GL(BindBuffer); GL(BindBufferBase); GL(BindBufferRange);
     GL(BufferData); GL(BufferSubData); GL(MapBufferRange); GL(UnmapBuffer);
     GL(CreateShader); GL(ShaderSource); GL(CompileShader); GL(GetShaderiv); GL(GetShaderInfoLog); GL(DeleteShader);
@@ -154,10 +154,14 @@ static unsigned storage(Device *d, const void *data, size_t bytes)
     unsigned name = 0;
     d->GetIntegerv(GL_COPY_WRITE, &bound);
     d->GenBuffers(1, &name);
+    if (!name) return 0;
     d->BindBuffer(GL_COPY_WRITE, name);
-    for (int i = 0; i < 16 && d->GetError(); i++) {}
     d->BufferData(GL_COPY_WRITE, (intptr_t)bytes, data, GL_DYNAMIC_COPY);
-    if (d->GetError()) { d->DeleteBuffers(1, &name); name = 0; }
+    /* A fresh buffer starts empty. Query its store instead of consuming the
+     * host's pending errors with glGetError on a borrowed context. */
+    int64_t allocated = 0;
+    d->GetBufferParameteri64v(GL_COPY_WRITE, GL_BUFFER_SIZE, &allocated);
+    if (allocated != (int64_t)bytes) { d->DeleteBuffers(1, &name); name = 0; }
     d->BindBuffer(GL_COPY_WRITE, (unsigned)bound);
     return name;
 }
@@ -264,12 +268,20 @@ int bhop_gles_prepare(Device *d, const char *name, size_t len, const uint32_t sh
     int fine = 0;
     d->log[0] = 0;
     unsigned shader = d->CreateShader(GL_COMPUTE_SHADER);
+    if (!shader) { leave(d, &b); free(k); return MEMORY; }
     d->ShaderSource(shader, 3, parts, lens);
     d->CompileShader(shader);
     d->GetShaderiv(shader, GL_COMPILE_STATUS, &fine);
     if (!fine) d->GetShaderInfoLog(shader, sizeof d->log, NULL, d->log);
-    k->program = d->CreateProgram();
     if (fine) {
+        k->program = d->CreateProgram();
+        if (!k->program) {
+            d->DeleteShader(shader);
+            leave(d, &b);
+            free(k);
+            return MEMORY;
+        }
+        fine = 0;
         d->AttachShader(k->program, shader);
         d->LinkProgram(k->program);
         d->GetProgramiv(k->program, GL_LINK_STATUS, &fine);
@@ -406,6 +418,7 @@ int bhop_gles_submit(Kernel *k, Buffer *const *slices, size_t n, const Args *arg
     if (y > (uint32_t)d->groups[1]) return LIMIT;
     words[32] = args->count;
     words[33] = x;
+    words[34] = 1 + (total - 1) % x; /* active groups in the last row */
 
     Before b;
     int rc = enter(d, &b);

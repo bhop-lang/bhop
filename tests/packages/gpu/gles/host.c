@@ -13,6 +13,8 @@ static void *(*GetCurrentContext)(void);
 static unsigned (*MakeCurrent)(void *, void *, void *, void *);
 static void (*GetIntegerv)(unsigned, int *);
 static void (*GetIntegeri_v)(unsigned, unsigned, int *);
+static unsigned (*GetError)(void);
+static void (*BindBuffer)(unsigned, unsigned);
 static unsigned char (*IsBuffer)(unsigned);
 
 static int start(void)
@@ -23,7 +25,7 @@ static int start(void)
     unsigned (*Initialize)(void *, int *, int *), (*BindAPI)(unsigned);
     unsigned (*Choose)(void *, const int *, void **, int, int *);
     void *(*Create)(void *, void *, void *, const int *);
-    void (*GenBuffers)(int, unsigned *), (*BindBuffer)(unsigned, unsigned);
+    void (*GenBuffers)(int, unsigned *);
     void (*BindRange)(unsigned, unsigned, unsigned, intptr_t, intptr_t), (*Data)(unsigned, intptr_t, const void *, unsigned);
     unsigned (*CreateProgramv)(unsigned, int, const char *const *);
     void (*UseProgram)(unsigned);
@@ -32,6 +34,7 @@ static int start(void)
     FIND(egl, Choose, "eglChooseConfig"); FIND(egl, Create, "eglCreateContext");
     FIND(egl, MakeCurrent, "eglMakeCurrent"); FIND(egl, GetCurrentContext, "eglGetCurrentContext");
     FIND(gl, GetIntegerv, "glGetIntegerv"); FIND(gl, GetIntegeri_v, "glGetIntegeri_v"); FIND(gl, IsBuffer, "glIsBuffer");
+    FIND(gl, GetError, "glGetError");
     FIND(gl, GenBuffers, "glGenBuffers"); FIND(gl, BindBuffer, "glBindBuffer"); FIND(gl, BindRange, "glBindBufferRange");
     FIND(gl, Data, "glBufferData"); FIND(gl, CreateProgramv, "glCreateShaderProgramv"); FIND(gl, UseProgram, "glUseProgram");
 #undef FIND
@@ -75,3 +78,7 @@ int32_t host_same(void)
 void host_leave(void) { MakeCurrent(display, NULL, NULL, NULL); }
 
 int32_t host_owns(uint32_t name) { return IsBuffer(name); }
+
+/* Leave GL_INVALID_ENUM pending for the host, not the compute library. */
+void host_set_error(void) { BindBuffer(0, 0); }
+int32_t host_has_error(void) { return GetError() == 0x0500; }
