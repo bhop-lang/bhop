@@ -43,6 +43,9 @@ pub fn main() {
 - `pkg/...` imports bundled packages (local modules win). `main` returns `void`, `i32`, or `void ! Error`.
 - Module-level `let` requires a type and a constant: `let VERSION: str = "1.0";`.
 
+- `const VERSION = @define("PACKAGE_VERSION", "dev");` reads a compile-time string.
+  `-DKEY=value` overrides `define KEY value` in `bhop.manifest`, then package metadata.
+
 ## Types and kinds
 
 | Write | Kind | Meaning |

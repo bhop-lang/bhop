@@ -48,9 +48,20 @@ A local binding cannot have a parameter-only type (see
 initializer (`parameter-only-type`): `let s = xs[1..];` is an error. A slice
 or view is written as the argument that receives it, `sum(xs[1..])`.
 
+### Package definition constants
+
+`@define("KEY")` or `@define("KEY", "fallback")` as the entire initializer
+of a module-level `const` produces a `str` constant. Arguments must be string
+literals. A decoded key is case-sensitive and matches `[A-Za-z_][A-Za-z0-9_]*`.
+Invalid placement, arguments or keys are `invalid-define`. Only selected
+declarations look up the key in their own package's explicit build inputs
+([toolchain](../docs/toolchain.md#1-packages-and-bhopmanifest)). An absent key
+uses the fallback or reports `missing-define`. An empty value is present.
+No process environment is consulted and values are not interpreted as code.
+
 ### Embedded input constants
 
-A module-level `const` may use one of two reserved compiler input operations as its
+A module-level `const` may use one of two reserved file embedding operations as its
 entire initializer. These are not calls, decorators, or general constant expressions:
 
 ```c
@@ -71,9 +82,9 @@ such aliases; parentheses around the name do not change this rule. It does not p
 initializing a local `let`, or explicit expressions using the constant. Ordinary
 operations on these values obey their fixed types.
 
-Each operation takes exactly one ordinary quoted string literal path. Raw strings,
+Each embedding operation takes exactly one ordinary quoted string literal path. Raw strings,
 byte strings, concatenations, computed paths, and additional arguments are not
-accepted. An input operation anywhere except the entire initializer of a
+accepted. An embedding operation anywhere except the entire initializer of a
 module-level `const`, including inside parentheses or a local `const`, is
 `invalid-embed`. Unknown `@` initializer operations are also `invalid-embed`.
 

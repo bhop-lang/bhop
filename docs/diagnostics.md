@@ -183,6 +183,8 @@ last `matrix-dimension-mismatch`.
 | `pub-on-payload-field` | 4.5 | a payload field of an enum variant is marked `pub`, in a `pub` or a private enum; reported on the line of the field |
 | `module-let-needs-type` | 4.6 | a module-level `let` or `once let` has no explicit type |
 | `once-let-type` | 4.6 | the written type of a `once let` is owned (3.1), such as `List[i64]`, `Box[T]` or a type with a `drop` method, which would have to be destroyed at exit; a parameter-only type is `parameter-only-type` instead; reported at the binding |
+| `invalid-define` | 4.1 | invalid placement, key or arguments for `@define` |
+| `missing-define` | 4.1 | a selected `@define` has neither a value nor a fallback |
 | `invalid-embed` | 4.1 | an embedding operation has an unknown name, invalid placement or arguments, a path outside the permitted source-relative boundary, or a resource exceeding the documented implementation size limit; reported at the operation |
 | `embed-read` | 4.1 | a selected embedded resource is missing, unreadable, or not a regular file; reported at the operation |
 | `embed-utf8` | 4.1 | an embedded string resource is not valid UTF-8; reported at the operation with the resource byte offset in the message |

@@ -18,7 +18,7 @@ of spec chapter 10 and the testing library in [std.md](std.md#11-testing).
 | `bhopc vet` | planned | report likely mistakes that are not errors |
 
 There are no plugins and no build scripts. A package's build is described
-entirely by its `bhop.manifest` and its source files, so a build can be
+by its `bhop.manifest`, source files and explicit compiler inputs, so a build can be
 reproduced, cached and distributed without running package code (spec 10.4).
 
 ## 1. Packages and `bhop.manifest`
@@ -30,6 +30,7 @@ comments and optional host-OS prefixes (`macos:`, `linux:`, `windows:`):
 ```text
 # Package identity
 package myapp 0.1.0
+define CHANNEL dev
 
 # Library and executable targets (multiple bin targets allowed)
 target lib src
@@ -51,6 +52,25 @@ linux: kernel-target ptx:sm_80,sm_89
 linux: kernel ptx my_kernel
 linux: kernel ptx:sm_89 my_fp8_kernel
 ```
+
+The self-hosted compiler accepts `define KEY value` (one non-whitespace value
+before any `#` comment). `check`, `build`, `run`, `test` and `bench` also accept
+`-DKEY=value` or `--define=KEY=value`. The CLI takes everything after the first
+`=` in `KEY=value` verbatim, including an empty string. Quote the whole flag in
+the shell for spaces. For example, `bhopc build -DCHANNEL=release --define=GIT_HASH=abc123`.
+
+```c
+const VERSION = @define("PACKAGE_VERSION");
+const CHANNEL = @define("CHANNEL");
+const COMMIT = @define("GIT_HASH", "unknown");
+```
+
+Resolution order: CLI, manifest `define`, implicit `PACKAGE_NAME` and
+`PACKAGE_VERSION` from `package <name> [version]`, then the optional literal
+fallback. Duplicate keys at the same level are errors. Keys are case-sensitive
+ASCII identifiers. Overrides affect values only, not package identity or import
+paths. CLI values apply only to the root package; dependencies read their own
+manifests. Standalone files can use CLI values without a manifest.
 
 - `target lib <dir>` declares a library root (no `main()` required). Running
   `bhopc check` or `bhopc build` checks every module under `<dir>` (automatically

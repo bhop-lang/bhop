@@ -122,7 +122,8 @@ given the summaries of the types it names from other modules, without
 type-checking any function body.** The capability summaries are the one
 exception: they come from checking kernel bodies. For a given target, the
 interface selection depends on platform file names (10.7) and checked `@when`
-conditions (4.7). Embedded constants additionally depend on their declared resource
+conditions (4.7). Cached interfaces must also validate the resolved package
+definitions used by selected `@define` constants (4.1). Embedded constants additionally depend on their declared resource
 snapshots (4.1); those dependencies must be validated before cached interfaces are
 reused. Every rule in this specification that requires an explicit
 type (function signatures, module-level `let`, constant types) exists to

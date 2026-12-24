@@ -77,8 +77,8 @@ binding_name    = IDENT | "(" binding_name ( "," binding_name )+ ")" ;
 Imports, including conditional imports, precede non-import declarations in each
 source file. The common item production permits attributes before either form;
 imports accept only `@when` (4.7). The `@IDENT(...)` primary is parsed so misplaced
-or malformed compiler input operations can receive a diagnostic: only `@embed_str`
-and `@embed_bytes` as the entire initializer of a module-level `const` are valid
+or malformed compiler input operations can receive a diagnostic: only `@define`,
+`@embed_str` and `@embed_bytes` as the entire initializer of a module-level `const` are valid
 (4.1); they are not general expressions.
 
 ### Functions

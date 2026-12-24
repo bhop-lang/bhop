@@ -7,6 +7,10 @@
 - `@embed_bytes("data.bin")` embeds a file at compile time as a fixed `[N]u8`
   constant; `@embed_str("notice.txt")` embeds valid UTF-8 as a `str` constant.
   Paths must stay within the source directory.
+- `const VERSION = @define("PACKAGE_VERSION", "dev");` reads a package string.
+  `-DKEY=value` or `--define=KEY=value` overrides `define KEY value` in
+  `bhop.manifest`, then `PACKAGE_NAME` / `PACKAGE_VERSION` from `package`.
+  A missing key without a fallback is an error.
 - `@inline` hints that a function should be inlined across call sites.
 
 ## `tools/derive`

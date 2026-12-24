@@ -641,11 +641,82 @@ def test_parallel_uses_thread_pool(compiler):
             assert b"bhop_par_for" in obj.read_bytes(), f"--opt={opt}: `parallel` does not call the pool"
 
 
+def test_package_defines(compiler):
+    with tempfile.TemporaryDirectory(prefix="bhop-defines-") as td:
+        root = Path(td)
+
+        def invoke(*args, error=None):
+            r = subprocess.run([compiler, *args], cwd=root, capture_output=True,
+                               text=True, timeout=60)
+            if error is not None:
+                assert r.returncode != 0 and error in r.stderr, (args, r)
+            else:
+                assert r.returncode == 0, (args, r)
+            return r.stdout
+
+        src = root / 'src'
+        dep = root / 'dep'
+        src.mkdir()
+        dep.mkdir()
+        manifest = root / 'bhop.manifest'
+        manifest.write_text('package app 1.0\ntarget bin app src\ndep util path dep\n'
+                            'define CHANNEL dev\ndefine PACKAGE_NAME demo\n')
+        (dep / 'bhop.manifest').write_text('package util 2.0\ntarget lib .\ndefine CHANNEL stable\n')
+        (dep / 'lib.bhop').write_text('pub const VERSION = @define("PACKAGE_VERSION");\n'
+                                      'pub const CHANNEL = @define("CHANNEL");\n')
+        (src / 'main.bhop').write_text('''import "std/io";
+import "util";
+const NAME = @define("PACKAGE_NAME");
+const VERSION = @define("PACKAGE_VERSION");
+const CHANNEL = @define("CHANNEL", "unused");
+const HASH = @define("HASH", "unknown");
+@when(false) const SKIP = @define("INACTIVE");
+pub fn main() {
+    io.print("{} {} {} {} {} {}", NAME, VERSION, CHANNEL, HASH, util.VERSION, util.CHANNEL);
+}
+''')
+        invoke('check', '-DHASH=')
+        assert invoke('run', '--', '-DCHANNEL=ignored') == 'demo 1.0 dev unknown 2.0 stable'
+        for value in ['a=b', 'α "quoted" \\n', '']:
+            invoke('build', '-o', 'app-exe', '--cache=auto', '--define=PACKAGE_VERSION=3',
+                   '-DCHANNEL=release', '-DHASH=' + value)
+            assert subprocess.check_output([root / 'app-exe'], text=True) == f'demo 3 release {value} 2.0 stable'
+        for mode in ('test', 'bench'):
+            (src / f'case_{mode}.bhop').write_text('const ID = @define("ID");\n'
+                f'pub fn {mode}_id() {{ assert(ID == "ok"); }}\n')
+            assert f'{mode}_id' in invoke(mode, '-DID=ok')
+        # The root library alias still denotes the root package, even when
+        # PACKAGE_NAME is overridden. Both binary targets get the same inputs.
+        lib = root / 'lib'
+        lib.mkdir()
+        (lib / 'lib.bhop').write_text('pub const NAME = @define("PACKAGE_NAME");\n')
+        manifest.write_text(manifest.read_text() + 'target lib lib\ntarget bin second second.bhop\n')
+        (root / 'second.bhop').write_text('import "app";\npub fn main() { assert(app.NAME == "ci"); }\n')
+        invoke('build', '-DPACKAGE_NAME=ci')
+        subprocess.run([root / 'build' / 'second'], check=True, timeout=10)
+        assert subprocess.check_output([root / 'build' / 'app'], text=True).startswith('ci ')
+        invoke('check', '-DK=a', '--define=K=b', error='duplicate')
+        invoke('check', '-D1K=a', error='invalid')
+        invoke('check', '-DK', error='expected')
+        manifest.write_text(manifest.read_text() + 'define CHANNEL other\n')
+        invoke('check', error='duplicate')
+        single = root / 'single.bhop'
+        single.write_text('const X = @define("MISSING");\npub fn main() {}\n')
+        invoke('check', single, error='missing-define')
+        invoke('check', single, '-DMISSING=ok')
+        for expr in ['@define()', '@define("X", 42)', '@define("bad-key")', '@define("X", "a", "b")']:
+            single.write_text(f'const X = {expr};\npub fn main() {{}}\n')
+            invoke('check', single, error='invalid-define')
+        single.write_text('pub fn main() { let x = @define("X", "a"); }\n')
+        invoke('check', single, error='invalid-define')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", required=True)
     args = parser.parse_args()
     compiler = Path(args.compiler).resolve()
+    test_package_defines(compiler)
     test_issue_66_multibin_options(compiler)
     test_issue_67_test_discovery(compiler)
     test_native_package_root(compiler)
