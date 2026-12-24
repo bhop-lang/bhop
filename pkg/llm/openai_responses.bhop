@@ -492,6 +492,77 @@ fn extract_completed_reasoning_blocks(data: str) List[ReasoningBlock] {
     return move out_v;
 }
 
+fn completed_output_count(data: str) usize {
+    let val = json.decode_value(data, json.Options{}) catch return 0;
+    var count: usize = 0;
+    if let (Object(root) = val) {
+        root.with("response") do(rv) {
+            if let (Object(ro) = rv) {
+                ro.with("output") do(ov) {
+                    if let (Array(items) = ov) { count = items.len(); }
+                };
+            }
+        };
+    }
+    return count;
+}
+
+struct StreamedOutputItem {
+    index: u64;
+    item_json: str;
+}
+
+fn record_streamed_output_item(items: mut List[StreamedOutputItem], kind: str, data: str) {
+    if (kind != "response.output_item.done" && kind != "" && kind != "message") { return; }
+    if (kind != "response.output_item.done" && !data.contains("response.output_item.done")) { return; }
+    let val = json.decode_value(data, json.Options{}) catch return;
+    if let (Object(root) = val) {
+        let ev_type = if (kind.byte_len() > 0 && kind != "message") kind else (obj_str(root, "type") ?? "");
+        if (ev_type != "response.output_item.done") { return; }
+        let idx = obj_u64(root, "output_index") ?? (items.len() as u64);
+        var encoded: ?str = null;
+        root.with("item") do(iv) {
+            if let (Object(_) = iv) {
+                encoded = json.encode_value(iv, json.Options{}) catch null;
+            }
+        };
+        if let (item_json = encoded) {
+            for (i in 0..items.len()) {
+                if (items[i].index == idx) {
+                    items[i].item_json = item_json;
+                    return;
+                }
+            }
+            items.push(StreamedOutputItem{ index = idx, item_json = item_json });
+        }
+    }
+}
+
+fn build_streamed_layout(items: []StreamedOutputItem) ?ReasoningBlock {
+    if (items.len() == 0) { return null; }
+    var ordered = List[StreamedOutputItem].with_capacity(items.len());
+    for (it in items) {
+        var pos = ordered.len();
+        while (pos > 0 && ordered[pos - 1].index > it.index) { pos -= 1; }
+        ordered.insert(pos, it);
+    }
+    var vals = List[json.Value].with_capacity(ordered.len());
+    for (it in ordered) {
+        let v = json.decode_value(it.item_json, json.Options{}) catch return null;
+        vals.push(move v);
+    }
+    return response_layout(vals[..]);
+}
+
+fn has_layout_block(blocks: []ReasoningBlock) bool {
+    for (rb in blocks) {
+        if let (data = rb.replay) {
+            if (data.kind == .ResponseLayout) { return true; }
+        }
+    }
+    return false;
+}
+
 fn has_reasoning_id(ids: []str, target: str) bool {
     for (id in ids) {
         if (id == target) { return true; }
@@ -502,11 +573,13 @@ fn has_reasoning_id(ids: []str, target: str) bool {
 /// Executes a streaming OpenAI Responses API request, delivering events to `on_event`.
 pub fn OpenAiResponsesClient.stream(mut self, req: Request, on_event: do(StreamEvent)) void ! LlmError {
     let body = encode_openai_responses_request_mode(req, true, self.chatgpt_subscription, self.encrypted_reasoning, self.base_url);
+    wire_trace_responses_request(req, self.chatgpt_subscription, self.encrypted_reasoning, self.base_url, body);
     let hreq = try openai_responses_build_http_req(self.base_url, self.api_key, body, true);
     var res = try send_responses_request(mut self.client, hreq, self.retry_transient);
     let status = res.status();
     if (status < 200 || status >= 300) {
         let text = res.text(1024 * 1024) catch "";
+        wire_trace_responses_error(req.model, status, text);
         fail llm_err(status_error_kind(status), status, text);
     }
     let ct = res.header("content-type") ?? "";
@@ -551,31 +624,67 @@ pub fn OpenAiResponsesClient.stream(mut self, req: Request, on_event: do(StreamE
         fail llm_err(.Decode, status, fmt.str("expected text/event-stream, got content-type '{}': {}", ct, snippet));
     }
     var seen_reasoning = List[str].new();
+    var done_items = List[StreamedOutputItem].new();
+    var reasoning_received: usize = 0;
+    var encrypted_received: usize = 0;
+    var encrypted_bytes: usize = 0;
     var sse = http.sse_from_source[http.Response](move res, null) catch (e) fail llm_err(.Decode, status, fmt.str("failed to open SSE stream (content-type '{}'): {}", ct, e));
     while (true) {
         let next = sse.next() catch (e) fail llm_err(.Transport, status, fmt.str("{}", e));
         if let (raw = next) {
+            record_streamed_output_item(mut done_items, raw.kind, raw.data);
             if let (ev = try decode_openai_responses_sse_event(raw.kind, raw.data)) {
                 match (ev) {
                     ReasoningItem(rb) => {
                         if (!has_reasoning_id(seen_reasoning[..], rb.id)) {
-                            if let (data = rb.replay) { if (data.kind != .ItemReference) { seen_reasoning.push(rb.id); } }
+                            reasoning_received += 1;
+                            if let (data = rb.replay) {
+                                if (data.kind != .ItemReference) { seen_reasoning.push(rb.id); }
+                                if (data.payload.contains("\"encrypted_content\"")) {
+                                    encrypted_received += 1;
+                                    encrypted_bytes += data.payload.byte_len();
+                                }
+                            }
                             if (!on_event(.ReasoningItem(rb.at_target(responses_target(req, self.base_url))))) { break; }
                         }
                     },
                     Done(done) => {
                         // Also collect any encrypted reasoning items present only in `response.completed`.
-                        let completed_blocks = extract_completed_reasoning_blocks(raw.data);
+                        let completed_out_count = completed_output_count(raw.data);
+                        var completed_blocks = extract_completed_reasoning_blocks(raw.data);
+                        var layout_source = if (has_layout_block(completed_blocks[..])) "completed" else "none";
+                        // Stateless endpoints (such as ChatGPT SIWC) may send `response.output: []`
+                        // in `response.completed` after delivering every item via `response.output_item.done`.
+                        if (completed_out_count == 0 && !has_layout_block(completed_blocks[..]) && done_items.len() > 0) {
+                            if let (layout = build_streamed_layout(done_items[..])) {
+                                completed_blocks.push(layout);
+                                layout_source = "output_item_done";
+                            }
+                        }
                         var keep_going = true;
                         for (rb in completed_blocks) {
                             if (!has_reasoning_id(seen_reasoning[..], rb.id)) {
-                                if let (data = rb.replay) { if (data.kind != .ItemReference) { seen_reasoning.push(rb.id); } }
+                                if let (data = rb.replay) {
+                                    if (data.kind != .ItemReference) { seen_reasoning.push(rb.id); }
+                                    if (data.kind != .ResponseLayout) {
+                                        reasoning_received += 1;
+                                        if (data.payload.contains("\"encrypted_content\"")) {
+                                            encrypted_received += 1;
+                                            encrypted_bytes += data.payload.byte_len();
+                                        }
+                                    }
+                                }
                                 if (!on_event(.ReasoningItem(rb.at_target(responses_target(req, self.base_url))))) {
                                     keep_going = false;
                                     break;
                                 }
                             }
                         }
+                        wire_trace_responses_done(
+                            req.model, status, done.usage,
+                            done_items.len(), completed_out_count, layout_source,
+                            reasoning_received, encrypted_received, encrypted_bytes
+                        );
                         if (!keep_going) { break; }
                         _ = on_event(.Done{ stop_reason = done.stop_reason, usage = done.usage });
                         return;
