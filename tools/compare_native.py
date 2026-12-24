@@ -24,6 +24,8 @@ def main():
     parser.add_argument('--opt', action='append', help='Repeat for multiple levels; default: 3')
     parser.add_argument('--target', action='append')
     parser.add_argument('--jobs', action='append', type=int)
+    parser.add_argument('--freestanding', action='store_true')
+    parser.add_argument('--no-simd', action='store_true')
     parser.add_argument('--expect-error', action='store_true')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
@@ -36,6 +38,10 @@ def main():
                         flags = ['--no-opt' if level == 'none' else f'--opt={level}', f'--jobs={jobs}']
                         if target:
                             flags.append(f'--target={target}')
+                        if args.freestanding:
+                            flags.append('--freestanding')
+                        if args.no_simd:
+                            flags.append('--no-simd')
                         print(source, *flags, flush=True)
                         cmd = ['build', *flags, '--emit-obj', str(obj), source]
                         # Reuse the exact same output path for both invocations.

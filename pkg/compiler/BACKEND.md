@@ -82,7 +82,9 @@ version and exactness. Never reuse a host-optimized body as the device input.
 The [partitioning demonstrator](PARTITIONING.md) separates information flow,
 not storage. The coordinator still owns both modules. `lower_lir_body` sees one
 body, shared type/symbol/source tables, policy and the immutable `LoweringFacts`
-projection. Mutable variant discovery (`HostLoweringWork`), glue, statics and
+projection. This projection covers exactly the host prefix: device-only symbol
+mappings become `SYM_NONE`. Calls and prologues use the same `is_track_caller_abi`
+fact from the source KIR index, even for appended wrapping variants. Mutable variant discovery (`HostLoweringWork`), glue, statics and
 debug records are outputs. Native emission gets one `LirFunc`, a
 `NativeEmissionContext` and debug sources. `LirReferences` is a pre-optimization
 function/static graph; `PlacementGraph` is a separate post-optimization ordered
@@ -114,6 +116,12 @@ python3 tools/compare_native.py build/reference build/bhopc \
   tests/conformance/13-c-interop/asm-basic.bhop \
   tests/conformance/08-generics/clone-implicit-copy-run.bhop \
   tests/conformance/05-expressions/wrapping-operators.bhop
+python3 tools/compare_native.py build/reference build/bhopc \
+  --target aarch64-none --target x86_64-none --freestanding --no-simd \
+  --opt debug --opt 3 --jobs 1 --jobs 4 tests/driver/native-comparison/integer.bhop
+python3 tools/compare_native.py build/reference build/bhopc \
+  --target aarch64-none --target x86_64-none --freestanding --no-simd \
+  --opt debug --opt 3 --jobs 1 --jobs 4 --expect-error tests/driver/native-comparison/no-simd-errors.bhop
 ```
 
 ## Bootstrap map and integration order

@@ -332,7 +332,7 @@ introduce a spool, persistent keys, a scheduler or an alternate compiler path.
 | --- | --- |
 | Direct calls in `kir_to_lir.bhop` | Return type, symbol identity, effects and ordered parameter type, by-pointer and move flags. Preserve `param_locals` mapping, positional fallback and missing-entry behavior. |
 | Spawn and `arithmetic_callee` | Target name and overflow inheritance; distinguish original KIR identity from the requested LIR variant. |
-| `lir_drop.bhop:find_user_method_body` | Symbol-to-function mapping and concrete type arguments for generic method lookup, including `Map`. Preserve first-match order. |
+| `lir_drop.bhop:find_lowering_method` | Host-only symbol-to-function mapping and concrete type arguments for generic method lookup, including `Map`. Preserve first-match order. |
 | `lir_builtins.bhop` | Lookup by emitted name and the same parameter facts for slice passing and shared-value ownership. |
 | Lowering coordinator | Host closure and order, concurrency result, static inputs, ABI and debug policy. Keep device-only bodies out of host emission. |
 
