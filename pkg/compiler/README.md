@@ -12,7 +12,7 @@
 - **Optimization policies**:
   - `--opt=debug` / `--no-opt`: skips KIR/LIR optimization passes while keeping flow checks, drop elaboration, and full language semantics (`--opt=debug` adds DWARF debug info).
   - Default (`--opt=1`, no `--opt` flag): KIR inlining/specialization + standard LIR pipeline (`Propagate`, `SimplifyCfg`, `Licm`, `LocalCse`, `LateOpt`, `Dce`, `Layout`).
-  - `--opt=2` / `--opt=3`: KIR inlining/specialization + advanced SSA LIR pipeline (`EarlyMem`, `Sroa`, `Sccp`, `Gvn`, `Ranges`, `Licm`, `LocalCse`, `LateOpt`, `Dce`, `Layout`).
+  - `--opt=2` / `--opt=3`: KIR inlining/specialization + advanced SSA LIR pipeline (`Vectors`, `EarlyMem`, `Sroa`, `Sccp`, `Gvn`, `Ranges`, `Licm`, `LocalCse`, `LateOpt`, `Dce`, `Layout`).
 - **IR verification flags**:
   - `--verify-kir`: verifies KIR structural and stage-boundary invariants at `kir-lower` (`Initial`), `kir-flow` (`FlowElaborated`), and `kir-opt` (`Optimized`). (Richer semantic pass contracts such as call-arity/mode and arithmetic-policy preservation are tracked in `#73`.)
   - `--verify-lir`: verifies LIR structural and analysis-preservation invariants around every LIR optimization pass.

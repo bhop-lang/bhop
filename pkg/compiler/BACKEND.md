@@ -55,7 +55,7 @@ mode checks, return-local type consistency, and optimization preservation of
 
 The host runs the LIR pipeline in `lir_pipeline.bhop` / `lir_opt.bhop`:
 default (`--opt=1`) runs `Propagate`, `SimplifyCfg`, `Licm`, `LocalCse`,
-`LateOpt`, `Dce`, `Layout`; advanced (`--opt=2`/`--opt=3`) adds `EarlyMem`,
+`LateOpt`, `Dce`, `Layout`; advanced (`--opt=2`/`--opt=3`) adds `Vectors`, `EarlyMem`,
 `Sroa`, `Sccp`, `Gvn`, and `Ranges`. `optimize = false` (`--opt=debug`/`--no-opt`)
 bypasses KIR and LIR optimization passes, not flow checks, drops or language
 semantics. `lir_oracle_test.bhop` provides a bounded scalar LIR execution oracle
