@@ -328,7 +328,7 @@ kernel fn reduce_tile(src: []f32, out_v: []mut f32, grid: (usize, usize)) {
   - On CPU targets, `@workgroup_size` has no effect on execution.
 - **Explicit device compilation (`@device`)**: a non-generic `kernel fn`
   declaration may carry `@device` or `@device(metal, ptx, ...)` (listing one or
-  more of `metal`, `ptx`, `d3d12`, `ane`) to explicitly opt into device code
+  more of `metal`, `ptx`, `d3d12`, `ane`, `gles`) to explicitly opt into device code
   generation without duplicating the kernel name in `bhop.manifest`.
   - Bare `@device` selects the target OS's default GPU backend (`metal` on
     macOS, `ptx` on Linux, `d3d12` on Windows). A backend list compiles the
@@ -496,7 +496,8 @@ This section is informative.
 Direct kernel calls execute on the host. Device packages prepare and dispatch
 compiled kernels explicitly. The Metal and PTX packages accept physical
 workgroup shapes for explicit-geometry kernels. D3D12 compiles scalar map and indexed f32 slice kernels
-for the requested workgroup shape and optional exact wave width.
+for the requested workgroup shape and optional exact wave width. The OpenGL ES package compiles
+scalar maps and indexed kernels over slices of 32-bit elements for the requested workgroup shape.
 The ANE backend compiles pure elementwise `f32`/`f16` kernel functions directly
 from KIR, and `pkg/ane.Graph` composes tensor graphs that can splice those
 compiled kernels. These package interfaces and their supported kernel subsets

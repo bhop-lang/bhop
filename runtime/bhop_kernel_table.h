@@ -8,7 +8,8 @@ enum {
     BHOP_MAP_NONE,
     BHOP_MAP_U32,
     BHOP_MAP_F32,
-    BHOP_SLICE_F32
+    BHOP_SLICE_F32,
+    BHOP_SLICE_32  /* slices of f32, u32 or i32 */
 };
 
 enum {
