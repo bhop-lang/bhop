@@ -625,6 +625,8 @@ typedef enum Builtin {
                                                    task runtime of milestone 8 part 2
                                                    provides: code generation of it is not
                                                    implemented yet */
+    BI_EXPECT_BOOL_RAW,                         /* `builtin.expect_bool_raw(c, exp)` (std/hint) */
+    BI_SELECT_UNPREDICTABLE_RAW,                /* `builtin.select_unpredictable_raw(c, t, f)` (std/hint) */
     BI_CLOCK_NS,                                /* `builtin.clock_ns()`: the monotonic clock,
                                                    in nanoseconds (i64; std/time) */
     BI_SLEEP_NS,                                /* `builtin.sleep_ns(ns)`: waits (std/time) */

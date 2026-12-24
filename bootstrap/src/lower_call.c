@@ -1198,6 +1198,30 @@ KirOperand lower_call(Lower *L, NodeId e)
             runtime_call(L, "bhop_set_pinned_limit", &o, 1, e);
             return kir_const(c, L->b, TY_VOID, (ConstValue){ 0 });
         }
+        case BI_EXPECT_BOOL_RAW: {
+            KirOperand cond = lower_expr(L, args[0]);
+            (void)lower_expr(L, args[1]);
+            return cond;
+        }
+        case BI_SELECT_UNPREDICTABLE_RAW: {
+            KirOperand cond = lower_expr(L, args[0]);
+            KirOperand vt = lower_expr(L, args[1]);
+            KirOperand vf = lower_expr(L, args[2]);
+            TypeId rt = vt.type;
+            LocalId out = temp(L, rt, e);
+            BlockId bt = lower_new_block(L);
+            BlockId bf = lower_new_block(L);
+            BlockId bj = lower_new_block(L);
+            branch(L, cond, bt, bf, s);
+            L->bb = bt;
+            assign(L, kir_place_local(L->b, out), rv_use(L, vt), s);
+            go(L, bj, s);
+            L->bb = bf;
+            assign(L, kir_place_local(L->b, out), rv_use(L, vf), s);
+            go(L, bj, s);
+            L->bb = bj;
+            return kir_copy(kir_place_local(L->b, out));
+        }
         case BI_PENDING: {
             /* A body that code generation writes (DESIGN.md 7.2): named
              * `bhop_x:Type.method` after the function; aux is the drop
