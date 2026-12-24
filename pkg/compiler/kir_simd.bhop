@@ -53,6 +53,102 @@ fn KirLower.scalar_one(mut self, ty: TypeId) KirOperand {
     return .ConstInt{ val = 1, ty = ty };
 }
 
+// Every x86-64 processor has registers of 16 bytes (SSE2). A vector of four or eight lanes of 32
+// bits is worked on in parts of that size, by the operations `simd_x64_*`; aot.bhop encodes them.
+// They have the results of the scalar operations, lane by lane: whatever can trap stays scalar.
+// Gives the number of parts, 0 for another vector. Code that may run in a kernel stays scalar as well
+// (a body that inherits its overflow rule can be inlined there): the kernel targets do not know these operations.
+fn KirLower.packed_parts(self, types: TypeStore, packed: bool, ty: TypeId) u64 {
+    let vt = types.items[types.underlying(ty) as usize];
+    if (!packed || self.body.is_kernel || self.body.inherits_overflow || vt.kind != .Vector || (vt.n != 4 && vt.n != 8)) { return 0; }
+    let elem = types.underlying(vt.a);
+    return if (elem == TY_F32 || elem == TY_I32 || elem == TY_U32) vt.n / 4 else 0;
+}
+
+fn KirLower.packed_part(mut self, types: mut TypeStore, place: KirPlace, part: u64, span: Span) KirPlace {
+    let vt = types.items[types.underlying(place.ty) as usize];
+    if (vt.n == 4) { return place; }
+    let part_ty = types.mk_vector(vt.a, 4);
+    let idx = KirPlace.local(self.new_temp(TY_USIZE), TY_USIZE);
+    self.emit_assign(idx, .Use{ op = .ConstInt{ val = part as i64, ty = TY_USIZE } }, span);
+    return self.project(place, KirProj{ kind = .Index, a = idx.base, b = part_ty }, part_ty);
+}
+
+// Does an operation on each part. The arguments are vectors of as many lanes as the result, or
+// scalars, which every part gets whole.
+fn KirLower.packed_op(mut self, types: mut TypeStore, name: str, ty: TypeId, args: []KirOperand, span: Span) KirPlace {
+    let dst = KirPlace.local(self.new_temp(ty), ty);
+    let parts = types.items[types.underlying(ty) as usize].n / 4;
+    for (k in 0..parts) {
+        var ops = List[KirOperand].new();
+        for (arg in args) {
+            if (types.items[types.underlying(arg.value_type()) as usize].kind == .Vector) {
+                let whole = self.materialize_place(arg, span);
+                ops.push(.Copy{ place = self.packed_part(mut types, whole, k, span) });
+            } else {
+                ops.push(arg);
+            }
+        }
+        let to = self.packed_part(mut types, dst, k, span);
+        let start = self.body.call_args.len() as u32;
+        for (op in ops) { self.body.call_args.push(op); }
+        self.emit_assign(to, .BuiltinCall{ name = name, ty = to.ty, args_start = start, args_len = ops.len() as u32 }, span);
+    }
+    return dst;
+}
+
+// A vector operand: itself, or a scalar in every lane.
+fn KirLower.packed_input(mut self, types: mut TypeStore, value: KirOperand, ty: TypeId, span: Span) KirOperand {
+    if (types.items[types.underlying(value.value_type()) as usize].kind == .Vector) { return value; }
+    let lane = self.coerce_value(types, value, types.items[types.underlying(ty) as usize].a, span);
+    return .Copy{ place = self.packed_op(mut types, "simd_x64_splat", ty, [_]KirOperand{ lane }[..], span) };
+}
+
+pure fn packed_binary_name(elem: TypeId, op: TokKind) str {
+    if (elem == TY_F32) {
+        return match (op) { .Plus => "simd_x64_addf", .Minus => "simd_x64_subf", .Star => "simd_x64_mulf", .Slash => "simd_x64_divf", _ => "" };
+    }
+    // `+`, `-` and `*` trap when they overflow, so only the wrapping forms are here.
+    return match (op) {
+        .PlusPct => "simd_x64_add", .MinusPct => "simd_x64_sub", .StarPct => "simd_x64_mul",
+        .Amp => "simd_x64_and", .Pipe => "simd_x64_or", .Caret => "simd_x64_xor", _ => "",
+    };
+}
+
+// `a > b` is `b < a`, also when one of them is a NaN.
+pure fn packed_compare(op: TokKind) (str, bool) {
+    return match (op) {
+        .DotLt => ("simd_x64_lt", false), .DotLtEq => ("simd_x64_le", false),
+        .DotGt => ("simd_x64_lt", true), .DotGtEq => ("simd_x64_le", true),
+        .DotEqEq => ("simd_x64_eq", false), .DotBangEq => ("simd_x64_ne", false), _ => ("", false),
+    };
+}
+
+fn KirLower.lower_packed_binary(mut self, types: mut TypeStore, packed: bool, op: TokKind, lhs: KirOperand, rhs: KirOperand, ty: TypeId, span: Span) ?KirOperand {
+    let lt = types.items[types.underlying(lhs.value_type()) as usize];
+    let rt = types.items[types.underlying(rhs.value_type()) as usize];
+    let vty = if (lt.kind == .Vector) lhs.value_type() else rhs.value_type();
+    if (self.packed_parts(types, packed, vty) == 0) { return null; }
+    let elem = types.underlying(types.items[types.underlying(vty) as usize].a);
+
+    if (op == .Shl || op == .Shr) {
+        // An amount that is not known to be in range must be able to trap.
+        if (lt.kind != .Vector || rt.kind == .Vector || elem == TY_F32) { return null; }
+        let amount: i64 = match (rhs) { .ConstInt(c) => c.val, _ => -1 };
+        if (amount < 0 || amount > 31) { return null; }
+        let name = if (op == .Shl) "simd_x64_shl" else if (elem == TY_U32) "simd_x64_shr" else "simd_x64_sar";
+        return .Copy{ place = self.packed_op(mut types, name, ty, [_]KirOperand{ lhs, .ConstInt{ val = amount, ty = TY_U32 } }[..], span) };
+    }
+    if (lt.kind == .Vector && rt.kind == .Vector && types.underlying(lt.a) != types.underlying(rt.a)) { return null; }
+    let (compare, swapped) = packed_compare(op);
+    let name = if (compare != "") compare else packed_binary_name(elem, op);
+    if (name == "" || (compare != "" && elem != TY_F32)) { return null; }
+    let a = self.packed_input(mut types, lhs, vty, span);
+    let b = self.packed_input(mut types, rhs, vty, span);
+    let args = if (swapped) [_]KirOperand{ b, a } else [_]KirOperand{ a, b };
+    return .Copy{ place = self.packed_op(mut types, name, ty, args[..], span) };
+}
+
 // Lower composite literals for Vector, Matrix, Complex.
 fn KirLower.lower_simd_composite(
     mut self,
@@ -124,12 +220,16 @@ fn KirLower.lower_simd_composite(
 fn KirLower.lower_simd_unary(
     mut self,
     types: mut TypeStore,
+    packed: bool,
     op: TokKind,
     val: KirOperand,
     ty: TypeId,
     span: Span
 ) KirOperand ! KirLowerError {
     let ut = types.items[types.underlying(ty) as usize];
+    if (op == .Minus && self.packed_parts(types, packed, ty) != 0 && types.underlying(ut.a) == TY_F32) {
+        return .Copy{ place = self.packed_op(mut types, "simd_x64_negf", ty, [_]KirOperand{ val }[..], span) };
+    }
     let vp = self.materialize_place(val, span);
     let dst = KirPlace.local(self.new_temp(ty), ty);
     if (ut.kind == .Vector) {
@@ -230,6 +330,7 @@ fn KirLower.lower_simd_binary(
     mut self,
     types: mut TypeStore,
     arch: Arch,
+    packed: bool,
     op: TokKind,
     lhs: KirOperand,
     rhs: KirOperand,
@@ -337,6 +438,8 @@ fn KirLower.lower_simd_binary(
         self.emit_assign(dst, .BuiltinCall{ name = bname, ty = ty, args_start = astart, args_len = 2 }, span);
         return .Copy{ place = dst };
     }
+
+    if let (packed = self.lower_packed_binary(mut types, packed, op, lhs, rhs, ty, span)) { return packed; }
 
     // ---- Complex binary ops ----
     if (lt.kind == .Complex || rt.kind == .Complex) {
@@ -647,7 +750,8 @@ fn KirLower.lower_simd_binary(
 // Lower vector-to-vector casts (`v as f32x4`).
 fn KirLower.lower_simd_cast(
     mut self,
-    types: TypeStore,
+    types: mut TypeStore,
+    packed: bool,
     val: KirOperand,
     src_ty: TypeId,
     dst_ty: TypeId,
@@ -655,6 +759,9 @@ fn KirLower.lower_simd_cast(
 ) KirOperand {
     let st = types.items[types.underlying(src_ty) as usize];
     let dt = types.items[types.underlying(dst_ty) as usize];
+    if (self.packed_parts(types, packed, src_ty) != 0 && types.underlying(st.a) == TY_I32 && types.underlying(dt.a) == TY_F32) {
+        return .Copy{ place = self.packed_op(mut types, "simd_x64_itof", dst_ty, [_]KirOperand{ val }[..], span) };
+    }
     let vp = self.materialize_place(val, span);
     let dst = KirPlace.local(self.new_temp(dst_ty), dst_ty);
     self.emit_assign(dst, .ZeroValue, span);
@@ -762,6 +869,7 @@ fn KirLower.try_lower_simd_call(
         expressions[e.a as usize].sym == SYM_NONE && is_simd_ctor) {
         let raw = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[e.range.start as usize].expr);
         let sv = self.coerce_value(types, raw, ut_res.a, e.span);
+        if (self.packed_parts(types, insts.packed_vectors, ty) != 0) { return self.packed_input(mut types, sv, ty, e.span); }
         let sp = self.materialize_place(sv, e.span);
         let dst = KirPlace.local(self.new_temp(ty), ty);
         self.emit_assign(dst, .ZeroValue, e.span);
@@ -831,6 +939,9 @@ fn KirLower.try_lower_simd_call(
         let aop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[(e.range.start + 1) as usize].expr);
         let bop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[(e.range.start + 2) as usize].expr);
         let dt = types.items[types.underlying(ty) as usize];
+        if (self.packed_parts(types, insts.packed_vectors, ty) != 0) {
+            return .Copy{ place = self.packed_op(mut types, "simd_x64_blend", ty, [_]KirOperand{ mop, aop, bop }[..], e.span) };
+        }
         let mp = self.materialize_place(mop, e.span);
         let ap = self.materialize_place(aop, e.span);
         let bp = self.materialize_place(bop, e.span);
@@ -868,6 +979,7 @@ fn KirLower.try_lower_simd_call(
         if (mname == "splat" && e.range.len == 1) {
             let raw = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[e.range.start as usize].expr);
             let sv = self.coerce_value(types, raw, elem_ty, e.span);
+            if (self.packed_parts(types, insts.packed_vectors, ty) != 0) { return self.packed_input(mut types, sv, ty, e.span); }
             let sp = self.materialize_place(sv, e.span);
             let dst = KirPlace.local(self.new_temp(ty), ty);
             self.emit_assign(dst, .ZeroValue, e.span);
@@ -1104,6 +1216,9 @@ fn KirLower.try_lower_simd_call(
                 try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[e.range.start as usize].expr)
             else
                 try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, target.a);
+            if (mname == "sqrt" && self.packed_parts(types, insts.packed_vectors, ty) != 0) {
+                return .Copy{ place = self.packed_op(mut types, "simd_x64_sqrtf", ty, [_]KirOperand{ vop }[..], e.span) };
+            }
             let vp = self.materialize_place(vop, e.span);
             let dst = KirPlace.local(self.new_temp(ty), ty);
             self.emit_assign(dst, .ZeroValue, e.span);
@@ -1121,8 +1236,8 @@ fn KirLower.try_lower_simd_call(
             let aop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, target.a);
             let bop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[e.range.start as usize].expr);
             let cop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, ast.args[(e.range.start + 1) as usize].expr);
-            let prod = try self.lower_simd_binary(mut types, insts.target_arch, .Star, aop, bop, ty, e.span);
-            return try self.lower_simd_binary(mut types, insts.target_arch, .Plus, prod, cop, ty, e.span);
+            let prod = try self.lower_simd_binary(mut types, insts.target_arch, insts.packed_vectors, .Star, aop, bop, ty, e.span);
+            return try self.lower_simd_binary(mut types, insts.target_arch, insts.packed_vectors, .Plus, prod, cop, ty, e.span);
         }
         if (mname == "length_sq" && e.range.len == 0) {
             let vop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, target.a);
