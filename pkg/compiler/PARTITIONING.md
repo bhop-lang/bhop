@@ -44,10 +44,11 @@ and early cutoff, not a requirement to reproduce its in-memory representation.
 
 ## Why start at the host LIR boundary?
 
-Today `program.bhop` loads ASTs, `sema.bhop:check_files` produces a unified
+At the original baseline, `program.bhop` loads ASTs, `sema.bhop:check_files` produces a unified
 `CheckedProgram`, and `kir_lower.bhop` and `backend.bhop` build a `KirModule`
-then a `LirModule`. `BackendPlan.lower_kir_phase` releases optimized KIR on
-return, **after** building the entire LIR. `lower_host` then prunes and optimizes;
+then a `LirModule`. `BackendPlan.lower_kir_phase` used to release optimized KIR
+only **after** building the entire LIR. The [owned host path](BACKEND.md#extending-the-resident-host-boundary)
+now releases individual bodies during lowering, but LIR still accumulates. `lower_host` then prunes and optimizes;
 `BackendUnit.finalize` emits the native object. Parallel function passes do not
 by themselves shorten these lifetimes.
 
@@ -392,8 +393,8 @@ calls. Simply emitting each function on its first visit would get both wrong.
    false, apply `inline_single_thread_str_rc_in_glue` to generated glue first,
    then `strip_single_thread_cleanup_hooks` to each completed function before
    spooling. No second cleanup scan is needed. Keep at most a bounded window
-   of decoded functions. Do not drop a KIR body on first use: a later variant may
-   need it. Release KIR when the worklist and its readers are finished.
+   of decoded functions. Retain the owned path’s last-use rule: an overflow-
+   inheriting body may be needed by a late wrapping request.
 3. **Freeze the graph.** Reproduce `prune_dead_lir_functions` roots, static
    relocations, reachability and old-to-new remap on descriptors. Keep output
    `fn_idx` distinct from `LirOrigin`. Only retained bodies need reloading.

@@ -28,7 +28,7 @@ source + checked body order
        | move to host after last borrow
        v
      optional run_kir_opt_pipeline -> optional verify_kir (Optimized)
-       -> lower_kir_with_sources -> CPU LirModule -> optional dead-fn prune
+       -> lower_owned_kir -> CPU LirModule -> optional dead-fn prune
        -> optional LIR pipeline (default or advanced SSA/SCCP/GVN/Ranges/LICM, --verify-lir)
        + validated TargetSpec + device artifacts = BackendUnit
        -> finalize (single-pass emission + freestanding validation -> immutable ValidatedNativeObject)
@@ -89,6 +89,15 @@ debug records are outputs. Native emission gets one `LirFunc`, a
 `NativeEmissionContext` and debug sources. `LirReferences` is a pre-optimization
 function/static graph; `PlacementGraph` is a separate post-optimization ordered
 call graph. Do not substitute one for the other.
+
+`lower_owned_kir` takes ownership only after the last device reader and KIR
+pass. It transfers static images and empties each ordinary body slot after
+lowering unless `inherits_overflow` permits another request. A wrapping variant
+is queued at most once per source, so its completion also ends that source's
+lifetime. Slots never move. Unrequested variant candidates are released when
+the owned module drops. Any new kind of deferred body request must extend this
+retention rule. `lower_kir_with_sources_for_target` borrows instead and leaves
+the input intact. Both paths use the same per-body lowering and finalization.
 
 When a new LIR optimization needs KIR information:
 
