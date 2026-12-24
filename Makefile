@@ -66,8 +66,9 @@ compiler: bootstrap
 	./build/bhopc-s1$(EXE) build --freestanding --allow-simd --opt=3 --emit-obj build/runtime/bhop_rt_native.o lib/runtime
 	rm -f build/runtime/libbhop_rt.a
 	ar rcs build/runtime/libbhop_rt.a build/runtime/bhop_rt_native.o $(HOST_BUILD)/runtime/bundle_stub.o $(HOST_BUILD)/runtime/version_stub.o
-	cd bootstrap && ./build/gen/embed_bundle$(EXE) ../build/embedded_bundle.c ../build/bundle.d ../build/runtime/libbhop_rt.a ../COPYRIGHT ../LICENSE ../CONTRIBUTORS ../LICENSE-MIT ../LICENSE-APACHE runtime/LICENSE-EXCEPTION runtime/LICENSE-UNICODE ../pkg/quant/LICENSE-GGML
-	$(CC) -std=c11 -Wall -Wextra -Werror -O0 -Ibootstrap/src -c -o build/embedded_bundle.o build/embedded_bundle.c
+	cd bootstrap && ./build/gen/embed_bundle$(EXE) --binary ../build/bundle.bin ../build/bundle.d ../build/runtime/libbhop_rt.a ../COPYRIGHT ../LICENSE ../CONTRIBUTORS ../LICENSE-MIT ../LICENSE-APACHE runtime/LICENSE-EXCEPTION runtime/LICENSE-UNICODE ../pkg/quant/LICENSE-GGML
+	cp bootstrap/tools/bundle_access.bhop.in build/bundle_access.bhop
+	./build/bhopc-s1$(EXE) build --lib --freestanding --opt=3 --emit-obj build/embedded_bundle.o build/bundle_access.bhop
 	./build/bhopc-s1$(EXE) build --opt=3 --emit-obj build/stage2.o pkg/compiler/cmd/bhopc-ng
 	$(CC) -o build/bhopc-s2$(EXE) build/stage2.o build/embedded_bundle.o $(HOST_BUILD)/obj/version.o build/runtime/bhop_rt_native.o -lm -pthread
 	./build/bhopc-s2$(EXE) build --opt=3 --emit-obj build/stage3.o pkg/compiler/cmd/bhopc-ng
