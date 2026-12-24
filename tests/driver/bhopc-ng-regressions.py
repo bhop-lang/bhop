@@ -447,7 +447,8 @@ def test_x64_packed_vectors(compiler):
             ], cwd=str(d), capture_output=True, text=True)
             assert r.returncode == 0, (option, r.stdout, r.stderr)
             code = obj.read_bytes()
-            assert (multiply in code and shift in code) == packed, (option, "packed code expected" if packed else "SIMD code found")
+            for name, opcode in (("PMULUDQ", multiply), ("PSRLD", shift)):
+                assert (opcode in code) == packed, (option, name, "expected" if packed else "unexpected")
 
 
 def main():
