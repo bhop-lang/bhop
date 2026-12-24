@@ -48,7 +48,10 @@ At the original baseline, `program.bhop` loads ASTs, `sema.bhop:check_files` pro
 `CheckedProgram`, and `kir_lower.bhop` and `backend.bhop` build a `KirModule`
 then a `LirModule`. `BackendPlan.lower_kir_phase` used to release optimized KIR
 only **after** building the entire LIR. The [owned host path](BACKEND.md#extending-the-resident-host-boundary)
-now releases individual bodies during lowering, but LIR still accumulates. `lower_host` then prunes and optimizes;
+now releases individual bodies during lowering, but LIR still accumulates.
+Host-only CLI builds also release module ASTs and checked file tables after
+initial KIR construction, before flow. This shortens their lifetime without
+bounding the frontend peak. `lower_host` then prunes and optimizes;
 `BackendUnit.finalize` emits the native object. Parallel function passes do not
 by themselves shorten these lifetimes.
 

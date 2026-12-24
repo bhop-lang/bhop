@@ -15,9 +15,16 @@ optimization policy on `Program` and `CheckedProgram`. Standalone loader
 functions default to the host. A different plan cannot reuse checked bodies.
 `cmd/bhopc-ng/build.bhop` asks the checker to select roots for the requested output. It passes
 `Program` (source and ASTs) and its matching `CheckedProgram` (types, symbols,
-resolved expressions and selected bodies) to `BackendPlan.compile_host`.
-`BackendPlan.compile` is the library path for a host plus device jobs. Both use
-`backend.bhop`:
+resolved expressions and selected bodies) to `BackendPlan.compile_owned_host_object`
+when there are no device requests. After initial KIR construction and optional
+verification, this path drops the checked file tables and module ASTs before
+flow analysis. The remaining `Program` supports source diagnostics, debug
+locations and linking, not another check, even if a later phase fails.
+
+Keep later host passes independent of ASTs and per-file semantic tables.
+`compile_host` and `compile_host_object` borrow reusable inputs; device jobs
+also retain the full frontend. All paths share the same initial lowering and
+flow elaboration in `backend.bhop`:
 
 ```
 source + checked body order
