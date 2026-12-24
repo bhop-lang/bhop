@@ -122,7 +122,9 @@ given the summaries of the types it names from other modules, without
 type-checking any function body.** The capability summaries are the one
 exception: they come from checking kernel bodies. For a given target, the
 interface selection depends on platform file names (10.7) and checked `@when`
-conditions (4.7). Embedded constants additionally depend on their declared resource
+conditions (4.7). Cached interfaces must also validate the resolved package
+definitions used by selected `@define` constants (4.1) and by `@when`
+predicates, including absent keys (4.7). Embedded constants additionally depend on their declared resource
 snapshots (4.1); those dependencies must be validated before cached interfaces are
 reused. Every rule in this specification that requires an explicit
 type (function signatures, module-level `let`, constant types) exists to
@@ -251,7 +253,5 @@ by `@when` (4.7).
 
 The restricted pre-import `target` namespace in `@when` uses the same target facts,
 but excludes declarations rather than ordinary control-flow branches. There is no
-general preprocessor or arbitrary compile-time condition evaluation. Configuration
-that is not a
-property of the target, such as optional features of a package, is selected
-by the package manifest, which names the modules to build.
+general preprocessor or arbitrary compile-time condition evaluation. Package
+features can be selected using explicit definition inputs in `@when` (4.7).
