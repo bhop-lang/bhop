@@ -550,13 +550,29 @@ int main(void) {
                 cwd=str(d), capture_output=True, text=True, timeout=60)
 
         for target in ("x86_64-none", "aarch64-none"):
+            native_linux = platform.system() == "Linux" and target.startswith(platform.machine())
+            skipped = False
+
+            def inspect_code():
+                nonlocal skipped
+                found = fp_simd_code(target, obj)
+                if found is None:
+                    msg = f"{target}: objdump unavailable or unable to disassemble the object"
+                    if native_linux:
+                        raise AssertionError(msg)
+                    if not skipped:
+                        print(f"SKIP machine-code inspection: {msg}")
+                        skipped = True
+                return found
+
             for opt in ("debug", "1", "3"):
                 for model in ((), ("--code-model=kernel",)):
                     r = build(target, integer, f"--opt={opt}", *model)
                     assert r.returncode == 0, (target, opt, r.stderr)
-                    found = fp_simd_code(target, obj)
-                    assert not found, (target, opt, found[:5])
-            if platform.system() == "Linux" and target.startswith(platform.machine()):
+                    found = inspect_code()
+                    if found is not None:
+                        assert not found, (target, opt, found[:5])
+            if native_linux:
                 (d / "main.c").write_text(driver, encoding="utf-8")
                 exe = d / "run"
                 for opt in ("debug", "3"):
@@ -569,7 +585,9 @@ int main(void) {
                 assert r.returncode != 0 and "freestanding-no-simd" in r.stderr, (target, what, r.returncode, r.stderr)
                 r = build(target, source, "--allow-simd")
                 assert r.returncode == 0, (target, what, r.stderr)
-                assert fp_simd_code(target, obj) != [], (target, what, "the check finds nothing")
+                found = inspect_code()
+                if found is not None:
+                    assert found, (target, what, "the check finds nothing")
 
 
 def main():
