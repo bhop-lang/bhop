@@ -197,7 +197,9 @@ Freestanding targets (`--target=x86_64-none`, `--target=aarch64-none`, or
 - **No implicit FP/SIMD (`--no-simd`)**: Enabled by default; struct zeroing and
   copying use integer instructions (`rep movsq`/`rep stosq` on x86-64,
   `ldp`/`stp` on AArch64), and explicit FP/SIMD operations fail closed with
-  `freestanding-no-simd` unless `--allow-simd` is passed.
+  `freestanding-no-simd` unless `--allow-simd` is passed. So do exported
+  functions and C calls that pass or return a floating-point value in an FP
+  register. Loading, storing and copying such values in memory is allowed.
 - **No hosted `@export` hooks or stack probes**: `@export("sym")` emits a plain
   C-ABI symbol without `bhop_export_enter`/`bhop_export_leave`, and dead
   functions unreachable from `@export`/`@used` roots are pruned at all

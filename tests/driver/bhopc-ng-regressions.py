@@ -16,6 +16,10 @@ import argparse
 import json
 import os
 from pathlib import Path
+import platform
+import re
+import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -425,6 +429,149 @@ def test_bench_stats_and_profiler(compiler):
         assert "work_step" in ev_names and "busy_leaf" in ev_names, ev_names
 
 
+def elf64_functions(obj):
+    """The code of each function in an ELF64 object."""
+    shoff, = struct.unpack_from("<Q", obj, 0x28)
+    size, count = struct.unpack_from("<HH", obj, 0x3A)
+    sections = [struct.unpack_from("<IIQQQQ", obj, shoff + i * size) for i in range(count)]
+    for _, kind, _, _, table, length in sections:
+        if kind != 2:                                       # SHT_SYMTAB
+            continue
+        for at in range(table, table + length, 24):
+            _, info, _, section, value, n = struct.unpack_from("<IBBHQQ", obj, at)
+            if info & 15 == 2 and 0 < section < count:      # STT_FUNC
+                start = sections[section][4] + value
+                yield obj[start:start + n]
+
+
+def fp_simd_code(target, path):
+    """Instructions of an object that touch an FP or SIMD register; None if nothing here can tell."""
+    if target.startswith("aarch64"):
+        # Data processing with op0 = x111, and loads and stores with the V bit. A function that can
+        # panic has its messages behind the code; no code has eight letters in a row.
+        code = [re.sub(rb"[ -~]{8,}", lambda m: bytes(len(m[0])), text) for text in elf64_functions(path.read_bytes())]
+        words = [w for text in code for w, in struct.iter_unpack("<I", text)]
+        assert words, "no code found"
+        return [f"{w:08x}" for w in words if (w >> 25) & 7 == 7 or (w >> 25) & 5 == 4 and (w >> 26) & 1]
+    objdump = shutil.which("objdump")
+    if objdump is None:
+        return None
+    r = subprocess.run([objdump, "-d", "--no-show-raw-insn", str(path)], capture_output=True, text=True)
+    if r.returncode != 0 or "<" not in r.stdout:            # an objdump for other processors only
+        return None
+    return [line.strip() for line in r.stdout.splitlines() if re.search(r"%?\b([xyz]?mm\d|st\(|fpu?\b)", line)]
+
+
+def test_no_simd_machine_code(compiler):
+    """--no-simd holds for the code itself: an OS kernel must not change the FP state of a process."""
+    integer = """
+struct Page { bytes: [256]u8; }
+struct Mid: Plain { a: u64; b: u64; c: u64; d: u64; e: u32; f: u16; g: u8; }
+struct Reading: Plain { level: f32; n: u32; more: f64; }
+@export("copy_page") fn copy_page(dst: *Page, src: *Page) { unsafe { *dst = *src; } }
+@export("zero_page") fn zero_page(dst: *Page) { let z = Page{ bytes = [256]u8{} }; unsafe { *dst = z; } }
+@export("copy_mid") fn copy_mid(dst: *Mid, src: *Mid) { unsafe { var t = *src; t.b +%= 1; *dst = t; } }
+@export("equal") fn equal(p: *[4]u32, q: *[4]u32) bool {
+    unsafe {
+        let a = *p;
+        let b = *q;
+        for (i in (0 as usize)..4) { if (a[i] != b[i]) { return false; } }
+    }
+    return true;
+}
+@export("count") fn count(x: u64) u32 { return x.count_ones(); }
+@export("lanes") fn lanes(p: *u32x8) u32 {
+    unsafe {
+        let v = *p +% 3;
+        let w = v ^ (v >> 7);
+        var sum: u32 = 0;
+        for (k in (0 as usize)..8) { sum +%= w[k]; }
+        return sum;
+    }
+}
+@export("keep") fn keep(p: *Reading, q: *Reading) { unsafe { let r = *q; (*p).level = r.level; (*p).more = 1.5; } }
+"""
+    driver = r"""
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+struct mid { uint64_t a, b, c, d; uint32_t e; uint16_t f; uint8_t g; };
+struct reading { float level; uint32_t n; double more; };
+void copy_page(void *, const void *);
+void zero_page(void *);
+void copy_mid(struct mid *, const struct mid *);
+_Bool equal(const uint32_t *, const uint32_t *);
+uint32_t count(uint64_t), lanes(const uint32_t *);
+void keep(struct reading *, const struct reading *);
+void bhop_panic(void) { abort(); }
+void bhop_panic_index(void) { abort(); }
+#define CHECK(x) if (!(x)) return __LINE__
+int main(void) {
+    unsigned char a[256], b[256], z[256] = {0};
+    for (int i = 0; i < 256; i++) a[i] = i * 7 + 1;
+    copy_page(b, a);
+    CHECK(memcmp(a, b, 256) == 0);
+    zero_page(b);
+    CHECK(memcmp(b, z, 256) == 0);
+    struct mid m = {1, 2, 3, 4, 5, 6, 7}, n = {0};
+    copy_mid(&n, &m);
+    CHECK(n.a == 1 && n.b == 3 && n.c == 3 && n.d == 4 && n.e == 5 && n.f == 6 && n.g == 7);
+    uint32_t p[8] = {1, 2, 3, 0x80000000, 5, 6, 0xffffffff, 8}, sum = 0;
+    CHECK(equal(p, p) && !equal(p, p + 1));
+    for (int i = 0; i < 8; i++) { uint32_t v = p[i] + 3; sum += v ^ (v >> 7); }
+    CHECK(lanes(p) == sum);
+    for (uint64_t x = 1, i = 0; i < 200; i++, x = x * 6364136223846793005u + 1442695040888963407u)
+        CHECK(count(x) == (uint32_t)__builtin_popcountll(x));
+    CHECK(count(0) == 0 && count(~0ull) == 64);
+    struct reading r = {2.5f, 9, 4.0}, q = {0};
+    keep(&q, &r);
+    CHECK(q.level == 2.5f && q.n == 0 && q.more == 1.5);
+    return 0;
+}
+"""
+    # In an FP register by the C ABI, though nothing is computed.
+    floats = {
+        "result": '@export("f") fn f(p: *f64) f64 { return unsafe { *p }; }\n',
+        "parameter": '@export("f") fn f(p: *f32, x: f32) { unsafe { *p = x; } }\n',
+        "struct parameter": 'struct V: Plain { x: f64; y: f64; }\n@export("f") fn f(p: *f64, v: V) { unsafe { *p = v.y; } }\n',
+        "argument": 'extern fn g(x: f64);\n@export("f") fn f(p: *f64) { unsafe { g(*p); } }\n',
+        "call result": 'extern fn g() f32;\n@export("f") fn f(p: *f32) { unsafe { *p = g(); } }\n',
+        "arithmetic": '@export("f") fn f(p: *f64) { unsafe { *p = *p * 2.0; } }\n',
+    }
+    with tempfile.TemporaryDirectory(prefix="bhop-no-simd-") as td:
+        d = Path(td)
+        obj = d / "out.o"
+
+        def build(target, source, *options):
+            obj.unlink(missing_ok=True)
+            (d / "main.bhop").write_text(source, encoding="utf-8")
+            return subprocess.run(
+                [str(compiler), "build", f"--target={target}", "--emit-obj", str(obj), *options, str(d / "main.bhop")],
+                cwd=str(d), capture_output=True, text=True, timeout=60)
+
+        for target in ("x86_64-none", "aarch64-none"):
+            for opt in ("debug", "1", "3"):
+                for model in ((), ("--code-model=kernel",)):
+                    r = build(target, integer, f"--opt={opt}", *model)
+                    assert r.returncode == 0, (target, opt, r.stderr)
+                    found = fp_simd_code(target, obj)
+                    assert not found, (target, opt, found[:5])
+            if platform.system() == "Linux" and target.startswith(platform.machine()):
+                (d / "main.c").write_text(driver, encoding="utf-8")
+                exe = d / "run"
+                for opt in ("debug", "3"):
+                    r = build(target, integer, f"--opt={opt}")
+                    assert r.returncode == 0, (target, opt, r.stderr)
+                    subprocess.run([os.environ.get("CC", "cc"), "-no-pie", "-o", str(exe), str(d / "main.c"), str(obj)], check=True, timeout=60)
+                    assert subprocess.run([str(exe)], timeout=20).returncode == 0, (target, opt, "wrong result; the status is the line in main.c")
+            for what, source in floats.items():
+                r = build(target, source)
+                assert r.returncode != 0 and "freestanding-no-simd" in r.stderr, (target, what, r.returncode, r.stderr)
+                r = build(target, source, "--allow-simd")
+                assert r.returncode == 0, (target, what, r.stderr)
+                assert fp_simd_code(target, obj) != [], (target, what, "the check finds nothing")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", required=True)
@@ -437,6 +584,7 @@ def main():
     test_issue_70_lsp_positions(compiler)
     test_issue_77_backend_selection(compiler)
     test_bench_stats_and_profiler(compiler)
+    test_no_simd_machine_code(compiler)
     print("bhopc-ng-regressions: all passed")
 
 
