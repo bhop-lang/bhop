@@ -12,6 +12,7 @@ Covers:
     encodings (UTF-16 default, UTF-8 when negotiated), including emoji,
     surrogate-pair JSON escapes, accented/CJK/combining marks, and CRLF.
   - `parallel` statements call the runtime thread pool.
+  - kernels compiled to OpenGL ES shaders agree with the CPU.
 """
 import argparse
 import json
@@ -742,6 +743,50 @@ pub fn main() { assert(selected() == "1"); }
         invoke('check', single, error='invalid-define')
 
 
+def test_gles_kernels(compiler):
+    def build(source, out, *flags):
+        return subprocess.run([str(compiler), "build", str(source), "-o", str(out), *flags],
+                              capture_output=True, text=True, timeout=300)
+
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        exe = d / "a.out"
+        # Emission depends on the kernel and the requested target alone, not on the host.
+        source = d / "main.bhop"
+        source.write_text("kernel fn halve(src: []u32, dst: []mut u32, i: usize) { dst[i] = src[i] / 2; }\n"
+                          "pub fn main() { var x = [1]u32{}; halve([_]u32{ 9 }[..], mut x[..], 0); assert(x[0] == 4); }\n")
+        proc = build(source, exe, "--kernel-target=gles")
+        assert proc.returncode == 0, proc.stderr
+        image = exe.read_bytes()
+        assert b"#version 310 es\n" in image and b"buffer B1 { uint b1[]; }" in image
+        subprocess.run([str(exe)], check=True, timeout=30)
+
+        # A kernel asked for by name must compile, and the error says what stands in the way.
+        (d / "bad").mkdir()
+        (d / "bad" / "bhop.manifest").write_text("kernel gles wide\n")
+        for body, reason in (
+            ("dst[i] = (dst[i] as f64 * 2.0) as u32;", "a type other than"),
+            ("dst[i] = subgroup.size();", "workgroup and subgroup operations"),
+        ):
+            (d / "bad" / "main.bhop").write_text(
+                "kernel fn wide(dst: []mut u32, i: usize) { %s }\npub fn main() {}\n" % body)
+            proc = build(d / "bad", exe)
+            assert proc.returncode != 0 and reason in proc.stderr, (body, proc.stderr)
+
+    if platform.system() != "Linux":
+        return
+    fixture = Path(__file__).resolve().parents[1] / "packages" / "gpu" / "gles"
+    with tempfile.TemporaryDirectory() as td:
+        exe = Path(td) / "gles"
+        proc = build(fixture, exe)
+        assert proc.returncode == 0, proc.stderr
+        proc = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
+        if proc.returncode == 77 and os.environ.get("BHOP_REQUIRE_KERNEL_DEVICE") != "gles":
+            print("gles kernels compiled, device unavailable")
+            return
+        assert proc.returncode == 0 and proc.stdout == "GLES kernels agree with the CPU\n", (proc.stdout, proc.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", required=True)
@@ -758,6 +803,7 @@ def main():
     test_no_simd_machine_code(compiler)
     test_x64_packed_vectors(compiler)
     test_parallel_uses_thread_pool(compiler)
+    test_gles_kernels(compiler)
     print("bhopc-ng-regressions: all passed")
 
 

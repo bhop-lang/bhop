@@ -13,5 +13,5 @@ be lowered to GPU/accelerator targets.
   rank 8) pass strided/shaped views into functions without allocation. Like
   `[]T`, they are parameter-only types and cannot be stored in locals or fields.
 - Standard GPU/tensor packages: see `bhopc info pkg/metal`, `bhopc info pkg/ptx`,
-  `bhopc info pkg/d3d12`, `bhopc info pkg/linalg`, `bhopc info pkg/tensor`.
+  `bhopc info pkg/d3d12`, `bhopc info pkg/gles`, `bhopc info pkg/linalg`, `bhopc info pkg/tensor`.
 - Full specification: [spec/12-kernels.md](../../spec/12-kernels.md).

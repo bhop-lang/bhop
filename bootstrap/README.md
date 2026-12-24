@@ -267,6 +267,7 @@ Once the example above works, these are the main options for everyday use:
 | `--opt=1`, `--opt=2`, `--opt=3` | Select the C optimization level for a built program; `1` is the default. |
 | `--opt=debug` | Build without optimization, keeping variables available for debugging. |
 | `--kernel-target=ptx` | Embed eligible NVIDIA kernels for explicit dispatch. See [the PTX kernel guide](../pkg/ptx/README.md). |
+| `--kernel-target=gles` | Embed eligible kernels as OpenGL ES 3.1 compute shaders (`build/bhopc` only). See [the OpenGL ES kernel guide](../pkg/gles/README.md). |
 | `--lto` | Optimize across modules at link time with Clang or GCC. |
 | `--lto-incremental` | Enable LTO and cache its link-time work. Uses `--cache=DIR`, or `.bhop-cache` by default. |
 | `--diagnostics=json` | Write machine-readable diagnostics instead of human-readable messages. |

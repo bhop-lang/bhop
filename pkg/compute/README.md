@@ -29,6 +29,10 @@ The reported `subgroup_numbering` exposes that cost to variant selection.
   using explicit geometry. It checks the device, loaded CUDA function and
   compiler scratch-space limits. Legacy thread-count dispatch keeps its
   original 128-wide x blocking.
+- OpenGL ES 3.1: `gles.Device.open` needs no window, and `Device.from_current_context`
+  uses the context a program draws with. The workgroup shape is compiled into
+  the kernel by `Device.prepare`. There are no subgroup operations. See the
+  [OpenGL ES kernel guide](../gles/README.md).
 - ANE compiles tensor graphs. Its operations have tensor shapes and element
   types, and its API has no GPU workgroup geometry.
 
