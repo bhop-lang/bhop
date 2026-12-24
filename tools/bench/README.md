@@ -462,3 +462,13 @@ the same samples within each trial, checking every answer against Python.
 Both randomize execution order and exclude warmups. The second reports the
 median of paired speedups, not the ratio of the two median times. Use the
 branch/select counts to tell whether a preference changed the generated code.
+
+### Native codegen controls
+
+Run `python3 tools/bench/controls_compare.py --compiler build/bhopc` to
+compare static code size, SIMD operations and calls at `--opt=3`. Each build
+checks 48 combinations of first sample and stride against a closed-form
+count, plus constant and runtime calibration modes. The mask uses a typed
+`usize` limit: an inline literal can leave the unroller without a matching
+loop. Compare against `no_unroll` before attributing changes to a factor.
+These are code-shape checks, not throughput measurements.

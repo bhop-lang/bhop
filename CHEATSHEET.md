@@ -185,7 +185,7 @@ fn control(xs: []i32, n: usize, s: Shape, kind: Kind, broken: bool) f32 {
 - Error-union patterns require `ok(p)` / `err(p)`. `match (mut e)` makes bindings mutable places.
 - `if let (Circle(c) = s) { ... }` matches one pattern (no `while let`). String literals match; string ranges do not.
 - Use `std/hint` (`hint.likely(cond)`, `hint.unlikely(cond)`) when you know which path dominates. Benchmark `@optimize(prefer_branches)` vs `@optimize(prefer_selects)` on representative data shapes and distributions.
-- Use `@expect_codegen(no_spills, no_bounds_checks)` to flag regressions in hot functions. Expectations check the result without changing it; inspect `--stats=json` for details.
+- Use `@expect_codegen(no_spills, no_bounds_checks, max_stack = 32, max_code_size = 128)` to flag regressions in hot functions. Expectations check the result without changing it; inspect `--stats=json` for details.
 
 ## Blocks and iteration
 

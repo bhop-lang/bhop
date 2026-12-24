@@ -3590,7 +3590,17 @@ For a whole function, compare `@optimize(prefer_branches)` and
 `@optimize(prefer_selects)` on representative inputs. The former skips
 native automatic if-conversion; the latter allows larger pure arms but still
 respects explicit branch hints. `@optimize(no_unroll)` currently disables
-the strided byte-store unroller. These controls do not force inlining.
+the strided byte-store unroller; compare `unroll = 2`, `unroll = 4` (default)
+and `unroll = 8` when the scalar tail or code size matters. `no_vectorize`
+skips the native byte-count and integer min/max loop vectorizers. Put
+`@optimize(specialize)` on a small loop-free helper when a constant integer
+or boolean mode can eliminate expensive work. It does not force inlining.
+
+For example, `@expect_codegen(max_stack = 32, max_code_size = 128,
+max_spills = 1, max_bounds_checks = 0)` sets inclusive limits. Spills count
+virtual registers, not stack slots. A failed `has_select` or `no_branches`
+check may report a skipped biased branch, an over-budget arm or an operation
+that cannot be speculated. These observations can refer to different branches.
 
 Use `bhopc build --opt=3 --stats=json` to inspect the result. For example,
 `@expect_codegen(no_spills, no_bounds_checks)` warns if the emitted function
