@@ -83,13 +83,27 @@ selected files -> declaration interfaces -> checked bodies -> typed KIR artifact
                                                 |
                            native fragments + final edges and sizes
                                                 |
-                                 layout -> fixups -> object -> link
+                                 layout -> fixups -> object(s) -> link
 ```
 
 Arrows describe dependencies, not mandatory barriers. A check-only request stops
 without host lowering. A newly discovered instance can add work to the graph.
 Each logical result can be recomputed, held briefly, spooled locally or retrieved
 from a validated cache. Start with local execution and temporary storage.
+
+### Four independent partition choices
+
+| Partition | Driven by | Example |
+| --- | --- | --- |
+| Semantic | Language visibility and dependencies | A declaration checked against module interfaces |
+| Optimization | Proven relationships and policy | A caller and selected inline imports |
+| Execution | Worker capacity and available memory | A bounded batch of unrelated functions |
+| Output | Locality, target constraints and reuse | A stable group of relocatable fragments |
+
+A large module may span many batches. A hot call chain may cross several
+modules. Neither worker scheduling nor cache packing determines which calls can
+be optimized or where the resulting code belongs. For a given output policy,
+physical batch boundaries must not affect output partition membership.
 
 ### Identity and storage
 
@@ -99,6 +113,23 @@ from a validated cache. Start with local execution and temporary storage.
 | Instance identity | Declaration plus canonical type/constant arguments and specialization identity. Distinguish generated helpers by owner and semantic role; distinguish wrapping, host and device variants. |
 | Revision fingerprint | Content and observed dependencies of a particular result. A body edit changes a revision, not the declaration identity. |
 | Dense ID | Fast index in one plan or materialized batch. Never serialize a session's `TypeId`, symbol index or function index as a durable identity. |
+
+Before persisting results, define canonical keys for:
+
+- Resolved packages and module-relative paths, distinguishing separate package
+  instances without embedding absolute checkout paths. Qualify methods by owner
+  and exact specializations by their specialization key, not just primary name.
+- Nominal types by declaration identity; structural types by canonical shape;
+  generic parameters by binder and position rather than spelling.
+- Generated items by owner and role: drop/retain glue by concrete type, vtables
+  by type and interface or format kind, once getters by global, anonymous items
+  by enclosing declaration and local syntactic ordinal. A wrapping variant names
+  its base instance. If an ordinal shifts, revalidate the revision before reuse.
+
+Separate logical identity from implementation configuration. Hosted and
+freestanding code for the same drop helper may share a logical owner, but not a
+native cache entry. Include all observed target, runtime and policy inputs in
+that entry. These persistent conventions are not required for the first spool.
 
 Artifacts carry stable references or an explicit local-to-stable dictionary.
 Canonicalize structural types, recursive references and generated names without
@@ -160,7 +191,53 @@ measure touched pages and bound active shards, queues and decoded records.
    Preserve the current linker boundary initially. Profile-guided hot/cold and
    startup clustering are future policies, not part of the equivalence milestone.
 
+### Scaling global analysis and output
+
+At large graph sizes, summarize internal edges behind a boundary: for each
+entry, which exits, effects and retained data can it reach? Compose these facts
+across packages or graph-derived regions. An SCC may span packages; splitting
+its storage must not split its fixed point. Track reverse dependencies on the
+boundary facts so a local change with identical outward facts stops there.
+A planner may answer a query at this level, descend to individual edges for
+placement, or load bodies for an import. If an exact boundary summary would
+explode in size, keep the underlying graph sharded and refine on demand. A
+conservative answer is safe only where the policy permits it; changing shard
+size must not silently change a transformation or lose a root. Compare against
+a flat reference planner on tractable graphs.
+
+The single object is an equivalence target for the first milestone, not the
+end state for large hosted builds. [Parallel builds](../../docs/parallel-builds.md)
+proposes module objects, separate instance shards and a `LINK_GROUP` tree of
+partial links (`ld -r`). Use those groups as a starting point. The placement
+planner can subdivide large groups or cluster related fragments across modules
+where visibility and linker semantics permit. Use measured section sizes,
+relocation limits, alignment and target capabilities, not source line counts.
+Choose deterministic split points based on stable identities and local size
+bounds rather than cutting a global byte stream at fixed offsets. Check that a
+small edit does not reshuffle all later objects. A warm build must reproduce the
+cold plan without consulting previous placement as a tie-breaker.
+
+Preserve externally visible symbols, retention and explicit section placement
+through partial links. Object boundaries alone do not ensure branch reach:
+check final displacements or rely on a verified linker range-extension mechanism.
+Keep single-object `--emit-obj` semantics distinct from internal link shards;
+report an unsupported representation rather than silently changing the output.
+
+A logarithmic number of invalidated link groups does **not** imply logarithmic
+I/O: a parent may rewrite all its children and the final link may still touch
+the entire image. Measure changed groups, bytes read and rewritten per level,
+and final link time separately. Keep symbolic fragments reusable if these costs
+later justify incremental final placement instead of a full system link.
+
 ### Incrementality is a contract on reads
+
+Optimization policy, cache reuse and execution strategy are independent. A cold
+build and a warm build under the same policy must agree; cache availability must
+never select weaker optimizations. Keep checked bodies, canonical KIR and
+optimized variants separately reusable. For example, a caller relying on an
+inferred read-only effect records that fact, not the entire callee revision.
+An inline import also records the imported revision. An unchanged effect can
+preserve the first result but cannot validate stale imported instructions.
 
 Record the facts consumed, including absence and implicit resolution, rather
 than using a whole-program digest for every function. On an edit, recompute
@@ -192,6 +269,14 @@ not depend on it for that policy or seek an explicit contract decision. Do not
 hide recompilation behind a new event name. Retain prior revisions for A → B → A
 reuse and revalidate the reason for a cached decision not to emit code.
 
+**Decision before persistent optimization reuse:** [§10.4](../../spec/10-modules.md#104-separate-compilation)
+describes an `@inline` exception and §8.7 discusses separately keyed optimized
+instances. Neither establishes a blanket exception to §7.3 rule 4. Specify and
+test the allowed work for imported bodies, inferred effects, closed target sets
+and concurrency changes. If a distinct whole-program policy needs different
+invalidation guarantees, review that policy explicitly. The streaming milestone
+changes neither optimization choices nor the build contract.
+
 ## First milestone: stream host LIR without changing output
 
 Start with the hosted ARM64 Mach-O self-build, `--opt=3 --emit-obj`, behind an
@@ -209,12 +294,17 @@ calls. Simply emitting each function on its first visit would get both wrong.
    functions. Replace body lookups used only for names, ABI, origins, bounds or
    placement with a descriptor table. First run this on the existing resident
    module. Compare the projected graph and remap against the existing traversals.
+   Audit transitive helpers too: `aot.bhop:sc_call_may_retain` reads the original
+   callee name to recognize drop/retain glue, not just the native symbol.
 2. **Lower once into a bounded spool.** Follow `lower_kir_with_sources_for_target`'s
    existing host order and append rules. Keep the variant worklist, deduplication
    tables, statics and debug identity maps in the coordinator. Record each raw
    function's references and store its body in a temporary, indexed, sequential
    stream. Include `extra_fns` as they are discovered, preserving their eventual
-   appended order and single-thread cleanup rules. Keep at most a bounded window
+   appended order. Compute `kir_module_has_concurrency` once up front. When
+   false, apply `inline_single_thread_str_rc_in_glue` to generated glue first,
+   then `strip_single_thread_cleanup_hooks` to each completed function before
+   spooling. No second cleanup scan is needed. Keep at most a bounded window
    of decoded functions. Do not drop a KIR body on first use: a later variant may
    need it. Release KIR when the worklist and its readers are finished.
 3. **Freeze the graph.** Reproduce `prune_dead_lir_functions` roots, static
@@ -241,6 +331,35 @@ re-lowering after a cheap discovery pass **only** if measured I/O warrants that
 complexity. A future planner may remove most temporary writes once it can prove
 complete references before lowering. The first milestone must not silently
 fall back to the resident path on a supported test and claim bounded memory.
+
+### Descriptor and publication contracts
+
+The descriptor table holds original name, export name, native symbol, retention
+and placement. Keep entry ID, debug policy, static names/aliases, retention,
+placement and relocation edges alongside it. Pruning needs pre-optimization
+`CallDirect` targets and resolved `StaticAddr`/`CallExternal` names (look up
+both functions and statics). Preserve the no-roots behavior. Per-function LIR
+verification and passes take the retained count, not the batch size. DFS needs
+`main` and ordered **post**-optimization direct calls. Do not reuse the pruning
+graph as the layout graph. Profiling instrumentation remains on the resident path.
+
+Collect applicable LIR checks before releasing a body. Publish results in
+`BackendUnit.finalize` order, never worker completion order. These rules also
+specify the later no-SIMD and freestanding paths; they do not add them to the
+hosted milestone.
+
+1. If required, publish `simd_allowed` failures in post-prune function order.
+   Stop on failure.
+2. Merge fragments in DFS layout order, including `asm_errors`, `fn_stats`,
+   `dw_lines`, `dw_fn_syms` and `dw_vars`, preserving section filtering and
+   offset adjustment. Publish assembly errors and stop if any exist.
+3. For freestanding output, publish the LIR half of `runtime_allowed_on_object`
+   in post-prune function order, then final object requirements in traversal
+   order. Stop if either check failed.
+4. Check codegen statistics in fragment merge order before publishing the object.
+
+Test simultaneous failures in different phases: sorting all diagnostics after
+emission would expose messages the reference path suppresses.
 
 ### Resource model and failure behavior
 
@@ -296,16 +415,26 @@ output; only then evaluate remote workers and shared storage. Each transition
 needs its own equivalence and scaling measurements. New optimization and layout
 policies should land separately from representation changes.
 
-## Questions for review
+## Scale workloads and review gates
 
-1. Can the proposed descriptors represent every input to pruning, verification
-   and per-function emission? Which reads still require another complete body?
-2. Is an indexed temporary spool the right first boundary? What wall-time and
-   temporary-space regressions are acceptable for a measured memory reduction?
-3. Which global facts can change generated code under today's §7.3 rules? How
-   should optimized variants be accounted for without weakening those guarantees?
-4. Which package, generated-helper and type identities must be frozen before we
-   can persist results? Which can remain build-local through the first milestone?
-5. At what graph sizes do the coordinator, final object format, linker or a
-   single function become the limiting factor? Which workload should gate each
-   subsequent stage?
+For the first self-build experiment, aim for at most 10% wall-time regression
+(about 8.9 s against the historical 8.1 s run), peak live heap near or below
+450 MiB, and at most 350 MiB peak temporary storage including fragments. Treat
+these as provisional targets, not promises. Compare matched runs on the same
+machine and report spool size relative to actual encoded LIR bytes, not list
+capacity. Byte identity, matching diagnostics and bounded decoded LIR residency
+are required regardless of timing.
+
+| Stage | Generated workload | Evidence to collect |
+| --- | --- | --- |
+| Host streaming | Grow independent reachable functions through 50K; separately stress one giant function | Decoded LIR plateau at fixed budget; largest-body scratch and failure behavior |
+| Graph planning | Deep chain, high fanout, large recursive SCC, static-only paths | Traversal depth, propagation work, retained set and agreement with flat analysis |
+| Persistent reuse | Generic-heavy target, one-body edits, reverted edits, changes to global assumptions | Unique instances, exact invalidation set and §7 work log |
+| Partitioned output | 500K emitted functions, then grow one function near a shard boundary | Placement stability, branch reach, object churn, partial and final link I/O |
+| Hierarchical planner | Generate up to 20M summaries directly, varying boundary density | Coordinator RSS, CPU time, bytes scanned and regions revisited per edit |
+| Target selection | Grow unrelated packages toward a billion-line repository with a fixed small target | Files opened and declarations visited stay tied to target and required discovery inputs |
+
+These are independent experiments, not predictions of where a given LOC count
+will hit a limit. A synthetic index isolates planning costs; it does not replace
+an end-to-end reachable-program test. Review measurements at each boundary
+before committing to a persistent format, a link strategy or a larger rollout.
