@@ -2133,11 +2133,19 @@ static NodeId parse_attribute(Parser *P)
     ListId args = 0;
     uint32_t flags = 0;
     if (accept(P, T_LPAREN)) {
+        const char *name = sym_text(&P->c->names, ast_list(P->ast, path)[0]);
+        bool named = ast_list_len(P->ast, path) == 1 && (!strcmp(name, "optimize") || !strcmp(name, "expect_codegen"));
         flags = NF_HAS_ARGS;
         m = mark(P);
         if (!at(P, T_RPAREN)) {
             do {
-                push(P, parse_argument(P));
+                if (named && at(P, T_IDENT) && peek2(P) == T_EQ) {
+                    Span start = here(P);
+                    Sym key = ident(P);
+                    P->pos++;
+                    NodeId value = parse_expr(P);
+                    push(P, mk(P, N_NAMED_INIT, 0, 0, key, value, 0, start));
+                } else push(P, parse_argument(P));
             } while (accept(P, T_COMMA));
         }
         args = finish(P, m);

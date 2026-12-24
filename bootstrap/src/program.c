@@ -1034,7 +1034,7 @@ static uint16_t check_attributes(Compiler *c, const Ast *ast, NodeId item, AttrT
             flags |= DA_INLINE;
         } else if (!strcmp(name, "optimize") || !strcmp(name, "expect_codegen")) {
             /* Stage 0 validates the syntax; native codegen policy is stage 1+. */
-            static const char *const steer[] = { "prefer_branches", "prefer_selects", "no_unroll", NULL };
+            static const char *const steer[] = { "prefer_branches", "prefer_selects", "no_unroll", "no_vectorize", "specialize", NULL };
             static const char *const expect[] = { "strict", "no_spills", "no_calls", "no_bounds_checks",
                                                   "no_branches", "has_select", NULL };
             bool opt = !strcmp(name, "optimize");
@@ -1042,14 +1042,34 @@ static uint16_t check_attributes(Compiler *c, const Ast *ast, NodeId item, AttrT
             uint32_t mask = 0;
             for (uint32_t j = 0; j < nargs; ++j) {
                 const Node *arg = ast_node(ast, args[j]);
-                const char *word = arg->kind == N_NAME ? sym_text(&c->names, arg->a) : "";
                 unsigned k = 0;
-                while (options[k] && strcmp(options[k], word)) ++k;
-                if (!options[k] || (mask & (1u << k)))
+                bool valid = false;
+                if (arg->kind == N_NAMED_INIT) {
+                    const char *key = sym_text(&c->names, arg->a);
+                    const Node *value = ast_node(ast, arg->b);
+                    if (value->kind == N_INT_LIT && !(value->flags & NF_BYTE)) {
+                        const char *text = sym_text(&c->names, value->a);
+                        unsigned __int128 n;
+                        if (parse_int_literal(text, strlen(text), false, &n) && n <= UINT32_MAX) {
+                            /* Share mask positions with no_unroll, no_spills and no_bounds_checks. */
+                            if (opt && !strcmp(key, "unroll") && (n == 2 || n == 4 || n == 8)) k = 2;
+                            if (!opt && !strcmp(key, "max_spills")) k = 1;
+                            if (!opt && !strcmp(key, "max_bounds_checks")) k = 3;
+                            if (!opt && !strcmp(key, "max_stack")) k = 6;
+                            if (!opt && !strcmp(key, "max_code_size")) k = 7;
+                            valid = k != 0;
+                        }
+                    }
+                } else if (arg->kind == N_NAME) {
+                    const char *word = sym_text(&c->names, arg->a);
+                    while (options[k] && strcmp(options[k], word)) ++k;
+                    valid = options[k] != NULL;
+                }
+                if (!valid || (mask & (1u << k)))
                     diag_at(c, ast, args[j], "invalid-attribute-argument", "invalid or duplicate option for @%s", name);
-                mask |= 1u << k;
+                if (valid) mask |= 1u << k;
             }
-            if (!nargs || (opt ? (mask & 3) == 3 : mask == 1))
+            if (!nargs || (opt ? (mask & 3) == 3 : (nargs == 1 && mask == 1)))
                 diag_at(c, ast, an, "invalid-attribute-argument", "missing or conflicting options for @%s", name);
         } else if (strcmp(name, "noinline") == 0) {
             flags |= DA_NOINLINE;

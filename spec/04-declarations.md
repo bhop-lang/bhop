@@ -651,21 +651,34 @@ decorator (4.8); on any other declaration it is an error.
 | `@bytes` | `List[u8]` fields | encode as bytes rather than a sequence of integers (8.8) |
 
 `@optimize` and `@expect_codegen` take a nonempty comma-separated list of
-distinct identifiers. An empty list, an unknown or repeated option, or a
-conflicting combination is `invalid-attribute-argument`. They apply to each
-separately emitted body, not to copies inlined into callers. Neither changes
-which expressions are evaluated, nor permits eliding required safety checks.
+distinct options. Only these attributes accept `name = value` arguments;
+values must be non-byte integer literals representable as `u32`. An empty
+list, invalid value, unknown or repeated option, or conflicting combination
+is `invalid-attribute-argument`. Neither attribute changes which expressions
+are evaluated or permits eliding required safety checks.
 
-`@optimize` accepts `prefer_branches` (discourage replacing branches with
-conditional selects), `prefer_selects` (favor that transformation when safe)
-and `no_unroll` (discourage loop unrolling). The first two conflict. These are
-preferences, not guarantees about the resulting instructions.
+`@optimize` accepts the following preferences, not guarantees:
+
+- `prefer_branches` discourages replacing branches with conditional selects;
+  `prefer_selects` favors that transformation when safe. They conflict.
+- `no_unroll` discourages loop unrolling and conflicts with `unroll = N`,
+  which requests a factor of 2, 4 or 8 for eligible loops.
+- `no_vectorize` discourages automatic loop vectorization, not explicit SIMD.
+- `specialize` favors inlining a helper at calls with constant arguments to
+  fold away unused paths. It does not override `@noinline`.
+
+Except for `specialize`, which is consulted at call sites, these controls
+and checks apply to separately emitted bodies, not copies inlined into callers.
 
 `@expect_codegen` checks the same static metrics as native `--stats`, even
 when the report is not requested. `no_spills`, `no_calls`, `no_bounds_checks`
 and `no_branches` require zero spilled virtual registers, call operations,
 bounds-check sites and conditional branches, respectively. `has_select`
-requires at least one conditional select. Each failed check produces a
+requires at least one conditional select. `max_stack` and `max_code_size`
+set inclusive byte limits on the stack frame and emitted function code.
+`max_spills` and `max_bounds_checks` set inclusive limits on spilled virtual
+registers and bounds-check sites. Each conflicts with its corresponding
+`no_` option, which is equivalent to a limit of zero. Each failed check produces a
 `codegen-expectation` warning. Adding `strict` promotes failures to errors;
 `strict` alone is `invalid-attribute-argument`. Checks run only for emitted
 bodies on backends providing these metrics (native ARM64 and x86-64).

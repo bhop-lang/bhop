@@ -64,7 +64,8 @@ declaration     = function
                 | "task_local" var_binding
                 | "once" let_binding ;
 
-attribute       = "@" IDENT ( "." IDENT )* ( "(" ( argument ( "," argument )* )? ")" )? ;
+attribute       = "@" IDENT ( "." IDENT )* ( "(" ( attribute_arg ( "," attribute_arg )* )? ")" )? ;
+attribute_arg   = IDENT "=" expr | argument ;
 
 binding         = let_binding
                 | var_binding ;
