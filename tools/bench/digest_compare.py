@@ -10,7 +10,7 @@ import statistics
 import subprocess
 import sys
 
-from backends import add_build_options, benchmark_directory, bhop_commands, selected_backends
+from backends import styled_source, add_build_options, benchmark_directory, bhop_commands, selected_backends
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = ("md5", "sha256", "sha512", "sha3-256", "blake2b", "blake2s", "blake3", "hmac-sha256")
@@ -56,7 +56,7 @@ def main():
     with benchmark_directory("digest", args.build_only) as work:
         env["CARGO_TARGET_DIR"] = str(work / "rust-target")
         rust_root = Path(__file__).with_name("rust_digest_bench")
-        bhop_builds = bhop_commands(compiler, Path(__file__).with_name("digest_bench"), work, backends)
+        bhop_builds = bhop_commands(compiler, styled_source("digest", Path(__file__).with_name("digest_bench"), args.style), work, backends)
         for command in bhop_builds.values():
             subprocess.run(command, env=env, check=True, timeout=300)
         print("Building Rust digest benchmark (md-5, sha2, sha3, blake2, blake3, hmac)...",

@@ -1,0 +1,311 @@
+// Keep the event loop, buffer sizes and polling policy aligned with pkg/kv/server.bhop.
+// Only the command processor is supplied by the benchmark.
+import "pkg/kv";
+
+import "std/io";
+import "std/poll";
+import "std/runtime";
+import "std/os";
+import "std/time";
+
+import "pkg/collections";
+import "pkg/net";
+
+// Reserved poll token for the listening socket. Slab.insert panics at 2^32 - 1,
+// so no live Slab Key ever encodes to usize.MAX.
+const LISTENER_TOKEN: usize = usize.MAX;
+const DEFAULT_MAX_BUF: usize = 16 * 1024 * 1024;
+const READ_CHUNK: usize = 16 * 1024;
+
+struct Client {
+    conn: net.TcpConn;
+    read_buf: List[u8];
+    read_pos: usize;
+    write_buf: List[u8];
+    write_pos: usize;
+    args: List[kv.Span];
+    closed: bool;
+}
+
+fn Client.new(conn: move net.TcpConn) Client {
+    return Client{
+        conn = move conn,
+        read_buf = List[u8].with_capacity(4096),
+        read_pos = 0,
+        write_buf = List[u8].with_capacity(4096),
+        write_pos = 0,
+        args = List[kv.Span].with_capacity(8),
+        closed = false,
+    };
+}
+
+fn compact_buf(buf: mut List[u8], pos: mut usize) {
+    if (pos == 0) { return; }
+    let len = buf.len();
+    if (pos >= len) {
+        buf.clear();
+        pos = 0;
+        return;
+    }
+    if (pos >= 4096 && pos * 2 >= len) {
+        buf.drain_front(pos);
+        pos = 0;
+    }
+}
+
+/// Single-threaded event-loop RESP2 server owning a `kv.Store` and all client
+/// connections inside a `collections.Slab`.
+struct Server {
+    listener: net.TcpListener;
+    store: kv.Store;
+    clients: collections.Slab[Client];
+    queue: poll.Queue;
+    config: kv.ServerConfig;
+}
+
+/// Binds a TCP listener at `addr` and returns a ready `Server`.
+fn Server.bind(addr: net.SocketAddr) Server ! io.IoError {
+    return try Server.bind_with(addr, kv.ServerConfig{});
+}
+
+/// Binds a TCP listener at `addr` with custom `kv.ServerConfig`.
+fn Server.bind_with(addr: net.SocketAddr, config: kv.ServerConfig) Server ! io.IoError {
+    let listener = try net.listen(addr);
+    return Server{
+        listener = move listener,
+        store = kv.Store.new(),
+        clients = collections.Slab[Client].new(),
+        queue = poll.Queue.new(),
+        config = config,
+    };
+}
+
+/// The bound socket address (including the OS-assigned port if bound to port 0).
+fn Server.local_addr(self) net.SocketAddr {
+    return self.listener.local_addr();
+}
+
+/// Runs the RESP2 event loop until the enclosing scope is cancelled or an
+/// unrecoverable queue error occurs.
+fn Server.serve[P: Processor](mut self, processor: P) void ! io.IoError {
+    let lfd = self.listener.raw_fd();
+    let arm0 = unsafe { self.queue.add_readable(lfd, LISTENER_TOKEN) };
+    if (arm0 < 0) {
+        fail io.IoError.os(-arm0, .Open, null);
+    }
+
+    var tokens: [64]usize = [64]{};
+    var errors: [64]i32 = [64]{};
+
+    while (!runtime.is_cancelled()) {
+        let next_exp = self.store.next_expiry();
+        let n = self.queue.wait_until(mut tokens, mut errors, next_exp) catch {
+            // Scope cancelled: exit gracefully.
+            return;
+        };
+        if (n < 0) {
+            fail io.IoError.os(-n, .Read, null);
+        }
+        let batch_now = time.now();
+        if (next_exp != null) {
+            _ = self.store.evict_expired(batch_now);
+        }
+        if (n == 0) {
+            continue;
+        }
+
+        var i: usize = 0;
+        let count = n as usize;
+        while (i < count) {
+            let tok = tokens[i];
+            let ev_err = errors[i];
+            if (tok == LISTENER_TOKEN) {
+                self.accept_all();
+                let rearm = unsafe { self.queue.add_readable(lfd, LISTENER_TOKEN) };
+                if (rearm < 0) {
+                    fail io.IoError.os(-rearm, .Open, null);
+                }
+            } else {
+                let key = collections.Key.from_u64(tok as u64);
+                self.handle_client[P](processor, key, tok, ev_err, batch_now);
+            }
+            i += 1;
+        }
+    }
+}
+
+fn Server.accept_all(mut self) {
+    while (true) {
+        let maybe_conn = self.listener.try_accept() catch { break; };
+        if let (conn = move maybe_conn) {
+            conn.set_nodelay(true) catch {};
+            let fd = conn.raw_fd();
+            let key = self.clients.insert(Client.new(move conn));
+            let tok = key.to_u64() as usize;
+            let r = unsafe { self.queue.add_readable(fd, tok) };
+            if (r < 0) {
+                _ = self.clients.remove(key);
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn flush_client_writes(c: mut Client) {
+    while (c.write_pos < c.write_buf.len()) {
+        match (c.conn.try_write(c.write_buf[c.write_pos..])) {
+            ok(written) => {
+                if (written == 0) {
+                    c.closed = true;
+                    return;
+                }
+                c.write_pos += written;
+            },
+            ok(null) => {
+                // Would block; caller will arm writable.
+                break;
+            },
+            err(_) => {
+                c.closed = true;
+                c.write_buf.clear();
+                c.write_pos = 0;
+                return;
+            },
+        }
+    }
+    compact_buf(mut c.write_buf, mut c.write_pos);
+}
+
+fn drain_client_reads(c: mut Client, max_read_buf: usize) {
+    while (!c.closed) {
+        let pending = c.read_buf.len() - c.read_pos;
+        if (pending >= max_read_buf) {
+            kv.write_error(mut c.write_buf, b"ERR input buffer limit exceeded");
+            c.closed = true;
+            return;
+        }
+        c.read_buf.reserve(READ_CHUNK);
+        var got: usize = 0;
+        var would_block = false;
+        var had_err = false;
+        unsafe {
+            c.read_buf.fill_spare() do(mut room, mut n) {
+                match (c.conn.try_read(mut room)) {
+                    ok(k) => {
+                        got = k;
+                        n = k;
+                    },
+                    ok(null) => {
+                        would_block = true;
+                    },
+                    err(_) => {
+                        had_err = true;
+                    },
+                }
+            };
+        }
+        if (had_err || (!would_block && got == 0)) {
+            c.closed = true;
+            return;
+        }
+        if (would_block) {
+            return;
+        }
+    }
+}
+
+fn Server.handle_client[P: Processor](mut self, processor: P, key: collections.Key, tok: usize, ev_err: i32, now: time.Instant) {
+    var should_remove = false;
+    var fd: i32 = -1;
+    var want_write = false;
+
+    let live = self.clients.try_update(key) do(mut c) {
+        fd = c.conn.raw_fd();
+        if (ev_err != 0) {
+            c.closed = true;
+            should_remove = true;
+            break;
+        }
+
+        // 1. Flush any buffered output first.
+        flush_client_writes(mut c);
+
+        // 2. Drain available input if still open.
+        if (!c.closed) {
+            drain_client_reads(mut c, self.config.max_read_buf);
+        }
+
+        // 3. Parse and execute all complete commands in read_buf.
+        while (c.read_pos < c.read_buf.len()) {
+            let res = kv.parse_command(c.read_buf[..], c.read_pos, mut c.args);
+            if (res.status == .Incomplete) {
+                break;
+            }
+            if (res.status == .Invalid) {
+                kv.write_error(mut c.write_buf, b"ERR protocol error");
+                c.closed = true;
+                break;
+            }
+            c.read_pos = res.next_pos;
+            if (c.args.len() > 0) {
+                let quit = processor.dispatch(mut self.store, c.read_buf[..], c.args[..], mut c.write_buf, now);
+                if (quit) {
+                    c.closed = true;
+                    break;
+                }
+            }
+            if (c.write_buf.len() - c.write_pos > self.config.max_write_buf) {
+                c.closed = true;
+                break;
+            }
+        }
+        compact_buf(mut c.read_buf, mut c.read_pos);
+
+        // 4. Flush newly queued replies immediately.
+        flush_client_writes(mut c);
+
+        want_write = c.write_pos < c.write_buf.len();
+        if (c.closed && !want_write) {
+            should_remove = true;
+        }
+    };
+
+    if (!live) { return; }
+
+    if (should_remove) {
+        _ = self.queue.remove(fd);
+        _ = self.clients.remove(key);
+        return;
+    }
+
+    var r: i32 = 0;
+    if (want_write) {
+        r = unsafe { self.queue.add_read_write(fd, tok) };
+    } else {
+        r = unsafe { self.queue.add_readable(fd, tok) };
+    }
+    if (r < 0) {
+        _ = self.queue.remove(fd);
+        _ = self.clients.remove(key);
+    }
+}
+
+pub interface Processor {
+    fn dispatch(self, store: mut kv.Store, buf: []u8, args: []kv.Span, out_v: mut List[u8], now: time.Instant) bool;
+}
+
+pub fn run[P: Processor](processor: P) void ! io.IoError {
+    var port: u16 = 0;
+    let argv = os.args() catch List[str].new();
+    if (argv.len() >= 2) {
+        if let (p = kv.parse_i64_strict(argv[1].bytes())) {
+            if (p >= 0 && p <= 65535) { port = p as u16; }
+        }
+    }
+    var server = try Server.bind(net.SocketAddr.loopback_v4(port));
+    let addr = server.local_addr();
+    io.print("READY {}\n", addr.port);
+    io.flush();
+    try server.serve[P](processor);
+}

@@ -9,7 +9,7 @@ import statistics
 import subprocess
 
 from algorithms.reference import answers
-from backends import add_build_options, benchmark_directory, selected_backends
+from backends import styled_source, add_build_options, benchmark_directory, selected_backends
 from json_compare import sha256
 
 HERE = Path(__file__).resolve().parent
@@ -37,13 +37,14 @@ def main():
         for case in cases:
             if case not in expected:
                 parser.error(f"unknown workload {case!r}; choose from {', '.join(expected)}")
+    selected = styled_source("algorithms", SOURCE / "main.bhop", args.style)
     compiler = args.compiler.resolve()
     env = dict(os.environ, BHOPC_STD=str(ROOT / "lib/std"), BHOPC_RUNTIME=str(ROOT / "runtime"))
     with benchmark_directory("algorithms", args.build_only) as work:
         builds = {"rust": ["rustc", "--edition=2021", "-C", "opt-level=3", str(SOURCE / "main.rs"),
                            "-o", str(work / ("rust" + exe_suffix))]}
         for backend in backends:
-            builds[backend] = [str(compiler), "build", str(SOURCE / "main.bhop"),
+            builds[backend] = [str(compiler), "build", str(selected),
                                "--opt=3", f"--backend={backend}", "-o", str(work / (backend + exe_suffix))]
         for command in builds.values():
             subprocess.run(command, check=True, env=env, timeout=300)
@@ -73,8 +74,8 @@ def main():
             print(json.dumps({
                 "samples_ns": samples, "answers": {k: expected[k] for k in cases},
                 "seed": args.seed, "repeats": args.repeats, "platform": platform.platform(),
-                "builds": builds, "compiler_sha256": sha256(compiler),
-                "source_sha256": {f: sha256(SOURCE / f) for f in ("main.bhop", "main.rs")},
+                "style": args.style, "builds": builds, "compiler_sha256": sha256(compiler),
+                "source_sha256": {p.name: sha256(p) for p in (selected, SOURCE / "main.rs")},
                 "rustc": version(["rustc", "-vV"]), "cc": version([env.get("CC", "clang" if windows else "cc"), "--version"]),
             }, indent=2))
         else:

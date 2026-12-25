@@ -123,6 +123,26 @@ fn push_u32_le(buf: mut List[u8], v: u32) {
     buf.push(((v >> 24) & 0xFF) as u8);
 }
 
+// A worker can inspect its own LIR and these facts, never a callee's body.
+// Stack coloring uses the original name even when an export overrides the symbol.
+struct NativeFunctionInfo {
+    name: str;
+    symbol: str;
+}
+
+struct NativeEmissionContext {
+    functions: List[NativeFunctionInfo];
+    debug_info: bool;
+}
+
+fn native_emission_context(m: LirModule) NativeEmissionContext {
+    var functions = List[NativeFunctionInfo].with_capacity(m.fns.len());
+    for (f in m.fns) {
+        functions.push(NativeFunctionInfo{ name = f.name, symbol = native_symbol(f) });
+    }
+    return NativeEmissionContext{ functions = move functions, debug_info = m.debug_info };
+}
+
 fn native_symbol(f: LirFunc) str { return f.export_name ?? aot_symbol_name(f.name); }
 
 // The runtime owns the C entry point and calls the language entry point.
@@ -1756,10 +1776,10 @@ fn sc_mark_mb_use(
 
 // CFG-liveness multi-block + single-block StackColoring (ported from `bootstrap/src/arm64_regalloc.c`
 // and generalized with generation-stamped BFS, per-bucket liveness bitsets, and O(n log n) sorting).
-fn sc_call_may_retain(m: LirModule, f: LirFunc, inst: LirInst) bool {
+fn sc_call_may_retain(m: NativeEmissionContext, f: LirFunc, inst: LirInst) bool {
     // Compiler-generated drop/retain helpers never store caller stack pointers.
-    if (inst.op == .CallDirect && inst.imm >= 0 && (inst.imm as usize) < m.fns.len()) {
-        let cname = m.fns[inst.imm as usize].name;
+    if (inst.op == .CallDirect && inst.imm >= 0 && (inst.imm as usize) < m.functions.len()) {
+        let cname = m.functions[inst.imm as usize].name;
         if (cname.starts_with("__bhop_drop_") || cname.starts_with("__bhop_retain_")) { return false; }
     }
     // A direct BunnyHopper call can retain a caller stack pointer (e.g. via
@@ -1787,7 +1807,7 @@ fn sc_call_may_retain(m: LirModule, f: LirFunc, inst: LirInst) bool {
 }
 
 // Reuses disjoint non-escaping aggregate frame slots across match arms and sequential blocks.
-fn color_stack_slots(m: LirModule, f: LirFunc, slot_qreg: List[u8]) StackColoring {
+fn color_stack_slots(m: NativeEmissionContext, f: LirFunc, slot_qreg: List[u8]) StackColoring {
     let nslots = f.slots.len();
     let nb = f.blocks.len();
     let nv = f.num_vregs as usize;
@@ -2427,20 +2447,49 @@ fn color_stack_slots(m: LirModule, f: LirFunc, slot_qreg: List[u8]) StackColorin
 }
 
 // Call-graph preorder DFS function layout (mirrors `bootstrap/src/arm64_emit.c:5104`):
-// Places callers adjacent to their direct callees for better I-cache locality.
-fn order_functions_dfs(m: LirModule) List[usize] {
+// Snapshot only ordered direct calls after optimization. Offsets include a sentinel.
+struct PlacementGraph {
+    main_idx: usize;
+    offsets: List[usize];
+    targets: List[usize];
+}
+
+fn collect_placement_graph(m: LirModule) PlacementGraph {
     let nf = m.fns.len();
+    var entry = nf;
+    var offsets = List[usize].with_capacity(nf + 1);
+    var targets = List[usize].new();
+    for (i, f in m.fns) {
+        if (entry == nf && f.name == "main") { entry = i; }
+        offsets.push(targets.len());
+        for (blk in f.blocks) {
+            for (inst in blk.insts) {
+                if (inst.op == .CallDirect && inst.imm >= 0 && (inst.imm as usize) < nf) {
+                    targets.push(inst.imm as usize);
+                }
+            }
+        }
+    }
+    offsets.push(targets.len());
+    return PlacementGraph{ main_idx = entry, offsets = move offsets, targets = move targets };
+}
+
+fn plan_native_order(m: LirModule) List[usize] {
+    let graph = collect_placement_graph(m);
+    return order_functions_dfs(graph);
+}
+
+// Places callers adjacent to their direct callees for better I-cache locality.
+fn order_functions_dfs(graph: PlacementGraph) List[usize] {
+    let nf = graph.offsets.len() - 1;
     var vis = List[bool].with_capacity(nf);
     var order = List[usize].with_capacity(nf);
     for (_ in 0..nf) { vis.push(false); }
     var stk = List[usize].new();
     // Seed with `main` first if present, then remaining functions.
-    for (i in 0..nf) {
-        if (m.fns[i].name == "main") {
-            vis[i] = true;
-            stk.push(i);
-            break;
-        }
+    if (graph.main_idx < nf) {
+        vis[graph.main_idx] = true;
+        stk.push(graph.main_idx);
     }
     for (seed in 0..(nf + 1)) {
         if (seed > 0) {
@@ -2454,15 +2503,11 @@ fn order_functions_dfs(m: LirModule) List[usize] {
             order.push(fi);
             // Push direct callees in reverse order so first-called callee is emitted next.
             var callees = List[usize].new();
-            for (blk in m.fns[fi].blocks) {
-                for (inst in blk.insts) {
-                    if (inst.op == .CallDirect && inst.imm >= 0 && (inst.imm as usize) < nf) {
-                        let ci = inst.imm as usize;
-                        if (!vis[ci]) {
-                            vis[ci] = true;
-                            callees.push(ci);
-                        }
-                    }
+            for (j in graph.offsets[fi]..graph.offsets[fi + 1]) {
+                let ci = graph.targets[j];
+                if (!vis[ci]) {
+                    vis[ci] = true;
+                    callees.push(ci);
                 }
             }
             var k = callees.len();
@@ -2501,10 +2546,10 @@ struct Arm64FnEmit {
     stats: ?FnCodegenStats = null;
 }
 
-fn emit_arm64_bucket(m: LirModule, target: TargetSpec, indices: move List[usize]) List[Arm64FnEmit] {
+fn emit_arm64_bucket(ctx: NativeEmissionContext, sources: []SourceFile, fns: []LirFunc, target: TargetSpec, indices: move List[usize]) List[Arm64FnEmit] {
     var out_v = List[Arm64FnEmit].with_capacity(indices.len());
     for (fi in indices) {
-        out_v.push(emit_arm64_single_fn(m, m.fns[fi], target));
+        out_v.push(emit_arm64_single_fn(ctx, sources, fns[fi], target));
     }
     return move out_v;
 }
@@ -2514,14 +2559,15 @@ pub fn emit_arm64_aot(m: LirModule, target: TargetSpec) AOTObject {
 }
 
 pub fn emit_arm64_aot_with_jobs(m: LirModule, target: TargetSpec, jobs: usize) AOTObject {
-    let fn_order = order_functions_dfs(m);
+    let ctx = native_emission_context(m);
+    let fn_order = plan_native_order(m);
     let nf = fn_order.len();
     let nw = effective_worker_count(jobs, nf, 16);
 
     var emitted = List[Arm64FnEmit].with_capacity(nf);
     if (nw <= 1) {
         for (fi in fn_order) {
-            emitted.push(emit_arm64_single_fn(m, m.fns[fi], target));
+            emitted.push(emit_arm64_single_fn(ctx, m.debug_sources[..], m.fns[fi], target));
         }
     } else {
         var buckets = List[List[usize]].with_capacity(nw);
@@ -2535,7 +2581,7 @@ pub fn emit_arm64_aot_with_jobs(m: LirModule, target: TargetSpec, jobs: usize) A
         scope {
             var handles = List[Task[List[Arm64FnEmit]]].with_capacity(nw);
             for (b in move buckets) {
-                handles.push(spawn (stack = 4 * 1024 * 1024) emit_arm64_bucket(m, target, move b));
+                handles.push(spawn (stack = 4 * 1024 * 1024) emit_arm64_bucket(ctx, m.debug_sources[..], m.fns[..], target, move b));
             }
             for (h in move handles) {
                 done.push(h.join());
@@ -2849,7 +2895,7 @@ fn Arm64Asm.try_fp_pack(mut self, ops: []LirInst, uses: []u32, regs: []u8) bool 
     return true;
 }
 
-fn emit_arm64_single_fn(m: LirModule, f: LirFunc, target: TargetSpec) Arm64FnEmit {
+fn emit_arm64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: LirFunc, target: TargetSpec) Arm64FnEmit {
     var asmb = Arm64Asm.new();
     var dw_lines = List[DwarfLineEntry].new();
     var dw_vars = List[DwarfVar].new();
@@ -3767,7 +3813,7 @@ fn emit_arm64_single_fn(m: LirModule, f: LirFunc, target: TargetSpec) Arm64FnEmi
                     }
                 }
                 if (m.debug_info) {
-                    dwarf_record_span(m, inst.source_span, (asmb.words.len() * 4) as u32, mut dw_lines, mut dw_last_file, mut dw_last_line);
+                    record_source_span(sources, inst.source_span, (asmb.words.len() * 4) as u32, mut dw_lines, mut dw_last_file, mut dw_last_line);
                 }
                 let op = inst.op;
                 let arithmetic = scalar_arithmetic_mode(inst);
@@ -4571,7 +4617,7 @@ fn emit_arm64_single_fn(m: LirModule, f: LirFunc, target: TargetSpec) Arm64FnEmi
                     asmb.mov_imm64(11, i64_bits(inst.imm));
                     asmb.str_reg(10, 9, 11);
                 } else if (op == .CallDirect || op == .CallExternal) {
-                    let callee_name = if (op == .CallExternal) f.extern_names[inst.imm as usize] else native_symbol(m.fns[inst.imm as usize]);
+                    let callee_name = if (op == .CallExternal) f.extern_names[inst.imm as usize] else m.functions[inst.imm as usize].symbol;
                     let astart = inst.extra_a as usize;
                     let acnt = inst.extra_b as usize;
                     if (op == .CallExternal && callee_name == "bhop_popcnt64_fn" && acnt == 1) {
@@ -7119,10 +7165,10 @@ struct X64FnEmit {
     stats: ?FnCodegenStats = null;
 }
 
-fn emit_x86_64_bucket(m: LirModule, target: TargetSpec, indices: move List[usize]) List[X64FnEmit] {
+fn emit_x86_64_bucket(ctx: NativeEmissionContext, sources: []SourceFile, fns: []LirFunc, target: TargetSpec, indices: move List[usize]) List[X64FnEmit] {
     var out_v = List[X64FnEmit].with_capacity(indices.len());
     for (fi in indices) {
-        out_v.push(emit_x86_64_single_fn(m, m.fns[fi], target));
+        out_v.push(emit_x86_64_single_fn(ctx, sources, fns[fi], target));
     }
     return move out_v;
 }
@@ -7132,14 +7178,15 @@ pub fn emit_x86_64_aot(m: LirModule, target: TargetSpec) AOTObject {
 }
 
 pub fn emit_x86_64_aot_with_jobs(m: LirModule, target: TargetSpec, jobs: usize) AOTObject {
-    let fn_order = order_functions_dfs(m);
+    let ctx = native_emission_context(m);
+    let fn_order = plan_native_order(m);
     let nf = fn_order.len();
     let nw = effective_worker_count(jobs, nf, 16);
 
     var emitted = List[X64FnEmit].with_capacity(nf);
     if (nw <= 1) {
         for (fi in fn_order) {
-            emitted.push(emit_x86_64_single_fn(m, m.fns[fi], target));
+            emitted.push(emit_x86_64_single_fn(ctx, m.debug_sources[..], m.fns[fi], target));
         }
     } else {
         var buckets = List[List[usize]].with_capacity(nw);
@@ -7153,7 +7200,7 @@ pub fn emit_x86_64_aot_with_jobs(m: LirModule, target: TargetSpec, jobs: usize) 
         scope {
             var handles = List[Task[List[X64FnEmit]]].with_capacity(nw);
             for (b in move buckets) {
-                handles.push(spawn (stack = 4 * 1024 * 1024) emit_x86_64_bucket(m, target, move b));
+                handles.push(spawn (stack = 4 * 1024 * 1024) emit_x86_64_bucket(ctx, m.debug_sources[..], m.fns[..], target, move b));
             }
             for (h in move handles) {
                 done.push(h.join());
@@ -7255,7 +7302,7 @@ pub fn emit_x86_64_aot_with_jobs(m: LirModule, target: TargetSpec, jobs: usize) 
     return move obj;
 }
 
-fn emit_x86_64_single_fn(m: LirModule, f: LirFunc, target: TargetSpec) X64FnEmit {
+fn emit_x86_64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: LirFunc, target: TargetSpec) X64FnEmit {
     var asmb = X64Asm.new();
     asmb.no_simd = target.no_simd;
     var dw_lines = List[DwarfLineEntry].new();
@@ -7673,7 +7720,7 @@ fn emit_x86_64_single_fn(m: LirModule, f: LirFunc, target: TargetSpec) X64FnEmit
             for (ii, inst in f.blocks[bi].insts) {
                 if (x_skip[ii]) { continue; }
                 if (m.debug_info) {
-                    dwarf_record_span(m, inst.source_span, asmb.byte_pos() as u32, mut dw_lines, mut dw_last_file, mut dw_last_line);
+                    record_source_span(sources, inst.source_span, asmb.byte_pos() as u32, mut dw_lines, mut dw_last_file, mut dw_last_line);
                 }
                 let op = inst.op;
                 let arithmetic = scalar_arithmetic_mode(inst);
@@ -8465,7 +8512,7 @@ fn emit_x86_64_single_fn(m: LirModule, f: LirFunc, target: TargetSpec) X64FnEmit
                     let val = asmb.x64_vreg_in(X_RCX, inst.b, ra);
                     asmb.x64_store_w(base, inst.imm as i32, val, .Double);
                 } else if (op == .CallDirect || op == .CallExternal) {
-                    let callee_name = if (op == .CallExternal) f.extern_names[inst.imm as usize] else native_symbol(m.fns[inst.imm as usize]);
+                    let callee_name = if (op == .CallExternal) f.extern_names[inst.imm as usize] else m.functions[inst.imm as usize].symbol;
                     let astart = inst.extra_a as usize;
                     let acnt = inst.extra_b as usize;
                     if (op == .CallExternal && is_packed_name(callee_name)) {

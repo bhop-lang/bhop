@@ -15,9 +15,16 @@ optimization policy on `Program` and `CheckedProgram`. Standalone loader
 functions default to the host. A different plan cannot reuse checked bodies.
 `cmd/bhopc-ng/build.bhop` asks the checker to select roots for the requested output. It passes
 `Program` (source and ASTs) and its matching `CheckedProgram` (types, symbols,
-resolved expressions and selected bodies) to `BackendPlan.compile_host`.
-`BackendPlan.compile` is the library path for a host plus device jobs. Both use
-`backend.bhop`:
+resolved expressions and selected bodies) to `BackendPlan.compile_owned_host_object`
+when there are no device requests. After initial KIR construction and optional
+verification, this path drops the checked file tables and module ASTs before
+flow analysis. The remaining `Program` supports source diagnostics, debug
+locations and linking, not another check, even if a later phase fails.
+
+Keep later host passes independent of ASTs and per-file semantic tables.
+`compile_host` and `compile_host_object` borrow reusable inputs; device jobs
+also retain the full frontend. All paths share the same initial lowering and
+flow elaboration in `backend.bhop`:
 
 ```
 source + checked body order
@@ -28,7 +35,7 @@ source + checked body order
        | move to host after last borrow
        v
      optional run_kir_opt_pipeline -> optional verify_kir (Optimized)
-       -> lower_kir_with_sources -> CPU LirModule -> optional dead-fn prune
+       -> lower_owned_kir -> CPU LirModule -> optional dead-fn prune
        -> optional LIR pipeline (default or advanced SSA/SCCP/GVN/Ranges/LICM, --verify-lir)
        + validated TargetSpec + device artifacts = BackendUnit
        -> finalize (single-pass emission + freestanding validation -> immutable ValidatedNativeObject)
@@ -76,6 +83,62 @@ Indices are compilation-local, not incremental cache keys. Cache a body by
 stable instance and dependency fingerprints, including arithmetic policy, target
 and relevant options. A device variant also depends on reachable helpers,
 version and exactness. Never reuse a host-optimized body as the device input.
+
+## Extending the resident host boundary
+
+The [partitioning demonstrator](PARTITIONING.md) separates information flow,
+not storage. The coordinator still owns both modules. `lower_lir_body` sees one
+body, shared type/symbol/source tables, policy and the immutable `LoweringFacts`
+projection. This projection covers exactly the host prefix: device-only symbol
+mappings become `SYM_NONE`. Calls and prologues use the same `is_track_caller_abi`
+fact from the source KIR index, even for appended wrapping variants. Mutable variant discovery (`HostLoweringWork`), glue, statics and
+debug records are outputs. Native emission gets one `LirFunc`, a
+`NativeEmissionContext` and debug sources. `LirReferences` is a pre-optimization
+function/static graph; `PlacementGraph` is a separate post-optimization ordered
+call graph. Do not substitute one for the other.
+
+`lower_owned_kir` takes ownership only after the last device reader and KIR
+pass. It transfers static images and empties each ordinary body slot after
+lowering unless `inherits_overflow` permits another request. A wrapping variant
+is queued at most once per source, so its completion also ends that source's
+lifetime. Slots never move. Unrequested variant candidates are released when
+the owned module drops. Any new kind of deferred body request must extend this
+retention rule. `lower_kir_with_sources_for_target` borrows instead and leaves
+the input intact. Both paths use the same per-body lowering and finalization.
+
+When a new LIR optimization needs KIR information:
+
+1. Identify the producer, validity stage and conservative unknown case. For a
+   callee property, project it in `lowering_facts.bhop` from the exact KIR
+   revision being lowered. Keep purely local facts on the current body.
+2. Transfer the needed result to LIR before releasing KIR. For example,
+   `lower_lir_body` copies `effects` into `call_effects` and augments it for
+   indirect returns. For a large or rarely used fact, prefer a dedicated table
+   over widening every instruction. Never treat a remapped LIR ID as a KIR ID.
+3. Define what cloning, call replacement, variants and missing origins do to the
+   fact. If a rewrite cannot preserve it, invalidate it or recompute it. Test
+   both the positive case and the conservative fallback. Do not pass an entire
+   module or a body-fetch callback through to a local pass.
+
+For representation-only changes, save the old compiler before editing. Compare
+both compilers on identical inputs from the repository root:
+
+```sh
+python3 tools/compare_native.py build/reference build/bhopc pkg/compiler/cmd/bhopc-ng
+python3 tools/compare_native.py build/reference build/bhopc \
+  --target aarch64-macos --target x86_64-linux --jobs 1 --jobs 4 \
+  --opt none --opt 1 --opt 2 --opt 3 --opt debug \
+  tests/conformance/11-concurrency/spawn-arguments-evaluated-in-spawner.bhop \
+  tests/conformance/13-c-interop/asm-basic.bhop \
+  tests/conformance/08-generics/clone-implicit-copy-run.bhop \
+  tests/conformance/05-expressions/wrapping-operators.bhop
+python3 tools/compare_native.py build/reference build/bhopc \
+  --target aarch64-none --target x86_64-none --freestanding --no-simd \
+  --opt debug --opt 3 --jobs 1 --jobs 4 tests/driver/native-comparison/integer.bhop
+python3 tools/compare_native.py build/reference build/bhopc \
+  --target aarch64-none --target x86_64-none --freestanding --no-simd \
+  --opt debug --opt 3 --jobs 1 --jobs 4 --expect-error tests/driver/native-comparison/no-simd-errors.bhop
+```
 
 ## Bootstrap map and integration order
 

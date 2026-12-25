@@ -24,6 +24,8 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 
+from backends import add_style_option, styled_source
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 
@@ -101,7 +103,7 @@ def geomean(values):
     return math.exp(sum(math.log(v) for v in values) / len(values))
 
 
-def measure_clean_builds(suite: str, compiler: Path, backend: str, env: dict):
+def measure_clean_builds(suite: str, compiler: Path, backend: str, env: dict, style="baseline"):
     """Measure clean wall-clock build time and disk footprint for BunnyHopper and Rust."""
     meta = SUITE_META[suite]
     exe_suffix = ".exe" if os.name == "nt" else ""
@@ -112,7 +114,7 @@ def measure_clean_builds(suite: str, compiler: Path, backend: str, env: dict):
         bhop_dir.mkdir()
         bhop_exe = bhop_dir / ("bench" + exe_suffix)
         bhop_cmd = [
-            str(compiler), "build", str(meta["bhop_src"]),
+            str(compiler), "build", str(styled_source(suite, meta["bhop_src"], style)),
             "--opt=3", f"--backend={backend}", "-o", str(bhop_exe),
         ]
         if backend == "c":
@@ -152,13 +154,13 @@ def measure_clean_builds(suite: str, compiler: Path, backend: str, env: dict):
     }
 
 
-def run_suite_workloads(suite: str, compiler: Path, backend: str, repeats: int | None, env: dict):
+def run_suite_workloads(suite: str, compiler: Path, backend: str, repeats: int | None, env: dict, style="baseline"):
     """Run one comparison runner and return list of {name, bhop_val, rust_val, unit, speedup}."""
     bhop_key = "bhop" if backend == "c" else "bhop-native"
     base_cmd = [sys.executable]
 
     if suite == "algorithms":
-        cmd = base_cmd + [str(HERE / "algorithm_compare.py"), "--compiler", str(compiler), f"--backend={backend}", "--json"]
+        cmd = base_cmd + [str(HERE / "algorithm_compare.py"), "--compiler", str(compiler), f"--backend={backend}", f"--style={style}", "--json"]
         if repeats is not None:
             cmd += ["--repeats", str(repeats)]
         out = subprocess.check_output(cmd, env=env, cwd=ROOT, text=True)
@@ -171,7 +173,7 @@ def run_suite_workloads(suite: str, compiler: Path, backend: str, repeats: int |
         return rows
 
     if suite == "bfs":
-        cmd = base_cmd + [str(HERE / "bfs_compare.py"), "--compiler", str(compiler), f"--backend={backend}", "--json"]
+        cmd = base_cmd + [str(HERE / "bfs_compare.py"), "--compiler", str(compiler), f"--backend={backend}", f"--style={style}", "--json"]
         if repeats is not None:
             cmd += ["--repeats", str(repeats)]
         out = subprocess.check_output(cmd, env=env, cwd=ROOT, text=True)
@@ -181,7 +183,7 @@ def run_suite_workloads(suite: str, compiler: Path, backend: str, repeats: int |
         return [{"name": "maze-11x9", "bhop": b_ms, "rust": r_ms, "unit": "ms", "speedup": r_ms / b_ms}]
 
     if suite == "digest":
-        cmd = base_cmd + [str(HERE / "digest_compare.py"), "--compiler", str(compiler), f"--backend={backend}"]
+        cmd = base_cmd + [str(HERE / "digest_compare.py"), "--compiler", str(compiler), f"--backend={backend}", f"--style={style}"]
         if repeats is not None:
             cmd += ["--repeats", str(repeats)]
         out = subprocess.check_output(cmd, env=env, cwd=ROOT, text=True)
@@ -208,7 +210,7 @@ def run_suite_workloads(suite: str, compiler: Path, backend: str, repeats: int |
         return rows
 
     if suite == "graph":
-        cmd = base_cmd + [str(HERE / "graph_compare.py"), "--compiler", str(compiler), f"--backend={backend}"]
+        cmd = base_cmd + [str(HERE / "graph_compare.py"), "--compiler", str(compiler), f"--backend={backend}", f"--style={style}"]
         if repeats is not None:
             cmd += ["--repeats", str(repeats)]
         out = subprocess.check_output(cmd, env=env, cwd=ROOT, text=True)
@@ -227,7 +229,7 @@ def run_suite_workloads(suite: str, compiler: Path, backend: str, repeats: int |
         return rows
 
     if suite == "json":
-        cmd = base_cmd + [str(HERE / "json_compare.py"), "--compiler", str(compiler), f"--backend={backend}", "--json"]
+        cmd = base_cmd + [str(HERE / "json_compare.py"), "--compiler", str(compiler), f"--backend={backend}", f"--style={style}", "--json"]
         if repeats is not None:
             cmd += ["--repeats", str(repeats)]
         out = subprocess.check_output(cmd, env=env, cwd=ROOT, text=True)
@@ -244,7 +246,7 @@ def run_suite_workloads(suite: str, compiler: Path, backend: str, repeats: int |
         return rows
 
     if suite == "regex":
-        cmd = base_cmd + [str(HERE / "re_compare.py"), "--compiler", str(compiler), f"--backend={backend}"]
+        cmd = base_cmd + [str(HERE / "re_compare.py"), "--compiler", str(compiler), f"--backend={backend}", f"--style={style}"]
         if repeats is not None:
             cmd += ["--repeats", str(repeats)]
         out = subprocess.check_output(cmd, env=env, cwd=ROOT, text=True)
@@ -261,7 +263,7 @@ def run_suite_workloads(suite: str, compiler: Path, backend: str, repeats: int |
         return rows
 
     if suite == "kv":
-        cmd = base_cmd + [str(HERE / "kv_compare.py"), "--compiler", str(compiler), f"--backend={backend}"]
+        cmd = base_cmd + [str(HERE / "kv_compare.py"), "--compiler", str(compiler), f"--backend={backend}", f"--style={style}"]
         if repeats is not None:
             cmd += ["--repeats", str(repeats)]
         out = subprocess.check_output(cmd, env=env, cwd=ROOT, text=True)
@@ -284,7 +286,7 @@ def run_suite_workloads(suite: str, compiler: Path, backend: str, repeats: int |
 def format_markdown(report: dict) -> str:
     lines = []
     meta = report["meta"]
-    lines.append(f"Measured on {meta['host']} (`{meta['compiler_version']}`, `--opt=3 --backend={meta['backend']}`) vs. `{meta['rustc_version']}` (`-C opt-level=3` / `cargo build --release`) across all {len(report['suites'])} benchmark suites ({report['overall']['workloads']} workloads):")
+    lines.append(f"BunnyHopper style: `{meta['style']}`. Measured on {meta['host']} (`{meta['compiler_version']}`, `--opt=3 --backend={meta['backend']}`) vs. `{meta['rustc_version']}` (`-C opt-level=3` / `cargo build --release`) across all {len(report['suites'])} benchmark suites ({report['overall']['workloads']} workloads):")
     lines.append("")
     lines.append("| Suite | Workloads | Runtime speed (BunnyHopper vs. Rust)* | Clean build (BunnyHopper / Rust) | Artifacts on disk (BunnyHopper / Rust) |")
     lines.append("|---|---:|---:|---:|---:|")
@@ -333,6 +335,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--compiler", type=Path, default=ROOT / "build/bhopc",
                     help="path to bhopc compiler (default: build/bhopc)")
+    add_style_option(ap)
     ap.add_argument("--backend", choices=("native", "c"), default="native",
                     help="BunnyHopper backend to benchmark (default: native)")
     ap.add_argument("--repeats", type=int, default=None,
@@ -367,9 +370,9 @@ def main():
 
     for s in suites:
         print(f"[{s}] measuring clean build...", file=sys.stderr, flush=True)
-        build_info = measure_clean_builds(s, compiler, args.backend, env)
+        build_info = measure_clean_builds(s, compiler, args.backend, env, args.style)
         print(f"[{s}] running workloads...", file=sys.stderr, flush=True)
-        workloads = run_suite_workloads(s, compiler, args.backend, args.repeats, env)
+        workloads = run_suite_workloads(s, compiler, args.backend, args.repeats, env, args.style)
         sp = [w["speedup"] for w in workloads]
         gm = geomean(sp)
         for w in workloads:
@@ -408,7 +411,7 @@ def main():
             "compiler": str(compiler),
             "compiler_version": bhopc_ver,
             "rustc_version": rustc_ver,
-            "backend": args.backend,
+            "backend": args.backend, "style": args.style,
             "repeats": args.repeats,
         },
         "suites": suite_results,

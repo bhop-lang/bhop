@@ -10,7 +10,7 @@ import statistics
 import subprocess
 import sys
 
-from backends import add_build_options, benchmark_directory, bhop_commands, selected_backends
+from backends import styled_source, add_build_options, benchmark_directory, bhop_commands, selected_backends
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -65,7 +65,7 @@ def main():
     with benchmark_directory("regex", args.build_only) as work:
         env["CARGO_TARGET_DIR"] = str(work / "rust-target")
         rust_root = Path(__file__).with_name("rust_regex_bench")
-        bhop_builds = bhop_commands(compiler, Path(__file__).with_name("re_bench"), work, backends)
+        bhop_builds = bhop_commands(compiler, styled_source("regex", Path(__file__).with_name("re_bench"), args.style), work, backends)
         for command in bhop_builds.values():
             subprocess.run(command, env=env, check=True)
         print("Building Rust regex benchmark...", file=sys.stderr, flush=True)

@@ -55,6 +55,38 @@ and KV runners default to Rust plus BunnyHopper C. Their output label `bhop` den
 per invocation. The KV family requires local loopback sockets. Algorithm runs
 need only Python 3.10+, rustc and bhopc. JSON, regex and KV also use Cargo.
 
+### Optimization across implementation styles
+
+`--style baseline` (the default), `--style functional` and `--style enterprise`
+select the BunnyHopper program for **both** clean builds and measurements.
+Reference programs, workload sizes, calibration and timing boundaries stay the
+same. Use separate output paths for each style, including `BENCH_DIR` for
+`bench-build`.
+
+```sh
+python3 tools/bench/check_styles.py
+python3 tools/bench/suite.py algorithms --style functional --case matrix-chain
+make bench BENCH=graph BENCH_BACKEND=native BENCH_ARGS='--style enterprise'
+for style in baseline functional enterprise; do
+    python3 tools/bench/report.py --style "$style" --json "build/$style.json"
+done
+```
+
+Compare the BunnyHopper times (throughput for KV) per workload across reports,
+not just the ratios to separately measured Rust runs. `check_styles.py` builds
+all three programs at `--opt=3` and compares non-timing outputs directly,
+including JSON wire bytes, maze traces and a pipelined RESP exchange. It uses
+short batches, not performance samples.
+
+Sources under `styles/<family>/` are separate **file** entry points. Functional
+versions use folds, projections and callback streams, retaining local mutable
+scratch buffers and library caches. Enterprise versions use request objects,
+policies, adapters and services. This tests the caller as well as application
+code, not alternative implementations of library primitives. Keep the shared
+JSON model and in-place codec in sync with `json_codec/`. The KV styles share
+a benchmark-only transport based on `pkg/kv/server.bhop` and implement the
+client's command subset (FLUSHDB, SET, GET, INCR, MGET), not the full server.
+
 ### ARM64 Windows
 
 From the repository root in PowerShell, with GNU Make, ARM64 LLVM and Rust on PATH:

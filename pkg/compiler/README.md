@@ -33,7 +33,7 @@ SourceFile(s) + BackendPlan (target, runtime, output, opt, verify flags)
   -> cmd/bhopc-ng/build.bhop          (pkg/* native shim/manifest compilation + host link)
 ```
 
-See [BACKEND.md](BACKEND.md) for detailed stage invariants, the host/device boundary, and freestanding constraints.
+See [BACKEND.md](BACKEND.md) for detailed stage invariants, the host/device boundary, and freestanding constraints. [PARTITIONING.md](PARTITIONING.md) proposes bounded compilation with whole-program planning; it describes a design under review, not the current pipeline.
 
 ## Contributor test recipes
 

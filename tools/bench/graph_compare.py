@@ -8,7 +8,7 @@ import statistics
 import subprocess
 import time
 
-from backends import add_build_options, benchmark_directory, bhop_commands, selected_backends
+from backends import styled_source, add_build_options, benchmark_directory, bhop_commands, selected_backends
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -47,7 +47,7 @@ def main():
     with benchmark_directory("graph", args.build_only) as work:
         def exe(name):
             return str(work / (name + suffix))
-        commands = bhop_commands(args.compiler.resolve(), SOURCE / "main.bhop", work, backends)
+        commands = bhop_commands(args.compiler.resolve(), styled_source("graph", SOURCE / "main.bhop", args.style), work, backends)
         cc = os.environ.get("CC") or shutil.which("clang") or "cc"
         commands["c"] = [cc, "-O3", "-std=c11", SOURCE / "main.c", "-o", exe("c")]
         commands["rust"] = ["rustc", "-O", SOURCE / "main.rs", "-o", exe("rust")]

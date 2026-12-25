@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 
-from backends import add_build_options, benchmark_directory, bhop_commands, selected_backends
+from backends import styled_source, add_build_options, benchmark_directory, bhop_commands, selected_backends
 
 from json_bench import ROOT, codec_case, fixtures, same_json
 
@@ -86,6 +86,8 @@ def main():
     env["CARGO_BUILD_JOBS"] = "4"
     compiler_hash = sha256(compiler)
     source = Path(__file__).with_name("json_codec")
+    selected = styled_source("json", source, args.style)
+    inputs = sorted(selected.glob("*.bhop")) if selected.is_dir() else [selected, *sorted((selected.parent / "model").glob("*.bhop"))]
     rust_root = Path(__file__).with_name("serde_json_bench")
     std_hash, runtime_hash = tree_hash(env["BHOPC_STD"]), tree_hash(env["BHOPC_RUNTIME"])
     packages_root = (Path(env["BHOPC_STD"]) / "../../pkg").resolve()
@@ -102,10 +104,10 @@ def main():
         "std": env["BHOPC_STD"], "std_sha256": std_hash,
         "bundled_packages": str(packages_root), "bundled_packages_sha256": packages_hash,
         "runtime": env["BHOPC_RUNTIME"], "runtime_sha256": runtime_hash,
-        "bhop_opt": args.bhop_opt, "rust_profile": "release (opt-level=3, default features)",
+        "style": args.style, "bhop_opt": args.bhop_opt, "rust_profile": "release (opt-level=3, default features)",
         "cargo_lock_sha256": sha256(rust_root / "Cargo.lock"),
         "source_sha256": {str(p.relative_to(ROOT)): sha256(p) for p in
-                          (Path(__file__), source / "main.bhop", source / "main_derived.bhop", Path(__file__).with_name("json_bench.py"),
+                          (Path(__file__), *inputs, Path(__file__).with_name("json_bench.py"),
                            rust_root / "Cargo.toml", rust_root / "src/main.rs")},
         "cleared_rust_environment": cleared,
         "allocator_environment": {key: value for key, value in env.items() if key.startswith("Malloc")},
@@ -114,7 +116,7 @@ def main():
     suffix = ".exe" if windows else ""
     with benchmark_directory("json", args.build_only) as work:
         env["CARGO_TARGET_DIR"] = str(work / "rust-target")
-        bhop_builds = bhop_commands(compiler, source, work, backends, args.bhop_opt)
+        bhop_builds = bhop_commands(compiler, selected, work, backends, args.bhop_opt)
         build_commands = {
             **bhop_builds,
             "serde_json": ["cargo", "build", "--offline", "--locked", "--release",
