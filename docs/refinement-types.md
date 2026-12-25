@@ -162,10 +162,11 @@ base. The original is inaccessible by name until the block ends. Work on
 the draft uses ordinary base arithmetic and may call mutable base helpers.
 
 Native lowering snapshots the checked value, runs the body and its deferred
-work, then checks the draft before writing it back. Invalid commits trap with
-`invalid-argument`. Transfers out of the edit skip writeback. This is not a
+work, then checks the draft before writing it back. Without `else`, invalid commits trap
+with `invalid-argument`. Transfers out of the edit skip writeback. This is not a
 transaction on other effects: a completed inner edit of another destination
-is independent. No recoverable commit syntax or projected targets yet. The Lean `Edit` model separates checked closure from the destination
+is independent. Projected targets are not supported. The Lean `Edit` model
+separates checked closure from the destination
 policy; it does not verify the compiler or its loan analysis.
 
 ## Struct refinements and coordinated edits
@@ -199,6 +200,26 @@ checks the final draft after cleanup and before writeback. An ARM64 probe
 with two `i32` fields and dynamic replacement endpoints used a stack draft,
 compared both candidate fields and wrote the destination with one 64-bit store.
 This is not a guarantee of atomicity or copy elimination.
+
+## Recovery on rejected edits
+
+```text
+enum RangeError { InvalidRange; }
+fn resize(x: mut Ordered, lo: i32, hi: i32) void ! RangeError {
+    edit (mut x) |draft| {
+        draft.lo = lo;
+        draft.hi = hi;
+    } else {
+        fail .InvalidRange;
+    }
+}
+```
+
+Only failed **commit validation** enters `else`. The loan has ended, the
+original is unchanged and accessible, and the draft is out of scope. The
+handler can assign a fallback, continue normally, return, or use ordinary
+`fail`. A `try` propagating an error out of the body bypasses both commit
+and handler. Neither body panics nor defensive entry checks become catchable.
 
 ## Mutation contract and future extensions
 
