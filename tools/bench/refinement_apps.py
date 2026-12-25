@@ -44,6 +44,62 @@ fn bfs(edges: []List[usize] where (self.len() == 99), start: usize where (self <
             'fixed': fixed, 'fixed_manual': manual, 'fixed_refined': refined}
 
 
+def built_maze(source, *, byte_edges=False, padded=False, manual=False, recheck=False):
+    # Check the full-width input before any narrowing, including unreachable rows.
+    if manual:
+        check = 'fn cell(n: usize) usize { assert(n < 99); return n; }'
+        size = '    assert(count == 99);'
+    else:
+        check = '''type Cell = usize where (self < 99);
+fn cell(n: usize) usize { return n as Cell; }'''
+        size = '    _ = count as MazeSize;'
+        check = 'type MazeSize = usize where (self == 99);\n' + check
+    text = replace(source, 'fn next_usize(', check + '\n\nfn next_usize(')
+    text = replace(text, '    let start = next_usize(tokens, mut pos);',
+                   size + '\n    let start = cell(next_usize(tokens, mut pos));')
+    text = replace(text, 'let goal = next_usize(tokens, mut pos);', 'let goal = cell(next_usize(tokens, mut pos));')
+    text = replace(text, 'row.push(next_usize(tokens, mut pos));',
+                   'row.push(cell(next_usize(tokens, mut pos))' + (' as u8' if byte_edges else '') + ');')
+    if byte_edges:
+        text = text.replace('[]List[usize]', '[]List[u8]').replace('List[List[usize]]', 'List[List[u8]]')
+        text = replace(text, 'var row = List[usize]', 'var row = List[u8]')
+        text = replace(text, 'for (v in edges[u]) {', 'for (raw in edges[u]) {\n            let v = raw as usize;')
+    if padded:
+        text = replace(text, 'import "std/seq";', '')
+        text = replace(text, 'var parent = seq.filled(edges.len(), usize.MAX);', '''var parent = [256]usize{};
+    for (i in 0..parent.len()) { parent[i] = usize.MAX; }''')
+    if recheck:
+        text = replace(text, 'let v = raw as usize;', 'let v = cell(raw as usize);')
+    return text
+
+
+def compact_maze(source, **options):
+    # Zero means unseen. A visited entry stores the predecessor plus one.
+    # Keep the arithmetic checked; all real cells and their successors fit.
+    text = built_maze(source, byte_edges=True, **options)
+    text = replace(text, 'import "std/seq";', '')
+    text = replace(text, 'var parent = seq.filled(edges.len(), usize.MAX);', 'var parent = [256]u8{};')
+    text = replace(text, 'parent[start] = start;', 'parent[start] = (start + 1) as u8;')
+    text = replace(text, 'u, parent[u]', 'u, (parent[u] as usize) - 1')
+    text = replace(text, 'at = parent[at];', 'at = (parent[at] as usize) - 1;')
+    text = replace(text, 'parent[v] == usize.MAX', 'parent[v] == 0')
+    return replace(text, 'parent[v] = u;', 'parent[v] = (u + 1) as u8;')
+
+
+def fifo_maze(source, **options):
+    # Mark before enqueue: each vertex enters this non-wrapping FIFO once.
+    # Keep ordinary checked indexing even though the 99 slots suffice.
+    text = compact_maze(source, **options)
+    text = replace(text, 'var queue = Deque[usize].new();', '''var queue = [99]u8{};
+    var head: usize = 0;
+    var tail: usize = 1;''')
+    text = replace(text, 'queue.push_back(start);', 'queue[0] = start as u8;')
+    text = replace(text, 'let u = queue.pop_front() ?? break;', '''if (head == tail) { break; }
+        let u = queue[head] as usize;
+        head += 1;''')
+    return replace(text, 'queue.push_back(v);', 'queue[tail] = raw;\n                tail += 1;')
+
+
 def ring_variants(source):
     # Only borrow the ID table for a read-only phase; g remains mutable.
     # Never assume that a NodeId is valid after removal or reinsertion.
@@ -69,6 +125,19 @@ def run(case, args):
     maze = case == 'bfs'
     source = (HERE / case / 'main.bhop').read_text()
     variants = maze_variants(source) if maze else ring_variants(source)
+    if maze and args.construction:
+        variants = {
+            'original': source, 'refined': variants['refined'],
+            'built': built_maze(source), 'byte': built_maze(source, byte_edges=True),
+            'padded': built_maze(source, padded=True),
+            'byte_padded': built_maze(source, byte_edges=True, padded=True),
+            'manual_padded': built_maze(source, byte_edges=True, padded=True, manual=True),
+            'rechecked': built_maze(source, byte_edges=True, padded=True, recheck=True),
+            'compact': compact_maze(source), 'compact_manual': compact_maze(source, manual=True),
+            'compact_recheck': compact_maze(source, recheck=True),
+            'fifo': fifo_maze(source), 'fifo_manual': fifo_maze(source, manual=True),
+            'fifo_recheck': fifo_maze(source, recheck=True),
+        }
     work = WORK / case
     work.mkdir(parents=True, exist_ok=True)
     for name, text in variants.items():
@@ -88,11 +157,30 @@ def run(case, args):
         # Wrong size, invalid start, then a reachable invalid neighbor.
         bad_inputs = (b'1 0 0 1\n0\n', b'99 99 0 1\n' + b'0\n' * 99,
                       b'99 0 1 1\n1 99\n' + b'0\n' * 98)
-        for name in ('refined', 'fixed_refined'):
-            for bad in bad_inputs:
+        names = list(variants)[1:] if args.construction else ('refined', 'fixed_refined')
+        for name in names:
+            cases = bad_inputs
+            if args.construction and name != 'refined':
+                # Out-of-range goal and unreachable neighbor that would wrap to 0.
+                cases += (b'99 0 99 1\n' + b'0\n' * 99, b'99 0 0 1\n' + b'0\n' * 98 + b'1 256\n')
+            for bad in cases:
                 result = subprocess.run([work / name], input=bad, capture_output=True, timeout=10)
-                if not result.returncode or b'panic[invalid-argument]' not in result.stderr:
+                panic = b'panic[assert-failed]' if 'manual' in name else b'panic[invalid-argument]'
+                if not result.returncode or panic not in result.stderr:
                     raise ValueError(f'{name}: missing maze contract panic')
+        if args.construction:
+            # Full queue, duplicate edges, self-loop, no path, and start == goal.
+            row = ('101 0 1 ' + ' '.join(map(str, range(99))) + '\n').encode()
+            for graph in (b'99 0 98 2\n' + row + b'0\n' * 98,
+                          b'99 0 98 2\n' + b'0\n' * 99, b'99 98 98 2\n' + b'0\n' * 99):
+                reference = None
+                for name in variants:
+                    out = subprocess.check_output([work / name], input=graph, timeout=10).splitlines()
+                    signature = (out[:-1], out[-1].split()[0])
+                    if reference is None:
+                        reference = signature
+                    elif signature != reference:
+                        raise ValueError(f'{name}: boundary graph mismatch')
     else:
         answer = expected('ring')
     trace = None
@@ -129,9 +217,10 @@ if __name__ == '__main__':
     parser.add_argument('--compiler', default='build/bhopc')
     parser.add_argument('--runs', type=int, default=31)
     parser.add_argument('--solves', type=int, default=50000)
+    parser.add_argument("--construction", action="store_true", help="compare BFS validation at input vs traversal")
     parser.add_argument('--asm', action='store_true', help='inspect macOS ARM64 with llvm-objdump')
     args = parser.parse_args()
     if min(args.runs, args.solves) < 1:
         parser.error('runs and solves must be positive')
-    for case in ('bfs', 'graph'):
+    for case in (('bfs',) if args.construction else ('bfs', 'graph')):
         run(case, args)

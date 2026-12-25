@@ -728,3 +728,37 @@ The original ring took 9.367 (0.115) ms. The slice control extracts the two
 connection phases into non-inlined helpers borrowing the ID table. Requiring
 49,152 IDs removes both index panic sites in each helper, but yields no clear
 end-to-end gain. Owner and generation checks remain necessary across churn.
+
+### Validate the maze at construction
+
+`python3 tools/bench/refinement_apps.py --construction --asm` checks the
+99-cell size, start, goal and every adjacency entry before traversal, including
+unreachable rows. Validate in `usize` before narrowing: 256 must not become
+cell 0. The immutable traversal does not assume that arbitrary byte loads are
+valid cells. A 256-entry parent table covers every byte index. The compact
+version stores predecessor + 1 in a byte, leaving zero for unseen. Marking on
+discovery permits a 99-entry FIFO without wraparound; queue indexing stays
+checked. This is a representation experiment, not compiler propagation of
+arbitrary element predicates through memory.
+
+ARM64 `--opt=3`, median ms (MAD), 31 interleaved trials of 50,000 solves.
+Input construction is outside the timed region. Every variant matches the
+original trace and path; separate cases cover a full queue, duplicate edges,
+a self-loop, an unreachable goal, identical endpoints and malformed inputs.
+
+| Variant | ms (MAD) |
+|---|---:|
+| Original | 23.679 (0.137) |
+| Validate on traversal | 25.644 (0.128) |
+| Validate on construction, original storage | 23.702 (0.103) |
+| Byte edges | 23.693 (0.112) |
+| Byte edges, 256 machine-word parents | 29.928 (0.162) |
+| Byte edges, 256 byte parents | 23.710 (0.124) |
+| Compact plus fixed FIFO | 19.480 (0.098) |
+| Same FIFO, manual input assertions | 19.437 (0.121) |
+| Same FIFO, additionally recheck each neighbor | 18.181 (0.064) |
+
+Moving validation to input recovered the repeated-check cost on the original
+layout. The additional gain came with the queue change, not from refinement
+syntax. Rechecking neighbors was faster on the compact FIFO in this run;
+branch counts alone do not explain performance.
