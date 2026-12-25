@@ -145,12 +145,28 @@ extra defensive projection check; sealing that form is still outstanding.
 The self-hosted prototype accepts `type Node = usize where (self < 96);`
 with positive literal limits through 2147483647. Unlike the proposed final
 API it uses trapping `as` casts, not a generated optional constructor.
-It lowers same-representation packing and projection to ordinary KIR
-comparisons with a panic edge. No changes to LIR or machine arithmetic.
-**This is not yet a sealed invariant**: distinct literals, constant evaluation,
-operators and generic facilities have not been audited. Consequently a tag
-alone never authorizes unchecked access. The Lean probe does not verify this
-compiler implementation.
+Packing and projection lower to ordinary KIR comparisons with a panic edge.
+Contextual integer expressions must fit the declared limit, including folded
+sums and shifts. Constant casts need a known in-range value. Dynamic casts
+check the converted result, including when a representation change is needed.
+
+### Sealing a native call boundary
+
+The advanced host pipeline can discharge a projection guard without assuming
+that every possible producer of the type is trustworthy. After pruning and
+before parallel optimization, it checks direct callers in temporary SSA.
+For each transparent by-value parameter, the actual argument register must
+have a nonempty interval contained in `[0, limit)` at that call. The pass
+starts with **no** incoming assumptions, including on recursive edges.
+
+Every reference must be accounted for. Roots, address escapes, static
+relocations, an unknown argument or an analysis budget miss block the
+optimization. Only then does the ordinary range pass start the callee with
+bounded incoming SSA registers. No fact attaches to a mutable storage
+location, later definition, or arbitrary memory load. Inlined bodies still
+rely on local range analysis. This is a call-boundary optimization, not a
+claim that generic or unsafe code cannot manufacture an invalid value.
+The Lean probe does not verify this compiler implementation.
 
 Reproduce on macOS ARM64 (omit `--asm` without llvm-objdump or on other targets):
 
@@ -200,3 +216,12 @@ Cast-free rerun (5 builds, 41 timings per variant): the same fast-path counts
 as above. Plain vs signature medians in ms: Held–Karp 1.661 vs 2.364,
 Floyd–Warshall 0.852 vs 0.888, matrix chain 0.513 vs 0.498. Implicit widening
 removes source casts, not the defensive checks across the function boundary.
+
+With call-boundary proofs (9 builds, 61 timings per variant), the signature
+`cost` fast path has **27 instructions and no conditional branches**, versus
+31 and two for manual/local and 39 and six for plain. Median build time was
+118.046 ms for signature vs 117.148 ms plain. Signature vs plain medians in
+ms: Held–Karp 2.393 vs 1.670, Floyd–Warshall 0.887 vs 0.851, matrix chain
+0.497 vs 0.516. The only remaining direct call to `m0_cost` in the signature
+listing is from Floyd–Warshall. The standalone improvement does not address
+Held–Karp's inlined calls; those require a separate investigation.
