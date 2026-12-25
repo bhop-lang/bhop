@@ -437,6 +437,23 @@ to omit per-read bounds checks only for the exact pair of parameter locals.
 Neither an unrelated `ys[i]` nor `xs[i + 1]` inherits the slice proof. Mutable
 parameters and kernel contracts are unsupported. No general predicate expression runs.
 
+### Fixed-width reads
+
+```text
+fn read_le32(x: []u8, i: usize where (self + 4 <= x.len())) u32 {
+    return (x[i] as u32) | ((x[i+1] as u32) << 8) |
+        ((x[i+2] as u32) << 16) | ((x[i+3] as u32) << 24);
+}
+```
+
+`self + N <= x.len()` and `self + N < x.len()` accept a positive integer
+literal fitting both `u32` and `usize`. Normalize to `i + slack < len`,
+where slack is `N-1` or `N` respectively. Check `len > slack` before
+checking `i < len - slack`, so even `usize.MAX` fails as an invalid argument
+without arithmetic overflow. Adding a nonnegative constant to the proven
+index consumes that much slack on the temporary. Larger offsets and unrelated
+slices retain their ordinary checks.
+
 ## Equal lengths and native SIMD
 
 ```text
@@ -474,7 +491,12 @@ runtime guard selects SIMD only for a zero accumulator and at most 66,051
 terms (`floor(u32.MAX / 255²)`). Each product fits `u16`; every partial
 sum is nonnegative and bounded by the maximum total, so widening `UMULL`
 and `UADALP` into `u32` lanes is exact. The vector prefix processes whole
-64-byte chunks, leaving at least one scalar element. Longer inputs and
+64-byte chunks. If the only live result is a directly returned accumulator,
+the guarded path uses the full trip count and skips the scalar loop when the
+residual is zero. Otherwise it reserves a scalar iteration for live-outs.
+This is a runtime remainder test, not a static divisibility requirement.
+Compare at 63/64/65 and 127/128/129 bytes with `python3 tools/bench/refinement_tails.py --before PATH_TO_37a4bdc_COMPILER`.
+Longer inputs and
 nonzero seeds run the original checked loop: 66,052 terms are legal when
 the actual sum fits. This is an optimization threshold, not a precondition.
 Use `python3 tools/bench/refinement_dot.py --checked --asm` to compare.

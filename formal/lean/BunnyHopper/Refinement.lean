@@ -184,4 +184,19 @@ theorem guarded_sum {seed cap term count : Nat} (xs : List Nat)
   have h := Nat.le_trans (partialBound xs bounded) (Nat.le_trans (Nat.mul_le_mul_right term size) total)
   omega
 
+/-- Lower an offset contract without computing `i + width` in machine arithmetic. -/
+theorem offset_guard (i width len : Nat) (positive : 0 < width) :
+    i + width ≤ len ↔ width - 1 < len ∧ i < len - (width - 1) := by
+  omega
+
+theorem offset_read {i slack len k : Nat} (h : i + slack < len) (hk : k ≤ slack) :
+    i + k + (slack - k) < len := by
+  omega
+
+/-- The SIMD prefix consumes the entire reduction exactly for whole chunks. -/
+theorem no_tail (n chunk : Nat) :
+    n - chunk * (n / chunk) = 0 ↔ n % chunk = 0 := by
+  have h := Nat.mod_add_div n chunk
+  omega
+
 end BunnyHopper.Refinement
