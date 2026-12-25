@@ -698,3 +698,33 @@ ms: Held–Karp 2.393 vs 1.670, Floyd–Warshall 0.887 vs 0.851, matrix chain
 0.497 vs 0.516. The only remaining direct call to `m0_cost` in the signature
 listing is from Floyd–Warshall. The standalone improvement does not address
 Held–Karp's inlined calls; those require a separate investigation.
+
+## Application indexing experiments
+
+`python3 tools/bench/refinement_apps.py --asm` derives variants of the existing
+BFS maze and graph churn programs under `build/refinement-apps`. Omit `--asm`
+without macOS ARM64 llvm-objdump. The original programs stay unchanged.
+The runner checks the full visitation trace, solution and total path length,
+rejects bad maze sizes, starts and reachable neighbors in the refined variants,
+and checks both graph snapshots against the independent ring calculation.
+
+Native `--opt=3` on ARM64, 31 randomized interleaved runs after two warmups.
+BFS measures 50,000 solves with the application timer; graph measures the whole
+process. Values are median ms (median absolute deviation).
+
+| Workload | Control | Manual checks | Refinements |
+|---|---:|---:|---:|
+| Maze, dynamic parents | 23.622 (0.098) | 25.527 (0.226) | 25.658 (0.176) |
+| Maze, fixed parents | 26.118 (0.132) | 25.458 (0.139) | 25.812 (0.251) |
+| Ring, slice helpers | 9.280 (0.168) | 9.250 (0.163) | 9.270 (0.148) |
+
+The dynamic control is the original BFS. Other maze variants require 99 cells;
+the manual and refined versions also validate the start, every dequeue and
+every visited neighbor. Static index panic sites drop from 9 to 8 with dynamic
+parents and 8 to 4 with fixed parents. These counts exclude contract checks.
+Repeated validation costs more than it saves versus the original BFS.
+
+The original ring took 9.367 (0.115) ms. The slice control extracts the two
+connection phases into non-inlined helpers borrowing the ID table. Requiring
+49,152 IDs removes both index panic sites in each helper, but yields no clear
+end-to-end gain. Owner and generation checks remain necessary across churn.
