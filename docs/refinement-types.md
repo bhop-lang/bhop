@@ -501,6 +501,31 @@ nonzero seeds run the original checked loop: 66,052 terms are legal when
 the actual sum fits. This is an optimization threshold, not a precondition.
 Use `python3 tools/bench/refinement_dot.py --checked --asm` to compare.
 
+### Whole-chunk length contracts
+
+```text
+fn dot(a: []u8 where (self.len() <= 65536 && self.len() % 64 == 0),
+       b: []u8 where (self.len() == a.len())) u32 {
+    var sum: u32 = 0;
+    for (i in 0..a.len()) { sum += (a[i] as u32) * (b[i] as u32); }
+    return sum;
+}
+```
+
+Immutable slice parameters accept conjunctions of literal length bounds and
+power-of-two divisibility checks. These are **preconditions**: failure traps
+at entry. Zero is a multiple of 64; the empty dot still returns zero.
+
+For direct-return checked NEON sums and byte dots, a bounded backward walk
+from the loop preheader looks for a unique chain of at most 12 predecessor
+edges in functions of at most 128 blocks and registers. It checks the actual
+length register, zero start and seed, nonempty loop edge, upper limit and low
+bits. Joins, unsupported writes or insufficient facts keep the guarded path.
+When proven, the compiler uses the full vector count without a scalar tail,
+extra overflow dispatch or zero-vector test. This is not a pointer alignment
+claim. Run `python3 tools/bench/refinement_chunks.py --asm` on macOS ARM64
+for dynamic, handwritten-validation and contract variants.
+
 ### Shared checked reduction queries
 
 `reduction_facts.bhop` derives the limit rather than storing it in the dot

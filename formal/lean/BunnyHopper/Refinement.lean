@@ -199,4 +199,16 @@ theorem no_tail (n chunk : Nat) :
   have h := Nat.mod_add_div n chunk
   omega
 
+/-- A nonempty divisible trip count needs neither a zero-vector guard
+    nor a scalar remainder. The loop entry test handles the empty case. -/
+theorem whole_chunks {n chunk : Nat} (pos : 0 < n) (multiple : n % chunk = 0) :
+    0 < n / chunk ∧ chunk * (n / chunk) = n := by
+  have h := Nat.mod_add_div n chunk
+  rw [multiple, Nat.zero_add] at h
+  refine ⟨?_, h⟩
+  apply Nat.pos_of_ne_zero
+  intro zero
+  rw [zero, Nat.mul_zero] at h
+  omega
+
 end BunnyHopper.Refinement
