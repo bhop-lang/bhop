@@ -23,6 +23,10 @@ def workloads():
         'ring[q & 63].length', '64 + (q & 64)').replace('length = 4 * (r + 1)', 'length = 256')
     total = 2000 * sum((13*i + 7*r) % 256 for r in range(64) for size in (64, 128) for i in range(size))
     yield 'packet-chunks', framed, total, 'checksum', 256000
+    # Every seed permutes full periods of the same 16-entry palette.
+    table = Path(__file__).with_name('refinement_elements.bhop').read_text()
+    total = 16384 * (1024 // 16) * sum(7 * i for i in range(16))
+    yield 'elements', table, total, 'remap', 16384 * 1024
 
 
 if __name__ == '__main__':

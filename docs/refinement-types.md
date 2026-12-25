@@ -762,3 +762,28 @@ Moving validation to input recovered the repeated-check cost on the original
 layout. The additional gain came with the queue change, not from refinement
 syntax. Rechecking neighbors was faster on the compact FIFO in this run;
 branch counts alone do not explain performance.
+
+### Uniform element ranges for private storage
+
+The native SSA range pass can now recover `[0, max stored]` for loads from a
+private, fully zeroed stack slot. The proof is about the allocation, not a
+nominal refinement or an application. It uses a single conservative range
+for all elements, not per-index facts. The existing scalar consumers can use
+that range for indexing, arithmetic or argument proofs.
+
+First inventory all SSA uses. Require one full zeroing operation dominating
+the load, a single element width, unsigned reads and no pointer escape. Only
+direct slot addresses and one addition of an aligned, in-bounds offset qualify.
+The range walk joins the maxima of nonnegative store values that fit without
+truncation. Every static store must have been analyzed before consuming a
+load, including writes in other branches and backedges. A skipped or unknown
+store keeps the check. No iteration to a fixed point or optimistic initial
+load assumptions. Skip functions above 256 slots, 4096 SSA names or 512
+blocks. This does not cover nested heap lists, borrowed buffers, or general
+aliasing. The BFS construction variants retain their previous index-site counts.
+
+`python3 tools/bench/refinement_calls.py --baseline build/bhopc-before-elements --asm`
+includes a validated remapping table. With the baseline at `88612e2`, 31
+interleaved ARM64 trials took 7.821 ms (MAD 0.062) before and 7.367 ms (MAD
+0.087) after. Input validation remains; the inner consumer index panic site
+is gone. The independent checksum is 880803840.
