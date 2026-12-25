@@ -604,6 +604,20 @@ have a nonempty interval contained in the parameter interval at that call.
 Lower-only facts use unsigned bounds rather than assuming a signed maximum. The pass
 starts with **no** incoming assumptions, including on recursive edges.
 
+For an immutable slice length contract, the proof targets the second
+word of the native slice ABI, not the data pointer. Alongside the interval,
+a per-SSA-value mask tracks consecutive low zero bits through constants,
+copies, AND, and native-width sums and differences. An interval alone cannot
+prove divisibility unless it is a singleton. For example, `64 + (q & 64)`
+proves both a maximum of 128 and divisibility by 64. The callee can fold
+these two checks and still use the proven length for whole-chunk SIMD.
+A separate equal-length check on another slice is not discharged by this proof.
+
+Run `python3 tools/bench/refinement_calls.py --baseline build/bhopc-before-cross --asm`
+on macOS ARM64 after saving a pre-change compiler under that name. This pairs
+identical sources across compilers, including an unchanged packet-ring control
+and a two-size checked variant.
+
 Every reference must be accounted for. Roots, address escapes, static
 relocations, an unknown argument or an analysis budget miss block the
 optimization. Only then does the ordinary range pass start the callee with

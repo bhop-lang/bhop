@@ -58,14 +58,15 @@ def main():
     compare(args, WORK, variants(args.width), reference(args.width), 'energy', 300000)
 
 
-def compare(args, work, sources, expected, symbol, queries, candidate='refined', controls=('plain', 'manual')):
+def compare(args, work, sources, expected, symbol, queries, candidate='refined', controls=('plain', 'manual'), compilers=None):
     work.mkdir(exist_ok=True, parents=True)
     samples = {}
     for name, text in sources.items():
         src = work / (name + '.bhop')
         src.write_text(text)
         exe = work / name
-        subprocess.run([args.compiler, 'build', '--opt=3', '-o', exe, src], check=True)
+        compiler = (compilers or {}).get(name, args.compiler)
+        subprocess.run([compiler, 'build', '--opt=3', '-o', exe, src], check=True)
         samples[name] = []
         if args.asm:
             inspect(exe, symbol)
