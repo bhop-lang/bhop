@@ -45,7 +45,7 @@ If general bases become necessary, try a delimited base before reserving a word.
   machine `k+1` or `k-1`. Store inclusive endpoints with the public declaration
   and invalidate clients when they change. Different declarations stay distinct
   even if their normalized intervals agree.
-* `R.check(B) -> ?R` is a reserved generated static method, evaluating its input
+* `R.check(B) -> ?R` is a generated static constructor, evaluating its input
   once. Return null on failure. Fold constant calls without changing their type
   or failure behavior. Allow contextual integer literals that fit; no implicit
   narrowing of computed values. Arithmetic on a transparent refinement widens
@@ -200,6 +200,24 @@ checks the final draft after cleanup and before writeback. An ARM64 probe
 with two `i32` fields and dynamic replacement endpoints used a stack draft,
 compared both candidate fields and wrote the destination with one 64-bit store.
 This is not a guarantee of atomicity or copy elimination.
+
+## Recoverable construction
+
+```text
+enum InputError { InvalidRange; }
+fn parse_interval(raw: Interval) Ordered ! InputError {
+    return Ordered.check(raw) ?? fail .InvalidRange;
+}
+```
+
+On an unqualified integer or struct refinement alias, `R.check(raw)`
+evaluates one base value once. Success yields `?R` containing that value;
+predicate failure yields null. This uses the same native validation as
+`edit ... else`. It does not catch errors or panics evaluating `raw`.
+A literal outside the base type is still a compile-time error. For example,
+if `Digit` refines `u8` to values below 10, `Digit.check(10)` returns null
+but `Digit.check(256)` does not compile. An explicitly declared `check`
+method takes precedence. Use `raw as R` for trapping conversion.
 
 ## Recovery on rejected edits
 
