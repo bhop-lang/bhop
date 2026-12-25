@@ -621,6 +621,12 @@ Only matching comparisons of the original incoming length registers (or their
 copies) can fold. A failed equality proof retains the equality guard without
 invalidating an independent bound or divisibility proof.
 
+For the first 64 ABI words, the caller pass also intersects positive `usize`
+facts over all certified calls. This can remove the empty-loop edge without
+changing the declared contract. One zero or unknown length keeps that edge.
+A merged entry can dispatch directly to SIMD only with the proven nonempty
+length, a safe upper bound, whole chunks, zero seed and zero start.
+
 Run `python3 tools/bench/refinement_calls.py --baseline build/bhopc-before-cross --asm`
 on macOS ARM64 after saving a pre-change compiler under that name. This pairs
 identical sources across compilers, including an unchanged packet-ring control
