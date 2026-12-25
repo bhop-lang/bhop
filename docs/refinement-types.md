@@ -143,6 +143,16 @@ flattened intermediates, before use. Both forms reject compound assignment.
 like assignment; `take` still requires a valid zero. Projection guards remain:
 these checks are not a proof that every construction path is sealed.
 
+### Static initialization
+
+Ordinary module `const`, `let` and `var` data cannot rely on KIR runtime
+checks. Both nominal and transparent integer refinements require a constant
+proof, including nominal arithmetic results. Typed storage is checked after
+record fields resolve; an aggregate wrapper must not hide a refined field.
+Record casts require runtime validation and are rejected in constant contexts,
+even for a valid literal. Use a checked runtime construction instead. `once
+let` initializers run at runtime and are not static proofs.
+
 ## Exclusive integer edits
 
 ```text
