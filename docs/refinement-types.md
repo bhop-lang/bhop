@@ -611,7 +611,15 @@ copies, AND, and native-width sums and differences. An interval alone cannot
 prove divisibility unless it is a singleton. For example, `64 + (q & 64)`
 proves both a maximum of 128 and divisibility by 64. The callee can fold
 these two checks and still use the proven length for whole-chunk SIMD.
-A separate equal-length check on another slice is not discharged by this proof.
+Equal-length contracts are certified independently of numeric bounds. At each
+call, two length words must be the same SSA value, equal singleton values, or
+matching native-width `end - start` definitions whose corresponding endpoints
+are identical SSA values or equal singletons. This looks through copies and
+one subtraction, not arbitrary arithmetic. Distinct pointers are fine:
+`dot(x[0..n], y[0..n])` qualifies. Merely sharing a range or an end does not.
+Only matching comparisons of the original incoming length registers (or their
+copies) can fold. A failed equality proof retains the equality guard without
+invalidating an independent bound or divisibility proof.
 
 Run `python3 tools/bench/refinement_calls.py --baseline build/bhopc-before-cross --asm`
 on macOS ARM64 after saving a pre-change compiler under that name. This pairs
