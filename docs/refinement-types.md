@@ -1,4 +1,4 @@
-# Experiment: integer and slice refinements
+# Experiment: integer, slice and struct refinements
 
 This is a design probe, not accepted syntax. The self-hosted compiler now
 implements a guarded subset (results below); the bootstrap compiler, normative
@@ -165,11 +165,42 @@ Native lowering snapshots the checked value, runs the body and its deferred
 work, then checks the draft before writing it back. Invalid commits trap with
 `invalid-argument`. Transfers out of the edit skip writeback. This is not a
 transaction on other effects: a completed inner edit of another destination
-is independent. No recoverable commit syntax, projected targets or aggregate
-edits yet. The Lean `Edit` model separates checked closure from the destination
+is independent. No recoverable commit syntax or projected targets yet. The Lean `Edit` model separates checked closure from the destination
 policy; it does not verify the compiler or its loan analysis.
 
-## Mutation contract for aggregate refinements (design, not syntax)
+## Struct refinements and coordinated edits
+
+```text
+struct Interval { lo: i32; hi: i32; }
+type Ordered = Interval where (self.lo <= self.hi);
+
+fn example() {
+    var x = Interval{ lo = 3, hi = 10 } as Ordered;
+    edit (mut x) |draft| {
+        draft.lo = 20;
+        draft.hi = 30;
+    }
+    let pair = x as Interval;
+    assert(pair.lo == 20 && pair.hi == 30);
+}
+```
+
+This first implementation accepts one of `<`, `<=`, `>`, `>=`, `==`, `!=`
+between distinct fields of identical integer type. The base must be a local,
+non-generic, unpacked struct containing only integers through 64 bits, with
+no field defaults or custom drop. Field names resolve after signature
+collection; the declaration may precede the struct. Use explicit `as` in
+both directions. Neither the alias literal nor direct field access is
+supported; project a checked base copy for reads. The all-zero representation
+is unavailable to `take` and array defaults for `<`, `>` and `!=`.
+
+The native path checks packing, projection and draft entry defensively, then
+checks the final draft after cleanup and before writeback. An ARM64 probe
+with two `i32` fields and dynamic replacement endpoints used a stack draft,
+compared both candidate fields and wrote the destination with one 64-bit store.
+This is not a guarantee of atomicity or copy elimination.
+
+## Mutation contract and future extensions
 
 **A live refined place always contains a valid value.** The unit of validation
 is the enclosing value whose predicate depends on the write, not the field
@@ -177,7 +208,7 @@ being written. A draft is a separate base value, never a temporarily invalid
 refined value. `test_mutation_draft_model` exercises this with ordinary code.
 
 For `lo <= hi`, moving `[3,10]` to `[20,30]` may set `lo` first on a draft.
-A proposed edit operation has the following semantics:
+The edit model and intended extensions are:
 
 1. Locate a destination once and reserve exclusive access for the edit. Start
    with a plain local or a whole `mut` parameter, not a resizable indexed place.
@@ -205,10 +236,10 @@ independently validate against the same old sibling. From `[3,10]`, `lo = 9`
 and `hi = 4` each fit the old pair but together violate it. Reject those
 projected loans; pass fields of the **draft** instead.
 
-First target: plain value structs with scalar fields, no indirect mutable state,
+Current target: plain value structs with integer fields, no indirect mutable state,
 custom drop, raw pointers or sharing. Resolve dependencies to field paths, not
 names. Initially treat the entire root as affected; later prove disjoint writes
-from the predicate read set. Before enabling refined structs, test nested places,
+from the predicate read set. Before extending the supported subset, test nested places,
 shadowing, alias conflicts, callbacks, early exits, defers and copy-back order.
 Do not infer stable optimizer facts from storage until those paths are covered.
 
