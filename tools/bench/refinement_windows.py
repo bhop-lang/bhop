@@ -41,9 +41,9 @@ def variants(width):
     return {'plain': plain, 'manual': manual, 'refined': refined}
 
 
-def inspect(exe):
+def inspect(exe, symbol):
     asm = subprocess.check_output(['llvm-objdump', '-d', '--no-show-raw-insn', exe], text=True)
-    body = re.search(r'(?ms)^[0-9a-f]+ <_?m0_energy>:\n(.*?)(?:\n\n|\Z)', asm)[1]
+    body = re.search(rf'(?ms)^[0-9a-f]+ <_?m0_{symbol}>:\n(.*?)(?:\n\n|\Z)', asm)[1]
     exe.with_suffix('.s').write_text(body)
     print(exe.name, 'index panic call sites:', body.count('<_bhop_panic_index>'))
 
@@ -55,21 +55,24 @@ def main():
     parser.add_argument('--asm', action='store_true', help='inspect macOS arm64 with llvm-objdump')
     parser.add_argument('--width', type=int, choices=(128, 256, 512, 1024), default=1024)
     args = parser.parse_args()
-    WORK.mkdir(exist_ok=True, parents=True)
-    expected = reference(args.width)
+    compare(args, WORK, variants(args.width), reference(args.width), 'energy', 300000)
+
+
+def compare(args, work, sources, expected, symbol, queries):
+    work.mkdir(exist_ok=True, parents=True)
     samples = {}
-    for name, text in variants(args.width).items():
-        src = WORK / (name + '.bhop')
+    for name, text in sources.items():
+        src = work / (name + '.bhop')
         src.write_text(text)
-        exe = WORK / name
+        exe = work / name
         subprocess.run([args.compiler, 'build', '--opt=3', '-o', exe, src], check=True)
         samples[name] = []
         if args.asm:
-            inspect(exe)
+            inspect(exe, symbol)
     rng = random.Random(42)
     for trial in range(-3, args.runs):
         for name in rng.sample(list(samples), len(samples)):
-            checksum, ns = map(int, subprocess.check_output([WORK / name], text=True).split())
+            checksum, ns = map(int, subprocess.check_output([work / name], text=True).split())
             if checksum != expected:
                 raise ValueError(f'{name}: {checksum} != {expected}')
             if trial >= 0:
@@ -78,7 +81,7 @@ def main():
     for name, times in samples.items():
         mid = median(times)
         mad = median(abs(t - mid) for t in times)
-        print(f'{name}: {mid / 1e6:.3f} ms (MAD {mad / 1e6:.3f}), {mid / 300000:.2f} ns/query')
+        print(f'{name}: {mid / 1e6:.3f} ms (MAD {mad / 1e6:.3f}), {mid / queries:.2f} ns/query')
     for base in ('plain', 'manual'):
         delta = 1 - median(samples['refined']) / median(samples[base])
         print(f'refined time reduction vs {base}: {delta:+.1%}')

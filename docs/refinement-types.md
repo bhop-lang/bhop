@@ -188,8 +188,8 @@ fn example() {
 Use up to 16 comparisons joined by `&&`. Each compares a field with a
 second field of identical type or a fitting integer literal on the right,
 using `<`, `<=`, `>`, `>=`, `==` or `!=`. The base must be a local,
-non-generic, unpacked struct containing only integers through 64 bits, with
-no field defaults or custom drop. Field names resolve after signature
+non-generic, unpacked struct containing integers through 64 bits or fixed
+arrays of those integers, with no field defaults or custom drop. Field names resolve after signature
 collection; the declaration may precede the struct. Use `as` to convert in
 either direction, not an alias literal. Direct field reads obey visibility;
 assignment and mutable arguments require the base draft. `take` and array
@@ -434,9 +434,44 @@ that callers supply a proof. An ordinary function body checks the immutable
 `usize` against an earlier immutable slice on entry, even if it never reads
 the element. Failure traps with `invalid-argument`. The check permits KIR
 to omit per-read bounds checks only for the exact pair of parameter locals.
-Neither `ys[i]` nor `xs[i + 1]` inherits the proof. Other relations, mutable
-parameters and kernel contracts are unsupported. No general predicate
-expression is executed.
+Neither `ys[i]` nor `xs[i + 1]` inherits the slice proof. Mutable parameters
+and kernel contracts are unsupported. No general predicate expression runs.
+
+## Fixed storage and packet scans
+
+```text
+struct Packet { length: usize; received: usize; data: [256]u8; }
+type ValidPacket = Packet where (
+    self.length <= self.received && self.received <= self.data.len()
+);
+fn at(p: ValidPacket, i: usize where (self < p.length)) u8 {
+    return p.data[i];
+}
+fn checksum(p: ValidPacket) u32 {
+    var sum: u32 = 0;
+    for (i in 0..p.length) { sum +%= p.data[i] as u32; }
+    return sum;
+}
+```
+
+`self.data.len()` on the right of `<` or `<=` is the declared fixed
+capacity, not a method call. The left field must be `usize`. The parameter
+contract checks the actual visible field of an earlier immutable refined
+record, not just its maximum. The record entry guard proves `length <= 256`.
+Either the parameter guard or a forward half-open range over that field
+then establishes `i < 256`. The resulting numeric fact applies to any fixed
+array with at least 256 elements. No such deduction is made for inclusive,
+reversed or stepped loops, offsets, or shorter arrays. Array fields remain
+read-only outside `edit`, including element writes and mutable iteration.
+
+Run `python3 tools/bench/refinement_packets.py --framed --asm` on macOS ARM64
+(omit `--asm` elsewhere). Drop `--framed` to isolate the single bound. The
+ring is built before timing; the timed scan includes defensive entry guards.
+Plain indexing and the raw slice are throughput references, not full frame
+validators. Compare `manual` (one conjunction), `split` (two assertions) and
+`checked_slice` for equivalent validation. Inspect the emitted checksum loop,
+not just the panic site count: the native backend can already eliminate the
+inner check for split assertions.
 
 ## Native code generation experiment
 
