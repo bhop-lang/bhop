@@ -160,4 +160,28 @@ theorem committed (old : Subtype P) (draft : B) (h : P draft) :
 
 end Edit
 
+/-- A nonnegative partial reduction of any subset of the terms fits the
+    accumulator. This models the arithmetic guard, not instruction selection. -/
+theorem guarded_sum {seed cap term count : Nat} (xs : List Nat)
+    (init : seed ≤ cap) (bounded : ∀ x ∈ xs, x ≤ term)
+    (size : xs.length ≤ count)
+    (guard : term = 0 ∨ count ≤ (cap - seed) / term) :
+    seed + xs.sum ≤ cap := by
+  have partialBound : ∀ ys : List Nat, (∀ y ∈ ys, y ≤ term) → ys.sum ≤ ys.length * term := by
+    intro ys
+    induction ys with
+    | nil => simp
+    | cons x ys ih =>
+      intro h
+      have hx := h x (by simp)
+      have rest := ih (fun y hy => h y (by simp [hy]))
+      simp only [List.sum_cons, List.length_cons, Nat.succ_mul]
+      omega
+  have total : count * term ≤ cap - seed := by
+    by_cases hz : term = 0
+    · simp [hz]
+    · exact (Nat.le_div_iff_mul_le (Nat.pos_of_ne_zero hz)).mp (guard.resolve_left hz)
+  have h := Nat.le_trans (partialBound xs bounded) (Nat.le_trans (Nat.mul_le_mul_right term size) total)
+  omega
+
 end BunnyHopper.Refinement

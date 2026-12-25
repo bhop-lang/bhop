@@ -479,6 +479,21 @@ nonzero seeds run the original checked loop: 66,052 terms are legal when
 the actual sum fits. This is an optimization threshold, not a precondition.
 Use `python3 tools/bench/refinement_dot.py --checked --asm` to compare.
 
+### Shared checked reduction queries
+
+`reduction_facts.bhop` derives the limit rather than storing it in the dot
+matcher. `unsigned_product` also serves scalar expression checking. The
+optimizer takes unsigned ranges from actual loads, not a declared element
+refinement. For nonnegative terms, `safe_sum_count` returns
+`floor((capacity - seed.hi) / term.hi)` (unrestricted for all-zero terms).
+Unknown or unsupported facts skip specialization. `guarded_sum` in the Lean
+module proves the partial-sum bound, not the emitted machine code.
+
+The same zero-seed guard and scalar fallback now serve checked `u32` sums
+of `u8` and `u16` slices (16,843,009 and 65,537 terms respectively). These
+loops need no source annotation. Run `python3 tools/bench/refinement_sums.py
+--asm` on macOS ARM64 to compare with `@optimize(no_vectorize)`.
+
 Run `python3 tools/bench/refinement_dot.py --asm` after `make compiler`
 (omit `--asm` outside macOS ARM64). It varies the length from 4096 to 4159,
 checks a Python reference, and compares both loop bounds with operand order

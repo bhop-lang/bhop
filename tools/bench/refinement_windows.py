@@ -58,7 +58,7 @@ def main():
     compare(args, WORK, variants(args.width), reference(args.width), 'energy', 300000)
 
 
-def compare(args, work, sources, expected, symbol, queries):
+def compare(args, work, sources, expected, symbol, queries, candidate='refined', controls=('plain', 'manual')):
     work.mkdir(exist_ok=True, parents=True)
     samples = {}
     for name, text in sources.items():
@@ -82,9 +82,9 @@ def compare(args, work, sources, expected, symbol, queries):
         mid = median(times)
         mad = median(abs(t - mid) for t in times)
         print(f'{name}: {mid / 1e6:.3f} ms (MAD {mad / 1e6:.3f}), {mid / queries:.2f} ns/query')
-    for base in ('plain', 'manual'):
-        delta = 1 - median(samples['refined']) / median(samples[base])
-        print(f'refined time reduction vs {base}: {delta:+.1%}')
+    for base in controls:
+        delta = 1 - median(samples[candidate]) / median(samples[base])
+        print(f'{candidate} time reduction vs {base}: {delta:+.1%}')
 
 
 if __name__ == '__main__':
