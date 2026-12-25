@@ -897,9 +897,16 @@ are small cache-resident examples, not throughput claims for arbitrary sizes.
 
 * `IntegerInterval.constrain` is shared by lexical flow and declared bounds.
   `OrderFact` means `lhs + gap <= rhs` for a nonnegative mathematical gap.
-  KIR spends slack on fresh temporaries; SSA follows up to eight links,
-  declining on missing evidence or overflow. The current SSA storage keeps
-  just one outgoing bound per value. This is not a general difference solver.
+  KIR spends slack on fresh temporaries; SSA keeps three distinct outgoing
+  targets per value in each dominator snapshot, preferring larger gaps then
+  lower target IDs. Equality supplies zero-gap edges in both directions.
+  Queries follow up to eight links with a queue of 24 paths. Overflow,
+  eviction and exhaustion can lose proofs; absence never proves a comparison.
+  Backward unsigned addition transfer requires full width and evidence of
+  non-wrap for the entire offset. This is not a general difference solver.
+  `test_order_finite_oracle` enumerates 729 graphs, checks the 178 satisfiable
+  ones in both insertion orders against three-rank models, and requires
+  retention of every direct edge in those graphs.
 * A header phi's identity does not make its value loop invariant. For upward
   induction, require a dominating limit definition or rematerialized literal,
   and prove entry ordering from endpoint separation, relationships or the
@@ -908,8 +915,8 @@ are small cache-resident examples, not throughput claims for arbitrary sizes.
   rather than reusing stale SSA names. Starting at the checked accumulator,
   follow product and load inputs and flatten modular full-width additions
   into one induction coefficient and up to two invariant terms per stream.
-  Require coefficient one, two unsigned byte loads, no other effects and
-  no escaping stale values. The latch step may be local or uniquely defined
+  Require coefficient one, two unsigned byte loads (one for a repeated
+  product operand), no other effects and no escaping stale values. The latch step may be local or uniquely defined
   at entry. Only redirect the proven preheader. A constant seed reduces the
   available sum capacity; a nonempty remainder runs the original scalar loop.
 * Limits: zero start, constant count and seed, a rotated body with a simple
@@ -966,6 +973,28 @@ Run `build/bhopc test pkg/compiler --filter rotated_guard` for the five-block
 SSA regression and `--filter checked_offset` for the evidence matrix. An
 unrelated entry expression cannot supply a zero offset. The affine pass now
 also accepts a uniquely defined step in the specific preheader it versions.
-The expanded `refinement_variants.py` has 22 variants including seeds 1 and
+The first expansion of `refinement_variants.py` had 22 variants including seeds 1 and
 2; `--expect-neon` remains a separate ARM64 codegen check, not a semantic
 requirement. The 13-case measurements above refer to the earlier suite.
+
+### Checked byte squares
+
+The 26-case suite adds four sum-of-squares controls. When both operands
+refer to one byte load, the affine reduction reuses its hoisted address.
+ARM64 uses one load stream and `UMULL`/`UMULL2` with identical source
+registers. The existing count, seed, exit and scalar tail checks still apply.
+An extra unused load blocks the rewrite. The Python oracle checks every
+scaled output and the checksum; separate runtime tests check the unscaled
+result at `u32.MAX`, a changed lane, a changed tail and overflow by one.
+
+Local ARM64 `--opt=3` medians in ms, seven alternating runs against
+`101931e` with `--baseline`, `--runs 7` and `--expect-neon`:
+
+| Bytes per row | Before | After | After codegen |
+| ---: | ---: | ---: | :--- |
+| 63 | 12.002 | 11.848 | scalar |
+| 64 | 15.396 | 1.096 | NEON |
+| 65 (seed 17) | 13.314 | 1.570 | NEON + tail |
+| 128 | 29.232 | 1.751 | NEON |
+
+These are repeated row-square workloads, not general matrix multiply gains.

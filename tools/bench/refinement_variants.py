@@ -10,7 +10,7 @@ WORK = Path('build/refinement-variants')
 SOURCE = Path(__file__).with_name('refinement_matmul.bhop').read_text()
 
 
-def matrix(n=64, seed=0, order='normal', guard='contract'):
+def matrix(n=64, seed=0, order='normal', guard='contract', square=False):
     size = n * 8
     code = SOURCE.replace('512', str(size)).replace('[8192]', f'[{16*size}]')
     code = code.replace('0..64 as', f'0..{n} as').replace('acc: u32 = 0', f'acc: u32 = {seed}')
@@ -18,6 +18,8 @@ def matrix(n=64, seed=0, order='normal', guard='contract'):
         offset = f'{n}*{axis}'
         index = f'k+{offset}' if order in ('both', axis) else f'{offset}+k'
         code = code.replace(f'64*{axis}+k', index)
+    if square:
+        code = code.replace(f'bt[{n}*c+k]', f'a[{n}*r+k]')
     if guard != 'contract':
         code = code.replace(f' where (self.len() == {size})', '')
         join = ' || ' if guard == 'combined' else ') { return; }\n    if ('
@@ -33,12 +35,14 @@ def matrix(n=64, seed=0, order='normal', guard='contract'):
     var total:'''.replace('SIZE', str(size)))
     a = [(13*i + i//64) % 256 for i in range(16*size)]
     b = [(17*i + i//16) % 256 for i in range(size)]
-    ref = [(seed + 8192 + sum(a[i+k]*b[j+k] for k in range(n))) >> 16
+    ref = [(seed + 8192 + sum(a[i+k]*(a[i+k] if square else b[j+k]) for k in range(n))) >> 16
            for i in range(0, len(a), n) for j in range(0, size, n)]
     return code, ref + [sum(ref)*512]
 
 
 def cases():
+    for n in (63, 64, 65, 128):
+        yield f'square-{n}', matrix(n, seed=17 if n == 65 else 0, square=True)
     yield 'original', matrix()
     for order in ('r', 'c', 'both'):
         yield 'commute-'+order, matrix(order=order)
@@ -93,7 +97,7 @@ def main():
             if args.asm or args.expect_neon:
                 vector = neon(programs[label])
                 print(f' NEON={vector}', end='')
-                if args.expect_neon and label == 'after' and vector != (name != '63'):
+                if args.expect_neon and label == 'after' and vector != (name not in ('63', 'square-63')):
                     failures.append(name)
         print()
     if failures:
