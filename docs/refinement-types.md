@@ -1,4 +1,4 @@
-# Experiment: checked integer intervals
+# Experiment: integer and slice refinements
 
 This is a design probe, not accepted syntax. The self-hosted compiler now
 implements a guarded subset (results below); the bootstrap compiler, normative
@@ -235,6 +235,31 @@ preserves at least the stronger alignment if overflow is ruled out.
 KIR checks alignment with a low-bit mask and signed nonzero with a comparison.
 The interprocedural SSA pass still proves only the enclosing interval; it
 does not assume divisibility or a hole in the middle of a range.
+
+## Minimum lengths on immutable slices
+
+```text
+type NonEmpty[T] = []T where (self.len() > 0);
+type Prefix[T] = NonEmpty[T] where (self.len() >= 3);
+fn head(xs: NonEmpty[i32]) i32 { return xs[0]; }
+fn sum(xs: Prefix[i32]) i32 { return xs[0] + xs[1] + xs[2]; }
+fn checked(xs: []i32) i32 { return head(xs as NonEmpty[i32]); }
+```
+
+Transparent immutable slice aliases accept `self.len() > N` and
+`self.len() >= N` with unsigned literals. Composition keeps the largest
+minimum. Fixed arrays and slices with sufficient minimum length and identical
+element types can be passed directly. An explicit narrowing cast checks the
+length and traps with `invalid-argument` on failure, even without indexing.
+Subslicing produces an ordinary slice. The usual parameter-only lifetime
+rules and slice ABI are unchanged.
+
+KIR guards the descriptor at entry and omits individual bounds checks for
+literal reads below the validated minimum on that same immutable parameter.
+Dynamic indices and `xs[3]` on `Prefix` still need a bounds proof. In an
+ARM64 `--opt=3` probe with a single `[3]i32` caller, the three loads in
+`sum` needed no length checks. A slice-parameter probe retained one entry
+comparison against 3. Integer addition overflow checks remained in both.
 
 ## Native code generation experiment
 
