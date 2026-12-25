@@ -523,11 +523,14 @@ fn dot(a: []u8 where (self.len() <= 65536 && self.len() % 64 == 0),
 ```
 
 An immutable slice parameter can combine literal length bounds, power-of-two
-divisibility and equality to one earlier immutable slice, in either order:
+divisibility and equalities to earlier immutable slices, in any order:
 `b: []u8 where (self.len() % 4 == 0 && a.len() == self.len() && self.len() <= 8)`.
 These are **preconditions**: failure traps at entry. Zero is a multiple of 64;
-the empty dot still returns zero. The checker intersects the earlier slice's
-known bounds with the new atoms and rejects empty intersections. KIR receives
+the empty dot still returns zero. A conjunction such as
+`self.len() == c.len() && a.len() == self.len()` merges both existing groups.
+The checker intersects their bounds and declared minima, rejects empty
+intersections, and assigns the aggregate interval to the earliest parameter.
+Every other member checks equality directly against that root. KIR receives
 the normalized interval and resolved local identity, not a predicate AST to
 interpret again. Scalar bounds and length equality require separate proofs
 before entry checks can be removed.
