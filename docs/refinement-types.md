@@ -434,8 +434,37 @@ that callers supply a proof. An ordinary function body checks the immutable
 `usize` against an earlier immutable slice on entry, even if it never reads
 the element. Failure traps with `invalid-argument`. The check permits KIR
 to omit per-read bounds checks only for the exact pair of parameter locals.
-Neither `ys[i]` nor `xs[i + 1]` inherits the slice proof. Mutable parameters
-and kernel contracts are unsupported. No general predicate expression runs.
+Neither an unrelated `ys[i]` nor `xs[i + 1]` inherits the slice proof. Mutable
+parameters and kernel contracts are unsupported. No general predicate expression runs.
+
+## Equal lengths and native SIMD
+
+```text
+pure fn dot(a: []u32, b: []u32 where (self.len() == a.len())) u32 {
+    var sum: u32 = 0;
+    for (i in 0..b.len()) { sum +%= a[i] *% b[i]; }
+    return sum;
+}
+```
+
+The callee checks equality once at entry, even for empty inputs. Immutable
+slice parameters share a length group only after that check. A direct `len()`
+upper bound in an ordinary forward half-open loop, or `i: usize where
+(self < a.len())`, licenses indexing any slice in the group. This proves
+nothing about pointer disjointness, alignment, or numeric overflow.
+
+The native dot matcher previously required a bounds branch between two
+loads. It also recognizes the single-block form with shared index scaling,
+unit stride and wrapping `u32` multiply and add. It uses the existing SIMD
+prefix and scalar tail, without a second-slice guard. Checked arithmetic and
+floating-point reductions do not gain permission to reassociate.
+
+Run `python3 tools/bench/refinement_dot.py --asm` after `make compiler`
+(omit `--asm` outside macOS ARM64). It varies the length from 4096 to 4159,
+checks a Python reference, and compares both loop bounds with operand order
+fixed. `scalar` uses the same contract with `@optimize(no_vectorize)`.
+The original two-block vectorizer can already accelerate some unrefined
+loops, so compare both directions before attributing a speedup to the type.
 
 ## Fixed storage and packet scans
 
