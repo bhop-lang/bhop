@@ -42,7 +42,8 @@ def cases():
     yield 'original', matrix()
     for order in ('r', 'c', 'both'):
         yield 'commute-'+order, matrix(order=order)
-    yield 'seed', matrix(seed=65537)
+    for seed in (1, 2, 3, 8, 63, 64, 255, 512, 8192, 65537):
+        yield f'seed-{seed}', matrix(seed=seed)
     for guard in ('separate', 'combined'):
         yield guard, matrix(guard=guard)
     for n in (63, 65, 96, 127, 128):

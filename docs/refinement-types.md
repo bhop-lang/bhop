@@ -946,3 +946,23 @@ smoke check, not a statistically significant cost estimate.
 For the next review, prioritize invalidation of SSA edge facts at joins,
 header limits changed on backedges, aliasing and live-outs after register
 coalescing, and the remaining positional dynamic reduction paths.
+
+### Conformance after the second review
+
+`make refinement-conformance` runs the experimental fixtures through the
+normal conformance runner at optimization levels 1 and 3. These are separate
+from the normative suite: the bootstrap compiler does not implement this
+syntax. `guard-domain` compares all 4,096 triples in `[0,16)^3` against a
+closed-form result. This source test does not guarantee a particular CFG.
+`byte-domain` checks every signed and unsigned byte value; `dot-boundaries`
+checks unscaled results for every length from 0 through 129. Static and
+runtime conversion cases distinguish diagnostics from required traps even
+when the final destination has an ordinary integer type.
+
+Run `build/bhopc test pkg/compiler --filter rotated_guard` for the five-block
+SSA regression and `--filter checked_offset` for the evidence matrix. An
+unrelated entry expression cannot supply a zero offset. The affine pass now
+also accepts a uniquely defined step in the specific preheader it versions.
+The expanded `refinement_variants.py` has 22 variants including seeds 1 and
+2; `--expect-neon` remains a separate ARM64 codegen check, not a semantic
+requirement. The 13-case measurements above refer to the earlier suite.
