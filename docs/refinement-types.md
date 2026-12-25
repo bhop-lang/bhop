@@ -491,7 +491,7 @@ runtime guard selects SIMD only for a zero accumulator and at most 66,051
 terms (`floor(u32.MAX / 255²)`). Each product fits `u16`; every partial
 sum is nonnegative and bounded by the maximum total, so widening `UMULL`
 and `UADALP` into `u32` lanes is exact. The vector prefix processes whole
-64-byte chunks. If the only live result is a directly returned accumulator,
+64-byte chunks. If only the accumulator survives into a supported return block,
 the guarded path uses the full trip count and skips the scalar loop when the
 residual is zero. Otherwise it reserves a scalar iteration for live-outs.
 This is a runtime remainder test, not a static divisibility requirement.
@@ -516,7 +516,7 @@ Immutable slice parameters accept conjunctions of literal length bounds and
 power-of-two divisibility checks. These are **preconditions**: failure traps
 at entry. Zero is a multiple of 64; the empty dot still returns zero.
 
-For direct-return checked NEON sums and byte dots, a bounded backward walk
+For checked NEON sums and byte dots with safe exits, a bounded backward walk
 from the loop preheader looks for a unique chain of at most 12 predecessor
 edges in functions of at most 128 blocks and registers. It checks the actual
 length register, zero start and seed, nonempty loop edge, upper limit and low
@@ -525,6 +525,32 @@ When proven, the compiler uses the full vector count without a scalar tail,
 extra overflow dispatch or zero-vector test. This is not a pointer alignment
 claim. Run `python3 tools/bench/refinement_chunks.py --asm` on macOS ARM64
 for dynamic, handwritten-validation and contract variants.
+
+### Checked integer postprocessing
+
+The final scalar iteration can also be skipped for a single return block
+with up to 32 modeled integer operations. Check every operand, including
+select alternatives and the return value. Reject reads of the induction
+variable or any loop temporary other than the accumulator. Unsupported
+operations, calls and additional branches retain the scalar last iteration.
+The epilogue itself is unchanged, including checked arithmetic. An exact
+length established by intersecting dominating bounds also proves low bits;
+this works when the zero seed is merged into the preheader.
+
+`python3 tools/bench/refinement_kernels.py --baseline build/bhopc-before-kernels --asm`
+compares identical sources against the compiler at `49baf74`. These are
+focused ARM64 kernels, not end-to-end model or image pipeline timings.
+Each run computes 1,048,576 outputs checked in aggregate against independent
+Python integer references. Medians (MAD), 31 interleaved pairs:
+
+| Kernel | Before, ms | After, ms | Checksum |
+|---|---:|---:|---:|
+| Rounded 8×8 tile average | 26.646 (0.252) | 2.326 (0.023) | 133693440 |
+| Unsigned 64-input dense layer with rounded rescale | 41.771 (0.113) | 3.414 (0.016) | 66684160 |
+
+Previously reserving one scalar iteration left 63 bytes, too few for even
+one 64-byte SIMD chunk. Both optimized bodies have zero scalar byte loads.
+Entry validation and checked rounding remain.
 
 ### Shared checked reduction queries
 
