@@ -528,11 +528,13 @@ for dynamic, handwritten-validation and contract variants.
 
 ### Checked integer postprocessing
 
-The final scalar iteration can also be skipped for a single return block
-with up to 32 modeled integer operations. Check every operand, including
-select alternatives and the return value. Reject reads of the induction
-variable or any loop temporary other than the accumulator. Unsupported
-operations, calls and additional branches retain the scalar last iteration.
+The final scalar iteration can also be skipped through a bounded continuation
+including checked conversions. Track possibly stale loop temporaries and the
+induction variable, killing each on definite overwrite and taking the union
+at joins. Check operands before writes, including select alternatives, runtime
+arguments and terminators. A stale read, unsupported call or implicit operation,
+or exceeding 256 blocks or 256 visited instructions and terminators keeps
+the scalar last iteration.
 The epilogue itself is unchanged, including checked arithmetic. An exact
 length established by intersecting dominating bounds also proves low bits;
 this works when the zero seed is merged into the preheader.
@@ -845,3 +847,34 @@ In 31 interleaved ARM64 trials the heap medians (MAD) were 10.823 (0.050) ms
 before, 11.481 (0.050) ms with element facts alone, and 7.798 (0.057) ms
 with LICM, a 27.9% time reduction vs baseline. The stack control was flat
 at 7.490, 7.473 and 7.477 ms. All variants returned 880803840.
+
+### Image and inference workloads
+
+Save the compiler at `02bec6b` as `build/bhopc-before-vision`, then run
+`python3 tools/bench/refinement_vision.py --baseline build/bhopc-before-vision --asm`.
+Identical checked sources, ARM64 native `--opt=3`, 31 interleaved pairs.
+Times include the full output checksum walk, but not data generation. Each
+variant must match an independent Python integer reference on every trial.
+
+| Workload | Before ms (MAD) | After ms (MAD) | Time saved |
+|---|---:|---:|---:|
+| Interleaved RGB888 to grayscale | 14.790 (0.043) | 10.944 (0.044) | 26.0% |
+| Five-tap binomial convolution | 16.046 (0.050) | 11.569 (0.054) | 27.9% |
+| 32×32 tile histogram equalization | 12.952 (0.061) | 12.476 (0.064) | 3.7% |
+| 8×64 by 64×8, pretransposed weights | 20.631 (0.064) | 1.237 (0.010) | 94.0% |
+| Two unsigned layers, 64 → 64 → 8 | 95.168 (0.258) | 7.180 (0.041) | 92.5% |
+
+RGB and convolution remain scalar. The range pass proves nonwrapping u32
+arithmetic, retaining width for later consumers. The dot matcher independently
+rechecks the product bound from its loads even when the multiply has already
+lost its overflow check. Histogram updates reuse a nearby computed address
+when single-definition bases designate the same frame slot and the offset
+is identical. No counter bound or general mutation invariant is assumed.
+
+For nested byte dots, match two unit-stride streams with invariant offsets,
+full-width address additions, zero seed/start and a constant whole-chunk
+count within the checked sum limit. Only redirect the proven preheader edge.
+The existing NEON emitter computes the result. The two-layer kernel benefits
+from following checked narrowing branches, not general model specialization.
+The destination bounds checks and postprocessing checks still apply. These
+are small cache-resident examples, not throughput claims for arbitrary sizes.
