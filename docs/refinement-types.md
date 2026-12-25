@@ -522,9 +522,15 @@ fn dot(a: []u8 where (self.len() <= 65536 && self.len() % 64 == 0),
 }
 ```
 
-Immutable slice parameters accept conjunctions of literal length bounds and
-power-of-two divisibility checks. These are **preconditions**: failure traps
-at entry. Zero is a multiple of 64; the empty dot still returns zero.
+An immutable slice parameter can combine literal length bounds, power-of-two
+divisibility and equality to one earlier immutable slice, in either order:
+`b: []u8 where (self.len() % 4 == 0 && a.len() == self.len() && self.len() <= 8)`.
+These are **preconditions**: failure traps at entry. Zero is a multiple of 64;
+the empty dot still returns zero. The checker intersects the earlier slice's
+known bounds with the new atoms and rejects empty intersections. KIR receives
+the normalized interval and resolved local identity, not a predicate AST to
+interpret again. Scalar bounds and length equality require separate proofs
+before entry checks can be removed.
 
 For checked NEON sums and byte dots with safe exits, a bounded backward walk
 from the loop preheader looks for a unique chain of at most 12 predecessor
@@ -881,10 +887,62 @@ lost its overflow check. Histogram updates reuse a nearby computed address
 when single-definition bases designate the same frame slot and the offset
 is identical. No counter bound or general mutation invariant is assumed.
 
-For nested byte dots, match two unit-stride streams with invariant offsets,
-full-width address additions, zero seed/start and a constant whole-chunk
-count within the checked sum limit. Only redirect the proven preheader edge.
-The existing NEON emitter computes the result. The two-layer kernel benefits
-from following checked narrowing branches, not general model specialization.
 The destination bounds checks and postprocessing checks still apply. These
 are small cache-resident examples, not throughput claims for arbitrary sizes.
+
+### Review checkpoint: fact boundaries and affine loops
+
+* `IntegerInterval.constrain` is shared by lexical flow and declared bounds.
+  `OrderFact` means `lhs + gap <= rhs` for a nonnegative mathematical gap.
+  KIR spends slack on fresh temporaries; SSA follows up to eight links,
+  declining on missing evidence or overflow. The current SSA storage keeps
+  just one outgoing bound per value. This is not a general difference solver.
+* A header phi's identity does not make its value loop invariant. For upward
+  induction, require a dominating limit definition or rematerialized literal,
+  and prove entry ordering from endpoint separation, relationships or the
+  entering edge. Comparing two upper endpoints alone is insufficient.
+* After SSA destruction, `lir_affine_dot.bhop` reconstructs local definitions
+  rather than reusing stale SSA names. Starting at the checked accumulator,
+  follow product and load inputs and flatten modular full-width additions
+  into one induction coefficient and up to two invariant terms per stream.
+  Require coefficient one, two unsigned byte loads, no other effects and
+  no escaping stale values. The latch step may be local or uniquely defined
+  at entry. Only redirect the proven preheader. A constant seed reduces the
+  available sum capacity; a nonempty remainder runs the original scalar loop.
+* Limits: zero start, constant count and seed, a rotated body with a simple
+  latch, at most 24 body instructions, 8 address visits per stream, 256
+  blocks and a 256-unit continuation walk. Unknowns decline this transform.
+  Dynamic dot and other SIMD passes still have separate recognition logic.
+  This is not a general SSA vectorizer or a proof of all construction paths.
+
+Run `python3 tools/bench/refinement_variants.py --opt 1` and repeat with
+`--opt 3`. For macOS ARM64 with `llvm-objdump`, add `--asm` for observation
+or `--expect-neon` for a separate codegen gate. The Python oracle checks
+all 1,024 outputs outside the timer and the timed checksum on every run.
+The probe uses a 16-bit rescale shift to keep longer dots in byte range.
+
+Local ARM64 medians in ms, alternating 11 runs with `--baseline` pointing
+at a compiler built from `338ccc1` and the new compiler from `a07708e`:
+
+| Variant | Before | After |
+|---|---:|---:|
+| Original ordering | 1.417 | 1.355 |
+| Both indices commuted | 15.417 | 1.226 |
+| Seed 65537 | 15.285 | 1.487 |
+| Separate guards | 1.404 | 1.341 |
+| Combined guard | 15.234 | 1.228 |
+| 63 terms (scalar control) | 14.453 | 14.440 |
+| 65 terms | 15.008 | 1.726 |
+| 96 terms | 22.751 | 8.493 |
+| 127 terms | 31.050 | 15.228 |
+| 128 terms | 1.938 | 1.974 |
+| 97, commuted, seeded, combined guard | 23.136 | 8.808 |
+
+NEON appeared in 3 of 13 variants before and 12 of 13 after. The 63-term
+case stays scalar. A single optimized compiler-object rebuild on the same
+sources took 6.47 vs 6.49 s and 744 vs 736 MiB peak RSS; treat this as a
+smoke check, not a statistically significant cost estimate.
+
+For the next review, prioritize invalidation of SSA edge facts at joins,
+header limits changed on backedges, aliasing and live-outs after register
+coalescing, and the remaining positional dynamic reduction paths.

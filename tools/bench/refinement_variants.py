@@ -63,20 +63,40 @@ def main():
     parser.add_argument('--runs', type=int, default=1)
     parser.add_argument('--asm', action='store_true')
     parser.add_argument('--opt', type=int, default=3)
+    parser.add_argument('--baseline', help='alternate runs with a previous compiler')
+    parser.add_argument('--expect-neon', action='store_true', help='enforce ARM64 opt=3 codegen expectations')
     args = parser.parse_args()
+    if args.runs < 1 or (args.expect_neon and args.opt != 3):
+        parser.error('need positive runs and --opt=3 for --expect-neon')
     WORK.mkdir(parents=True, exist_ok=True)
+    compilers = {'after': args.compiler}
+    if args.baseline:
+        compilers['before'] = args.baseline
+    failures = []
     for name, (source, expected) in cases():
-        exe = WORK / name
-        src = exe.with_suffix('.bhop')
+        src = WORK / f'{name}.bhop'
         src.write_text(source)
-        subprocess.run([args.compiler, 'build', f'--opt={args.opt}', '-o', exe, src], check=True)
-        times = []
-        for _ in range(args.runs):
-            *actual, elapsed = map(int, subprocess.check_output([exe]).split())
-            if actual != expected:
-                raise ValueError(f'{name}: matrix output or checksum mismatch')
-            times.append(elapsed)
-        print(name, 'ok', f'{median(times)/1e6:.3f} ms', f'NEON={neon(exe)}' if args.asm else '')
+        programs = {label: WORK / f'{name}-{label}' for label in compilers}
+        samples = {label: [] for label in compilers}
+        for label, exe in programs.items():
+            subprocess.run([compilers[label], 'build', f'--opt={args.opt}', '-o', exe, src], check=True)
+        for i in range(args.runs):
+            for label in (reversed(programs) if i % 2 else programs):
+                *actual, elapsed = map(int, subprocess.check_output([programs[label]]).split())
+                if actual != expected:
+                    raise ValueError(f'{name} {label}: matrix output or checksum mismatch')
+                samples[label].append(elapsed)
+        print(name, 'ok', end='')
+        for label in reversed(programs):
+            print(f'  {label}: {median(samples[label])/1e6:.3f} ms', end='')
+            if args.asm or args.expect_neon:
+                vector = neon(programs[label])
+                print(f' NEON={vector}', end='')
+                if args.expect_neon and label == 'after' and vector != (name != '63'):
+                    failures.append(name)
+        print()
+    if failures:
+        raise SystemExit(f'codegen expectation failed: {failures}')
 
 
 if __name__ == '__main__':
