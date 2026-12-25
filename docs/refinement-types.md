@@ -1,7 +1,8 @@
 # Experiment: checked nominal integer intervals
 
-This is a design probe, not accepted syntax. No changes to either compiler,
-the normative grammar or the proof library's default imports. Start with one
+This is a design probe, not accepted syntax. The self-hosted compiler now
+implements a guarded subset (results below); the bootstrap compiler, normative
+grammar and proof library's default imports are unchanged. Start with one
 use case: validate a port once and carry it through ordinary calls and tasks.
 
 ```text
@@ -115,3 +116,59 @@ are worth a separate spelling. Then specify paired acceptance/rejection cases
 for both compilers (including raw casts, generic zero creation, aliasing and
 cross-module bounds changes), prove normalization agrees with predicate
 execution, and benchmark clean and incremental builds against the baseline.
+
+## Native code generation experiment
+
+The self-hosted prototype accepts `type Node = distinct usize where (self < 96);`
+with positive literal limits through 2147483647. Unlike the proposed final
+API it uses trapping `as` casts, not a generated optional constructor.
+It lowers same-representation packing and projection to ordinary KIR
+comparisons with a panic edge. No changes to LIR or arithmetic operators.
+**This is not yet a sealed invariant**: distinct literals, constant evaluation,
+operators and generic facilities have not been audited. Consequently a tag
+alone never authorizes unchecked access. The Lean probe does not verify this
+compiler implementation.
+
+Reproduce on macOS ARM64 (omit `--asm` without llvm-objdump or on other targets):
+
+```sh
+make -j4 compiler
+build/bhopc test tools/bench/refinement_tests --opt=1
+build/bhopc test tools/bench/refinement_tests --opt=3
+python3 tools/bench/refinements.py --asm --builds 9 --runs 61
+```
+
+The runner derives four variants from `tools/bench/styles/algorithms/functional.bhop`.
+It leaves the suite source untouched. Plain is unmodified. Manual asserts the
+bounds. Local packs and immediately projects the inputs of `cost`. Signature
+passes `Node` arguments across the call boundary. Both refined variants use
+an identical local `Split` in the matrix-chain closure (`k < j <= 111`).
+The generated inputs, executables and listings are in `build/refinement-bench/`.
+
+Observed native `--opt=3` medians in ms, randomized interleaved order after
+warm-up, 9 uncached builds including linking and 61 algorithm timings from the
+benchmark itself. Every result checked (160, 70136, 348790 respectively).
+
+| Work | Plain | Manual | Local | Signature |
+|---|---:|---:|---:|---:|
+| Build | 116.449 | 116.822 | 117.378 | 116.523 |
+| Held–Karp | 1.665 | 1.659 | 1.671 | 2.378 |
+| Floyd–Warshall | 0.855 | 0.854 | 0.851 | 0.887 |
+| Matrix chain | 0.516 | 0.497 | 0.497 | 0.496 |
+
+Static ARM64 counts through the first return, not dynamic instruction counts:
+
+* `cost`: 39 → 31 instructions. Four multiply and two add overflow branches
+  become two input guards. For indices through 95 the largest intermediate
+  before `% 97` is `95*43 + 95*79 + 95*95*13 = 128915`.
+* Matrix-chain callback: 44 → 42 instructions. Four index panic call sites
+  become two (i and j remain); one split guard replaces two bounds checks.
+  Total conditional branches drop from seven to six. Arithmetic checks remain.
+* Manual and refined forms achieve the same counts. This shows reuse of the
+  existing optimizer, not a speed advantage over explicit guards. Small timing
+  differences are noisy, especially for sub-millisecond workloads. Build times
+  compare input variants under the same compiler, not compiler versions.
+* The signature variant repeats validation in the Held–Karp caller and callee.
+  Better assembly in `cost` alone does not mean a faster program. Before using
+  incoming parameter facts directly, seal all safe construction paths and
+  establish preservation across calls. Keep the defensive guards until then.
