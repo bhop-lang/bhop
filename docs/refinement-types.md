@@ -1,4 +1,4 @@
-# Experiment: checked nominal integer intervals
+# Experiment: checked integer intervals
 
 This is a design probe, not accepted syntax. The self-hosted compiler now
 implements a guarded subset (results below); the bootstrap compiler, normative
@@ -7,7 +7,7 @@ use case: validate a port once and carry it through ordinary calls and tasks.
 
 ```text
 type Port = distinct u16 where (self > 0);
-type Percent = distinct u8 where (self >= 0 && self <= 100);
+type Percent = u8 where (self >= 0 && self <= 100);
 
 fn parse_port(raw: u16) ?Port { return Port.check(raw); }
 fn number(port: Port) u16 { return port as u16; }
@@ -18,20 +18,20 @@ fn number(port: Port) u16 { return port as u16; }
 Add a third alternative to `type_declaration` in Appendix A.2:
 
 ```text
-| "type" IDENT "=" "distinct" IDENT "where" "(" expr ")" ";"
+| "type" IDENT "=" "distinct"? IDENT "where" "(" expr ")" ";"
 ```
 
 `where` is contextual only after the single base name in this production.
 The real parser must check its spelling there. Like `tools/grammar/check.py`,
 the probe treats it as IDENT even there. Keep `where` usable as a name.
 There is no new expression precedence or type suffix at use sites. Accept
-only builtin fixed-width integer bases after resolution, not type parameters,
+only builtin integer bases after resolution, not type parameters,
 other distinct types or paths. No inferred anonymous predicates in signatures.
 
 Why not append an optional `where` to `distinct type`? In the full grammar
 that adds IDENT to the follow set of `type`. After `fn()` it could be the
 return type or the suffix. The probe reports 15 conflicting actions. The
-single-name alternative instead grows the baseline from 3385 to 3391 states
+single-name alternative instead grows the baseline from 3385 to 3397 states
 with no conflicts. This measures grammar compatibility, not compiler speed.
 If general bases become necessary, try a delimited base before reserving a word.
 
@@ -47,9 +47,10 @@ If general bases become necessary, try a delimited base before reserving a word.
   even if their normalized intervals agree.
 * `R.check(B) -> ?R` is a reserved generated static method, evaluating its input
   once. Return null on failure. Fold constant calls without changing their type
-  or failure behavior. No contextual literals, implicit narrowing, direct
-  `as R`, unchecked generic numeric construction or inherited numeric operators.
-  Project by value via `as B`; arithmetic on B requires a fresh check to repack.
+  or failure behavior. Allow contextual integer literals that fit; no implicit
+  narrowing of computed values. Arithmetic on a transparent refinement widens
+  the inputs by value and returns the base type. A fresh check is needed to
+  repack. A nominal refinement requires an explicit `as B` to project.
   This is a restricted declaration form, **not** ordinary `distinct` plus a
   linter (compare §§3, 5). A rejected `Port.check(0)` yields null, not a trap.
 * Respect the zero-value rules (§§4, 5, 7): `R` has a zero iff the normalized
@@ -111,19 +112,41 @@ make lean
 (cd formal/lean && lake build BunnyHopper.Refinement)
 ```
 
-Before implementing: decide whether the restrictions on ordinary `distinct`
-are worth a separate spelling. Then specify paired acceptance/rejection cases
+Before release, specify paired acceptance/rejection cases
 for both compilers (including raw casts, generic zero creation, aliasing and
 cross-module bounds changes), prove normalization agrees with predicate
 execution, and benchmark clean and incremental builds against the baseline.
 
+## Transparent values vs nominal identity
+
+```text
+type Node = usize where (self < 96);
+type Split = usize where (self < 111);
+fn cost(i: Node, j: Node) i32 {
+    return (1 + (i * 43 + j * 79 + i * j * 13) % 97) as i32;
+}
+```
+
+`where` alone allows widening to the base scalar. `distinct` opts out of
+implicit widening. An inferred binding keeps its refined type. In numeric
+operators, widen before giving the other operand a contextual type: `i < 100`
+compares two usize values, not an impossible Node literal. `i + j` is usize,
+not Node. `table[i]`, typed local bindings, ordinary assignments, returns and
+direct by-value arguments also accept transparent values. The checker marks
+these individual reads for guarded projection. It does not recursively widen
+containers or storage. `mut usize` cannot take a Node place. `i += 1` is
+rejected; explicitly check `i = (i + 1) as Node` instead. These are local
+rules for the prototype, not a general subtyping relation. The old nominal
+`distinct usize where ...` retains its existing distinct operators and the
+extra defensive projection check; sealing that form is still outstanding.
+
 ## Native code generation experiment
 
-The self-hosted prototype accepts `type Node = distinct usize where (self < 96);`
+The self-hosted prototype accepts `type Node = usize where (self < 96);`
 with positive literal limits through 2147483647. Unlike the proposed final
 API it uses trapping `as` casts, not a generated optional constructor.
 It lowers same-representation packing and projection to ordinary KIR
-comparisons with a panic edge. No changes to LIR or arithmetic operators.
+comparisons with a panic edge. No changes to LIR or machine arithmetic.
 **This is not yet a sealed invariant**: distinct literals, constant evaluation,
 operators and generic facilities have not been audited. Consequently a tag
 alone never authorizes unchecked access. The Lean probe does not verify this
@@ -145,7 +168,7 @@ passes `Node` arguments across the call boundary. Both refined variants use
 an identical local `Split` in the matrix-chain closure (`k < j <= 111`).
 The generated inputs, executables and listings are in `build/refinement-bench/`.
 
-Observed native `--opt=3` medians in ms, randomized interleaved order after
+Original explicit-projection experiment (commit `55538ef`): native `--opt=3` medians in ms, randomized interleaved order after
 warm-up, 9 uncached builds including linking and 61 algorithm timings from the
 benchmark itself. Every result checked (160, 70136, 348790 respectively).
 
@@ -172,3 +195,8 @@ Static ARM64 counts through the first return, not dynamic instruction counts:
   Better assembly in `cost` alone does not mean a faster program. Before using
   incoming parameter facts directly, seal all safe construction paths and
   establish preservation across calls. Keep the defensive guards until then.
+
+Cast-free rerun (5 builds, 41 timings per variant): the same fast-path counts
+as above. Plain vs signature medians in ms: Held–Karp 1.661 vs 2.364,
+Floyd–Warshall 0.852 vs 0.888, matrix chain 0.513 vs 0.498. Implicit widening
+removes source casts, not the defensive checks across the function boundary.

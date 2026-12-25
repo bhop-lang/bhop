@@ -22,16 +22,16 @@ def main():
     broad = build('"distinct" type ( "where" "(" expr ")" )? ";"')
     _, rejected = broad.actions()
     print(f'General type suffix: {len(rejected)} conflicting actions')
-    t = build(old + ' | "type" IDENT "=" "distinct" IDENT "where" "(" expr ")" ";"')
+    t = build(old + ' | "type" IDENT "=" "distinct"? IDENT "where" "(" expr ")" ";"')
     table, conflicts = t.actions()
     if conflicts:
         raise SystemExit(f'LALR conflicts: {conflicts[:5]}')
     check.goto = [{s: d for s, d in row.items() if s in t.nts} for row in t.trans]
     for src in ('type Port = distinct u16 where (self > 0);',
-                'type Percent = distinct u8 where (self >= 0 && self <= 100);',
+                'type Percent = u8 where (self >= 0 && self <= 100);',
                 'type where = distinct i32;', 'fn where(x: Port) Port { return x; }'):
         check.parse(src, table, t.prods, reserved)
-    for src in ('type Bad = u16 where (self > 0);',
+    for src in ('type Bad = []u16 where (self > 0);',
                 'type Bad = distinct u16 where ();',
                 'type Bad = distinct u16 where self > 0;',
                 'fn f(x: u8 where (self > 0)) {}'):

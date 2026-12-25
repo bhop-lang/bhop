@@ -29,7 +29,7 @@ def variant(source, mode):
         head = start + '\n    assert(i < 96); assert(j < 96);\n   '
         check = 'assert(k < 111); let s = k;'
     else:
-        head = 'type Node = distinct usize where (self < 96);\n'
+        head = 'type Node = usize where (self < 96);\n'
         if mode == 'signature':
             for args in ('i, j', '0, j + 1', 'k + 1, j + 1', 'j + 1, 0'):
                 call = f'cost({args})'
@@ -37,18 +37,15 @@ def variant(source, mode):
                     raise ValueError(f'expected one {call}')
                 a, b = args.split(', ')
                 source = source.replace(call, f'cost(({a}) as Node, ({b}) as Node)')
-            head += '''fn cost(a: Node, b: Node) i32 {
-    let i = a as usize;
-    let j = b as usize;
-   '''
+            head += '''fn cost(i: Node, j: Node) i32 {'''
         else:
             head += '''fn cost(a: usize, b: usize) i32 {
-    let i = (a as Node) as usize;
-    let j = (b as Node) as usize;
+    let i = a as Node;
+    let j = b as Node;
    '''
         source = source.replace('fn matrix_chain()',
-                                'type Split = distinct usize where (self < 111);\nfn matrix_chain()')
-        check = 'let s = (k as Split) as usize;'
+                                'type Split = usize where (self < 111);\nfn matrix_chain()')
+        check = 'let s = k as Split;'
     return source.replace(start, head).replace(split, '''fn(low, k) {
                 %s
                 return math.min[i32](low, costs[i][s] + costs[s + 1][j] + scale * dims[s + 1]);
