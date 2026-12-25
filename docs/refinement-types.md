@@ -181,19 +181,37 @@ fn example() {
         draft.lo = 20;
         draft.hi = 30;
     }
-    let pair = x as Interval;
-    assert(pair.lo == 20 && pair.hi == 30);
+    assert(x.lo == 20 && x.hi == 30);
 }
 ```
 
-This first implementation accepts one of `<`, `<=`, `>`, `>=`, `==`, `!=`
-between distinct fields of identical integer type. The base must be a local,
+Use up to 16 comparisons joined by `&&`. Each compares a field with a
+second field of identical type or a fitting integer literal on the right,
+using `<`, `<=`, `>`, `>=`, `==` or `!=`. The base must be a local,
 non-generic, unpacked struct containing only integers through 64 bits, with
 no field defaults or custom drop. Field names resolve after signature
-collection; the declaration may precede the struct. Use explicit `as` in
-both directions. Neither the alias literal nor direct field access is
-supported; project a checked base copy for reads. The all-zero representation
-is unavailable to `take` and array defaults for `<`, `>` and `!=`.
+collection; the declaration may precede the struct. Use `as` to convert in
+either direction, not an alias literal. Direct field reads obey visibility;
+assignment and mutable arguments require the base draft. `take` and array
+defaults require every clause to accept the all-zero representation.
+
+```text
+struct Window { lo: usize; hi: usize; }
+type Checked = Window where (self.lo <= self.hi && self.hi <= 1024);
+```
+
+KIR checks immutable input parameters at entry. For a direct field of that
+same parameter, the compiler propagates inclusive `usize` upper bounds along
+left-to-right `<`, `<=` and `==` comparisons for at most one pass per clause.
+Thus both endpoints index `[1025]u64` without further checks, but neither
+is proven safe for `[1024]u64`. This does not trust mutable parameters,
+relate separate objects or infer facts from arbitrary boolean code.
+
+Run `python3 tools/bench/refinement_windows.py --asm --width 256` after
+`make compiler` (omit `--asm` outside macOS ARM64). The benchmark queries
+32 rows of prefix sums, includes construction in the timed loop, verifies
+checksums independently and saves each variant under `build/refinement-windows`.
+Compare `--width 1024` for a larger working set.
 
 The native path checks packing, projection and draft entry defensively, then
 checks the final draft after cleanup and before writeback. An ARM64 probe
