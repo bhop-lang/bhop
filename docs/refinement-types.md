@@ -184,6 +184,37 @@ implicit zero construction, including `take` and zero-filled arrays.
 The external Lean results `intersect_valid`, `intersect_empty`, and `widen`
 are about mathematical intervals, not a verification of compiler lowering.
 
+## Flow-sensitive integer facts
+
+```text
+type Digit = u8 where (self < 10);
+type Sum = u8 where (self <= 18);
+fn digit_or_zero(x: u8) Digit {
+    if (x >= 10) { return 0; }
+    return x;
+}
+fn add(a: Digit, b: Digit) Sum {
+    let total = a + b;
+    return total;
+}
+```
+
+The checker tracks facts separately from expression types. `total` remains
+`u8`; its inferred interval is `[0, 18]`. Scalar value contexts can use this
+fact without a cast. The same rules apply at every optimization level.
+
+Immutable local comparisons against integer literals refine the appropriate
+`if` arms and short-circuit operands. When only one arm continues, its guard
+holds for subsequent statements in the block. The checker does not carry
+branch-local facts across a two-way join, infer facts about mutable places,
+or represent disjoint intervals. `!=` can exclude an endpoint, not a hole.
+
+Arithmetic covers `+`, `-`, `*` and division by a positive singleton. Each
+intermediate must fit its base; unsupported operations or analysis depth
+beyond 32 do not establish a narrower interval. KIR retains defensive checks
+for inferred conversions, subject to the same native range optimization as
+explicit casts. A refined return is not an interprocedural optimizer proof.
+
 ## Native code generation experiment
 
 The self-hosted prototype accepts `type Node = usize where (self < 96);`
