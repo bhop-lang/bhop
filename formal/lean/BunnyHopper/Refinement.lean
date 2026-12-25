@@ -22,7 +22,7 @@ theorem check_iff {r n m} : check r n = some m ↔ n = m ∧ Valid r n := by
   split <;> simp_all <;> omega
 
 -- Composition on inclusive mathematical endpoints. The compiler uses a
--- half-open unsigned representation; this is not a proof of its encoding.
+-- base-aware integer representation; this is not a proof of its encoding.
 def intersect (a b : Range) : Option Range :=
   if h : max a.lo b.lo ≤ min a.hi b.hi then
     some ⟨max a.lo b.lo, min a.hi b.hi, h⟩

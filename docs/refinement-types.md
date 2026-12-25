@@ -156,8 +156,23 @@ fn narrow(p: Positive) Percentage { return p as Percentage; }
 The prototype intersects each declaration with its transparent base. `UserPort`
 is `[1024, 65536)` and `Percentage` is `[1, 101)`. A missing upper bound
 includes `usize.MAX`. Empty intersections are errors. Comparisons `<`, `<=`,
-`>`, `>=`, `==` take `self` on the left and a literal in `0..=2147483647`
-on the right; combine them with `&&`. Each value still occupies one `usize`.
+`>`, `>=`, `==` take `self` on the left and an optionally negated integer
+literal (magnitude through `u64.MAX`) on the right; combine them with `&&`.
+
+The integer domain covers `i8`–`i64`, `u8`–`u64`, `isize` and `usize`.
+The target determines pointer width. Each refined value retains its base layout.
+
+```text
+type Temperature = i16 where (self >= -40 && self <= 125);
+type Freezing = Temperature where (self <= 0);
+type Level = u8 where (self <= 100);
+```
+
+Internally, inclusive `i128` endpoints allow strict comparisons at either
+64-bit extreme without overflow. Intersect with the base domain before
+checking emptiness. Containment and checked refinement casts require the
+same base; a numeric conversion is a separate operation. `i128` and `u128`
+bases need wider endpoint handling and are not supported yet.
 
 Implicit scalar widening uses interval containment, even across independent
 transparent declarations. It does not widen mutable storage, containers, or
