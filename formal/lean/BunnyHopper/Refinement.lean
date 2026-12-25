@@ -21,6 +21,41 @@ theorem check_iff {r n m} : check r n = some m ↔ n = m ∧ Valid r n := by
   unfold check Valid
   split <;> simp_all <;> omega
 
+-- Composition on inclusive mathematical endpoints. The compiler uses a
+-- half-open unsigned representation; this is not a proof of its encoding.
+def intersect (a b : Range) : Option Range :=
+  if h : max a.lo b.lo ≤ min a.hi b.hi then
+    some ⟨max a.lo b.lo, min a.hi b.hi, h⟩
+  else none
+
+theorem intersect_valid {a b c : Range} (h : intersect a b = some c) (n : Int) :
+    Valid c n ↔ Valid a n ∧ Valid b n := by
+  unfold intersect at h
+  split at h
+  · cases h
+    simp only [Valid]
+    omega
+  · contradiction
+
+theorem intersect_empty (a b : Range) :
+    intersect a b = none ↔ ¬ ∃ n, Valid a n ∧ Valid b n := by
+  unfold intersect Valid
+  split
+  · rename_i h
+    have witness : ∃ n, (a.lo ≤ n ∧ n ≤ a.hi) ∧ b.lo ≤ n ∧ n ≤ b.hi := by
+      exact ⟨max a.lo b.lo, by omega⟩
+    simp [witness]
+  · constructor
+    · rintro _ ⟨n, hn⟩
+      omega
+    · intro _
+      rfl
+
+theorem widen {a b : Range} {n : Int} (lo : b.lo ≤ a.lo) (hi : a.hi ≤ b.hi)
+    (h : Valid a n) : Valid b n := by
+  unfold Valid at *
+  omega
+
 -- Given a fixed declaration table, model a fresh nominal id over u16.
 def tag (id : Nat) : Ty := .named id (.prim .u16)
 

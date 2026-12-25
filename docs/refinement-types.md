@@ -140,10 +140,39 @@ rules for the prototype, not a general subtyping relation. The old nominal
 `distinct usize where ...` retains its existing distinct operators and the
 extra defensive projection check; sealing that form is still outstanding.
 
+## Composing transparent refinements
+
+```text
+type Port = usize where (self < 65536);
+type PrivilegedPort = Port where (self < 1024);
+type UserPort = Port where (self >= 1024);
+type Positive = usize where (self > 0);
+type Percentage = Positive where (self <= 100);
+
+fn widen(p: Percentage) Positive { return p; }
+fn narrow(p: Positive) Percentage { return p as Percentage; }
+```
+
+The prototype intersects each declaration with its transparent base. `UserPort`
+is `[1024, 65536)` and `Percentage` is `[1, 101)`. A missing upper bound
+includes `usize.MAX`. Empty intersections are errors. Comparisons `<`, `<=`,
+`>`, `>=`, `==` take `self` on the left and a literal in `0..=2147483647`
+on the right; combine them with `&&`. Each value still occupies one `usize`.
+
+Implicit scalar widening uses interval containment, even across independent
+transparent declarations. It does not widen mutable storage, containers, or
+nominal `distinct` values. A nominal type cannot serve as a transparent base.
+Narrowing uses a trapping cast. The guard checks the intersection of source
+and destination once, not every ancestor. A nonzero lower bound rules out
+implicit zero construction, including `take` and zero-filled arrays.
+
+The external Lean results `intersect_valid`, `intersect_empty`, and `widen`
+are about mathematical intervals, not a verification of compiler lowering.
+
 ## Native code generation experiment
 
 The self-hosted prototype accepts `type Node = usize where (self < 96);`
-with positive literal limits through 2147483647. Unlike the proposed final
+and the compositions above. Unlike the proposed final
 API it uses trapping `as` casts, not a generated optional constructor.
 Packing and projection lower to ordinary KIR comparisons with a panic edge.
 Contextual integer expressions must fit the declared limit, including folded
@@ -156,7 +185,8 @@ The advanced host pipeline can discharge a projection guard without assuming
 that every possible producer of the type is trustworthy. After pruning and
 before parallel optimization, it checks direct callers in temporary SSA.
 For each transparent by-value parameter, the actual argument register must
-have a nonempty interval contained in `[0, limit)` at that call. The pass
+have a nonempty interval contained in the parameter interval at that call.
+Lower-only facts use unsigned bounds rather than assuming a signed maximum. The pass
 starts with **no** incoming assumptions, including on recursive edges.
 
 Every reference must be accounted for. Roots, address escapes, static
