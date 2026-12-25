@@ -207,13 +207,34 @@ Immutable local comparisons against integer literals refine the appropriate
 `if` arms and short-circuit operands. When only one arm continues, its guard
 holds for subsequent statements in the block. The checker does not carry
 branch-local facts across a two-way join, infer facts about mutable places,
-or represent disjoint intervals. `!=` can exclude an endpoint, not a hole.
+or represent arbitrary disjoint intervals. `!=` can exclude an endpoint or zero.
 
 Arithmetic covers `+`, `-`, `*` and division by a positive singleton. Each
 intermediate must fit its base; unsupported operations or analysis depth
 beyond 32 do not establish a narrower interval. KIR retains defensive checks
 for inferred conversions, subject to the same native range optimization as
 explicit casts. A refined return is not an interprocedural optimizer proof.
+
+## Nonzero and alignment facts
+
+```text
+type NonZero = i32 where (self != 0);
+type Even = i32 where (self % 2 == 0);
+type Aligned = usize where (self % 16 == 0);
+type Block = Aligned where (self != 0 && self <= 4096);
+```
+
+The supported modulo test is `self % N == 0` for a positive power-of-two
+literal representable in the base. The checker combines alignments by taking
+the stricter mask and rounds interval endpoints inward to actual multiples.
+Zero can be excluded even inside a signed range. Contradictions fail during
+declaration checking. The same facts can come from an immutable branch
+condition. Addition and subtraction preserve the common alignment; a product
+preserves at least the stronger alignment if overflow is ruled out.
+
+KIR checks alignment with a low-bit mask and signed nonzero with a comparison.
+The interprocedural SSA pass still proves only the enclosing interval; it
+does not assume divisibility or a hole in the middle of a range.
 
 ## Native code generation experiment
 
