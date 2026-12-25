@@ -261,6 +261,23 @@ ARM64 `--opt=3` probe with a single `[3]i32` caller, the three loads in
 `sum` needed no length checks. A slice-parameter probe retained one entry
 comparison against 3. Integer addition overflow checks remained in both.
 
+## Index contracts on parameters
+
+```text
+fn get(xs: []i32, i: usize where (self < xs.len())) i32 {
+    return xs[i];
+}
+```
+
+This is a checked precondition, not a new function ABI or a requirement
+that callers supply a proof. An ordinary function body checks the immutable
+`usize` against an earlier immutable slice on entry, even if it never reads
+the element. Failure traps with `invalid-argument`. The check permits KIR
+to omit per-read bounds checks only for the exact pair of parameter locals.
+Neither `ys[i]` nor `xs[i + 1]` inherits the proof. Other relations, mutable
+parameters and kernel contracts are unsupported. No general predicate
+expression is executed.
+
 ## Native code generation experiment
 
 The self-hosted prototype accepts `type Node = usize where (self < 96);`
