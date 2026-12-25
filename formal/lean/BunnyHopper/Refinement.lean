@@ -128,4 +128,36 @@ theorem worker_step {t : Target} {i j : Nat} {r : Range}
     intro h
     exact chunks_disjoint t lt _ _ (writes p h).1 hj
 
+/- The private draft carries no proof. Closing it is independent of
+    the caller's policy for a rejected or abandoned edit. -/
+namespace Edit
+variable {B : Type} {P : B → Prop} [DecidablePred P]
+
+def close (P : B → Prop) [DecidablePred P] (draft : B) : Option (Subtype P) :=
+  if h : P draft then some ⟨draft, h⟩ else none
+
+theorem close_success {draft : B} {v : Subtype P}
+    (h : close P draft = some v) : v.val = draft ∧ P draft := by
+  unfold close at h
+  split at h
+  · cases h; exact ⟨rfl, by assumption⟩
+  · contradiction
+
+/-- Model the destination only, not rollback of unrelated effects.
+    `none` as input denotes control leaving before commit. -/
+def destination (old : Subtype P) (candidate : Option B) : Subtype P :=
+  (candidate.bind (close P)).getD old
+
+theorem cancelled (old : Subtype P) : destination old none = old := rfl
+
+theorem rejected (old : Subtype P) (draft : B) (h : ¬P draft) :
+    destination old (some draft) = old := by
+  simp [destination, close, h]
+
+theorem committed (old : Subtype P) (draft : B) (h : P draft) :
+    (destination old (some draft)).val = draft := by
+  simp [destination, close, h]
+
+end Edit
+
 end BunnyHopper.Refinement

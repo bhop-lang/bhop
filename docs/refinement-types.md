@@ -143,6 +143,32 @@ flattened intermediates, before use. Both forms reject compound assignment.
 like assignment; `take` still requires a valid zero. Projection guards remain:
 these checks are not a proof that every construction path is sealed.
 
+## Exclusive integer edits
+
+```text
+type Digit = i32 where (self >= 0 && self < 10);
+fn next(x: mut Digit) {
+    edit (mut x) |draft| {
+        draft += 1;
+        if (draft == 10) { draft = 0; }
+    }
+}
+```
+
+`edit` is contextual. Its target is an initialized mutable local or `mut`
+parameter with a transparent or nominal integer refinement. The checker
+exclusively borrows that local and gives the draft its unrefined integer
+base. The original is inaccessible by name until the block ends. Work on
+the draft uses ordinary base arithmetic and may call mutable base helpers.
+
+Native lowering snapshots the checked value, runs the body and its deferred
+work, then checks the draft before writing it back. Invalid commits trap with
+`invalid-argument`. Transfers out of the edit skip writeback. This is not a
+transaction on other effects: a completed inner edit of another destination
+is independent. No recoverable commit syntax, projected targets or aggregate
+edits yet. The Lean `Edit` model separates checked closure from the destination
+policy; it does not verify the compiler or its loan analysis.
+
 ## Mutation contract for aggregate refinements (design, not syntax)
 
 **A live refined place always contains a valid value.** The unit of validation
