@@ -456,8 +456,28 @@ nothing about pointer disjointness, alignment, or numeric overflow.
 The native dot matcher previously required a bounds branch between two
 loads. It also recognizes the single-block form with shared index scaling,
 unit stride and wrapping `u32` multiply and add. It uses the existing SIMD
-prefix and scalar tail, without a second-slice guard. Checked arithmetic and
-floating-point reductions do not gain permission to reassociate.
+prefix and scalar tail, without a second-slice guard. Equal lengths alone do
+not authorize reassociation of checked or floating-point arithmetic.
+
+### Checked byte dot products (ARM64 NEON)
+
+```text
+pure fn dot(a: []u8, b: []u8 where (self.len() == a.len())) u32 {
+    var sum: u32 = 0;
+    for (i in 0..a.len()) { sum += (a[i] as u32) * (b[i] as u32); }
+    return sum;
+}
+```
+
+The check-free load pair exposes this unit-stride reduction. A separate
+runtime guard selects SIMD only for a zero accumulator and at most 66,051
+terms (`floor(u32.MAX / 255²)`). Each product fits `u16`; every partial
+sum is nonnegative and bounded by the maximum total, so widening `UMULL`
+and `UADALP` into `u32` lanes is exact. The vector prefix processes whole
+64-byte chunks, leaving at least one scalar element. Longer inputs and
+nonzero seeds run the original checked loop: 66,052 terms are legal when
+the actual sum fits. This is an optimization threshold, not a precondition.
+Use `python3 tools/bench/refinement_dot.py --checked --asm` to compare.
 
 Run `python3 tools/bench/refinement_dot.py --asm` after `make compiler`
 (omit `--asm` outside macOS ARM64). It varies the length from 4096 to 4159,
