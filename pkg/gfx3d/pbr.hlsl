@@ -8,7 +8,7 @@ struct DrawUniforms {
     float4 ambient_color;        // rgb = ambient * intensity, w = light_count
     float4 light_pos_type[4];    // xyz = dir (type=0) or pos (type=1), w = type
     float4 light_color_int[4];   // rgb = color, w = intensity
-    float4 anim_params;          // x = time_s, y = material enables instance deformation
+    float4 anim_params;          // x = time_s, y = instance deformation, z = bump height
 };
 
 #ifdef GFX3D_INSTANCE_DEFORMATION
@@ -136,6 +136,19 @@ float4 pixel_main(VertexOut v) : SV_Target {
 
     float3 N = normalize(v.world_normal);
     float3 V = normalize(u.cam_pos_shading.xyz - v.world_pos);
+    // Recover the world-space height gradient from screen derivatives. Fade
+    // subpixel relief in the distance and leave standing water undisturbed.
+    if (u.anim_params.z > 0.0) {
+        float3 dpdx = ddx(v.world_pos), dpdy = ddy(v.world_pos);
+        float3 face = normalize(v.world_normal);
+        float3 tx = cross(dpdy, face), ty = cross(face, dpdx);
+        float det = dot(dpdx, tx);
+        float3 slope = (ddx(tex_col.r) * tx + ddy(tex_col.r) * ty)
+                     * (sign(det) * u.anim_params.z / max(abs(det), 1.0e-9));
+        float fade = 1.0 - smoothstep(0.035, 0.14, max(length(dpdx), length(dpdy)));
+        N = normalize(N - slope * fade / max(1.0, length(slope) * 1.5));
+    }
+
     float3 accum = emissive + base * u.ambient_color.rgb;
     int lcount = min(int(u.ambient_color.w + 0.5), 4);
     bool applied_shadow = false;

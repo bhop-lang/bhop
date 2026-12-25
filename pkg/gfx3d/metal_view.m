@@ -146,6 +146,9 @@ static const char *HUD_MSL_SRC =
 @property (nonatomic, strong) NSMutableArray<BhopHudItem *> *hudItems;
 @property (nonatomic, strong) NSMutableArray<id<MTLBuffer>> *instPosBufs;
 @property (nonatomic, strong) NSMutableArray<id<MTLBuffer>> *instColBufs;
+@property (nonatomic, strong) id<MTLBuffer> lodIDs;
+@property (nonatomic) uint32_t nearCount, farCount;
+@property (nonatomic) BOOL proxyShadow;
 @property (nonatomic, strong) id<MTLBuffer> extPosBuf;
 @property (nonatomic, strong) id<MTLBuffer> extColBuf;
 @property (nonatomic, strong) id<CAMetalDrawable> drawable;
@@ -863,6 +866,29 @@ void bhop_gfx3d_backend_draw_shadow_cached(void *handle, int32_t mesh_id, const 
                          indexBufferOffset:0];
 }
 
+// Keep the original instance indices for animation and the shared GPU streams.
+int32_t bhop_gfx3d_backend_instance_lists(void *handle, const uint32_t *near_ids, uint32_t n,
+    const uint32_t *far_ids, uint32_t f, uint32_t count, int32_t proxy_shadow) {
+    BhopMetalWin *w = (__bridge BhopMetalWin *)handle;
+    if (!w || n > count || f > count - n) return -1;
+    id<MTLBuffer> ids = [w.device newBufferWithLength:MAX(1u, n + f) * sizeof(uint32_t)
+                                          options:MTLResourceStorageModeShared];
+    if (!ids) return -1;
+    uint32_t *dst = ids.contents;
+    if (n) memcpy(dst, near_ids, n * sizeof(uint32_t));
+    if (f) memcpy(dst + n, far_ids, f * sizeof(uint32_t));
+    w.nearCount = n;
+    w.farCount = f;
+    w.proxyShadow = proxy_shadow != 0;
+    w.lodIDs = ids;
+    return 0;
+}
+
+void bhop_gfx3d_backend_end_lod(void *handle) {
+    BhopMetalWin *w = (__bridge BhopMetalWin *)handle;
+    w.lodIDs = nil;
+}
+
 void bhop_gfx3d_backend_draw_shadow_instanced_cached(
     void *handle,
     int32_t mesh_id,
@@ -883,6 +909,7 @@ void bhop_gfx3d_backend_draw_shadow_instanced_cached(
         pbuf = w.instPosBufs[slot];
         cbuf = w.instColBufs[slot];
     }
+    if (w.lodIDs && w.proxyShadow) mesh_id = -2;
     BhopGpuMesh *gm = w.meshCache[@(mesh_id)];
     if (!gm) return;
     [w.shadowEncoder setRenderPipelineState:w.shadowInstancedPipeline];
@@ -994,18 +1021,25 @@ void bhop_gfx3d_backend_draw_instanced_cached(
     id<MTLTexture> tex = (tex_id >= 0 && w.texCache[@(tex_id)]) ? w.texCache[@(tex_id)] : w.whiteTex;
     [w.encoder setRenderPipelineState:w.instancedPipeline];
     [w.encoder setTriangleFillMode:(wireframe ? MTLTriangleFillModeLines : MTLTriangleFillModeFill)];
-    [w.encoder setVertexBuffer:gm.vbuf offset:0 atIndex:0];
     [w.encoder setVertexBytes:uniforms_floats length:sizeof(BhopGfx3dDrawUniforms) atIndex:1];
     [w.encoder setVertexBuffer:pbuf offset:0 atIndex:2];
     [w.encoder setVertexBuffer:cbuf offset:0 atIndex:3];
     [w.encoder setFragmentBytes:uniforms_floats length:sizeof(BhopGfx3dDrawUniforms) atIndex:1];
     [w.encoder setFragmentTexture:tex atIndex:1];
-    [w.encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                          indexCount:(NSUInteger)gm.indexCount
-                           indexType:MTLIndexTypeUInt32
-                         indexBuffer:gm.ibuf
-                   indexBufferOffset:0
-                       instanceCount:(NSUInteger)instance_count];
+    uint32_t indexed = w.lodIDs != nil;
+    [w.encoder setVertexBytes:&indexed length:sizeof(indexed) atIndex:5];
+    for (int pass = 0; pass < (indexed ? 2 : 1); ++pass) {
+        uint32_t n = indexed ? (pass ? w.farCount : w.nearCount) : instance_count;
+        if (!n) continue;
+        if (pass) gm = w.meshCache[@(-2)];
+        if (!gm) continue;
+        [w.encoder setVertexBuffer:gm.vbuf offset:0 atIndex:0];
+        [w.encoder setVertexBuffer:(indexed ? w.lodIDs : pbuf)
+                            offset:(pass ? w.nearCount * sizeof(uint32_t) : 0) atIndex:4];
+        [w.encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                              indexCount:gm.indexCount indexType:MTLIndexTypeUInt32
+                             indexBuffer:gm.ibuf indexBufferOffset:0 instanceCount:n];
+    }
 }
 
 void bhop_gfx3d_backend_end_frame(void *handle) {

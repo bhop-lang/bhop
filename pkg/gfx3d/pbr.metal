@@ -18,7 +18,7 @@ struct DrawUniforms {
     float4 ambient_color;        // rgb = ambient * intensity, w = light_count
     float4 light_pos_type[4];    // xyz = dir (type=0) or pos (type=1), w = type
     float4 light_color_int[4];   // rgb = color, w = intensity
-    float4 anim_params;          // x = time_s, y = material enables instance deformation
+    float4 anim_params;          // x = time_s, y = instance deformation, z = bump height
 };
 
 #ifdef GFX3D_INSTANCE_DEFORMATION
@@ -104,9 +104,12 @@ vertex VertexOut pbr_instanced_vertex(
     constant DrawUniforms &u [[buffer(1)]],
     const device float4 *inst_pos_scale [[buffer(2)]],
     const device float4 *inst_color [[buffer(3)]],
+    const device uint *ids [[buffer(4)]],
+    constant uint &indexed [[buffer(5)]],
     uint vid [[vertex_id]],
-    uint iid [[instance_id]]
+    uint draw_id [[instance_id]]
 ) {
+    uint iid = indexed != 0u ? ids[draw_id] : draw_id;
     VertexIn v = verts[vid];
     float4 ps = inst_pos_scale[iid];
     float4 ic = inst_color[iid];
@@ -445,6 +448,19 @@ fragment float4 pbr_fragment(
             }
         }
     }
+    // Recover the world-space height gradient from screen derivatives. Fade
+    // subpixel relief in the distance and leave standing water undisturbed.
+    if (u.anim_params.z > 0.0) {
+        float3 dpdx = dfdx(in.world_pos), dpdy = dfdy(in.world_pos);
+        float3 face = normalize(in.world_normal);
+        float3 tx = cross(dpdy, face), ty = cross(face, dpdx);
+        float det = dot(dpdx, tx);
+        float3 slope = (dfdx(tex_col.r) * tx + dfdy(tex_col.r) * ty)
+                     * (sign(det) * u.anim_params.z / max(abs(det), 1.0e-9));
+        float fade = 1.0 - smoothstep(0.035, 0.14, max(length(dpdx), length(dpdy)));
+        N = normalize(N - slope * fade * (1.0 - puddle) / max(1.0, length(slope) * 1.5));
+    }
+
     float3 accum = emissive + base * u.ambient_color.rgb;
     int lcount = min(int(u.ambient_color.w + 0.5), 4);
     bool applied_shadow = false;
