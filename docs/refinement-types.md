@@ -136,9 +136,55 @@ direct by-value arguments also accept transparent values. The checker marks
 these individual reads for guarded projection. It does not recursively widen
 containers or storage. `mut usize` cannot take a Node place. `i += 1` is
 rejected; explicitly check `i = (i + 1) as Node` instead. These are local
-rules for the prototype, not a general subtyping relation. The old nominal
-`distinct usize where ...` retains its existing distinct operators and the
-extra defensive projection check; sealing that form is still outstanding.
+rules for the prototype, not a general subtyping relation. Nominal integer refinements keep their inherited
+operators, but native lowering checks unary and binary results, including
+flattened intermediates, before use. Both forms reject compound assignment.
+`swap` requires identical storage types. `replace` checks the incoming value
+like assignment; `take` still requires a valid zero. Projection guards remain:
+these checks are not a proof that every construction path is sealed.
+
+## Mutation contract for aggregate refinements (design, not syntax)
+
+**A live refined place always contains a valid value.** The unit of validation
+is the enclosing value whose predicate depends on the write, not the field
+being written. A draft is a separate base value, never a temporarily invalid
+refined value. `test_mutation_draft_model` exercises this with ordinary code.
+
+For `lo <= hi`, moving `[3,10]` to `[20,30]` may set `lo` first on a draft.
+A proposed edit operation has the following semantics:
+
+1. Locate a destination once and reserve exclusive access for the edit. Start
+   with a plain local or a whole `mut` parameter, not a resizable indexed place.
+   Copy its base representation into a private draft. Do not copy facts about
+   the original into mutable draft storage.
+2. Edit the draft using normal base operations. Disallow access through aliases
+   of the destination, escaping draft references and concurrent captures. The
+   draft may be passed synchronously to ordinary base helpers under the existing
+   loan rules. Do not let a draft masquerade as the refined type.
+3. Only normal fallthrough commits, after draft-local deferred work and argument
+   copy-backs. Early transfers out of the edit, including propagated errors,
+   discard the draft. Validate the final candidate before the first destination
+   store. Failed validation leaves the destination unchanged; offer trapping and
+   recoverable forms with the same commit point. Unrelated effects are not undone.
+4. Publish one whole value. This is not hardware atomicity. Scalar replacement
+   may eliminate the copy when no observation or failure path changes meaning.
+
+Apply the same rule to every write path. Whole-value `mut` may accept the exact
+refined type, never its writable base. A direct field store must establish all
+intersecting ancestor predicates before publishing; otherwise require an edit.
+Do not export writable dependent fields via `mut`, `out`, method receivers,
+byte views, slices, `swap`, `take`, `replace` or captures. In particular,
+ordinary disjoint paths (§7.3) may share an invariant: two copy-backs cannot
+independently validate against the same old sibling. From `[3,10]`, `lo = 9`
+and `hi = 4` each fit the old pair but together violate it. Reject those
+projected loans; pass fields of the **draft** instead.
+
+First target: plain value structs with scalar fields, no indirect mutable state,
+custom drop, raw pointers or sharing. Resolve dependencies to field paths, not
+names. Initially treat the entire root as affected; later prove disjoint writes
+from the predicate read set. Before enabling refined structs, test nested places,
+shadowing, alias conflicts, callbacks, early exits, defers and copy-back order.
+Do not infer stable optimizer facts from storage until those paths are covered.
 
 ## Composing transparent refinements
 
