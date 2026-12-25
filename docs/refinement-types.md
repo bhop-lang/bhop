@@ -787,3 +787,35 @@ includes a validated remapping table. With the baseline at `88612e2`, 31
 interleaved ARM64 trials took 7.821 ms (MAD 0.062) before and 7.367 ms (MAD
 0.087) after. Input validation remains; the inner consumer index panic site
 is gone. The independent checksum is 880803840.
+
+### Push-built lists
+
+On 64-bit targets the same range walk recognizes private `List.with_capacity`
+descriptors for `u8`, `u16`, `u32`, `u64` and `usize`. The summary follows
+one owner across compiler-generated growth, not the old buffer address.
+Only the initialized prefix qualifies: the list index check still applies.
+Each published length increment must follow a matching append store in the
+same block. Unrecognized writes, mutable views, escaping pointers and unknown
+push ranges prevent using the summary. Compiler drop glue is allowed only
+at exit. This is not a general heap alias analysis.
+
+`python3 tools/bench/refinement_calls.py --baseline build/bhopc-before-heap --asm`
+adds `heap-elements` (baseline `efde3e1c`). On ARM64 it retained validation
+and the list bounds check, removed the palette index check (two index panic
+sites down to one), and returned 880803840. Guard elimination alone
+regressed by 6–7%. In a fixed-address ARM64 diagnostic, replacing the guard
+with two NOPs took 10.011 ms vs 10.618 ms originally; compacting the loop
+at the same start address took 11.303 ms. This isolates a sensitivity to
+loop layout, not the exact microarchitectural cause.
+
+LICM previously left the list data pointer load behind the list index guard.
+It now permits a guarded ordinary load from a unique, direct frame base
+in a memory-invariant loop with an unconditional preheader, subject to slot
+bounds and alignment. The pointer itself is read once; dereferencing it
+remains guarded. ARM64 then folds the scaled address into the element load.
+No padding or list-specific machine-code rules are needed.
+
+In 31 interleaved ARM64 trials the heap medians (MAD) were 10.823 (0.050) ms
+before, 11.481 (0.050) ms with element facts alone, and 7.798 (0.057) ms
+with LICM, a 27.9% time reduction vs baseline. The stack control was flat
+at 7.490, 7.473 and 7.477 ms. All variants returned 880803840.

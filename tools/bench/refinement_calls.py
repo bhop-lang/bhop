@@ -27,6 +27,9 @@ def workloads():
     table = Path(__file__).with_name('refinement_elements.bhop').read_text()
     total = 16384 * (1024 // 16) * sum(7 * i for i in range(16))
     yield 'elements', table, total, 'remap', 16384 * 1024
+    heap = table.replace('var table = [32]usize{};', 'var table = List[usize].with_capacity(32);').replace(
+        'table[j] = (a[j] as Lane) as usize;', 'table.push((a[j] as Lane) as usize);')
+    yield 'heap-elements', heap, total, 'remap', 16384 * 1024
 
 
 if __name__ == '__main__':
