@@ -539,7 +539,7 @@ int32_t bhop_gfx3d_backend_upload_instances_external(void *h, void *pos, void *c
 }
 
 // The previous frame is fenced before this upload allocation is reused.
-int32_t bhop_gfx3d_dx12_instance_lists(void *handle, const uint32_t *near_ids, UINT near_count,
+int32_t bhop_gfx3d_backend_instance_lists(void *handle, const uint32_t *near_ids, UINT near_count,
                                       const uint32_t *far_ids, UINT far_count, UINT count, int32_t proxy_shadow) {
     Window *w = handle;
     if (!*mesh_slot(w, -2) || near_count > count || far_count > count - near_count)
@@ -567,7 +567,7 @@ int32_t bhop_gfx3d_dx12_instance_lists(void *handle, const uint32_t *near_ids, U
     w->indexed_instances = TRUE;
     return 0;
 }
-void bhop_gfx3d_dx12_end_lod(void *handle) { ((Window *)handle)->indexed_instances = FALSE; }
+void bhop_gfx3d_backend_end_lod(void *handle) { ((Window *)handle)->indexed_instances = FALSE; }
 
 static void viewport(Window *w, UINT width, UINT height) {
     D3D12_VIEWPORT vp = {0, 0, (FLOAT)width, (FLOAT)height, 0, 1};
