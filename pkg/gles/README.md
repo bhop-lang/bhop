@@ -91,8 +91,9 @@ functions that can be called, and so tested, on the CPU.
   returned, by the fields' names, interpolated if they are of `f32`. The place,
   its first field, is `gl_FragCoord` there.
 - The other parameters are uniforms: `zenith` is `u_zenith`.
-- `min`, `max` and `pow` are the GPU's own here, so what they make of a NaN is up to it;
-  kernels that compute give the CPU's bits.
+- `min`, `max` and `pow` are the GPU's own here, so what they make of a NaN is up to it,
+  and a number that does not fit the type it is converted to gives any other instead
+  of trapping. Kernels that compute give the CPU's bits, and trap.
 - All of these are `f32`, `u32`, `i32`, or two to four of them, as a `vec` or an
   array. Both are GLSL's vectors.
 - The colour goes to location 0. What traps on the CPU gives zeros. A fragment
