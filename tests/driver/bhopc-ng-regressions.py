@@ -767,11 +767,61 @@ def test_gles_kernels(compiler):
         for body, reason in (
             ("dst[i] = (dst[i] as f64 * 2.0) as u32;", "cannot use f64: only f32"),
             ("dst[i] = subgroup.size();", "workgroup and subgroup operations"),
+            ("let m = mat[f64, 2, 2]{}; dst[i] = m[0][0] as u32;", "matrices other than 2x2 to 4x4 of f32"),
         ):
             (d / "bad" / "main.bhop").write_text(
                 "kernel fn wide(dst: []mut u32, i: usize) { %s }\npub fn main() {}\n" % body)
             proc = build(d / "bad", exe)
             assert proc.returncode != 0 and reason in proc.stderr, (body, proc.stderr)
+
+        # Fragment-only builtins and reserved GLSL names are rejected in shaders.
+        (d / "bad_stage").mkdir()
+        (d / "bad_stage" / "bhop.manifest").write_text("kernel gles bad_vert\n")
+        (d / "bad_stage" / "main.bhop").write_text(
+            'import "pkg/gles";\n'
+            'struct Out { at: f32x4; v: f32; }\n'
+            'kernel fn bad_vert(id: u32) Out { return Out{ at = f32x4{ 0.0, 0.0, 0.0, 1.0 }, v = gles.change_x(id as f32) }; }\n'
+            'pub fn main() {}\n')
+        proc = build(d / "bad_stage", exe)
+        assert proc.returncode != 0 and "outside of a fragment shader" in proc.stderr, proc.stderr
+
+        (d / "bad_stage" / "main.bhop").write_text(
+            'struct Out { at: f32x4; v: f32; }\n'
+            'kernel fn bad_vert(id: u32, _unused: f32) Out { return Out{ at = f32x4{ _unused, 0.0, 0.0, 1.0 }, v = id as f32 }; }\n'
+            'pub fn main() {}\n')
+        proc = build(d / "bad_stage", exe)
+        assert proc.returncode != 0 and "starting with '_'" in proc.stderr, proc.stderr
+
+        # Positive shader & kernel checks: pow(x, 3.0f) uses sign*pow(abs), vertex traps zero varyings,
+        # optional and zero-vector consts emit valid GLSL, and u32x4 bitwise/wrapping ops compile.
+        (d / "good_stage").mkdir()
+        (d / "good_stage" / "bhop.manifest").write_text("kernel gles vert\nkernel gles frag\nkernel gles vec4u\n")
+        (d / "good_stage" / "main.bhop").write_text(
+            'import "std/math";\n'
+            'const ZERO3: f32x3 = f32x3{};\n'
+            'const NONE_F: ?f32 = null;\n'
+            'struct VOut { at: f32x4; uv: f32x2; }\n'
+            'kernel fn vert(id: u32) VOut {\n'
+            '    return VOut{ at = f32x4{ ZERO3.x, ZERO3.y, ZERO3.z, 1.0 }, uv = f32x2{ id as f32, 0.0 } };\n'
+            '}\n'
+            'kernel fn frag(at: f32x4, given: VOut) f32x4 {\n'
+            '    let a = math.pow(given.uv.x - 1.0, 3.0);\n'
+            '    let b = NONE_F ?? a;\n'
+            '    return f32x4{ b, at.y, 0.0, 1.0 };\n'
+            '}\n'
+            'kernel fn vec4u(dst: []mut u32, i: usize) {\n'
+            '    let a = u32x4{ 1, 2, 3, 4 };\n'
+            '    let b = u32x4{ 5, 6, 7, 8 };\n'
+            '    let c = ((a +% b) ^ a) << 1;\n'
+            '    dst[i] = c.x;\n'
+            '}\n'
+            'pub fn main() {}\n')
+        proc = build(d / "good_stage", exe)
+        assert proc.returncode == 0, proc.stderr
+        shader_img = exe.read_bytes()
+        assert b"sign(" in shader_img and b"pow(abs(" in shader_img, "pow(x, 3.0f) must emit sign*pow(abs)"
+        assert b"v_uv = failed ? vec2(0.0, 0.0) : r.f1;" in shader_img, "vertex trap must zero varyings"
+        assert b"T0();" not in shader_img, "optional const must not emit empty T0()"
 
     if platform.system() != "Linux":
         return
