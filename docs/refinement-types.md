@@ -463,11 +463,31 @@ fn get(xs: []i32, i: usize where (self < xs.len())) i32 {
 
 This is a checked precondition, not a new function ABI or a requirement
 that callers supply a proof. An ordinary function body checks the immutable
-`usize` against an earlier immutable slice on entry, even if it never reads
+`usize` against an earlier fixed slice descriptor on entry, even if it never reads
 the element. Failure traps with `invalid-argument`. The check permits KIR
-to omit per-read bounds checks only for the exact pair of parameter locals.
-Neither an unrelated `ys[i]` nor `xs[i + 1]` inherits the slice proof. Mutable
+to omit bounds checks on reads and writes for the validated length group.
+Neither an unrelated `ys[i]` nor `xs[i + 1]` inherits the slice proof. Rebindable
 parameters and kernel contracts are unsupported. No general predicate expression runs.
+
+### Stable slice descriptors
+
+```text
+fn copy_bytes(src: []u8, dst: []mut u8 where (self.len() == src.len())) {
+    for (i in 0..src.len()) { dst[i] = src[i]; }
+}
+```
+
+Default-mode `[]mut T` permits element writes but does not make the descriptor
+assignable. Its length can participate in the same entry checks, equality
+groups and index contracts as `[]T`. A write or reborrow may change the data;
+the length proof says nothing about element values or pointer equality. A
+shorter subslice cannot inherit the parent's index proof. Mutable-element
+refinement aliases remain unsupported.
+
+In the ARM64 `--opt=3` mutable-slices fixture, the caller supplies equal
+lengths. The copy loop has no per-element bounds checks but retains the
+checked byte increment. The in-place swap validates its two-byte window
+before two byte loads and two stores.
 
 ### Fixed-width reads
 
@@ -544,8 +564,8 @@ fn dot(a: []u8 where (self.len() <= 65536 && self.len() % 64 == 0),
 }
 ```
 
-An immutable slice parameter can combine literal length bounds, power-of-two
-divisibility and equalities to earlier immutable slices, in any order:
+A fixed slice parameter can combine literal length bounds, power-of-two
+divisibility and equalities to earlier fixed slice descriptors, in any order:
 `b: []u8 where (self.len() % 4 == 0 && a.len() == self.len() && self.len() <= 8)`.
 These are **preconditions**: failure traps at entry. Zero is a multiple of 64;
 the empty dot still returns zero. A conjunction such as
@@ -673,7 +693,7 @@ have a nonempty interval contained in the parameter interval at that call.
 Lower-only facts use unsigned bounds rather than assuming a signed maximum. The pass
 starts with **no** incoming assumptions, including on recursive edges.
 
-For an immutable slice length contract, the proof targets the second
+For a fixed slice length contract, the proof targets the second
 word of the native slice ABI, not the data pointer. Alongside the interval,
 a per-SSA-value mask tracks consecutive low zero bits through constants,
 copies, AND, and native-width sums and differences. An interval alone cannot
