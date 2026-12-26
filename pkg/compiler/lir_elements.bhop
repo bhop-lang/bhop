@@ -9,7 +9,10 @@ struct ElementSlot {
     heap: bool = false;
     has_signed_load: bool = false;
     init: ?SsaSite = null;
-    store_site: ?SsaSite = null;
+    stores: [8]SsaSite = [8]SsaSite{};
+    num_stores: u8 = 0;
+    store_done: u8 = 0;
+    too_many_stores: bool = false;
     pending: usize = 0;
     high: i64 = 0;
     growth_high: i64 = -1;
@@ -119,10 +122,12 @@ fn element_facts(s: LirSsa, index: SsaIndex, slots: []LirSlot) ElementFacts {
                 facts.slots[sid].width = width;
                 if (x.op == .Store) {
                     facts.slots[sid].pending += 1;
-                    if (facts.slots[sid].pending == 1) {
-                        facts.slots[sid].store_site = SsaSite{ block = bi, position = i };
+                    if (facts.slots[sid].num_stores < 8) {
+                        let k = facts.slots[sid].num_stores as usize;
+                        facts.slots[sid].stores[k] = SsaSite{ block = bi, position = i };
+                        facts.slots[sid].num_stores += 1;
                     } else {
-                        facts.slots[sid].store_site = null;
+                        facts.slots[sid].too_many_stores = true;
                     }
                 }
             }
@@ -156,6 +161,13 @@ fn ElementFacts.access(mut self, x: LirInst, bi: usize, pos: usize, idom: []i32,
         if (val.lo < 0 || val.lo > val.hi || val.hi > max_v) { return null; }
         if (val.hi > slot.high) { self.slots[sid].high = val.hi; }
         self.slots[sid].pending -= 1;
+        for (si in 0..(self.slots[sid].num_stores as usize)) {
+            let st_s = self.slots[sid].stores[si];
+            if (st_s.block == bi && st_s.position + 1 == pos) {
+                self.slots[sid].store_done |= ((1 as u8) << (si as u64));
+                break;
+            }
+        }
         return null;
     }
     if (!dominates(idom, init.block, bi) || (init.block == bi && init.position >= pos)) { return null; }
@@ -295,8 +307,241 @@ fn elem_loop_acyclic_body(preds: []List[usize], in_loop: []bool, hdr: usize, ski
     return visited == count;
 }
 
-// Prove a sound upper bound [0, T * K] for a private zeroed array updated by:
-//  (A) single-loop accumulation (`a[x] += delta` in a bounded loop of trip count T), or
+fn elem_is_any_slot_load(s: LirSsa, index: SsaIndex, addresses: []ElementAddress, sid: u32, v: u32) bool {
+    let cur = elem_strip_copy(s, index, v);
+    if ((cur as usize) >= index.defs.len()) { return false; }
+    let def = index.defs[cur as usize] ?? return false;
+    if (def.position == 0) { return false; }
+    let inst = s.blocks[def.block].insts[def.position - 1];
+    if (inst.op != .Load || inst.imm != 0) { return false; }
+    return addresses[inst.a as usize].slot == sid;
+}
+
+fn elem_const_i64(s: LirSsa, index: SsaIndex, v: u32) ?i64 {
+    let cur = elem_strip_copy(s, index, v);
+    if ((cur as usize) >= index.defs.len()) { return null; }
+    let def = index.defs[cur as usize] ?? return null;
+    if (def.position == 0) { return null; }
+    let inst = s.blocks[def.block].insts[def.position - 1];
+    if (inst.op == .ConstI64) { return inst.imm; }
+    return null;
+}
+
+fn elem_nonneg_upper(s: LirSsa, index: SsaIndex, idom: []i32, bi: usize, bounds: []SignedRange, v: u32, depth: usize) ?i64 {
+    if (depth > 4) { return null; }
+    let cur = elem_strip_copy(s, index, v);
+    if ((cur as usize) >= index.defs.len()) { return null; }
+    if let (def = index.defs[cur as usize]) {
+        if (def.position > 0) {
+            let inst = s.blocks[def.block].insts[def.position - 1];
+            if (inst.op == .ConstI64 && inst.imm >= 0) { return inst.imm; }
+            if (inst.op == .Select) {
+                let a = elem_nonneg_upper(s, index, idom, bi, bounds, inst.extra_a, depth + 1) ?? return null;
+                let b = elem_nonneg_upper(s, index, idom, bi, bounds, inst.extra_b, depth + 1) ?? return null;
+                return if (a > b) a else b;
+            }
+        } else if (def.block != bi) {
+            for (phi in s.phis[def.block]) {
+                if (phi.dst != cur) { continue; }
+                var hi: i64 = -1;
+                for (inc in phi.incoming) {
+                    let iv = elem_nonneg_upper(s, index, idom, bi, bounds, inc, depth + 1) ?? return null;
+                    if (iv > hi) { hi = iv; }
+                }
+                if (hi >= 0) { return hi; }
+                break;
+            }
+        }
+        if (def.block != bi && ssa_dominates(idom, def.block, bi) && (cur as usize) < bounds.len()) {
+            let r = bounds[cur as usize];
+            if (r.lo >= 0 && r.hi < i64.MAX) { return r.hi; }
+        }
+    }
+    return null;
+}
+
+// Check if edge `from -> to` implies `v >= 0` (used to recognize `math.max(0, x)` clamps).
+fn elem_edge_implies_nonneg(s: LirSsa, index: SsaIndex, from: usize, to: usize, v: u32) bool {
+    let target = to as u32;
+    if let (.BrCond(bc) = s.blocks[from].term) {
+        let on_true = bc.true_bb == target && bc.false_bb != target;
+        let on_false = bc.false_bb == target && bc.true_bb != target;
+        if (!on_true && !on_false) { return false; }
+        let cond = if (on_true) bc.cond else match (bc.cond) {
+            .Eq => LirCond.Ne, .Ne => LirCond.Eq,
+            .Slt => LirCond.Sge, .Sle => LirCond.Sgt,
+            .Sgt => LirCond.Sle, .Sge => LirCond.Slt,
+            .Ult => LirCond.Uge, .Ule => LirCond.Ugt,
+            .Ugt => LirCond.Ule, .Uge => LirCond.Ult,
+        };
+        let a = elem_strip_copy(s, index, bc.a);
+        let b = elem_strip_copy(s, index, bc.b);
+        if (a == v) {
+            if let (c = elem_const_i64(s, index, b)) {
+                if (c >= 0 && (cond == .Sgt || cond == .Sge)) { return true; }
+                if (c >= -1 && cond == .Sgt) { return true; }
+            }
+        } else if (b == v) {
+            if let (c = elem_const_i64(s, index, a)) {
+                if (c >= 0 && (cond == .Slt || cond == .Sle)) { return true; }
+                if (c >= -1 && cond == .Slt) { return true; }
+            }
+        }
+    }
+    return false;
+}
+
+fn elem_phi_clamps_nonneg(s: LirSsa, preds: []List[usize], index: SsaIndex, phi_block: usize, phi: LirPhi) bool {
+    if (phi.incoming.len() != 2 || preds[phi_block].len() != 2) { return false; }
+    for (zi in 0..(2 as usize)) {
+        let oi = 1 - zi;
+        if let (c = elem_const_i64(s, index, phi.incoming[zi])) {
+            if (c < 0) { continue; }
+            let ov = elem_strip_copy(s, index, phi.incoming[oi]);
+            let p_o = preds[phi_block][oi];
+            if (elem_edge_implies_nonneg(s, index, p_o, phi_block, ov)) { return true; }
+            if (preds[p_o].len() == 1 && elem_edge_implies_nonneg(s, index, preds[p_o][0], p_o, ov)) { return true; }
+        }
+    }
+    return false;
+}
+
+fn elem_select_clamps_nonneg(s: LirSsa, index: SsaIndex, sel: LirInst) bool {
+    let a = elem_strip_copy(s, index, sel.a);
+    let b = elem_strip_copy(s, index, sel.b);
+    let ea = elem_strip_copy(s, index, sel.extra_a);
+    let eb = elem_strip_copy(s, index, sel.extra_b);
+    // `max(0, x)` => (0 > x ? 0 : x) or (x > 0 ? x : 0) or (x < 0 ? 0 : x) or (0 < x ? x : 0).
+    if let (ca = elem_const_i64(s, index, a)) {
+        if (ca >= 0) {
+            if ((sel.cond == .Sgt || sel.cond == .Sge) && ea == a && eb == b) { return true; }
+            if ((sel.cond == .Slt || sel.cond == .Sle) && ea == b && eb == a) { return true; }
+        }
+    }
+    if let (cb = elem_const_i64(s, index, b)) {
+        if (cb >= 0) {
+            if ((sel.cond == .Sgt || sel.cond == .Sge) && ea == a && eb == b) { return true; }
+            if ((sel.cond == .Slt || sel.cond == .Sle) && ea == b && eb == a) { return true; }
+        }
+    }
+    return false;
+}
+
+struct ElemGrowth {
+    ok: bool = false;
+    non_neg: bool = false;
+    delta: i64 = 0;
+}
+
+// Compute a sound growth delta `d` for expression `v`: if every element currently in `sid`
+// is in `[0, M]`, then `v <= M + d` (and `v >= 0` when `non_neg` is true).
+fn elem_value_growth(
+    s: LirSsa,
+    preds: []List[usize],
+    idom: []i32,
+    index: SsaIndex,
+    addresses: []ElementAddress,
+    sid: u32,
+    bi: usize,
+    slot_high: i64,
+    bounds: []SignedRange,
+    v: u32,
+    depth: usize
+) ElemGrowth {
+    if (depth > 16) { return ElemGrowth{}; }
+    let cur = elem_strip_copy(s, index, v);
+    if (elem_is_any_slot_load(s, index, addresses, sid, cur)) {
+        return ElemGrowth{ ok = true, non_neg = true, delta = 0 };
+    }
+    if let (c = elem_const_i64(s, index, cur)) {
+        if (c >= 0) {
+            let d: i64 = if (c <= slot_high) 0 else c;
+            return ElemGrowth{ ok = true, non_neg = true, delta = d };
+        }
+        return ElemGrowth{};
+    }
+    if ((cur as usize) >= index.defs.len()) { return ElemGrowth{}; }
+    let def = index.defs[cur as usize] ?? return ElemGrowth{};
+    if (def.position == 0) {
+        for (phi in s.phis[def.block]) {
+            if (phi.dst != cur) { continue; }
+            if (def.block == bi) {
+                // Loop-carried register (e.g. `diag = Phi(row[0], above)`): every incoming must be
+                // a load from `sid` or a non-negative value bounded by `slot_high`.
+                for (inc in phi.incoming) {
+                    let iv = elem_strip_copy(s, index, inc);
+                    if (iv == cur) { continue; }
+                    if (elem_is_any_slot_load(s, index, addresses, sid, iv)) { continue; }
+                    if let (c = elem_const_i64(s, index, iv)) {
+                        if (c >= 0 && c <= slot_high) { continue; }
+                    }
+                    if ((iv as usize) < bounds.len()) {
+                        let r = bounds[iv as usize];
+                        if (r.lo >= 0 && r.hi <= slot_high) { continue; }
+                    }
+                    return ElemGrowth{};
+                }
+                return ElemGrowth{ ok = true, non_neg = true, delta = 0 };
+            }
+            // Diamond join Phi inside loop body.
+            var max_d: i64 = 0;
+            var all_nn = true;
+            for (inc in phi.incoming) {
+                let g = elem_value_growth(s, preds, idom, index, addresses, sid, bi, slot_high, bounds, inc, depth + 1);
+                if (!g.ok) { return ElemGrowth{}; }
+                if (g.delta > max_d) { max_d = g.delta; }
+                if (!g.non_neg) { all_nn = false; }
+            }
+            if (!all_nn && elem_phi_clamps_nonneg(s, preds, index, def.block, phi)) { all_nn = true; }
+            return ElemGrowth{ ok = true, non_neg = all_nn, delta = max_d };
+        }
+        return ElemGrowth{};
+    }
+    let inst = s.blocks[def.block].insts[def.position - 1];
+    if (inst.op == .Select) {
+        let ga = elem_value_growth(s, preds, idom, index, addresses, sid, bi, slot_high, bounds, inst.extra_a, depth + 1);
+        let gb = elem_value_growth(s, preds, idom, index, addresses, sid, bi, slot_high, bounds, inst.extra_b, depth + 1);
+        if (!ga.ok || !gb.ok) { return ElemGrowth{}; }
+        let max_d = if (ga.delta > gb.delta) ga.delta else gb.delta;
+        var nn = ga.non_neg && gb.non_neg;
+        if (!nn && elem_select_clamps_nonneg(s, index, inst)) { nn = true; }
+        return ElemGrowth{ ok = true, non_neg = nn, delta = max_d };
+    }
+    if (inst.op == .AddImmOvf && inst.imm >= 0) {
+        let ga = elem_value_growth(s, preds, idom, index, addresses, sid, bi, slot_high, bounds, inst.a, depth + 1);
+        if (!ga.ok || ga.delta > i64.MAX - inst.imm) { return ElemGrowth{}; }
+        return ElemGrowth{ ok = true, non_neg = ga.non_neg, delta = ga.delta + inst.imm };
+    }
+    if (inst.op == .Add || inst.op == .AddOvf) {
+        if let (db = elem_nonneg_upper(s, index, idom, bi, bounds, inst.b, 0)) {
+            let ga = elem_value_growth(s, preds, idom, index, addresses, sid, bi, slot_high, bounds, inst.a, depth + 1);
+            if (ga.ok && ga.delta <= i64.MAX - db) {
+                return ElemGrowth{ ok = true, non_neg = ga.non_neg, delta = ga.delta + db };
+            }
+        }
+        if let (da = elem_nonneg_upper(s, index, idom, bi, bounds, inst.a, 0)) {
+            let gb = elem_value_growth(s, preds, idom, index, addresses, sid, bi, slot_high, bounds, inst.b, depth + 1);
+            if (gb.ok && gb.delta <= i64.MAX - da) {
+                return ElemGrowth{ ok = true, non_neg = gb.non_neg, delta = gb.delta + da };
+            }
+        }
+    }
+    if (inst.op == .SubImmOvf && inst.imm >= 0) {
+        let ga = elem_value_growth(s, preds, idom, index, addresses, sid, bi, slot_high, bounds, inst.a, depth + 1);
+        if (ga.ok) { return ElemGrowth{ ok = true, non_neg = false, delta = ga.delta }; }
+    }
+    if (inst.op == .Sub || inst.op == .SubOvf) {
+        if let (_ = elem_nonneg_upper(s, index, idom, bi, bounds, inst.b, 0)) {
+            let ga = elem_value_growth(s, preds, idom, index, addresses, sid, bi, slot_high, bounds, inst.a, depth + 1);
+            if (ga.ok) { return ElemGrowth{ ok = true, non_neg = false, delta = ga.delta }; }
+        }
+    }
+    return ElemGrowth{};
+}
+
+// Prove a sound upper bound [0, M_0 + T * K] for a private zeroed array updated by:
+//  (A) bounded loop-nest monotonic growth (`row[j+1] = f(row[...], diag, +K)` across enclosing loops
+//      with total trip count T_total, e.g. histograms, LCS, Levenshtein, Smith-Waterman), or
 //  (B) nested-loop descending DP (`a[c] = max/min(a[c], a[c - w] + delta)` with `w >= 1`
 //      inside an outer loop of trip count T, so every read sees a value from a previous outer iteration).
 fn ElementFacts.try_prove_growth(
@@ -307,7 +552,7 @@ fn ElementFacts.try_prove_growth(
     index: SsaIndex,
     bi: usize,
     loop_trips: []i64,
-    bounds: []SignedRange
+    bounds: mut List[SignedRange]
 ) {
     if (self.slots.len() == 0 || preds[bi].len() < 2) { return; }
     // Verify `bi` is a natural loop header.
@@ -322,9 +567,17 @@ fn ElementFacts.try_prove_growth(
 
     for (sid_u in 0..self.slots.len()) {
         let slot = self.slots[sid_u];
-        if (slot.rejected || slot.heap || slot.pending != 1 || slot.growth_high >= 0 || slot.width == 0) { continue; }
+        if (slot.rejected || slot.heap || slot.too_many_stores || slot.pending != 1 || slot.growth_high >= 0 || slot.width == 0) { continue; }
         let init = slot.init ?? continue;
-        let st_site = slot.store_site ?? continue;
+        // Locate the single remaining unseen store to `slot`.
+        var st_opt: ?SsaSite = null;
+        for (si in 0..(slot.num_stores as usize)) {
+            if ((slot.store_done & ((1 as u8) << (si as u64))) == 0) {
+                st_opt = slot.stores[si];
+                break;
+            }
+        }
+        let st_site = st_opt ?? continue;
         if (!ssa_dominates(idom, bi, st_site.block)) { continue; }
         if (!loop_computed) {
             in_loop = elem_natural_loop(preds, idom, bi, nb);
@@ -340,125 +593,189 @@ fn ElementFacts.try_prove_growth(
             else (((1 as i64) << ((slot.width * 8) as u64)) - 1)
         ) else i64.MAX;
 
-        // Unwrap optional `Select(Load(slot), add_v)` or 2-input `Phi(Load(slot), add_v)` (pre-if-conversion).
-        var add_v = elem_strip_copy(s, index, st.b);
-        if ((add_v as usize) < index.defs.len()) {
-            if let (sdef = index.defs[add_v as usize]) {
-                if (sdef.position > 0) {
-                    let sel = s.blocks[sdef.block].insts[sdef.position - 1];
-                    if (sel.op == .Select) {
-                        let ea_off = elem_is_slot_load(s, index, self.addresses[..], sid_u as u32, sel.extra_a);
-                        let eb_off = elem_is_slot_load(s, index, self.addresses[..], sid_u as u32, sel.extra_b);
-                        if (ea_off != null && eb_off == null) { add_v = elem_strip_copy(s, index, sel.extra_b); }
-                        else if (eb_off != null && ea_off == null) { add_v = elem_strip_copy(s, index, sel.extra_a); }
+        var proved_high: i64 = -1;
+
+        // Pattern A (general loop-nest monotonic growth): compute `T_total` across all enclosing
+        // natural loops between `init.block` and `st_site.block`, and growth delta `g.delta` of `st.b`.
+        if (bi < loop_trips.len() && loop_trips[bi] > 0 &&
+            init.block != bi && ssa_dominates(idom, init.block, bi)) {
+            let g = elem_value_growth(s, preds, idom, index, self.addresses[..], sid_u as u32, bi, slot.high, bounds[..], st.b, 0);
+            if (g.ok && g.non_neg) {
+                var t_total: i128 = loop_trips[bi] as i128;
+                var prev_hdr = bi;
+                var nest_ok = true;
+                var cur = idom[bi];
+                while (cur >= 0) {
+                    let h = cur as usize;
+                    if (h == init.block || !ssa_dominates(idom, init.block, h)) { break; }
+                    var h_is_loop = false;
+                    for (p in preds[h]) { if (ssa_dominates(idom, h, p)) { h_is_loop = true; break; } }
+                    if (h_is_loop) {
+                        let h_loop = elem_natural_loop(preds, idom, h, nb);
+                        if (h_loop[st_site.block]) {
+                            if (h >= loop_trips.len() || loop_trips[h] <= 0 ||
+                                !elem_loop_acyclic_body(preds, h_loop[..], h, prev_hdr)) {
+                                nest_ok = false;
+                                break;
+                            }
+                            t_total *= (loop_trips[h] as i128);
+                            if (t_total > (elem_max as i128) + 1) { nest_ok = false; break; }
+                            prev_hdr = h;
+                        }
                     }
-                } else {
-                    for (phi in s.phis[sdef.block]) {
-                        if (phi.dst == add_v && phi.incoming.len() == 2) {
-                            let ea_off = elem_is_slot_load(s, index, self.addresses[..], sid_u as u32, phi.incoming[0]);
-                            let eb_off = elem_is_slot_load(s, index, self.addresses[..], sid_u as u32, phi.incoming[1]);
-                            if (ea_off != null && eb_off == null) { add_v = elem_strip_copy(s, index, phi.incoming[1]); }
-                            else if (eb_off != null && ea_off == null) { add_v = elem_strip_copy(s, index, phi.incoming[0]); }
-                            break;
+                    if (idom[h] == cur) { break; }
+                    cur = idom[h];
+                }
+                if (nest_ok) {
+                    let total = (slot.high as i128) + t_total * (g.delta as i128);
+                    if (total <= (elem_max as i128)) {
+                        proved_high = total as i64;
+                    }
+                }
+            }
+        }
+
+        // Pattern B (descending DP relaxation): `a[c] = max/min(a[c], a[c - w] + delta)` with `w >= 1`,
+        // tightening the bound to `T_outer * delta` when `T_outer * T_inner * delta` wasn't proven above.
+        if (proved_high < 0) {
+            var add_v = elem_strip_copy(s, index, st.b);
+            if ((add_v as usize) < index.defs.len()) {
+                if let (sdef = index.defs[add_v as usize]) {
+                    if (sdef.position > 0) {
+                        let sel = s.blocks[sdef.block].insts[sdef.position - 1];
+                        if (sel.op == .Select) {
+                            let ea_off = elem_is_slot_load(s, index, self.addresses[..], sid_u as u32, sel.extra_a);
+                            let eb_off = elem_is_slot_load(s, index, self.addresses[..], sid_u as u32, sel.extra_b);
+                            if (ea_off != null && eb_off == null) { add_v = elem_strip_copy(s, index, sel.extra_b); }
+                            else if (eb_off != null && ea_off == null) { add_v = elem_strip_copy(s, index, sel.extra_a); }
+                        }
+                    } else {
+                        for (phi in s.phis[sdef.block]) {
+                            if (phi.dst == add_v && phi.incoming.len() == 2) {
+                                let ea_off = elem_is_slot_load(s, index, self.addresses[..], sid_u as u32, phi.incoming[0]);
+                                let eb_off = elem_is_slot_load(s, index, self.addresses[..], sid_u as u32, phi.incoming[1]);
+                                if (ea_off != null && eb_off == null) { add_v = elem_strip_copy(s, index, phi.incoming[1]); }
+                                else if (eb_off != null && ea_off == null) { add_v = elem_strip_copy(s, index, phi.incoming[0]); }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            var src_off = VREG_NONE;
+            var delta_k: i64 = -1;
+            if ((add_v as usize) < index.defs.len()) {
+                if let (adef = index.defs[add_v as usize]) {
+                    if (adef.position > 0) {
+                        let add_in = s.blocks[adef.block].insts[adef.position - 1];
+                        if (add_in.op == .AddImmOvf && add_in.imm >= 0) {
+                            if let (so = elem_is_slot_load(s, index, self.addresses[..], sid_u as u32, add_in.a)) {
+                                src_off = so; delta_k = add_in.imm;
+                            }
+                        } else if (add_in.op == .Add || add_in.op == .AddOvf) {
+                            if let (so = elem_is_slot_load(s, index, self.addresses[..], sid_u as u32, add_in.a)) {
+                                if let (dk = elem_invariant_delta(s, index, idom, bi, bounds[..], add_in.b)) {
+                                    src_off = so; delta_k = dk;
+                                }
+                            } else if let (so = elem_is_slot_load(s, index, self.addresses[..], sid_u as u32, add_in.b)) {
+                                if let (dk = elem_invariant_delta(s, index, idom, bi, bounds[..], add_in.a)) {
+                                    src_off = so; delta_k = dk;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (src_off != VREG_NONE && delta_k >= 0) {
+                if let (st_idx = elem_unscale_index(s, index, st_addr.offset, slot.width)) {
+                    if let (src_idx = elem_unscale_index(s, index, src_off, slot.width)) {
+                        if ((src_idx as usize) < index.defs.len()) {
+                            if let (sub_def = index.defs[src_idx as usize]) {
+                                if (sub_def.position > 0) {
+                                    let sub_in = s.blocks[sub_def.block].insts[sub_def.position - 1];
+                                    let wr = bounds[elem_strip_copy(s, index, sub_in.b) as usize];
+                                    if ((sub_in.op == .Sub || sub_in.op == .SubOvf) &&
+                                        elem_strip_copy(s, index, sub_in.a) == st_idx &&
+                                        (wr.lo >= 1 || wr.u_lo >= 1)) {
+                                        var c_phi_v = VREG_NONE;
+                                        if ((st_idx as usize) < index.defs.len()) {
+                                            if let (cdef = index.defs[st_idx as usize]) {
+                                                if (cdef.position == 0 && cdef.block == bi) {
+                                                    c_phi_v = st_idx;
+                                                } else if (cdef.position > 0 && in_loop[cdef.block]) {
+                                                    let ci = s.blocks[cdef.block].insts[cdef.position - 1];
+                                                    let ca = elem_strip_copy(s, index, ci.a);
+                                                    if ((ci.op == .Sub || ci.op == .SubOvf || ci.op == .SubImmOvf) &&
+                                                        elem_is_sub1_of(s, index, bounds[..], st_idx, ca)) {
+                                                        c_phi_v = ca;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        var desc_ok = false;
+                                        if (c_phi_v != VREG_NONE) {
+                                            for (cphi in s.phis[bi]) {
+                                                if (cphi.dst != c_phi_v) { continue; }
+                                                desc_ok = true;
+                                                for (pi, p in preds[bi]) {
+                                                    if (ssa_dominates(idom, bi, p)) {
+                                                        if (!elem_is_sub1_of(s, index, bounds[..], cphi.incoming[pi], cphi.dst)) {
+                                                            desc_ok = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                break;
+                                            }
+                                        }
+                                        if (desc_ok) {
+                                            var cur = idom[bi];
+                                            while (cur >= 0) {
+                                                let oh = cur as usize;
+                                                if (oh < loop_trips.len() && loop_trips[oh] > 0 &&
+                                                    init.block != oh && ssa_dominates(idom, init.block, oh)) {
+                                                    let outer_loop = elem_natural_loop(preds, idom, oh, nb);
+                                                    if (outer_loop[bi] && elem_loop_acyclic_body(preds, outer_loop[..], oh, bi)) {
+                                                        let total = (slot.high as i128) + (loop_trips[oh] as i128) * (delta_k as i128);
+                                                        if (total <= (elem_max as i128)) {
+                                                            proved_high = total as i64;
+                                                        }
+                                                    }
+                                                    break;
+                                                }
+                                                if (idom[oh] == cur) { break; }
+                                                cur = idom[oh];
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        if ((add_v as usize) >= index.defs.len()) { continue; }
-        let adef = index.defs[add_v as usize] ?? continue;
-        if (adef.position == 0) { continue; }
-        let add_in = s.blocks[adef.block].insts[adef.position - 1];
-        var src_off = VREG_NONE;
-        var delta_k: i64 = -1;
-        if (add_in.op == .AddImmOvf && add_in.imm >= 0) {
-            if let (so = elem_is_slot_load(s, index, self.addresses[..], sid_u as u32, add_in.a)) {
-                src_off = so; delta_k = add_in.imm;
-            }
-        } else if (add_in.op == .Add || add_in.op == .AddOvf) {
-            if let (so = elem_is_slot_load(s, index, self.addresses[..], sid_u as u32, add_in.a)) {
-                if let (dk = elem_invariant_delta(s, index, idom, bi, bounds, add_in.b)) {
-                    src_off = so; delta_k = dk;
-                }
-            } else if let (so = elem_is_slot_load(s, index, self.addresses[..], sid_u as u32, add_in.b)) {
-                if let (dk = elem_invariant_delta(s, index, idom, bi, bounds, add_in.a)) {
-                    src_off = so; delta_k = dk;
-                }
-            }
-        }
-        if (src_off == VREG_NONE || delta_k < 0) { continue; }
 
-        // Pattern A: `bi` itself has a known trip count `T` (single-loop accumulation).
-        if (bi < loop_trips.len() && loop_trips[bi] > 0 &&
-            init.block != bi && ssa_dominates(idom, init.block, bi)) {
-            let total = (loop_trips[bi] as i128) * (delta_k as i128);
-            if (total <= (elem_max as i128)) {
-                self.slots[sid_u].growth_high = total as i64;
-                continue;
-            }
-        }
-
-        // Pattern B: `bi` is a strictly descending inner loop inside a bounded outer loop `oh`.
-        let st_idx = elem_unscale_index(s, index, st_addr.offset, slot.width) ?? continue;
-        let src_idx = elem_unscale_index(s, index, src_off, slot.width) ?? continue;
-        // Require `src_idx = Sub/SubOvf(st_idx, w)` with `w >= 1` (`src_idx < st_idx`).
-        if ((src_idx as usize) >= index.defs.len()) { continue; }
-        let sub_def = index.defs[src_idx as usize] ?? continue;
-        if (sub_def.position == 0) { continue; }
-        let sub_in = s.blocks[sub_def.block].insts[sub_def.position - 1];
-        if ((sub_in.op != .Sub && sub_in.op != .SubOvf) || elem_strip_copy(s, index, sub_in.a) != st_idx) { continue; }
-        let wr = bounds[elem_strip_copy(s, index, sub_in.b) as usize];
-        if (wr.lo < 1 && wr.u_lo < 1) { continue; }
-        // Verify `st_idx` is strictly decreasing by 1 on every backedge of `bi` (either `c_phi` or `Sub(c_phi, 1)`).
-        var c_phi_v = VREG_NONE;
-        if ((st_idx as usize) < index.defs.len()) {
-            if let (cdef = index.defs[st_idx as usize]) {
-                if (cdef.position == 0 && cdef.block == bi) {
-                    c_phi_v = st_idx;
-                } else if (cdef.position > 0 && in_loop[cdef.block]) {
-                    let ci = s.blocks[cdef.block].insts[cdef.position - 1];
-                    let ca = elem_strip_copy(s, index, ci.a);
-                    if ((ci.op == .Sub || ci.op == .SubOvf || ci.op == .SubImmOvf) &&
-                        elem_is_sub1_of(s, index, bounds, st_idx, ca)) {
-                        c_phi_v = ca;
+        if (proved_high >= 0) {
+            self.slots[sid_u].growth_high = proved_high;
+            // Refine any loop-carried Phi at `bi` whose inputs are all loads from `sid` or bounded in [0, proved_high].
+            for (phi in s.phis[bi]) {
+                var all_slot = true;
+                for (inc in phi.incoming) {
+                    let iv = elem_strip_copy(s, index, inc);
+                    if (iv == phi.dst) { continue; }
+                    if (elem_is_any_slot_load(s, index, self.addresses[..], sid_u as u32, iv)) { continue; }
+                    if ((iv as usize) < bounds.len()) {
+                        let r = bounds[iv as usize];
+                        if (r.lo >= 0 && r.hi <= proved_high) { continue; }
                     }
+                    all_slot = false;
+                    break;
+                }
+                if (all_slot && (phi.dst as usize) < bounds.len()) {
+                    bounds[phi.dst as usize] = SignedRange{ lo = 0, hi = proved_high, u_lo = 0 };
                 }
             }
-        }
-        if (c_phi_v == VREG_NONE) { continue; }
-        var desc_ok = false;
-        for (cphi in s.phis[bi]) {
-            if (cphi.dst != c_phi_v) { continue; }
-            desc_ok = true;
-            for (pi, p in preds[bi]) {
-                if (ssa_dominates(idom, bi, p)) {
-                    if (!elem_is_sub1_of(s, index, bounds, cphi.incoming[pi], cphi.dst)) {
-                        desc_ok = false;
-                        break;
-                    }
-                }
-            }
-            break;
-        }
-        if (!desc_ok) { continue; }
-        // Find enclosing outer loop header `oh` dominating `bi` with known `loop_trips[oh] > 0`,
-        // `init.block` strictly dominating `oh`, and no other cycle in `oh` besides `bi`.
-        var cur = idom[bi];
-        while (cur >= 0) {
-            let oh = cur as usize;
-            if (oh < loop_trips.len() && loop_trips[oh] > 0 &&
-                init.block != oh && ssa_dominates(idom, init.block, oh)) {
-                let outer_loop = elem_natural_loop(preds, idom, oh, nb);
-                if (outer_loop[bi] && elem_loop_acyclic_body(preds, outer_loop[..], oh, bi)) {
-                    let total = (loop_trips[oh] as i128) * (delta_k as i128);
-                    if (total <= (elem_max as i128)) {
-                        self.slots[sid_u].growth_high = total as i64;
-                    }
-                }
-                break;
-            }
-            if (idom[oh] == cur) { break; }
-            cur = idom[oh];
         }
     }
 }
