@@ -1035,3 +1035,32 @@ Local ARM64 `--opt=3` medians in ms, seven alternating runs against
 | 128 | 29.232 | 1.751 | NEON |
 
 These are repeated row-square workloads, not general matrix multiply gains.
+
+## Generalization for real code (Phases 1–4)
+
+* **Standard interfaces & casts:** Transparent integer refinements inherit
+  `Format`, `Eq`, `Ord`, `Hash`, `Clone`, `Plain`, `Send`, `Encode`, and
+  `Decode` from their base integer (allowing `io.print("{}", port)`,
+  `Map[Port, V]`, `p.cmp(q)`, and widening `digit as u32`), while remaining
+  excluded from `Integer`/`Number` so `math.truncate[Port]` cannot bypass
+  refinement validation.
+* **General non-owned structs & projected `edit`:** Record refinements accept
+  any non-owned struct (including `str`, `f32`/`f64`, `bool`, nested structs,
+  and refined integer fields), support `self.field.byte_len()` on `str` fields,
+  allow direct mutation of fields not referenced by the predicate, and support
+  projected `edit`/`try_edit` targets (`edit(mut h.cursor)`, `edit(mut xs[i])`).
+* **Sealed loads & call returns in SSA:** `kir_to_lir` attaches refined
+  integer intervals (`LirFunc.value_bounds`) to scalar `.Load` and `.CallDirect`
+  instructions; `lir_ranges` intersects them immediately so `dist[e.to]` (from
+  `[]Edge`) and `dist[next_node(n)]` eliminate bounds checks at `--opt=3`
+  (verified with `@expect_codegen(no_bounds_checks)`).
+* **Flow-sensitive slice & `str` length facts:** `if (xs.len() >= N)` /
+  `if (xs.len() == 0) { return ...; }` refines `xs` into slice refinement
+  aliases without an `as` cast; `type NonEmptyStr = str where (self.byte_len() > 0);`
+  supports `.check()`, flow refinement, automatic optional wrapping, and `str`
+  method calls.
+* **Signed `i8` NEON/SSE2 checked dot & element bounds:** `aot.bhop` emits
+  signed `SMULL`/`SMULL2`/`SADALP` on ARM64 NEON and SSE2 `PSRAW`/`PMADDWD`
+  on x86-64 for checked `i8 * i8 -> i32` dot products (up to 131,071 terms
+  with zero seed), and `reduction_facts.bhop` consumes `LirFunc.value_bounds`
+  for refined element slices such as `[]Digit`.
