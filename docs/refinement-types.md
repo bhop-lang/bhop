@@ -15,25 +15,14 @@ fn number(port: Port) u16 { return port as u16; }
 
 ## Parsing experiment
 
-Add a third alternative to `type_declaration` in Appendix A.2:
+Add two alternatives in Appendix A.2—one on `type_declaration` and one on `param`—attaching contextual `where (expr)` only to non-function types (`type_prefix* base_type`):
 
 ```text
-| "type" IDENT "=" "distinct"? IDENT "where" "(" expr ")" ";"
+| "type" IDENT generic_params? "=" "distinct"? type_prefix* base_type "where" "(" expr ")" ";"
+| IDENT ":" mode? type_prefix* base_type "where" "(" expr ")"
 ```
 
-`where` is contextual only after the single base name in this production.
-The real parser must check its spelling there. Like `tools/grammar/check.py`,
-the probe treats it as IDENT even there. Keep `where` usable as a name.
-There is no new expression precedence or type suffix at use sites. Accept
-only builtin integer bases after resolution, not type parameters,
-other distinct types or paths. No inferred anonymous predicates in signatures.
-
-Why not append an optional `where` to `distinct type`? In the full grammar
-that adds IDENT to the follow set of `type`. After `fn()` it could be the
-return type or the suffix. The probe reports 15 conflicting actions. The
-single-name alternative instead grows the baseline from 3385 to 3397 states
-with no conflicts. This measures grammar compatibility, not compiler speed.
-If general bases become necessary, try a delimited base before reserving a word.
+`where` stays contextual and usable as an identifier (e.g., `struct where`, `fn ArgDecoder.where`). Restricting the refined target to `type_prefix* base_type` avoids the 15 LALR(1) conflicts caused by optional `fn()` return types while covering primitives, `distinct` types, structs, and generic slice aliases (`type NonEmpty[T] = []T where (...)`). `tools/grammar/refinements.py` verifies 3,459 LALR(1) states with zero conflicts and all 213 spec examples passing. `edit(mut x) do (mut draft) { ... };` and `try_edit(mut x) do (mut draft) { ... }` reuse BunnyHopper's existing call + `do` block grammar with no new keywords or statement productions.
 
 ## Semantic proposal
 
@@ -158,26 +147,28 @@ let` initializers run at runtime and are not static proofs.
 ```text
 type Digit = i32 where (self >= 0 && self < 10);
 fn next(x: mut Digit) {
-    edit (mut x) |draft| {
+    edit(mut x) do (mut draft) {
         draft += 1;
         if (draft == 10) { draft = 0; }
-    }
+    };
 }
 ```
 
-`edit` is contextual. Its target is an initialized mutable local or `mut`
-parameter with a transparent or nominal integer refinement. The checker
-exclusively borrows that local and gives the draft its unrefined integer
-base. The original is inaccessible by name until the block ends. Work on
+`edit` and `try_edit` are built-in block calls (like `take`, `replace`, and `swap`,
+not reserved keywords). Their target is an initialized mutable local or `mut`
+parameter with a transparent or nominal integer or struct refinement. The checker
+exclusively borrows that local and gives the `do (mut draft)` block its unrefined
+base type. The original is inaccessible by name until the block ends. Work on
 the draft uses ordinary base arithmetic and may call mutable base helpers.
 
 Native lowering snapshots the checked value, runs the body and its deferred
-work, then checks the draft before writing it back. Without `else`, invalid commits trap
-with `invalid-argument`. Transfers out of the edit skip writeback. This is not a
-transaction on other effects: a completed inner edit of another destination
-is independent. Projected targets are not supported. The Lean `Edit` model
-separates checked closure from the destination
-policy; it does not verify the compiler or its loan analysis.
+work, then checks the draft before writing it back. `edit` traps with
+`invalid-argument` on a failed commit; `try_edit` returns `bool` (`true` on
+commit, `false` on rejected commit). Transfers out of the edit skip writeback.
+This is not a transaction on other effects: a completed inner edit of another
+destination is independent. Projected targets are not supported. The Lean `Edit`
+model separates checked closure from the destination policy; it does not verify
+the compiler or its loan analysis.
 
 ## Struct refinements and coordinated edits
 
@@ -187,23 +178,26 @@ type Ordered = Interval where (self.lo <= self.hi);
 
 fn example() {
     var x = Interval{ lo = 3, hi = 10 } as Ordered;
-    edit (mut x) |draft| {
+    edit(mut x) do (mut draft) {
         draft.lo = 20;
         draft.hi = 30;
-    }
+    };
     assert(x.lo == 20 && x.hi == 30);
 }
 ```
 
-Use up to 16 comparisons joined by `&&`. Each compares a field with a
-second field of identical type or a fitting integer literal on the right,
-using `<`, `<=`, `>`, `>=`, `==` or `!=`. The base must be a local,
-non-generic, unpacked struct containing integers through 64 bits or fixed
-arrays of those integers, with no field defaults or custom drop. Field names resolve after signature
+Use up to 16 comparisons joined by `&&`, with or without `distinct`. Each
+compares a field with a second field of identical type, a fitting integer
+literal (in either operand order), or a fixed array field's `.len()`,
+using `<`, `<=`, `>`, `>=`, `==` or `!=`. The base must be a non-generic,
+unpacked struct containing integers (including refined integers) through 64 bits
+or fixed arrays of those integers, with no field defaults or custom drop, and
+all referenced fields must be visible. Field names resolve after signature
 collection; the declaration may precede the struct. Use `as` to convert in
 either direction, not an alias literal. Direct field reads obey visibility;
 assignment and mutable arguments require the base draft. `take` and array
-defaults require every clause to accept the all-zero representation.
+defaults require every field to have a zero value and every clause to accept
+the all-zero representation.
 
 ```text
 struct Window { lo: usize; hi: usize; }
@@ -238,34 +232,35 @@ fn parse_interval(raw: Interval) Ordered ! InputError {
 }
 ```
 
-On an unqualified integer or struct refinement alias, `R.check(raw)`
-evaluates one base value once. Success yields `?R` containing that value;
-predicate failure yields null. This uses the same native validation as
-`edit ... else`. It does not catch errors or panics evaluating `raw`.
-A literal outside the base type is still a compile-time error. For example,
-if `Digit` refines `u8` to values below 10, `Digit.check(10)` returns null
-but `Digit.check(256)` does not compile. An explicitly declared `check`
-method takes precedence. Use `raw as R` for trapping conversion.
+On an integer or struct refinement alias (unqualified `R.check(raw)` or
+qualified `mod.R.check(raw)` for a public alias), `check` evaluates one base
+value once. Success yields `?R` containing that value; predicate failure yields
+null. This uses the same native validation as `try_edit`. It does not catch
+errors or panics evaluating `raw`. A literal outside the base type is still a
+compile-time error. For example, if `Digit` refines `u8` to values below 10,
+`Digit.check(10)` returns null but `Digit.check(256)` does not compile. An
+explicitly declared `check` method takes precedence. Use `raw as R` for
+trapping conversion.
 
 ## Recovery on rejected edits
 
 ```text
 enum RangeError { InvalidRange; }
 fn resize(x: mut Ordered, lo: i32, hi: i32) void ! RangeError {
-    edit (mut x) |draft| {
+    if (!try_edit(mut x) do (mut draft) {
         draft.lo = lo;
         draft.hi = hi;
-    } else {
+    }) {
         fail .InvalidRange;
     }
 }
 ```
 
-Only failed **commit validation** enters `else`. The loan has ended, the
-original is unchanged and accessible, and the draft is out of scope. The
-handler can assign a fallback, continue normally, return, or use ordinary
-`fail`. A `try` propagating an error out of the body bypasses both commit
-and handler. Neither body panics nor defensive entry checks become catchable.
+`try_edit` returns `true` when commit validation succeeds and `false` only when
+**commit validation** fails. After `try_edit` returns, the loan has ended, the
+original is unchanged and accessible, and the draft is out of scope. A `try`
+propagating an error out of the body bypasses both commit and the `if` handler.
+Neither body panics nor defensive entry checks become catchable.
 
 ## Mutation contract and future extensions
 
