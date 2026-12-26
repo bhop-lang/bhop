@@ -84,12 +84,15 @@ program that draws compiles and links it; no device is needed. Both are still
 functions that can be called, and so tested, on the CPU.
 
 - The first parameter is `gl_VertexID` or `gl_FragCoord`. A vertex shader may
-  take a `u32x2` instead of a `u32`: the vertex's number and its instance's.
+  take a `u32x2` instead of a `u32`: the vertex's number and its instance's. Points
+  are one pixel wide.
 - One parameter may be a struct. A vertex shader reads its fields as attributes,
   the first at location 0; a fragment shader gets what the vertex shader
   returned, by the fields' names, interpolated if they are of `f32`. The place,
   its first field, is `gl_FragCoord` there.
 - The other parameters are uniforms: `zenith` is `u_zenith`.
+- `min`, `max` and `pow` are the GPU's own here, so what they make of a NaN is up to it;
+  kernels that compute give the CPU's bits.
 - All of these are `f32`, `u32`, `i32`, or two to four of them, as a `vec` or an
   array. Both are GLSL's vectors.
 - The colour goes to location 0. What traps on the CPU gives zeros. A fragment
