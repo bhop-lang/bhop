@@ -5843,6 +5843,13 @@ static void lower_for(Lower *L, NodeId s)
                 LocalId kl = kir_local(c, L->b, TY_USIZE, li->name, span(L, vars[i]), false);
                 L->lmap[lv] = kl;
                 set_local(L, kl, lcopy(L, idx), s);
+            } else if ((node(L, vars[i])->flags & NF_FOR_REF) != 0) {
+                packed_ref(L, elem, et, vars[i]);
+                TypeId rt = type_borrow(c, et, false);
+                LocalId kl = kir_local(c, L->b, rt, li->name, span(L, vars[i]), false);
+                L->lmap[lv] = kl;
+                KirRvalue rv = { .kind = KR_REF, .type = rt, .place = elem };
+                assign(L, kir_place_local(L->b, kl), rv, sp);
             } else if (li->kind == LK_ELEM_REF) {
                 packed_ref(L, elem, et, vars[i]);
                 TypeId rt = type_borrow(c, et, true);

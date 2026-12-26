@@ -205,15 +205,17 @@ static bool lexical_binding(Checker *k, const Node *n, int kind)
 }
 
 /* These contexts can already hold aliases beyond the lexical name check. */
-static const char *lexical_context(Checker *k)
+static const char *lexical_context(Checker *k, bool is_mut)
 {
-    if (k->collection_loops)
+    if (is_mut && k->collection_loops)
         return "a collection loop";
-    for (uint32_t i = 0; i < k->mframes.len; i++) {
-        if (!k->mframes.items[i].scoped_if_let)
-            return "a pattern arm";
+    if (is_mut) {
+        for (uint32_t i = 0; i < k->mframes.len; i++) {
+            if (!k->mframes.items[i].scoped_if_let)
+                return "a pattern arm";
+        }
     }
-    if (k->lits.len)
+    if (is_mut && k->lits.len)
         return "a function literal or block argument";
     if (k->task_frames.len)
         return "a task scope";
@@ -224,14 +226,20 @@ static const char *lexical_context(Checker *k)
     return NULL;
 }
 
-/* Walks projection nodes (fields, tuple indices, element indexing, `!`, and
+/* Walks projection nodes (fields, tuple indices, element indexing, `!`, `*`, and
  * std's `builtin.buf_slice`/`buf_slice_mut`) down to the owning base node. */
-static NodeId unwrap_borrow_base(Checker *k, NodeId e)
+static NodeId unwrap_borrow_base(Checker *k, NodeId e, bool *reborrow)
 {
     for (int guard = 0; guard < 128; guard++) {
         const Node *n = ast_node(k->ast, e);
         if (n->kind == N_PAREN || n->kind == N_MEMBER || n->kind == N_TUPLE_INDEX
             || n->kind == N_INDEX || n->kind == N_UNWRAP) {
+            e = n->a;
+            continue;
+        }
+        if (n->kind == N_UNARY && n->op == UOP_DEREF) {
+            if (reborrow)
+                *reborrow = true;
             e = n->a;
             continue;
         }
@@ -258,12 +266,12 @@ TypeId check_lexical_loan(Checker *k, NodeId e)
         kerr(k, e, "lexical-reference-use", "expected an explicit `&` or `&mut` borrow");
         return TY_ERROR;
     }
-    const char *context = lexical_context(k);
+    bool is_mut = init->op == UOP_LEXICAL_MUT;
+    const char *context = lexical_context(k, is_mut);
     if (context) {
         kerr(k, e, "lexical-reference-use", "cannot start a lexical borrow inside %s", context);
         return TY_ERROR;
     }
-    bool is_mut = init->op == UOP_LEXICAL_MUT;
     const Node *operand = ast_node(k->ast, init->a);
     bool reborrow = operand->kind == N_UNARY && operand->op == UOP_DEREF;
     NodeId root_node = reborrow ? operand->a : init->a;
@@ -279,7 +287,7 @@ TypeId check_lexical_loan(Checker *k, NodeId e)
             base_node = rn->a;
         }
     }
-    base_node = unwrap_borrow_base(k, base_node);
+    base_node = unwrap_borrow_base(k, base_node, &reborrow);
     const Node *name = ast_node(k->ast, base_node);
     uint32_t id;
     bool self = name->kind == N_SELF_VALUE && k->self_local;
@@ -499,7 +507,7 @@ static void check_binding(Checker *k, NodeId s)
     }
     if (n->c) {
         NodeId saved = k->lexical_init;
-        bool direct = !lexical_context(k);
+        bool direct = !lexical_context(k, true);
         k->lexical_init = direct ? n->c : 0;
         if (declared) {
             t = check_expect(k, n->c, declared);
@@ -1006,11 +1014,20 @@ static DeclId method_in(Checker *k, uint32_t file, TypeId t, const char *name, u
 
 
 static bool has_mut_name(Checker *k, NodeId b, int depth);
+static bool has_ref_name(Checker *k, NodeId b, int depth);
 
 static bool for_has_mut(Checker *k, const uint32_t *vars, uint32_t nv)
 {
     for (uint32_t i = 0; i < nv; i++)
         if (has_mut_name(k, vars[i], 0))
+            return true;
+    return false;
+}
+
+static bool for_has_ref(Checker *k, const uint32_t *vars, uint32_t nv)
+{
+    for (uint32_t i = 0; i < nv; i++)
+        if (has_ref_name(k, vars[i], 0))
             return true;
     return false;
 }
@@ -1025,6 +1042,19 @@ static bool has_mut_name(Checker *k, NodeId b, int depth)
         return false;
     for (uint32_t i = 0; i < ast_list_len(k->ast, n->a); i++)
         if (has_mut_name(k, ast_list(k->ast, n->a)[i], depth + 1))
+            return true;
+    return false;
+}
+
+static bool has_ref_name(Checker *k, NodeId b, int depth)
+{
+    const Node *n = ast_node(k->ast, b);
+    if (n->kind == N_FOR_VAR)
+        return (n->flags & NF_FOR_REF) != 0;
+    if (n->kind != N_FOR_TUPLE || depth > 100)
+        return false;
+    for (uint32_t i = 0; i < ast_list_len(k->ast, n->a); i++)
+        if (has_ref_name(k, ast_list(k->ast, n->a)[i], depth + 1))
             return true;
     return false;
 }
@@ -1234,7 +1264,15 @@ static void check_for_each(Checker *k, NodeId s, NodeId e, TypeId t, const uint3
         x = ast_node(k->ast, x)->a;
     bool moving = ast_node(k->ast, x)->kind == N_UNARY && ast_node(k->ast, x)->op == UOP_MOVE;
     bool want_mut = for_has_mut(k, vars, nv);
-    const char *name = moving ? "each_move" : want_mut ? "each_mut" : "each";
+    bool want_ref = for_has_ref(k, vars, nv);
+    if (moving && want_ref) {
+        kerr(k, e, "not-iterable", "`for (&x in move e)` cannot iterate a moved collection by reference");
+        uint32_t ci = check_block_body(k, s, n->b, 0, vars, nv, true);
+        if (ci != UINT32_MAX)
+            k->t->res[n->b] = (Res){ RES_CLOSURE, ci, 0 };
+        return;
+    }
+    const char *name = moving ? "each_move" : want_mut ? "each_mut" : want_ref ? "each_ref" : "each";
     TypeId sig = 0, bt = 0;
     DeclId md = 0;
     bool ok = false;
@@ -1254,9 +1292,16 @@ static void check_for_each(Checker *k, NodeId s, NodeId e, TypeId t, const uint3
     if (ok) {
         bt = type_fn_param(c, sig, type_fn_param_count(c, sig) - 1);
         ok = type_fn_param_count(c, sig) == 2 && type_is_block(c, bt) && type_fn_param_count(c, bt) == nv;
-        for (uint32_t i = 0; ok && i < nv; i++)
+        for (uint32_t i = 0; ok && i < nv; i++) {
             if (has_mut_name(k, vars[i], 0) && type_fn_param_mode(c, bt, i) == PM_BORROW)
                 ok = false;
+            if (has_ref_name(k, vars[i], 0)) {
+                TypeId pt = type_fn_param(c, bt, i);
+                if (type_fn_param_mode(c, bt, i) != PM_BORROW ||
+                    type_kind(c, pt) != TY_BORROW || (type_get(c, pt)->flags & TYF_MUT) != 0)
+                    ok = false;
+            }
+        }
     }
     if (!ok) {
         kerr(k, e, "not-iterable", "`%s` cannot be iterated: it has no method `%s` whose last parameter is a "
@@ -1406,8 +1451,15 @@ static void check_for(Checker *k, NodeId s)
             continue;
         }
         bool mut = (v->flags & NF_MUT) != 0;
+        bool by_ref = (v->flags & NF_FOR_REF) != 0;
         uint8_t kind = LK_VALUE;
-        if (mut) {
+        if (by_ref) {
+            if (range || is_index || k->for_owned) {
+                kerr(k, vars[i], "not-iterable", "`for (&x in e)` requires a borrowed sequence");
+            } else if (!err) {
+                vt = type_borrow(c, vt, false);
+            }
+        } else if (mut) {
             if (range || is_index) {
                 kerr(k, vars[i], "mut-of-immutable", "only the elements of a sequence can be `mut`");
                 mut = false;
@@ -1593,7 +1645,7 @@ static bool check_scoped_return_expr(Checker *k, NodeId e)
                 inner = ast_node(k->ast, inner)->a;
             if (ast_node(k->ast, inner)->kind == N_UNARY && ast_node(k->ast, inner)->op == UOP_DEREF)
                 inner = ast_node(k->ast, inner)->a;
-            inner = unwrap_borrow_base(k, inner);
+            inner = unwrap_borrow_base(k, inner, NULL);
             Res r = k->t->res[inner];
             if (r.kind == RES_LOCAL && scoped_param_source(k, r.id))
                 return true;
@@ -1653,7 +1705,7 @@ static bool check_scoped_return_expr(Checker *k, NodeId e)
                 recv = ast_node(k->ast, recv)->a;
             if (ast_node(k->ast, recv)->kind == N_UNARY && ast_node(k->ast, recv)->op == UOP_DEREF)
                 recv = ast_node(k->ast, recv)->a;
-            recv = unwrap_borrow_base(k, recv);
+            recv = unwrap_borrow_base(k, recv, NULL);
             Res r = k->t->res[recv];
             if (!(r.kind == RES_LOCAL && scoped_param_source(k, r.id))) {
                 kerr(k, ast_node(k->ast, cn)->a, "lexical-reference-signature",
@@ -1924,7 +1976,7 @@ void check_stmt(Checker *k, NodeId s)
             const Node *an = ast_node(k->ast, arm);
             if (an->flags & NF_LET) {
                 NodeId else_kw = i < ast_list_len(k->ast, n->c) ? ast_list(k->ast, n->c)[i] : 0;
-                struct ArmBinds *ab = if_let_open(k, arm, else_kw, !lexical_context(k));
+                struct ArmBinds *ab = if_let_open(k, arm, else_kw, !lexical_context(k, true));
                 check_block(k, an->b, true);
                 if_let_close(k, ab);
                 continue;

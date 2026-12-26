@@ -1640,7 +1640,7 @@ static NodeId parse_for_var(Parser *P)
         expect(P, T_RPAREN);
         v = mk(P, N_FOR_TUPLE, 0, 0, finish(P, m), 0, 0, from);
     } else {
-        uint32_t flags = accept(P, T_MUT) ? NF_MUT : 0;
+        uint32_t flags = accept(P, T_MUT) ? NF_MUT : accept(P, T_AMP) ? NF_FOR_REF : 0;
         v = mk(P, N_FOR_VAR, 0, flags, ident(P), 0, 0, from);
     }
     leave(P);

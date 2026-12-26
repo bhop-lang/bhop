@@ -698,7 +698,7 @@ static bool cc_unopt_one(Compiler *c, const Options *o, const char *dir, const c
     FILE *f = platform_open_write(probe);
     if (!f)
         return false;
-    fputs("#if !defined(__GNUC__) || defined(__clang__)\n#error not gcc\n#endif\n", f);
+    fputs("#if !defined(__GNUC__) && !defined(__clang__)\n#error no per-fn unopt\n#endif\n", f);
     if (fclose(f) != 0)
         return false;
     vec_push(&c->arena, temps, probe);
