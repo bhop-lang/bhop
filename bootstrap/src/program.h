@@ -16,6 +16,7 @@
 #include "ast.h"
 #include "hash.h"
 #include "types.h"
+#include "refinement.h"
 
 /* The purity a function declaration or function type node's flags declare
  * (14.1). */
@@ -97,6 +98,7 @@ enum {
     DA_TRACK_CALLER = 1u << 11,     /* `@track_caller` function: each direct call
                                        records its site, where `builtin.caller_panic`
                                        reports a panic (std.md "reported at the call") */
+    DA_INLINE_ALWAYS = 1u << 12,    /* `@inline(always)` function */
 };
 
 typedef struct Field {
@@ -198,6 +200,8 @@ typedef struct Decl {
     NodeId align_expr;              /* the argument of a valid-looking `@align` */
     uint32_t wg_max_threads;        /* kernel FN: `@workgroup_size(n [, m])`: n, or 0 */
     uint32_t wg_min_blocks;         /* kernel FN: `@workgroup_size(n, m)`: m, or 0 */
+    uint64_t target_features;       /* FN: `@target_feature(...)` bitmask */
+    bool inline_always_recursive;   /* FN: `@inline(always)` calls itself recursively */
     /* A name of a module-level tuple `let` (4.6): `whole` is the hidden,
      * unnamed LET of the whole tuple, and this name is its element at
      * path[0], then path[1], ... Otherwise whole is 0. */
@@ -222,6 +226,11 @@ typedef struct Decl {
     /* STRUCT/ENUM: its valid `drop` method (7.4), set by
      * check_drop_methods; an instantiation reads its generic's. */
     DeclId drop;
+    /* Refinement types (`where (...)`). */
+    IntegerInterval refinement;
+    RecordRules record_rules;
+    bool is_refinement;
+    bool transparent_refinement;
 } Decl;
 
 /* ---- The program -------------------------------------------------------- */
@@ -465,6 +474,10 @@ typedef struct Program {
      * their byte conversions, `to_le_bytes` and the others (spec 3.2;
      * bytes_owners: TypeId -> alias, filled on first use). */
     U32Map bytes_owners;
+    /* Refinement type storage (refinement.h). */
+    Vec(RecordRule) record_rules;
+    Vec(ScalarPair) scalar_pairs;
+    bool has_refinements;
     bool bytes_owners_done;
     /* std/encoding's model interfaces and error types (8.8), and the
      * aliases that own built-in encode/decode methods. Generated source
@@ -561,7 +574,7 @@ typedef enum NameKind {
 
 /* Predeclared functions and generic types (universe scope). */
 typedef enum Builtin {
-    BI_NONE, BI_KPRINT, BI_SIZEOF, BI_ALIGNOF, BI_PANIC,
+    BI_NONE, BI_KPRINT, BI_SIZEOF, BI_ALIGNOF, BI_OFFSETOF, BI_PANIC,
     BI_ALL, BI_ANY, BI_BITMASK, BI_BLEND,       /* on vector masks (3.3) */
     BI_VEC, BI_MAT, BI_TILE, BI_COMPLEX, BI_RANGE, /* type constructors: `vec[T, N]`, `tile[T, M, N]` */
     BI_IO_PRINT,                                /* `builtin.io_print(fmt, args)`: only in
@@ -577,6 +590,11 @@ typedef enum Builtin {
     BI_PTR_OF, BI_PTR_TO_INT, BI_INT_TO_PTR,    /* raw pointers (13.1): `ptr_of(&x)`, */
     BI_PTR_CAST, BI_BITCAST,                    /* `ptr_to_int(p)`, `int_to_ptr[T](n)`,
                                                    `ptr_cast[U](p)`, `bitcast[T](x)` */
+    BI_VOLATILE_LOAD, BI_VOLATILE_STORE,        /* `volatile_load(p)`, `volatile_store(p, v)` */
+    BI_DISPATCH,                                /* `dispatch(mut enc, kern, groups, wg, ...)` */
+    BI_REFINE_CHECK,                            /* `T.check(v)` -> `?T` */
+    BI_REFINE_EDIT,                             /* `edit(mut x) do (mut d) { ... }` */
+    BI_REFINE_TRY_EDIT,                         /* `try_edit(mut x) do (mut d) { ... }` */
     BI_SHARED_INTO_RAW,                         /* shared objects given to C (13.6): */
     BI_SHARED_FROM_RAW, BI_SHARED_PEEK_RAW,     /* `shared_into_raw[T](s)`, ...,
                                                    `shared_from_raw[T](p)` */
@@ -663,6 +681,7 @@ typedef struct NameRef {
  * then the module's declarations, then the universe (primitive types and
  * builtins). Locals are the checker's business and come first. */
 NameRef lookup_file_name(Compiler *c, uint32_t file, Sym name);
+DeclId refinement_type_decl(Compiler *c, uint32_t file, NodeId ty_node);
 /* The predeclared name `name` (a member of `builtin`, 4.1), whatever the
  * module declares: NK_TYPE, NK_BUILTIN, or NK_NONE (id 0) if none. */
 NameRef lookup_universe(Compiler *c, Sym name);

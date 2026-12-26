@@ -887,7 +887,7 @@ static const struct { const char *name; uint32_t targets; } attr_table[] = {
     { "export", ATB(AT_FN) },
     { "exposed", ATB(AT_STRUCT) | ATB(AT_ENUM) },
     { "packed", ATB(AT_STRUCT) },
-    { "align", ATB(AT_STRUCT) | ATB(AT_FIELD) | ATB(AT_PAYLOAD_FIELD) },
+    { "align", ATB(AT_STRUCT) | ATB(AT_FIELD) | ATB(AT_PAYLOAD_FIELD) | ATB(AT_BINDING) },
     { "inline", ATB(AT_FN) },
     { "noinline", ATB(AT_FN) },
     { "optimize", ATB(AT_FN) },
@@ -903,7 +903,32 @@ static const struct { const char *name; uint32_t targets; } attr_table[] = {
     { "proof", ATB(AT_FN) },
     { "track_caller", ATB(AT_FN) },
     { "workgroup_size", ATB(AT_FN) },
+    { "target_feature", ATB(AT_FN) },
+    { "device", ATB(AT_FN) },
 };
+
+static int cpu_feature_bit(const char *name)
+{
+    if (!strcmp(name, "Sse42")) return 0;
+    if (!strcmp(name, "Avx")) return 1;
+    if (!strcmp(name, "Avx2")) return 2;
+    if (!strcmp(name, "Fma")) return 3;
+    if (!strcmp(name, "Bmi1")) return 4;
+    if (!strcmp(name, "Bmi2")) return 5;
+    if (!strcmp(name, "Aes")) return 6;
+    if (!strcmp(name, "X86Sha")) return 7;
+    if (!strcmp(name, "Avx512f")) return 8;
+    if (!strcmp(name, "Neon")) return 16;
+    if (!strcmp(name, "ArmAes")) return 17;
+    if (!strcmp(name, "ArmSha256")) return 18;
+    if (!strcmp(name, "ArmSha512")) return 19;
+    if (!strcmp(name, "ArmSha3")) return 20;
+    if (!strcmp(name, "ArmCrc32")) return 21;
+    if (!strcmp(name, "ArmDotProd")) return 22;
+    if (!strcmp(name, "ArmI8mm")) return 23;
+    if (!strcmp(name, "ArmSve")) return 24;
+    return -1;
+}
 
 /* The index of a single-name attribute in attr_table, or -1. */
 static int attr_index(Compiler *c, const Ast *ast, NodeId attr)
@@ -966,8 +991,8 @@ static void note_export(Compiler *c, const Ast *ast, DeclId d)
  * `@deprecated` and `@align` except the value of `@align`'s, which
  * program_resolve evaluates (its argument is returned in *align_expr).
  * Returns the DA_* flags. */
-static uint16_t check_attributes(Compiler *c, const Ast *ast, NodeId item, AttrTarget target,
-                                 NodeId *align_expr)
+static uint16_t check_attributes_ex(Compiler *c, const Ast *ast, NodeId item, AttrTarget target,
+                                    NodeId *align_expr, uint64_t *target_features_out)
 {
     const Node *it = ast_node(ast, item);
     uint32_t na = ast_list_len(ast, it->a);
@@ -976,6 +1001,8 @@ static uint16_t check_attributes(Compiler *c, const Ast *ast, NodeId item, AttrT
     uint32_t seen = 0;
     if (align_expr)
         *align_expr = 0;
+    if (target_features_out)
+        *target_features_out = 0;
     for (uint32_t i = 0; i < na; i++) {
         NodeId an = attrs[i];
         const Node *a = ast_node(ast, an);
@@ -1031,6 +1058,8 @@ static uint16_t check_attributes(Compiler *c, const Ast *ast, NodeId item, AttrT
             if (nargs > 1 || (nargs == 1 && (ast_node(ast, args[0])->kind != N_NAME
                     || strcmp(sym_text(&c->names, ast_node(ast, args[0])->a), "always") != 0)))
                 diag_at(c, ast, an, "invalid-attribute-argument", "`@inline` accepts no arguments or `(always)`");
+            else if (nargs == 1)
+                flags |= DA_INLINE_ALWAYS;
             flags |= DA_INLINE;
         } else if (!strcmp(name, "optimize") || !strcmp(name, "expect_codegen")) {
             /* Stage 0 validates the syntax; native codegen policy is stage 1+. */
@@ -1090,10 +1119,61 @@ static uint16_t check_attributes(Compiler *c, const Ast *ast, NodeId item, AttrT
             }
         } else if (strcmp(name, "extensible") == 0) {
             flags |= DA_EXTENSIBLE;
-
+        } else if (strcmp(name, "target_feature") == 0) {
+            if (nargs == 0) {
+                diag_at(c, ast, an, "invalid-attribute-argument",
+                        "`@target_feature` requires at least one CpuFeature variant");
+            } else {
+                uint64_t mask = 0;
+                for (uint32_t j = 0; j < nargs; j++) {
+                    const Node *arg = ast_node(ast, args[j]);
+                    if (arg->kind != N_DOT_NAME) {
+                        diag_at(c, ast, args[j], "invalid-attribute-argument",
+                                "`@target_feature` arguments must be CpuFeature variants (e.g. `.Avx2`)");
+                        continue;
+                    }
+                    int bit = cpu_feature_bit(sym_text(&c->names, arg->a));
+                    if (bit < 0)
+                        diag_at(c, ast, args[j], "invalid-attribute-argument",
+                                "unknown CPU feature in `@target_feature`");
+                    else
+                        mask |= (uint64_t)1 << (uint64_t)bit;
+                }
+                if (target_features_out)
+                    *target_features_out |= mask;
+            }
+        } else if (strcmp(name, "device") == 0) {
+            const Node *fn = ast_node(ast, it->b);
+            FnRecord fr = ast_fn_record(ast, it->b);
+            bool ok_k = (fn->flags & NF_KERNEL) != 0 && (fn->flags & NF_KERNEL_POLY) == 0
+                        && ast_list_len(ast, fr.generics) == 0 && ast_list_len(ast, fr.receiver_generics) == 0;
+            if (!ok_k) {
+                diag_at(c, ast, an, "misplaced-attribute",
+                        "`@device` applies only to non-generic `kernel fn` declarations");
+                continue;
+            }
+            for (uint32_t j = 0; j < nargs; j++) {
+                const Node *arg = ast_node(ast, args[j]);
+                const char *tn = arg->kind == N_NAME ? sym_text(&c->names, arg->a) : "";
+                if (strcmp(tn, "metal") != 0 && strcmp(tn, "ptx") != 0
+                    && strcmp(tn, "d3d12") != 0 && strcmp(tn, "ane") != 0) {
+                    diag_at(c, ast, args[j], "invalid-attribute-argument",
+                            "unknown device target in `@device` (expected `metal`, `ptx`, `d3d12`, or `ane`)");
+                }
+            }
         }
     }
+    if ((flags & DA_INLINE_ALWAYS) && (flags & (DA_NOINLINE | DA_TRACK_CALLER))) {
+        diag_at(c, ast, item, "invalid-attribute-argument",
+                "`@inline(always)` cannot be combined with `@noinline` or `@track_caller`");
+    }
     return flags;
+}
+
+static uint16_t check_attributes(Compiler *c, const Ast *ast, NodeId item, AttrTarget target,
+                                 NodeId *align_expr)
+{
+    return check_attributes_ex(c, ast, item, target, align_expr, NULL);
 }
 
 /* The value of an `@align` argument: a usize constant that is a power of
@@ -1419,8 +1499,9 @@ static void collect_item(Compiler *c, Module *m, uint32_t file, NodeId item, boo
         [DK_ONCE_LET] = AT_BINDING, [DK_TASK_LOCAL] = AT_BINDING,
     };
     NodeId align_expr;
-    uint16_t attrs = check_attributes(c, ast, item, targets[kind], &align_expr);
-    if (kind == DK_FN && (n->flags & NF_EXTERN))
+    uint64_t target_features = 0;
+    uint16_t attrs = check_attributes_ex(c, ast, item, targets[kind], &align_expr, &target_features);
+    if ((kind == DK_FN || kind == DK_VAR || kind == DK_CONST) && (n->flags & NF_EXTERN))
         attrs |= DA_EXTERN;
 
     if (is_method) {
@@ -1474,6 +1555,7 @@ static void collect_item(Compiler *c, Module *m, uint32_t file, NodeId item, boo
         DeclId d = new_decl(c, DK_FN, name, m->id, file, item, node);
         decl_get(c, d)->owner = owner;
         decl_get(c, d)->attrs = attrs;
+        decl_get(c, d)->target_features = target_features;
         if (attrs & DA_EXPORT)
             note_export(c, ast, d);
         bind_function(c, &decl_get(c, owner)->methods, name, d, prev);
@@ -1504,6 +1586,7 @@ static void collect_item(Compiler *c, Module *m, uint32_t file, NodeId item, boo
     Decl *dp = decl_get(c, d);
     dp->attrs = attrs;
     dp->align_expr = align_expr;
+    dp->target_features = target_features;
     switch (kind) {
     case DK_STRUCT: case DK_UNION: {
         uint32_t first, count;
@@ -1729,7 +1812,7 @@ static void universe_init(Compiler *c)
         { "f64", NK_TYPE, TY_F64 }, { "str", NK_TYPE, TY_STR }, { "cstr", NK_TYPE, TY_CSTR },
         { "Error", NK_TYPE, TY_ANYERROR }, { "Formatter", NK_TYPE, TY_FORMATTER },
         { "kprint", NK_BUILTIN, BI_KPRINT }, { "sizeof", NK_BUILTIN, BI_SIZEOF },
-        { "alignof", NK_BUILTIN, BI_ALIGNOF }, { "panic", NK_BUILTIN, BI_PANIC },
+        { "alignof", NK_BUILTIN, BI_ALIGNOF }, { "offsetof", NK_BUILTIN, BI_OFFSETOF }, { "panic", NK_BUILTIN, BI_PANIC },
         { "all", NK_BUILTIN, BI_ALL }, { "any", NK_BUILTIN, BI_ANY },
         { "bitmask", NK_BUILTIN, BI_BITMASK }, { "blend", NK_BUILTIN, BI_BLEND },
         { "vec", NK_BUILTIN, BI_VEC }, { "mat", NK_BUILTIN, BI_MAT }, { "tile", NK_BUILTIN, BI_TILE },
@@ -1740,6 +1823,8 @@ static void universe_init(Compiler *c)
         { "ptr_of", NK_BUILTIN, BI_PTR_OF }, { "ptr_to_int", NK_BUILTIN, BI_PTR_TO_INT },
         { "int_to_ptr", NK_BUILTIN, BI_INT_TO_PTR }, { "ptr_cast", NK_BUILTIN, BI_PTR_CAST },
         { "bitcast", NK_BUILTIN, BI_BITCAST },
+        { "volatile_load", NK_BUILTIN, BI_VOLATILE_LOAD }, { "volatile_store", NK_BUILTIN, BI_VOLATILE_STORE },
+        { "dispatch", NK_BUILTIN, BI_DISPATCH },
         { "shared_into_raw", NK_BUILTIN, BI_SHARED_INTO_RAW }, { "shared_from_raw", NK_BUILTIN, BI_SHARED_FROM_RAW },
         { "shared_peek_raw", NK_BUILTIN, BI_SHARED_PEEK_RAW },
         { "from_utf8_unchecked", NK_BUILTIN, BI_FROM_UTF8_UNCHECKED },
@@ -3421,7 +3506,7 @@ static TypeId resolve_node(Compiler *c, const ResolveEnv *env, const Ast *ast, N
         for (uint32_t i = 0; i < len; i++) {
             const Node *fp = ast_node(ast, ast_list(ast, n->a)[i]);
             params[i] = resolve(c, env, ast, fp->b, depth + 1);
-            modes[i] = fp->flags & NF_MUT ? PM_MUT : fp->flags & NF_MOVE ? PM_MOVE : PM_BORROW;
+            modes[i] = fp->flags & NF_MUT ? PM_MUT : fp->flags & NF_MOVE ? PM_MOVE : fp->flags & NF_OUT ? PM_OUT : PM_BORROW;
             err |= params[i] == TY_ERROR;
             /* A function type's parameters take modes, not reference
              * types, as declared parameters do (4.2). */
@@ -3517,7 +3602,7 @@ static TypeId resolve_node(Compiler *c, const ResolveEnv *env, const Ast *ast, N
         for (uint32_t i = 0; i < len; i++) {
             const Node *fp = ast_node(ast, ast_list(ast, n->a)[i]);
             params[i] = resolve(c, env, ast, fp->b, depth + 1);
-            modes[i] = fp->flags & NF_MUT ? PM_MUT : fp->flags & NF_MOVE ? PM_MOVE : PM_BORROW;
+            modes[i] = fp->flags & NF_MUT ? PM_MUT : fp->flags & NF_MOVE ? PM_MOVE : fp->flags & NF_OUT ? PM_OUT : PM_BORROW;
             err |= params[i] == TY_ERROR;
         }
         if (err)
@@ -3724,6 +3809,133 @@ static TypeId resolve_in_file(Compiler *c, uint32_t file, NodeId node)
  * A cycle of aliases has no type: `recursive-struct` on every alias of the
  * cycle (3.3), which are the aliases on the resolution stack from the one
  * met again to the top. */
+static TypeId resolve_refinement_decl(Compiler *c, DeclId d, TypeId t, NodeId pred, bool is_distinct)
+{
+    Decl *dp = decl_get(c, d);
+    const Ast *ast = file_ast(c, dp->file);
+    c->prog->has_refinements = true;
+    if (t == TY_ERROR)
+        return TY_ERROR;
+    if (!is_distinct && type_kind(c, t) == TY_SLICE) {
+        IntegerInterval bounds;
+        IntegerInterval dom = ii_domain(c, TY_USIZE);
+        if (!predicate_bounds(c, ast, pred, dom, 0, 1, &bounds) || bounds.lo > bounds.hi || bounds.lo < 0) {
+            diag_at(c, ast, pred, "invalid-refinement", "invalid slice length refinement predicate");
+            return TY_ERROR;
+        }
+        /* Intersect with any existing minimum length on base slice. */
+        if (type_get(c, t)->n > 0) {
+            IntegerInterval base_iv = dom;
+            base_iv.lo = (__int128)type_get(c, t)->n;
+            bounds = ii_intersect(bounds, base_iv);
+            if (bounds.lo > bounds.hi) {
+                diag_at(c, ast, pred, "invalid-refinement", "unsatisfiable slice length refinement predicate");
+                return TY_ERROR;
+            }
+        }
+        dp = decl_get(c, d);
+        dp->refinement = bounds;
+        dp->is_refinement = true;
+        return type_slice_min(c, type_elem(c, t), (type_get(c, t)->flags & TYF_MUT) != 0, (uint64_t)bounds.lo);
+    }
+    if (dp->ntparams) {
+        diag_at(c, ast, pred, "invalid-refinement", "generic type cannot carry a refinement predicate");
+        return TY_ERROR;
+    }
+    TypeId u = type_underlying(c, t);
+    IntegerInterval dom = ii_domain(c, u);
+    if (dom.base != TY_NONE) {
+        IntegerInterval bounds;
+        if (!predicate_bounds(c, ast, pred, dom, 0, 0, &bounds)) {
+            diag_at(c, ast, pred, "invalid-refinement", "invalid integer refinement predicate");
+            return TY_ERROR;
+        }
+        IntegerInterval parent = type_refinement(c, t);
+        if (parent.base != TY_NONE && parent.base == dom.base)
+            bounds = ii_intersect(parent, bounds);
+        if (bounds.lo > bounds.hi) {
+            diag_at(c, ast, pred, "invalid-refinement", "unsatisfiable integer refinement predicate");
+            return TY_ERROR;
+        }
+        dp = decl_get(c, d);
+        dp->kind = DK_DISTINCT;
+        dp->base = t;
+        dp->refinement = bounds;
+        dp->is_refinement = true;
+        dp->transparent_refinement = !is_distinct;
+        if (!dp->type)
+            dp->type = type_nominal(c, TY_DISTINCT, d);
+        return dp->type;
+    }
+    if (u == TY_STR) {
+        IntegerInterval bounds;
+        if (!predicate_bounds(c, ast, pred, ii_domain(c, TY_USIZE), 0, 2, &bounds) || bounds.lo > bounds.hi) {
+            diag_at(c, ast, pred, "invalid-refinement", "invalid `str` refinement predicate");
+            return TY_ERROR;
+        }
+        bounds.base = TY_STR;
+        dp = decl_get(c, d);
+        dp->kind = DK_DISTINCT;
+        dp->base = t;
+        dp->refinement = bounds;
+        dp->is_refinement = true;
+        dp->transparent_refinement = !is_distinct;
+        if (!dp->type)
+            dp->type = type_nominal(c, TY_DISTINCT, d);
+        return dp->type;
+    }
+    if (type_kind(c, u) == TY_STRUCT) {
+        RecordRules rules = { 0 };
+        if (!parse_record_rule(c, ast, pred, 0, &rules)) {
+            diag_at(c, ast, pred, "invalid-refinement", "invalid record refinement predicate");
+            return TY_ERROR;
+        }
+        dp = decl_get(c, d);
+        dp->kind = DK_DISTINCT;
+        dp->base = t;
+        dp->record_rules = rules;
+        dp->is_refinement = true;
+        dp->transparent_refinement = false;
+        if (!dp->type)
+            dp->type = type_nominal(c, TY_DISTINCT, d);
+        return dp->type;
+    }
+    diag_at(c, ast, pred, "invalid-refinement", "refinement predicates are only supported on integers, `str`, slices, and structs");
+    return TY_ERROR;
+}
+
+static DeclId alias_target_decl(Compiler *c, uint32_t file, NodeId ty_node)
+{
+    const Ast *ast = file_ast(c, file);
+    const Node *n = ast_node(ast, ast_unparen(ast, ty_node));
+    if (n->kind == N_NAME) {
+        NameRef r = lookup_file_name(c, file, n->a);
+        if (r.kind == NK_DECL)
+            return r.id;
+    } else if (n->kind == N_MEMBER) {
+        const Node *base = ast_node(ast, ast_unparen(ast, n->a));
+        if (base->kind == N_NAME) {
+            NameRef r = lookup_file_name(c, file, base->a);
+            if (r.kind == NK_MODULE) {
+                uint32_t d = 0;
+                if (u32map_get(&module_get(c, r.id)->names, n->b, &d))
+                    return d;
+            }
+        }
+    }
+    return 0;
+}
+
+DeclId refinement_type_decl(Compiler *c, uint32_t file, NodeId ty_node)
+{
+    if (!ty_node)
+        return 0;
+    DeclId d = alias_target_decl(c, file, ty_node);
+    if (d && decl_get(c, d)->is_refinement)
+        return d;
+    return 0;
+}
+
 static TypeId resolve_alias(Compiler *c, DeclId d)
 {
     Program *p = c->prog;
@@ -3752,7 +3964,9 @@ static TypeId resolve_alias(Compiler *c, DeclId d)
     }
     dp->state = DS_RESOLVING;
     p->alias_stack[p->alias_depth++] = d;
-    ListId gl = ast_type_record(ast, dp->node).generics;
+    TypeRecord tr = ast_type_record(ast, dp->node);
+    ListId gl = tr.generics;
+    NodeId pred = tr.conformance;
     if (ast_list_len(ast, gl) && !dp->tparams)
         resolve_tparams(c, d, 0, gl);
     ResolveEnv env = { .file = decl_get(c, d)->file, .generic = decl_get(c, d)->ntparams ? d : 0 };
@@ -3760,6 +3974,17 @@ static TypeId resolve_alias(Compiler *c, DeclId d)
     p->alias_depth--;
     dp = decl_get(c, d);
     if (dp->state == DS_RESOLVING) {
+        if (pred) {
+            t = resolve_refinement_decl(c, d, t, pred, false);
+        } else if (type_kind(c, t) == TY_SLICE) {
+            DeclId td = alias_target_decl(c, dp->file, ast_node(ast, dp->node)->b);
+            if (td && decl_get(c, td)->kind == DK_ALIAS && decl_get(c, td)->refinement.base == TY_USIZE) {
+                dp = decl_get(c, d);
+                dp->refinement = decl_get(c, td)->refinement;
+                dp->is_refinement = true;
+            }
+        }
+        dp = decl_get(c, d);
         dp->type = t;
         dp->state = DS_RESOLVED;
     }
@@ -3940,7 +4165,7 @@ static void resolve_fn(Compiler *c, DeclId d)
         Param prm = { 0 };
         prm.node = pn;
         prm.name = pnode->a;
-        prm.mode = pnode->flags & NF_MUT ? PM_MUT : pnode->flags & NF_MOVE ? PM_MOVE : PM_BORROW;
+        prm.mode = pnode->flags & NF_MUT ? PM_MUT : pnode->flags & NF_MOVE ? PM_MOVE : pnode->flags & NF_OUT ? PM_OUT : PM_BORROW;
         if (pnode->flags & NF_SELF) {
             prm.is_self = true;
             prm.type = owner ? owner_self_type(c, d, owner) : TY_ERROR;
@@ -4013,6 +4238,74 @@ static void resolve_fn(Compiler *c, DeclId d)
     uint32_t first = c->prog->params.len;
     for (uint32_t i = 0; i < np; i++)
         vec_push(&c->arena, &c->prog->params, params[i]);
+    /* Validate slice parameter `where` length contracts for unsatisfiable intersections. */
+    {
+        IntegerInterval *pbounds = np ? arena_alloc(&c->arena, np * sizeof *pbounds) : NULL;
+        uint32_t *proot = np ? arena_alloc(&c->arena, np * sizeof *proot) : NULL;
+        for (uint32_t i = 0; i < np; i++) {
+            pbounds[i] = ii_domain(c, TY_USIZE);
+            proot[i] = i;
+            if (type_kind(c, params[i].type) == TY_SLICE && type_get(c, params[i].type)->n > 0)
+                pbounds[i].lo = (__int128)type_get(c, params[i].type)->n;
+            if (!params[i].node) continue;
+            const Node *pn = ast_node(ast, params[i].node);
+            if (pn->kind != N_PARAM || !pn->c) continue;
+            c->prog->has_refinements = true;
+            if (type_kind(c, params[i].type) != TY_SLICE) continue;
+            /* Collect bounds & equalities across conjunctions. */
+            NodeId stack[32];
+            uint32_t sp = 0;
+            stack[sp++] = pn->c;
+            IntegerInterval cur = pbounds[i];
+            uint32_t eqs[16], neqs = 0;
+            bool bad_pred = false;
+            while (sp > 0) {
+                NodeId cid = ast_unparen(ast, stack[--sp]);
+                const Node *ce = ast_node(ast, cid);
+                if (ce->kind == N_BINARY && ce->op == BOP_AND) {
+                    if (sp + 2 <= 32) { stack[sp++] = ce->a; stack[sp++] = ce->b; }
+                    continue;
+                }
+                IntegerInterval b;
+                if (predicate_bounds(c, ast, cid, ii_domain(c, TY_USIZE), 0, 1, &b)) {
+                    cur = ii_intersect(cur, b);
+                    continue;
+                }
+                if (ce->kind == N_BINARY && ce->op == BOP_EQ) {
+                    Sym ls = contract_method_len(c, ast, ce->a, "len");
+                    Sym rs = contract_method_len(c, ast, ce->b, "len");
+                    Sym self_sym = intern(&c->names, "self", 4);
+                    if (ls && rs && (ls == self_sym || rs == self_sym)) {
+                        Sym other = (ls == self_sym) ? rs : ls;
+                        bool found = false;
+                        for (uint32_t j = 0; j < i; j++) {
+                            if (params[j].name == other && type_kind(c, params[j].type) == TY_SLICE) {
+                                uint32_t rj = proot[j];
+                                if (neqs < 16) eqs[neqs++] = rj;
+                                cur = ii_intersect(cur, pbounds[rj]);
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (found) continue;
+                    }
+                }
+                bad_pred = true;
+            }
+            if (bad_pred || cur.lo > cur.hi) {
+                diag_at(c, ast, pn->c, "invalid-refinement", "invalid or unsatisfiable slice length contract");
+            } else {
+                uint32_t root = i;
+                for (uint32_t k = 0; k < neqs; k++)
+                    if (eqs[k] < root) root = eqs[k];
+                pbounds[root] = cur;
+                proot[i] = root;
+                for (uint32_t j = 0; j < i; j++)
+                    for (uint32_t k = 0; k < neqs; k++)
+                        if (proot[j] == eqs[k]) proot[j] = root;
+            }
+        }
+    }
     if (decl_get(c, d)->attrs & DA_EXPORT)
         check_export_signature(c, d, ast, r, ret);
     if (decl_get(c, d)->attrs & DA_EXTERN)
@@ -4155,7 +4448,8 @@ static void resolve_decl(Compiler *c, DeclId d)
     case DK_DISTINCT: {
         /* A generic one is instantiated as a generic struct is
          * (instantiate_type), its base substituted (3.3). */
-        resolve_tparams(c, d, 0, ast_type_record(ast, dp->node).generics);
+        TypeRecord tr = ast_type_record(ast, dp->node);
+        resolve_tparams(c, d, 0, tr.generics);
         ResolveEnv env = { .file = dp->file, .generic = decl_get(c, d)->ntparams ? d : 0 };
         /* `distinct c_void`: opaque in the same way (13.2). */
         TypeId base = resolve_node(c, &env, ast, n->b, 0) == TY_CVOID ? TY_CVOID : resolve_type(c, &env, n->b);
@@ -4163,6 +4457,8 @@ static void resolve_decl(Compiler *c, DeclId d)
         if (po_check(c, ast, n->b, base, false, "the target of `distinct`"))
             base = TY_ERROR;
         decl_get(c, d)->base = base;
+        if (tr.conformance && base != TY_ERROR)
+            resolve_refinement_decl(c, d, base, tr.conformance, true);
         break;
     }
     case DK_CONST: case DK_LET: case DK_VAR: case DK_ONCE_LET: case DK_TASK_LOCAL:
@@ -4178,6 +4474,8 @@ static void resolve_decl(Compiler *c, DeclId d)
         if (n->b) {
             TypeId t = resolve_in_file(c, dp->file, n->b);
             decl_get(c, d)->type = t;
+            if ((decl_get(c, d)->attrs & DA_EXTERN) && t != TY_ERROR)
+                vec_push(&c->arena, &c->prog->pending_c_types, ((PendingErrType){ dp->file, n->b, t, true }));
             if (ast_node(ast, n->a)->kind == N_BIND_TUPLE && t != TY_ERROR
                 && !check_tuple_binding(c, ast, n->a, t, 0))
                 decl_get(c, d)->type = TY_ERROR;
@@ -4470,6 +4768,80 @@ static void add_generated(Compiler *c, ModuleId mid, const char *text, const cha
 }
 
 
+static void finish_record_rules(Compiler *c)
+{
+    Program *p = c->prog;
+    for (DeclId d = 1; d < p->decls.len; d++) {
+        Decl *dp = decl_get(c, d);
+        if (dp->record_rules.len == 0)
+            continue;
+        TypeId u = type_underlying(c, dp->base);
+        if (type_kind(c, u) != TY_STRUCT)
+            continue;
+        DeclId owner_id = type_decl(c, u);
+        Decl *owner = decl_get(c, owner_id);
+        bool valid = !(owner->attrs & DA_PACKED) && owner->ntparams == 0
+            && owner->drop == 0 && dp->drop == 0;
+        bool zero = true;
+        for (uint32_t j = 0; j < owner->count; j++) {
+            const Field *f = decl_field(c, owner_id, j);
+            if (type_class(c, f->type) == TC_OWNED)
+                valid = false;
+        }
+        RecordRules rules = dp->record_rules;
+        for (uint32_t k = 0; k < rules.len; k++) {
+            RecordRule *r = &p->record_rules.items[rules.start + k];
+            for (uint32_t j = 0; j < owner->count; j++) {
+                const Field *f = decl_field(c, owner_id, j);
+                if (f->name == r->left) {
+                    if ((!f->pub && owner->module != dp->module) || f->default_value)
+                        valid = false;
+                    r->lhs = j;
+                    r->field_ty = f->type;
+                }
+                if (r->right && f->name == r->right) {
+                    if ((!f->pub && owner->module != dp->module) || f->default_value)
+                        valid = false;
+                    r->rhs = j;
+                }
+            }
+            TypeId base_fty = r->field_ty ? type_underlying(c, r->field_ty) : TY_NONE;
+            IntegerInterval dom = ii_domain(c, base_fty);
+            if (!valid || r->lhs == UINT32_MAX || dom.base == TY_NONE) {
+                valid = false;
+                break;
+            }
+            if (r->len_kind == 1) {
+                if (r->rhs == UINT32_MAX || base_fty != TY_USIZE) { valid = false; break; }
+                TypeId st_ty = decl_field(c, owner_id, r->rhs)->type;
+                if (type_kind(c, st_ty) != TY_ARRAY || (type_get(c, st_ty)->flags & TYF_PLEN)) {
+                    valid = false; break;
+                }
+                r->constant = (__int128)type_get(c, st_ty)->n;
+                r->rhs = UINT32_MAX;
+            } else if (r->len_kind == 2) {
+                if (r->rhs == UINT32_MAX || base_fty != TY_USIZE) { valid = false; break; }
+                TypeId rty = decl_field(c, owner_id, r->rhs)->type;
+                if (type_underlying(c, rty) != TY_STR) { valid = false; break; }
+                r->constant = 0;
+            } else if (!r->right) {
+                valid = ii_contains(dom, r->constant);
+            } else {
+                valid = r->rhs != UINT32_MAX && decl_field(c, owner_id, r->rhs)->type == r->field_ty;
+            }
+            zero = zero && rule_accepts_zero(r->op, r->constant);
+            if (!valid)
+                break;
+        }
+        if (valid) {
+            decl_get(c, d)->record_rules.zero = zero;
+        } else {
+            diag_at(c, file_ast(c, dp->file), dp->node, "invalid-refinement",
+                    "expected same-type integer fields, `str.byte_len()`, array `.len()`, or a fitting literal on a non-owned struct");
+        }
+    }
+}
+
 void program_resolve_decl(Compiler *c, DeclId d)
 {
     if (decl_get(c, d)->state == DS_NEW)
@@ -4733,6 +5105,7 @@ void program_resolve(Compiler *c)
     mark_cycles(c, 0, true);
     check_include_cycles(c);
     p->cycles_checked = true;
+    finish_record_rules(c);
     check_same_name_functions(c);
     check_specializations(c);
     check_pending_sizes(c);

@@ -212,6 +212,15 @@ void kir_body_compact(KirBody *b, Arena *to)
     COMPACT(to, b->operands);
     COMPACT(to, b->consts);
     COMPACT(to, b->parts);
+    COMPACT(to, b->asms);
+    for (uint32_t i = 0; i < b->asms.len; i++) {
+        KirAsm *ka = &b->asms.items[i];
+        if (ka->nops && ka->ops) {
+            KirAsmOp *p = arena_alloc(to, (size_t)ka->nops * sizeof *p);
+            memcpy(p, ka->ops, (size_t)ka->nops * sizeof *p);
+            ka->ops = p;
+        }
+    }
 }
 
 /* ---- Move forwarding ----------------------------------------------------
@@ -797,10 +806,26 @@ static void transfer(DaState *st, BlockId bb)
         switch (s->kind) {
         case KS_ASSIGN: {
             const KirRvalue *rv = &s->rv;
-            if (kir_rvalue_has_place(rv))
+            bool out_ref_def = rv->kind == KR_REF && (rv->flags & KRF_OUT) != 0;
+            if (out_ref_def && rv->place.base_kind == KB_LOCAL) {
+                bool direct_loc = rv->place.nproj == 0 && st->uix[rv->place.base] >= 0;
+                bool out_deref = rv->place.nproj == 1
+                    && st->b->projs.items[rv->place.first_proj].kind == KP_DEREF
+                    && st->b->locals.items[rv->place.base].is_out_param
+                    && st->uix[rv->place.base] >= 0;
+                if (direct_loc || out_deref)
+                    da_set(st, (uint32_t)st->uix[rv->place.base], 0, DA_UNSET | DA_MOVED);
+                else
+                    da_use_place(st, &rv->place, s->span, use_local);
+            } else if (kir_rvalue_has_place(rv)) {
                 da_use_place(st, &rv->place, s->span, use_local);
+            }
             use_operands(st, rv->first_op, rv->nops, s->span);
-            if (s->place.nproj == 0 && s->place.base_kind == KB_LOCAL) {
+            bool assign_out = s->place.base_kind == KB_LOCAL && s->place.nproj == 1
+                && st->b->projs.items[s->place.first_proj].kind == KP_DEREF
+                && st->b->locals.items[s->place.base].is_out_param
+                && st->uix[s->place.base] >= 0;
+            if ((s->place.nproj == 0 && s->place.base_kind == KB_LOCAL) || assign_out) {
                 if (st->uix[s->place.base] >= 0)
                     da_set(st, (uint32_t)st->uix[s->place.base], 0, DA_UNSET | DA_MOVED);
             } else {
@@ -867,6 +892,11 @@ static void da_liveness(DaState *st)
                 PNode *t = pf_union(&st->fam, st->lw, st->live_in[g->succ[j]]);
                 pn_release(&st->fam, st->lw);
                 st->lw = t;
+            }
+            if (blk->term.kind == KT_RETURN) {
+                for (LocalId l = 0; l < b->locals.len; l++)
+                    if (b->locals.items[l].is_out_param && st->uix[l] >= 0)
+                        ps_add(&st->fam, &st->lw, (uint32_t)st->uix[l]);
             }
             da_use_operands(st, blk->term.first_op, blk->term.nops, blk->term.span, live_add);
             for (uint32_t i = blk->stmts.len; i-- > 0;) {
@@ -987,7 +1017,8 @@ void kir_check_body(Compiler *c, KirBody *b)
     for (LocalId l = 0; l < nl; l++) {
         st.uix[l] = b->locals.items[l].user ? (int32_t)st.nu : -1;
         if (b->locals.items[l].user)
-            st.uparam[st.nu++] = b->locals.items[l].is_param || b->locals.items[l].is_workgroup;
+            st.uparam[st.nu++] = (b->locals.items[l].is_param && !b->locals.items[l].is_out_param)
+                                 || b->locals.items[l].is_workgroup;
     }
     for (uint32_t i = np; i-- > 0;) {
         const KirPart *pt = &b->parts.items[i];
@@ -1089,6 +1120,44 @@ void kir_check_body(Compiler *c, KirBody *b)
             diag_report(c, SEV_ERROR, "missing-return", s.file, s.start, end, s.line, s.col,
                         "the end of the function is reachable without a `return`");
             break;
+        }
+    }
+    /* Every `out` parameter must be initialized on every normal return path. */
+    bool has_out = false;
+    for (LocalId l = 0; l < nl; l++)
+        has_out |= b->locals.items[l].is_out_param;
+    if (has_out) {
+        for (BlockId bb = 0; bb < nb; bb++) {
+            const KirTerm *t = &b->blocks.items[bb].term;
+            if (!st.g.reach[bb] || t->kind != KT_RETURN || t->is_err_ret)
+                continue;
+            /* Skip error-return blocks (fail / try propagation): they assign KR_ERR_ERR to _0. */
+            bool is_err_ret = false;
+            const KirBlock *blk = &b->blocks.items[bb];
+            for (uint32_t si = blk->stmts.len; si-- > 0;) {
+                const KirStmt *ks = &blk->stmts.items[si];
+                if (ks->kind == KS_ASSIGN && ks->place.base_kind == KB_LOCAL && ks->place.base == 0
+                    && ks->place.nproj == 0 && ks->rv.kind == KR_ERR_FAIL) {
+                    is_err_ret = true;
+                    break;
+                }
+            }
+            if (is_err_ret)
+                continue;
+            st.report = false;
+            da_load(&st, bb);
+            transfer(&st, bb);
+            for (LocalId l = 0; l < nl; l++) {
+                if (!b->locals.items[l].is_out_param || st.uix[l] < 0)
+                    continue;
+                if (st.cur[st.uix[l]] & DA_UNSET) {
+                    Span s = t->implicit ? b->closing_brace : t->span;
+                    uint32_t end = span_head_end(c, s.file, s.start, s.end);
+                    diag_report(c, SEV_ERROR, "uninitialized-out-param", s.file, s.start, end, s.line, s.col,
+                                "`out` parameter `%s` may be uninitialized at return",
+                                sym_text(&c->names, b->locals.items[l].name));
+                }
+            }
         }
     }
     for (BlockId bb = 0; bb < nb; bb++) {

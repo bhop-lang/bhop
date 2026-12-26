@@ -111,6 +111,8 @@ bool tracked(Lower *L, TypeId t)
 {
     if (!t || t == TY_ERROR)
         return false;
+    if (type_kind(L->c, t) == TY_BORROW && !(type_get(L->c, t)->flags & TYF_MUT))
+        return false;
     TypeClass k = type_class(L->c, t);
     /* (A type of another module that hides its kind is owned here, 3.1.) */
     return k == TC_OWNED || type_needs_drop(L->c, t) || (k == TC_SECOND_CLASS && type_grants_mut(L->c, t))
@@ -698,6 +700,288 @@ static void fail_unless(Lower *L, KirOperand cond, const char *kind, const char 
     L->bb = good;
 }
 
+static void guard_cond(Lower *L, KirOperand cond, Span sp, BlockId reject_bb)
+{
+    if (reject_bb) {
+        BlockId good = lower_new_block(L);
+        branch(L, cond, good, reject_bb, sp);
+        L->bb = good;
+    } else {
+        fail_unless(L, cond, "invalid-argument", "refinement predicate violated", sp);
+    }
+}
+
+static KirOperand int_const_128(Lower *L, TypeId ty, __int128 v)
+{
+    ConstValue cv = { .kind = CV_INT };
+    if (v < 0) {
+        cv.neg = true;
+        cv.mag = (unsigned __int128)(-(v + 1)) + 1;
+    } else {
+        cv.mag = (unsigned __int128)v;
+    }
+    return kir_const(L->c, L->b, ty, cv);
+}
+
+static KirOperand cmp_ops(Lower *L, uint16_t op, KirOperand a, KirOperand b, Span sp)
+{
+    Compiler *c = L->c;
+    KirOperand ops[2] = { a, b };
+    KirRvalue rv = { .kind = KR_BINARY, .op = op, .type = TY_BOOL,
+                     .first_op = kir_operands(c, L->b, ops, 2), .nops = 2 };
+    LocalId dst = kir_local(c, L->b, TY_BOOL, 0, sp, false);
+    assign(L, kir_place_local(L->b, dst), rv, sp);
+    return kir_copy(kir_place_local(L->b, dst));
+}
+
+static void lower_interval_guard(Lower *L, KirOperand val, IntegerInterval iv, Span sp, BlockId reject_bb)
+{
+    Compiler *c = L->c;
+    TypeId ty = iv.base;
+    if (ty == TY_NONE || ty == TY_STR)
+        ty = TY_USIZE;
+    if (val.type != ty) {
+        KirRvalue cv = { .kind = KR_CAST, .type = ty,
+                         .first_op = kir_operands(c, L->b, &val, 1), .nops = 1 };
+        LocalId dst = kir_local(c, L->b, ty, 0, sp, false);
+        assign(L, kir_place_local(L->b, dst), cv, sp);
+        val = kir_copy(kir_place_local(L->b, dst));
+    }
+    IntegerInterval dom = ii_domain(c, ty);
+    if (iv.lo > dom.lo)
+        guard_cond(L, cmp_ops(L, BOP_GE, val, int_const_128(L, ty, iv.lo), sp), sp, reject_bb);
+    if (iv.hi < dom.hi)
+        guard_cond(L, cmp_ops(L, BOP_LE, val, int_const_128(L, ty, iv.hi), sp), sp, reject_bb);
+    if (iv.nonzero)
+        guard_cond(L, cmp_ops(L, BOP_NE, val, int_const_128(L, ty, 0), sp), sp, reject_bb);
+    if (iv.mask != 0) {
+        KirOperand mask_op = int_const_128(L, ty, (__int128)iv.mask);
+        KirOperand ops[2] = { val, mask_op };
+        KirRvalue rv = { .kind = KR_BINARY, .op = BOP_BIT_AND, .type = ty,
+                         .first_op = kir_operands(c, L->b, ops, 2), .nops = 2 };
+        LocalId dst = kir_local(c, L->b, ty, 0, sp, false);
+        assign(L, kir_place_local(L->b, dst), rv, sp);
+        KirOperand masked = kir_copy(kir_place_local(L->b, dst));
+        guard_cond(L, cmp_ops(L, BOP_EQ, masked, int_const_128(L, ty, 0), sp), sp, reject_bb);
+    }
+}
+
+void lower_refinement_guard(Lower *L, KirOperand val, DeclId d, Span sp, BlockId reject_bb)
+{
+    Compiler *c = L->c;
+    if (!d)
+        return;
+    Decl *dp = decl_get(c, d);
+    if (!dp->is_refinement)
+        return;
+    if (type_kind(c, dp->type) == TY_SLICE && dp->refinement.base == TY_USIZE) {
+        KirRvalue rv = { .kind = KR_LEN, .type = TY_USIZE,
+                         .first_op = kir_operands(c, L->b, &val, 1), .nops = 1 };
+        LocalId len_l = kir_local(c, L->b, TY_USIZE, 0, sp, false);
+        assign(L, kir_place_local(L->b, len_l), rv, sp);
+        lower_interval_guard(L, kir_copy(kir_place_local(L->b, len_l)), dp->refinement, sp, reject_bb);
+        return;
+    }
+    if (dp->refinement.base == TY_STR) {
+        KirRvalue rv = { .kind = KR_LEN, .type = TY_USIZE,
+                         .first_op = kir_operands(c, L->b, &val, 1), .nops = 1 };
+        LocalId len_l = kir_local(c, L->b, TY_USIZE, 0, sp, false);
+        assign(L, kir_place_local(L->b, len_l), rv, sp);
+        lower_interval_guard(L, kir_copy(kir_place_local(L->b, len_l)), dp->refinement, sp, reject_bb);
+        return;
+    }
+    if (dp->refinement.base != TY_NONE) {
+        lower_interval_guard(L, val, dp->refinement, sp, reject_bb);
+        return;
+    }
+    if (dp->record_rules.len > 0) {
+        TypeId st_ty = type_underlying(c, dp->type);
+        KirPlace base;
+        if (val.kind == KO_COPY || val.kind == KO_MOVE) {
+            base = val.place;
+        } else {
+            LocalId tmp = kir_local(c, L->b, val.type, 0, sp, false);
+            assign(L, kir_place_local(L->b, tmp), rv_use(L, val), sp);
+            base = kir_place_local(L->b, tmp);
+        }
+        base.type = st_ty;
+        RecordRules rules = dp->record_rules;
+        for (uint32_t k = 0; k < rules.len; k++) {
+            RecordRule r = c->prog->record_rules.items[rules.start + k];
+            if (r.lhs == UINT32_MAX)
+                continue;
+            KirPlace lp = kir_place_project(c, L->b, base, (KirProj){ .kind = KP_FIELD, .a = r.lhs }, r.field_ty);
+            KirOperand lo = kir_copy(lp);
+            TypeId cmp_ty = type_underlying(c, r.field_ty);
+            if (lo.type != cmp_ty) {
+                KirRvalue cv = { .kind = KR_CAST, .type = cmp_ty,
+                                 .first_op = kir_operands(c, L->b, &lo, 1), .nops = 1 };
+                LocalId dst = kir_local(c, L->b, cmp_ty, 0, sp, false);
+                assign(L, kir_place_local(L->b, dst), cv, sp);
+                lo = kir_copy(kir_place_local(L->b, dst));
+            }
+            KirOperand ro;
+            if (r.rhs == UINT32_MAX) {
+                ro = int_const_128(L, cmp_ty, r.constant);
+            } else if (r.len_kind == 2) {
+                KirPlace sp_f = kir_place_project(c, L->b, base, (KirProj){ .kind = KP_FIELD, .a = r.rhs }, TY_STR);
+                KirOperand so = kir_copy(sp_f);
+                KirRvalue rv = { .kind = KR_LEN, .type = TY_USIZE,
+                                 .first_op = kir_operands(c, L->b, &so, 1), .nops = 1 };
+                LocalId len_l = kir_local(c, L->b, TY_USIZE, 0, sp, false);
+                assign(L, kir_place_local(L->b, len_l), rv, sp);
+                ro = kir_copy(kir_place_local(L->b, len_l));
+            } else {
+                KirPlace rp = kir_place_project(c, L->b, base, (KirProj){ .kind = KP_FIELD, .a = r.rhs }, r.field_ty);
+                ro = kir_copy(rp);
+                if (ro.type != cmp_ty) {
+                    KirRvalue cv = { .kind = KR_CAST, .type = cmp_ty,
+                                     .first_op = kir_operands(c, L->b, &ro, 1), .nops = 1 };
+                    LocalId dst = kir_local(c, L->b, cmp_ty, 0, sp, false);
+                    assign(L, kir_place_local(L->b, dst), cv, sp);
+                    ro = kir_copy(kir_place_local(L->b, dst));
+                }
+            }
+            guard_cond(L, cmp_ops(L, r.op, lo, ro, sp), sp, reject_bb);
+        }
+    }
+}
+
+static void lower_param_pred_clause(Lower *L, const CheckedBody *cb, uint32_t from, uint32_t cur_i,
+                                    KirOperand self_val, NodeId pred, Span sp)
+{
+    Compiler *c = L->c;
+    if (!pred) return;
+    const Node *e = node(L, ast_unparen(L->ast, pred));
+    if (e->kind != N_BINARY) return;
+    if (e->op == BOP_AND) {
+        lower_param_pred_clause(L, cb, from, cur_i, self_val, e->a, sp);
+        lower_param_pred_clause(L, cb, from, cur_i, self_val, e->b, sp);
+        return;
+    }
+    TypeId self_ty = cb->locals.items[cur_i].type;
+    if (type_kind(c, self_ty) == TY_SLICE) {
+        IntegerInterval bounds;
+        if (predicate_bounds(c, L->ast, pred, ii_domain(c, TY_USIZE), 0, 1, &bounds)) {
+            KirRvalue rv = { .kind = KR_LEN, .type = TY_USIZE,
+                             .first_op = kir_operands(c, L->b, &self_val, 1), .nops = 1 };
+            LocalId len_l = kir_local(c, L->b, TY_USIZE, 0, sp, false);
+            assign(L, kir_place_local(L->b, len_l), rv, sp);
+            lower_interval_guard(L, kir_copy(kir_place_local(L->b, len_l)), bounds, sp, 0);
+            return;
+        }
+        if (e->op == BOP_EQ) {
+            Sym ls = contract_method_len(c, L->ast, e->a, "len");
+            Sym rs = contract_method_len(c, L->ast, e->b, "len");
+            Sym self_sym = intern(&c->names, "self", 4);
+            if (ls && rs && (ls == self_sym || rs == self_sym)) {
+                Sym other = (ls == self_sym) ? rs : ls;
+                for (uint32_t j = from; j < cur_i; j++) {
+                    if (cb->locals.items[j].name == other) {
+                        KirOperand o_val = kir_copy(kir_place_local(L->b, L->lmap[j]));
+                        KirRvalue rv1 = { .kind = KR_LEN, .type = TY_USIZE,
+                                          .first_op = kir_operands(c, L->b, &self_val, 1), .nops = 1 };
+                        LocalId l1 = kir_local(c, L->b, TY_USIZE, 0, sp, false);
+                        assign(L, kir_place_local(L->b, l1), rv1, sp);
+                        KirRvalue rv2 = { .kind = KR_LEN, .type = TY_USIZE,
+                                          .first_op = kir_operands(c, L->b, &o_val, 1), .nops = 1 };
+                        LocalId l2 = kir_local(c, L->b, TY_USIZE, 0, sp, false);
+                        assign(L, kir_place_local(L->b, l2), rv2, sp);
+                        guard_cond(L, cmp_ops(L, BOP_EQ, kir_copy(kir_place_local(L->b, l1)),
+                                              kir_copy(kir_place_local(L->b, l2)), sp), sp, 0);
+                        return;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    TypeId u = type_underlying(c, self_ty);
+    IntegerInterval dom = ii_domain(c, u);
+    if (dom.base != TY_NONE) {
+        IntegerInterval bounds;
+        if (predicate_bounds(c, L->ast, pred, dom, 0, 0, &bounds)) {
+            lower_interval_guard(L, self_val, bounds, sp, 0);
+            return;
+        }
+        /* Scalar pair `self op earlier` or `earlier op self`. */
+        const Node *a = node(L, ast_unparen(L->ast, e->a));
+        const Node *b = node(L, ast_unparen(L->ast, e->b));
+        bool a_self = (a->kind == N_SELF_VALUE || (a->kind == N_NAME && !strcmp(sym_text(&c->names, a->a), "self")));
+        bool b_self = (b->kind == N_SELF_VALUE || (b->kind == N_NAME && !strcmp(sym_text(&c->names, b->a), "self")));
+        if ((a_self != b_self) && ((a_self && b->kind == N_NAME) || (b_self && a->kind == N_NAME))) {
+            Sym other = a_self ? b->a : a->a;
+            uint16_t op = a_self ? e->op : swap_comparison(e->op);
+            for (uint32_t j = from; j < cur_i; j++) {
+                if (cb->locals.items[j].name == other) {
+                    KirOperand o_val = kir_copy(kir_place_local(L->b, L->lmap[j]));
+                    guard_cond(L, cmp_ops(L, op, self_val, o_val, sp), sp, 0);
+                    return;
+                }
+            }
+        }
+        /* Index contract: `self [+ N] < earlier.len()`, `self <= earlier.len()`, `earlier.len() > self`. */
+        NodeId lhs_id = e->a, rhs_id = e->b;
+        uint16_t op = e->op;
+        if (contract_method_len(c, L->ast, lhs_id, "len")) {
+            lhs_id = e->b; rhs_id = e->a; op = swap_comparison(op);
+        }
+        Sym recv = contract_method_len(c, L->ast, rhs_id, "len");
+        if (recv && (op == BOP_LT || op == BOP_LE)) {
+            for (uint32_t j = from; j < cur_i; j++) {
+                if (cb->locals.items[j].name == recv && type_kind(c, cb->locals.items[j].type) == TY_SLICE) {
+                    KirOperand o_val = kir_copy(kir_place_local(L->b, L->lmap[j]));
+                    KirRvalue rv = { .kind = KR_LEN, .type = TY_USIZE,
+                                     .first_op = kir_operands(c, L->b, &o_val, 1), .nops = 1 };
+                    LocalId len_l = kir_local(c, L->b, TY_USIZE, 0, sp, false);
+                    assign(L, kir_place_local(L->b, len_l), rv, sp);
+                    KirOperand lhs_v = self_val;
+                    const Node *ln = node(L, ast_unparen(L->ast, lhs_id));
+                    __int128 off = 0;
+                    if (ln->kind == N_BINARY && ln->op == BOP_ADD && flow_literal(c, L->ast, ln->b, &off) && off > 0) {
+                        KirOperand off_op = int_const_128(L, TY_USIZE, off);
+                        KirOperand ops[2] = { self_val, off_op };
+                        KirRvalue add_rv = { .kind = KR_BINARY, .op = BOP_ADD_WRAP, .type = TY_USIZE,
+                                             .first_op = kir_operands(c, L->b, ops, 2), .nops = 2 };
+                        LocalId sum_l = kir_local(c, L->b, TY_USIZE, 0, sp, false);
+                        assign(L, kir_place_local(L->b, sum_l), add_rv, sp);
+                        lhs_v = kir_copy(kir_place_local(L->b, sum_l));
+                    }
+                    guard_cond(L, cmp_ops(L, op, lhs_v, kir_copy(kir_place_local(L->b, len_l)), sp), sp, 0);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+static void lower_param_refinements(Lower *L, const CheckedBody *cb, uint32_t from, uint32_t to, bool is_closure)
+{
+    Compiler *c = L->c;
+    if (!c->prog->has_refinements)
+        return;
+    uint32_t file = decl_get(c, cb->fn)->file;
+    for (uint32_t i = from; i < to; i++) {
+        const LocalInfo *li = &cb->locals.items[i];
+        if ((!li->is_param && !is_closure) || li->kind == LK_MUT_PARAM || li->is_out_param)
+            continue;
+        if (!li->node)
+            continue;
+        const Node *pn = node(L, li->node);
+        Span sp = ast_span(L->ast, li->node);
+        KirOperand val = kir_copy(kir_place_local(L->b, L->lmap[i]));
+        DeclId rd = 0;
+        if ((pn->kind == N_PARAM || pn->kind == N_FN_PARAM) && pn->b)
+            rd = refinement_type_decl(c, file, pn->b);
+        if (!rd && type_kind(c, li->type) == TY_DISTINCT && decl_get(c, type_decl(c, li->type))->is_refinement)
+            rd = type_decl(c, li->type);
+        if (rd)
+            lower_refinement_guard(L, val, rd, sp, 0);
+        if (pn->kind == N_PARAM && pn->c)
+            lower_param_pred_clause(L, cb, from, i, val, pn->c, sp);
+    }
+}
+
 /* ---- Constants ---------------------------------------------------------------- */
 
 static bool is_simd(Lower *L, TypeId t)
@@ -751,7 +1035,7 @@ static KirOperand lower_closure(Lower *L, NodeId e);
 static void lower_parallel(Lower *L, NodeId s);
 static void blk_leave(Lower *L, uint32_t code, NodeId at);
 static void lower_stmt(Lower *L, NodeId s);
-static void lower_block(Lower *L, NodeId block);
+void lower_block(Lower *L, NodeId block);
 static void run_defers(Lower *L, uint32_t from, DeferMode mode, NodeId at);
 static void flush_temps(Lower *L, uint32_t mark, NodeId at);
 
@@ -1576,8 +1860,15 @@ static KirOperand coerce_into(Lower *L, NodeId e, KirOperand o, TypeId to)
         rv.place = place_of_operand(L, o, e);
         return to_temp(L, rv, e);
     }
-    if (tk != TY_OPTIONAL && tk != TY_ERRUNION)
+    if (tk != TY_OPTIONAL && tk != TY_ERRUNION) {
+        if (type_kind(c, to) == TY_SLICE && type_kind(c, o.type) == TY_SLICE) {
+            o.type = to;
+            return o;
+        }
+        if (type_underlying(c, o.type) == type_underlying(c, to) && o.type != to)
+            return to_temp(L, rv_ops(L, KR_CAST, to, &o, 1), e);
         return o;
+    }
     /* To the payload first, then wrapped: wrapping a value moves it into
      * the new one. */
     TypeId vt = type_elem(c, to);
@@ -3860,6 +4151,8 @@ KirOperand lower_try_as(Lower *L, NodeId e, NodeId arg)
  * runs only at exits that may return an error. */
 static bool cleanup_runs(const DeferEntry *d, DeferMode mode)
 {
+    if (d->out_param_drop)
+        return mode != DM_NORMAL;
     return d->drop || d->dead || d->back || !d->err || mode != DM_NORMAL;
 }
 
@@ -3869,6 +4162,38 @@ static bool cleanup_runs(const DeferEntry *d, DeferMode mode)
 static void run_one(Lower *L, const DeferEntry *d, DeferMode mode, NodeId at)
 {
     Compiler *c = L->c;
+    if (d->out_param_drop) {
+        if (mode == DM_NORMAL)
+            return;
+        BlockId after = 0;
+        if (mode == DM_DYNAMIC) {
+            KirOperand r0 = kir_copy(ret_place(L));
+            KirOperand is_err = to_temp(L, rv_ops(L, KR_ERR_IS_ERR, TY_BOOL, &r0, 1), at);
+            BlockId run = lower_new_block(L);
+            after = lower_new_block(L);
+            branch(L, is_err, run, after, span(L, at));
+            L->bb = run;
+        }
+        LocalId fl = L->b->locals.items[d->drop].flag;
+        if (fl) {
+            BlockId do_drop = lower_new_block(L);
+            BlockId done = lower_new_block(L);
+            branch(L, kir_copy(kir_place_local(L->b, fl)), do_drop, done, span(L, at));
+            L->bb = do_drop;
+            TypeId et = type_elem(c, L->b->locals.items[d->drop].type);
+            KirPlace dp = kir_place_project(c, L->b, kir_place_local(L->b, d->drop),
+                                            (KirProj){ .kind = KP_DEREF }, et);
+            drop_place(L, dp, 0, span(L, at));
+            assign(L, kir_place_local(L->b, fl), rv_use(L, bool_const(L, false)), span(L, at));
+            go(L, done, span(L, at));
+            L->bb = done;
+        }
+        if (after) {
+            go(L, after, span(L, at));
+            L->bb = after;
+        }
+        return;
+    }
     if (d->drop) {
         /* Destruction runs at every exit (7.4), by the drop flag. */
         drop_local(L, d->drop, span(L, at));
@@ -4027,7 +4352,7 @@ static BlockId return_block(Lower *L, bool error, NodeId at)
                                                                                 .mag = BLK_RETURN })), span(L, at));
         assign(L, kir_place_local(L->b, 0), rv_use(L, bool_const(L, false)), span(L, at));
     }
-    terminate(L, (KirTerm){ .kind = KT_RETURN, .span = span(L, at) });
+    terminate(L, (KirTerm){ .kind = KT_RETURN, .is_err_ret = error, .span = span(L, at) });
     /* Temporaries of the clauses are never destroyed: the function has
      * returned. */
     L->defers.len = mark;
@@ -4928,8 +5253,34 @@ static KirOperand lower_expr_raw(Lower *L, NodeId e)
         KirOperand a = value(L, n->a);
         if (tracked(L, t))
             a = own(L, n->a, a);    /* into or out of a distinct type: moved */
-        if (a.type == t)
+        Res cr = L->cb->node_res[e];
+        DeclId rd = (cr.kind == RES_DECL && cr.id) ? (DeclId)cr.id : 0;
+        if (type_kind(c, a.type) == TY_SLICE && type_kind(c, t) == TY_SLICE) {
+            if (rd)
+                lower_refinement_guard(L, a, rd, span(L, e), 0);
+            a.type = t;
             return a;
+        }
+        if (a.type == t) {
+            if (rd)
+                lower_refinement_guard(L, a, rd, span(L, e), 0);
+            return a;
+        }
+        if (rd) {
+            Decl *dp = decl_get(c, rd);
+            TypeId base = type_underlying(c, dp->type);
+            KirOperand v = a;
+            if (v.type != base && type_is_integer(type_underlying(c, v.type)) && type_is_integer(base)) {
+                KirRvalue cv = rv_ops(L, KR_CAST, base, &v, 1);
+                cv.flags = KRF_CHECKED;
+                v = to_temp(L, cv, e);
+            }
+            lower_refinement_guard(L, v, rd, span(L, e), 0);
+            if (v.type == t)
+                return v;
+            KirRvalue rv = rv_ops(L, KR_CAST, t, &v, 1);
+            return to_temp(L, rv, e);
+        }
         KirRvalue rv = rv_ops(L, KR_CAST, t, &a, 1);
         rv.flags = KRF_CHECKED;
         return to_temp(L, rv, e);
@@ -5447,7 +5798,7 @@ static void bind_consumed(Lower *L, NodeId b, KirPlace v, int depth);
 /* A call of method r.id (RES_METHOD, with its instantiation in aux) on
  * the operands ops, the receiver first, already in the modes of the
  * method's parameters. */
-static KirOperand method_call(Lower *L, Res r, const KirOperand *args, uint32_t na, NodeId at)
+KirOperand method_call(Lower *L, Res r, const KirOperand *args, uint32_t na, NodeId at)
 {
     Compiler *c = L->c;
     TypeId sig = decl_get(c, r.id)->type;
@@ -5843,6 +6194,13 @@ static void lower_for(Lower *L, NodeId s)
                 LocalId kl = kir_local(c, L->b, TY_USIZE, li->name, span(L, vars[i]), false);
                 L->lmap[lv] = kl;
                 set_local(L, kl, lcopy(L, idx), s);
+            } else if ((node(L, vars[i])->flags & NF_FOR_REF) != 0) {
+                packed_ref(L, elem, et, vars[i]);
+                TypeId rt = type_borrow(c, et, false);
+                LocalId kl = kir_local(c, L->b, rt, li->name, span(L, vars[i]), false);
+                L->lmap[lv] = kl;
+                KirRvalue rv = { .kind = KR_REF, .type = rt, .place = elem };
+                assign(L, kir_place_local(L->b, kl), rv, sp);
             } else if (li->kind == LK_ELEM_REF) {
                 packed_ref(L, elem, et, vars[i]);
                 TypeId rt = type_borrow(c, et, true);
@@ -6067,6 +6425,9 @@ static void lower_assign(Lower *L, NodeId s)
         KirOperand o = value(L, n->b);
         TypeId t = ntype(L, n->b);
         if (t != TY_VOID && t != TY_NEVER && o.kind != KO_CONST) {
+            if (o.kind == KO_COPY && o.place.base_kind == KB_LOCAL
+                && !L->b->locals.items[o.place.base].owner)
+                return;
             LocalId tl = result_temp(L, t, n->b);
             assign(L, kir_place_local(L->b, tl), rv_use(L, own(L, n->b, o)), sp);
         }
@@ -6114,6 +6475,25 @@ static void lower_assign(Lower *L, NodeId s)
         return;
     }
     if (n->op == AOP_ASSIGN) {
+        bool is_out_deref = p.base_kind == KB_LOCAL && p.nproj == 1
+            && L->b->projs.items[p.first_proj].kind == KP_DEREF
+            && L->b->locals.items[p.base].is_out_param;
+        if (is_out_deref) {
+            LocalId fl = L->b->locals.items[p.base].flag;
+            if (needs_drop(L, p.type) && fl) {
+                BlockId do_drop = lower_new_block(L);
+                BlockId after = lower_new_block(L);
+                branch(L, lcopy(L, fl), do_drop, after, sp);
+                L->bb = do_drop;
+                drop_place(L, p, 0, sp);
+                go(L, after, sp);
+                L->bb = after;
+            }
+            assign(L, p, rv_use(L, v), sp);
+            if (fl)
+                assign(L, kir_place_local(L->b, fl), rv_use(L, bool_const(L, true)), sp);
+            return;
+        }
         /* Destroying the old value of a place reached through a
          * reference runs drop glue, which may reach the place's object
          * (7.6): the old value moves out and the new one in before it is
@@ -6351,7 +6731,7 @@ static void lower_select(Lower *L, NodeId s)
     L->bb = done;
 }
 
-static void lower_block(Lower *L, NodeId block)
+void lower_block(Lower *L, NodeId block)
 {
     const Node *n = node(L, block);
     if (n->kind != N_BLOCK) {
@@ -6496,6 +6876,45 @@ static void lower_stmt_kind(Lower *L, NodeId s)
     case N_FAIL:
         lower_fail(L, s);
         break;
+    case N_ASM: {
+        uint32_t nops = ast_list_len(L->ast, n->b);
+        const uint32_t *olist = ast_list(L->ast, n->b);
+        KirAsm ka = { 0 };
+        ka.tmpl = node(L, n->a)->a;
+        ka.is_volatile = (n->flags & NF_MUT) != 0;
+        ka.ops = arena_alloc(KIR_AR(c), (nops + 1) * sizeof *ka.ops);
+        ka.nops = nops;
+        for (uint32_t i = 0; i < nops; i++) {
+            const Node *on = node(L, olist[i]);
+            const uint32_t *orec = &L->ast->extra.items[on->c];
+            KirAsmOp *ko = &ka.ops[i];
+            ko->kind = on->op;
+            ko->name = orec[0];
+            ko->reg = orec[1];
+            ko->is_freg = orec[2] == 1;
+            if (ko->kind == ASM_CLOBBER) {
+                ko->reg = node(L, on->a)->a;
+            } else if (ko->kind == ASM_CONST) {
+                ConstValue cv = L->cb->node_const[on->a];
+                ko->const_val = cv.neg ? -(int64_t)cv.mag : (int64_t)cv.mag;
+            } else {
+                if (on->a) {
+                    ko->in_val = stable(L, value(L, on->a), on->a);
+                    ko->type = ko->in_val.type;
+                }
+                if (on->b) {
+                    ko->out_place = place_of(L, on->b);
+                    ko->type = ko->out_place.type;
+                }
+            }
+        }
+        uint32_t idx = L->b->asms.len;
+        vec_push(KIR_AR(c), &L->b->asms, ka);
+        kir_push(c, L->b, L->bb, (KirStmt){ .kind = KS_ASM, .aux = idx, .span = sp });
+        break;
+    }
+    case N_STATIC_ASSERT:
+        break;
     case N_ASSERT:
         fail_unless(L, value(L, n->a), "assert-failed", "assertion failed", sp);
         break;
@@ -6621,12 +7040,20 @@ static KirBody *lower_body_ex(Compiler *c, KirProgram *kp, const CheckResult *r,
         bool mut = li->kind == LK_MUT_PARAM;
         bool by_ref = !mut && lower_param_by_ref(c, cb->fn, li->param_index);
         TypeId t = mut || by_ref ? type_borrow(c, li->type, mut) : li->type;
-        LocalId l = kir_local(c, L.b, t, li->name, ast_span(ast, li->node), false);
+        LocalId l = kir_local(c, L.b, t, li->name, ast_span(ast, li->node), li->is_out_param);
         L.b->locals.items[l].is_param = true;
+        L.b->locals.items[l].is_out_param = li->is_out_param;
         L.b->locals.items[l].by_pointer = mut || by_ref;
         L.b->locals.items[l].by_ref = by_ref;
         L.lmap[i] = l;
         L.b->nparams++;
+        if (li->is_out_param && tracked(&L, li->type)) {
+            LocalId fl = kir_local(c, L.b, TY_BOOL, 0, ast_span(ast, li->node), false);
+            L.b->locals.items[fl].is_flag = true;
+            L.b->locals.items[l].flag = fl;
+            assign(&L, kir_place_local(L.b, fl), rv_use(&L, bool_const(&L, false)), ast_span(ast, li->node));
+            vec_push(KIR_AR(c), &L.defers, ((DeferEntry){ .err = true, .out_param_drop = true, .drop = l }));
+        }
     }
     if (d->kind == DK_ONCE_LET) {
         /* The initializer of a `once let` (4.6): its value is the result. */
@@ -6636,6 +7063,7 @@ static KirBody *lower_body_ex(Compiler *c, KirProgram *kp, const CheckResult *r,
         return L.b;
     }
     own_params(&L, cb, 0, cb->locals.len, 0);
+    lower_param_refinements(&L, cb, 0, cb->locals.len, false);
     lower_block(&L, bnode);
     finish_body(&L, bnode);
     return L.b;
@@ -6905,6 +7333,7 @@ static KirOperand lower_closure(Lower *L, NodeId e)
         L2.b->nparams++;
     }
     own_params(&L2, cb, ci->first_local, ci->first_local + ci->nparams, ft);
+    lower_param_refinements(&L2, cb, ci->first_local, ci->first_local + ci->nparams, true);
     KirPlace envp = kir_place_project(c, L2.b, kir_place_local(L2.b, envl), (KirProj){ .kind = KP_DEREF }, envt);
     for (uint32_t i = 0; i < ncap; i++) {
         uint32_t l = ci->captures.items[i];

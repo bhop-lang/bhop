@@ -54,9 +54,6 @@ typedef struct EmittedKernel {
     uint32_t target_flags;
 } EmittedKernel;
 
-bool hlsl_emit_kernel(Compiler *c, const KirProgram *kp, const KirBody *b,
-                      KernelTargetVersion tv, EmittedKernel *out, char *reason, size_t cap);
-
 typedef struct KernelBackend {
     const char *name;       /* CLI / manifest token: "cpu", "metal", "ane", ... */
     uint32_t bit;           /* KTARGET_* bit */

@@ -1,14 +1,10 @@
-/* Extensible kernel target registry and generic `bhop_kernel_table()` emitter. */
+/* Extensible kernel target registry and generic `bhop_kernel_table()` emitter.
+ * The bootstrap C11 seed compiler supports CPU kernel execution only; GPU/NPU
+ * device emitters live exclusively in the self-hosted compiler (`pkg/compiler`). */
 #include "kernel_target.h"
-#include "msl_emit.h"
-#include "ane_emit.h"
-#include "ptx_emit.h"
 
 #include <stdlib.h>
 #include <string.h>
-#if defined(__linux__)
-#include <dlfcn.h>
-#endif
 
 static bool always_supported(const TargetSpec *tgt)
 {
@@ -21,35 +17,20 @@ static bool macos_only(const TargetSpec *tgt)
     return tgt && tgt->os == BHOP_OS_MACOS;
 }
 
-static bool ane_backend_emit(Compiler *c, const KirProgram *kp, const KirBody *b,
-                             KernelTargetVersion tv, EmittedKernel *out, char *reason, size_t reason_cap)
+static bool unsupported_device_emit(Compiler *c, const KirProgram *kp, const KirBody *b,
+                                    KernelTargetVersion tv, EmittedKernel *out, char *reason, size_t reason_cap)
 {
-    (void)tv;
-    char *ir = NULL;
-    size_t ir_len = 0;
-    if (!ane_emit_kernel(c, kp, b, &ir, &ir_len, reason, reason_cap))
-        return false;
-    const Decl *dp = decl_get(c, b->fn);
-    out->name = sym_text(&c->names, dp->name);
-    out->target = "ane";
-    out->source = ir;
-    out->source_len = ir_len;
-    out->grid_dims = 0;
-    out->num_buffers = b->nparams;
-    out->args_size = 0;
-    out->max_group_invocations = 0;
-    out->map_scalar = BHOP_MAP_F32;
-    out->target_version = 0;
-    out->target_flags = 0;
-    return true;
+    (void)c; (void)kp; (void)b; (void)tv; (void)out;
+    snprintf(reason, reason_cap, "bootstrap compiler only supports CPU kernels; use the self-hosted compiler for device kernels");
+    return false;
 }
 
 static const KernelBackend KERNEL_BACKENDS[] = {
     { "cpu",   KTARGET_CPU,   false, always_supported, NULL },
-    { "metal", KTARGET_METAL, true,  macos_only,       msl_emit_kernel },
-    { "ane",   KTARGET_ANE,   true,  macos_only,       ane_backend_emit },
-    { "ptx",   KTARGET_PTX,   true,  always_supported, ptx_emit_kernel },
-    { "d3d12", KTARGET_D3D12, true,  always_supported, hlsl_emit_kernel },
+    { "metal", KTARGET_METAL, true,  macos_only,       unsupported_device_emit },
+    { "ane",   KTARGET_ANE,   true,  macos_only,       unsupported_device_emit },
+    { "ptx",   KTARGET_PTX,   true,  always_supported, unsupported_device_emit },
+    { "d3d12", KTARGET_D3D12, true,  always_supported, unsupported_device_emit },
 };
 
 static const size_t N_KERNEL_BACKENDS = sizeof KERNEL_BACKENDS / sizeof KERNEL_BACKENDS[0];
@@ -101,47 +82,9 @@ static bool parse_uint_range(const char *p, size_t len, uint32_t lo, uint32_t hi
 
 static bool detect_native_ptx_versions(KernelTargetSet *dst, char *err, size_t err_sz)
 {
-#if defined(__linux__)
-    void *lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (!lib) {
-        snprintf(err, err_sz, "ptx:native requested but libcuda.so.1 could not be loaded");
-        return false;
-    }
-    typedef int (*InitFn)(unsigned);
-    typedef int (*CountFn)(int *);
-    typedef int (*GetFn)(int *, int);
-    typedef int (*AttrFn)(int *, int, int);
-    InitFn cu_init = (InitFn)dlsym(lib, "cuInit");
-    CountFn cu_count = (CountFn)dlsym(lib, "cuDeviceGetCount");
-    GetFn cu_get = (GetFn)dlsym(lib, "cuDeviceGet");
-    AttrFn cu_attr = (AttrFn)dlsym(lib, "cuDeviceGetAttribute");
-    int count = 0;
-    uint32_t added = 0;
-    if (cu_init && cu_count && cu_get && cu_attr && cu_init(0) == 0 && cu_count(&count) == 0 && count > 0) {
-        for (int i = 0; i < count; i++) {
-            int dev = 0, maj = 0, min = 0;
-            if (cu_get(&dev, i) == 0 &&
-                cu_attr(&maj, 75 /* COMPUTE_CAPABILITY_MAJOR */, dev) == 0 &&
-                cu_attr(&min, 76 /* COMPUTE_CAPABILITY_MINOR */, dev) == 0 &&
-                maj > 0) {
-                uint32_t sm = (uint32_t)(maj * 10 + min);
-                ktarget_add_ver(dst->ptx_versions, &dst->n_ptx_versions,
-                                (KernelTargetVersion){ sm, BHOP_KTARGET_FLAG_NONE });
-                added++;
-            }
-        }
-    }
-    dlclose(lib);
-    if (added == 0) {
-        snprintf(err, err_sz, "ptx:native requested but no CUDA GPU was detected");
-        return false;
-    }
-    return true;
-#else
     (void)dst;
-    snprintf(err, err_sz, "ptx:native is only supported on Linux hosts with CUDA");
+    snprintf(err, err_sz, "ptx:native is not supported by the C-only bootstrap compiler");
     return false;
-#endif
 }
 
 static bool parse_one_version(uint32_t bit, const char *tok, size_t len,

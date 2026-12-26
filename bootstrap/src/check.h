@@ -65,6 +65,7 @@ typedef enum BuiltinMethod { BM_NONE, BM_LEN, BM_REV, BM_STEP, BM_CONTAINS, BM_E
                              BM_HASH, /* `x.hash(mut h)` of an array or tuple (8.5) */
                              BM_PTR, /* `xs.ptr()`, `s.ptr()` (13.1): a raw pointer */
                              BM_TO_ARRAY, /* `s.to_array[N]()` of a slice or List (5.7) */
+                             BM_VEC_STORE, /* `v.store(mut s, at)` of a vector (3.3) */
                              /* the bit methods of an integer (3.2) */
                              BM_COUNT_ONES, BM_LEADING_ZEROS, BM_TRAILING_ZEROS, BM_ROTATE_LEFT,
                              BM_ROTATE_RIGHT, BM_SWAP_BYTES,
@@ -151,6 +152,7 @@ typedef struct LocalInfo {
     bool is_workgroup;      /* `@workgroup var` inside a `kernel fn` (12.5) */
     bool lexical_ref;       /* explicit local handle, not a parameter borrow */
     bool is_param;
+    bool is_out_param;      /* `out` placement parameter (7.2) */
     bool of_borrowed;       /* a pattern binding of a place that cannot be
                                moved from: a borrowed parameter, an object
                                reached through a reference, or such a

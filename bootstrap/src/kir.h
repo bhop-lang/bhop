@@ -65,6 +65,7 @@ typedef struct KirLocal {
      * store into it (not through a reference it holds) is not a store
      * into the caller's place (7.5). */
     bool move_param;
+    bool is_out_param;
     LocalId flag;               /* its drop flag, or 0 */
 } KirLocal;
 
@@ -294,6 +295,8 @@ typedef enum KirLaneOp {
     KL_BITMASK,                 /* ops: mask -> u64: bit i is lane i */
     KL_LOAD,                    /* ops: slice, index -> vec[T, N] (bounds checked) */
     KL_STORE,                   /* ops: mut slice, index, vec[T, N] -> void (bounds checked) */
+    KL_VOLATILE_LOAD,           /* ops: ptr -> T (volatile scalar load) */
+    KL_VOLATILE_STORE,          /* ops: ptr, val -> void (volatile scalar store) */
     KL_ZIP_LO,                  /* ops: vec[T, N], vec[T, N] -> interleave low halves */
     KL_ZIP_HI,                  /* ops: vec[T, N], vec[T, N] -> interleave high halves */
     KL_SQRT,                    /* ops: vec[T, N] -> lane-wise sqrt */
@@ -369,6 +372,7 @@ enum {
                                    borrowed parameter, which borrows what the
                                    place it was read through borrows, also its
                                    marks (7.6), until the call returns */
+    KRF_OUT = 1u << 13,         /* KR_REF: `out` placement argument */
     KRF_SPAWN = 1u << 13,       /* KR_CALL: made by a new task (11.2): the last two
                                    operands are the `stack` option and the scope's
                                    handle (a `&mut Scope`, or a copy into a
@@ -462,7 +466,30 @@ typedef enum KirStmtKind {
     KS_ONCE,                    /* computes `once let` aux (a DeclId), unless it
                                    has been, into its global (4.6) */
     KS_BARRIER,                 /* `workgroup.barrier()`: workgroup memory & execution fence (12.5) */
+    KS_ASM,                     /* inline assembly statement (13.7): aux = index into b->asms */
 } KirStmtKind;
+
+typedef enum AsmOpKind {
+    ASM_IN = 0, ASM_OUT = 1, ASM_LATEOUT = 2, ASM_INOUT = 3, ASM_CONST = 4, ASM_CLOBBER = 5
+} AsmOpKind;
+
+typedef struct KirAsmOp {
+    uint8_t kind;
+    bool is_freg;
+    Sym name;
+    Sym reg;
+    KirOperand in_val;
+    KirPlace out_place;
+    int64_t const_val;
+    TypeId type;
+} KirAsmOp;
+
+typedef struct KirAsm {
+    Sym tmpl;
+    bool is_volatile;
+    KirAsmOp *ops;
+    uint32_t nops;
+} KirAsm;
 
 typedef struct KirStmt {
     uint8_t kind;
@@ -502,6 +529,7 @@ typedef struct KirTerm {
      * such a block is reachable. KT_UNREACHABLE: the end of a `catch`
      * handler block, reported as `catch-handler-completes` when reachable. */
     bool implicit;
+    bool is_err_ret;
     BlockId target, other;
     uint32_t first_op, nops;
     Vec(KirCase) cases;
@@ -573,6 +601,7 @@ typedef struct KirBody {
      * no borrow into a capture. Used by the borrow checker only. */
     const uint32_t *deco_cap;
     Vec(KirPart) parts;         /* parts moved out on their own (KirPart) */
+    Vec(KirAsm) asms;           /* inline assembly payloads (KS_ASM) */
 } KirBody;
 
 /* Whether the path of place p, a place of part->owner, and the part's
@@ -765,9 +794,6 @@ typedef struct {
 } KirTraceQuery;
 KirTraceContainer kir_trace_container(Compiler *c, TypeId t);
 bool kir_trace_needed(KirTraceQuery *query, uint32_t drop_id);
-
-/* Runs KIR-level optimizations (static drop elaboration, etc.) in place. */
-void kir_opt_program(Compiler *c, KirProgram *kp);
 
 /* Verifies workgroup uniformity (12.5) on kernel KIR bodies using CFG
  * post-dominators and inter-procedural dataflow summaries. */

@@ -1043,8 +1043,20 @@ static bool has_zero_value_rec(Compiler *c, TypeId t, int depth)
     if (type_is_numeric(t) || t == TY_BOOL || t == TY_CHAR || t == TY_VOID)
         return true;                    /* `void`: its one value (3.2) */
     switch (type_kind(c, t)) {
-    case TY_OPTIONAL: case TY_UNION: case TY_BUF:
+    case TY_OPTIONAL: case TY_BUF:
         return true;
+    case TY_UNION: {
+        DeclId d = type_decl(c, t);
+        Decl *dp = decl_get(c, d);
+        if (dp->recursive)
+            return true;
+        for (uint32_t i = 0; i < dp->count; i++) {
+            TypeId ft = decl_field(c, d, i)->type;
+            if (ft && !has_zero_value(c, ft, depth + 1))
+                return false;
+        }
+        return true;
+    }
     case TY_ARRAY:
         /* `[0]T` is empty, whatever T (4.1). */
         return type_get(c, t)->n == 0 || has_zero_value(c, type_elem(c, t), depth + 1);
@@ -1087,8 +1099,18 @@ static bool has_zero_value_rec(Compiler *c, TypeId t, int depth)
         Decl *dp = decl_get(c, type_decl(c, t));
         if (dp->recursive)
             return true;
+        if (dp->refinement.base != TY_NONE) {
+            if (dp->refinement.base == TY_STR)
+                return ii_contains(dp->refinement, 0);
+            if (!ii_contains(dp->refinement, 0))
+                return false;
+        }
+        if (dp->record_rules.len > 0 && !dp->record_rules.zero)
+            return false;
         return has_zero_value(c, dp->base, depth + 1);
     }
+    case TY_SLICE:
+        return type_get(c, t)->n == 0;
     case TY_STR:
         return true;                    /* `""` (4.1) */
     default:
@@ -1170,6 +1192,9 @@ bool exact_to_cv(Checker *k, Exact v, TypeId t, ConstValue *out)
     }
     if (type_is_integer(u)) {
         if (!exact_is_integer(v) || v.is_float || !int_fits(u, v.num))
+            return false;
+        IntegerInterval iv = type_refinement(c, t);
+        if (iv.base != TY_NONE && !ii_contains_exact(iv, v))
             return false;
         *out = big_cv(v.num);
         return true;
@@ -1846,6 +1871,17 @@ static void eval_node(Checker *k, NodeId n)
     }
     case N_BINARY:
         ok = eval_binary(k, n, nd, &r);
+        if (ok) {
+            TypeId ft = final_type(k, n);
+            IntegerInterval iv = type_refinement(c, ft);
+            if (iv.base != TY_NONE && r.kind == CV_INT) {
+                __int128 val = r.neg ? -((__int128)r.mag) : (__int128)r.mag;
+                if (!ii_contains(iv, val)) {
+                    kerr(k, n, "constant-does-not-fit", "constant does not satisfy refinement of `%s`", type_name(c, ft));
+                    ok = false;
+                }
+            }
+        }
         break;
     case N_CAST: {
         ConstValue a;
@@ -2095,7 +2131,7 @@ void require_const_value(Checker *k, NodeId e, uint32_t errs)
         kerr(k, s.found, "constant-index-out-of-bounds",
              "the index is past the end of the constant `%s`",
              type_name(k->c, final_type(k, ast_node(k->ast, s.found)->a)));
-    else
+    else if (k->c->error_count == 0)
         not_implemented(k->c, k->ast, e, "a constant expression whose evaluation traps");
 }
 
@@ -2445,7 +2481,9 @@ static bool eval_decl(Compiler *c, DeclId d)
                 sym_text(&c->names, dp->name), type_name(c, type));
         bad = true;
     }
-    if (!bad && !init && !has_zero_value(c, type, 0)) {
+    if (!bad && (dp->attrs & DA_EXTERN)) {
+        value = zero_value(c, type);
+    } else if (!bad && !init && !has_zero_value(c, type, 0)) {
         diag_at(c, ast, dp->node, "no-zero-value",
                 "`%s` needs an initializer: `%s` has no zero value (4.6)",
                 sym_text(&c->names, dp->name), type_name(c, type));
@@ -3306,6 +3344,31 @@ CheckResult *check_program(Compiler *c)
             break;
         default:
             break;
+        }
+    }
+    for (uint32_t f = 0; f < p->files.len; f++) {
+        const Ast *ast = file_ast(c, f);
+        if (!ast || !ast->root)
+            continue;
+        ListId items = ast_node(ast, ast->root)->b;
+        uint32_t ni = ast_list_len(ast, items);
+        for (uint32_t i = 0; i < ni; i++) {
+            NodeId decl = ast_node(ast, ast_list(ast, items)[i])->b;
+            const Node *dn = ast_node(ast, decl);
+            if (dn->kind != N_STATIC_ASSERT)
+                continue;
+            Checker k;
+            checker_init(&k, c, f, 0);
+            uint32_t cfrom = k.consts.len;
+            check_expect(&k, dn->a, TY_BOOL);
+            if (dn->b)
+                check_expect(&k, dn->b, TY_STR);
+            eval_consts_from(&k, cfrom);
+            if ((k.t->flags[dn->a] & NFL_CONST) && !(k.t->flags[dn->a] & NFL_BAD)) {
+                ConstValue cv = coerced_const(&k, dn->a);
+                if (cv.kind == CV_BOOL && !cv.mag)
+                    kerr(&k, decl, "static-assert-failed", "static_assert condition evaluated to false");
+            }
         }
     }
     /* The build cache: which declarations this run checks, and which it

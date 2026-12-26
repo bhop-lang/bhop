@@ -824,7 +824,7 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parents[2]
     ap = argparse.ArgumentParser(description="Differential oracle: Lean KernelTile & KernelUniform vs bhopc")
     ap.add_argument("--oracle", type=Path, default=repo_root / "formal/lean/.lake/build/bin/bhop_oracle")
-    ap.add_argument("--bhopc", type=Path, default=repo_root / "bootstrap/build/bhopc")
+    ap.add_argument("--bhopc", type=Path, default=repo_root / "build/bhopc")
     ap.add_argument("--only", choices=("all", "tile", "uniform", "calls", "workgroup"), default="all")
     ap.add_argument("--backends", choices=("both", "c", "native", "metal", "ptx"), default="both")
     ap.add_argument("--tile-fuzz", type=int, default=100)

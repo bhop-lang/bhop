@@ -194,7 +194,6 @@ static Hash env_key(Compiler *c, const IncrOptions *o, bool build, Hash self)
             incr_hash_cstr(&h, base ? base + 1 : o->output);
         }
 #endif
-        hasher_u32(&h, o->native_backend);
         hasher_u32(&h, o->ncsrcs);
         for (uint32_t i = 0; i < o->ncsrcs; i++) {
             Hash fh = { 0, 0 };
@@ -684,8 +683,7 @@ static bool put_exe(Compiler *c, Hash h)
     if (!put_file(c, "exe", h, &h, c->incr->o.output))
         return false;
 #ifdef _WIN32
-    if (!c->incr->o.native_backend &&
-        !put_file(c, "pdb", h, NULL, pdb_path(c)))
+    if (!put_file(c, "pdb", h, NULL, pdb_path(c)))
         return false;
 #endif
 #ifdef __APPLE__
@@ -935,7 +933,7 @@ static bool store_exe(Compiler *c, Hash *out)
         cache_write(&in->cache, "exe", *out, data, len);
     free(data);
 #ifdef _WIN32
-    if (!in->o.native_backend && !cache_has(&in->cache, "pdb", *out)) {
+    if (!cache_has(&in->cache, "pdb", *out)) {
         data = read_whole(pdb_path(c), &len);
         if (!data)
             return false;
