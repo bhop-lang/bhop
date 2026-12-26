@@ -38,8 +38,8 @@ fn run(src: []f32, dst: []mut f32) void ! gles.DeviceError {
   `usize` index. A map is `fn(u32) u32` or `fn(f32) f32` and works in place.
 - Bodies may use structs, tuples, one-dimensional arrays, loops, and calls of
   other kernel functions, which may take the kernel's slices. Subgroup and
-  workgroup operations, `f64`, `i64`, integers of 8 or 16 bits, vectors,
-  references and parts of slices are not supported.
+  workgroup operations, `f64`, `i64`, integers of 8 or 16 bits, vectors of
+  more than four lanes, references and parts of slices are not supported.
 - Constants of the module may be read, arrays and structs too.
 - `usize` and `u64` have all their 64 bits. OpenGL ES has no such type, so they
   are pairs of words, and 64-bit multiplication and division are slow.
@@ -63,19 +63,19 @@ A `kernel fn` can also be a vertex or a fragment shader. Its signature says
 which; it is named in the manifest as other kernels are.
 
 ```c
-struct Corner { at: [4]f32; along: [2]f32; }
+struct Corner { at: f32x4; along: f32x2; }
 
 // Vertex: takes the vertex's number, returns a struct that begins with the place.
 kernel fn corner(id: u32) Corner {
     let x: f32 = if (id == 1) 3.0 else -1.0;
     let y: f32 = if (id == 2) 3.0 else -1.0;
-    return Corner{ at = [4]f32{ x, y, 0.0, 1.0 }, along = [2]f32{ x, y } };
+    return Corner{ at = f32x4{ x, y, 0.0, 1.0 }, along = f32x2{ x, y } };
 }
 
 // Fragment: takes the pixel's place, returns its colour.
-kernel fn sky(at: [4]f32, given: Corner, zenith: [3]f32) [4]f32 {
-    let t = given.along[1] * 0.5 + 0.5;
-    return [4]f32{ zenith[0] * t, zenith[1] * t, zenith[2] * t, 1.0 };
+kernel fn sky(at: f32x4, given: Corner, zenith: f32x3, clouds: [rank 2]f32x4) f32x4 {
+    let c = zenith * (given.along.y * 0.5 + 0.5) + gles.sample(clouds, given.along).xyz;
+    return f32x4{ c.x, c.y, c.z, 1.0 };
 }
 ```
 
@@ -89,10 +89,19 @@ functions that can be called, and so tested, on the CPU.
   returned, by the fields' names, interpolated if they are of `f32`. The place,
   its first field, is `gl_FragCoord` there.
 - The other parameters are uniforms: `zenith` is `u_zenith`.
-- All of these are `f32`, `u32`, `i32`, or arrays of two to four of them, which
-  are GLSL's vectors.
-- The colour goes to location 0. What traps on the CPU gives zeros.
-- Textures and derivatives cannot be used yet.
+- All of these are `f32`, `u32`, `i32`, or two to four of them, as a `vec` or an
+  array. Both are GLSL's vectors.
+- The colour goes to location 0. What traps on the CPU gives zeros. A fragment
+  shader may return `?f32x4`; null is GLSL's `discard`.
+- A parameter that is a view of `f32x4` is a texture, `u_clouds` here, and is
+  read by `gles.sample`, `sample_level`, `sample_grad` and `texel` if it has rank
+  2. With rank 3 it is an array of layers for `sample_layer`,
+  `sample_layer_grad` and `texel_layer`, or a volume for `sample_volume`. A
+  `[rank 2]f32` is a depth texture that compares, for `sample_compare`. On the CPU
+  a view has one level, is filtered linearly, and repeats.
+- `gles.change_x(v)` and `change_y(v)` are `dFdx` and `dFdy`; 0 on the CPU.
+- A uniform may also be an array of numbers or vectors; a `mat` cannot be used
+  yet. There is one colour output.
 
 ## Within a program that draws
 

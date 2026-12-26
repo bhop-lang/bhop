@@ -7,7 +7,7 @@
 enum { FRAGMENT = 0x8B30, VERTEX = 0x8B31, COMPILED = 0x8B81, LINKED = 0x8B82, TEXTURE = 0x0DE1, RGBA8 = 0x8058, RGBA = 0x1908,
        BYTES = 0x1401, FRAMEBUFFER = 0x8D40, COLOUR = 0x8CE0, WHOLE = 0x8CD5, TRIANGLES = 4 };
 
-int draw(const char *vertex, const char *fragment, int wide, int high, uint8_t *pixels)
+int draw(const char *vertex, const char *fragment, int wide, int high, uint8_t *pixels, const uint8_t *texels, const float *depths, const float *corners)
 {
     void *egl = dlopen("libEGL.so.1", RTLD_NOW), *gl = dlopen("libGLESv2.so.2", RTLD_NOW);
     if (!egl || !gl) return 77;
@@ -33,9 +33,20 @@ int draw(const char *vertex, const char *fragment, int wide, int high, uint8_t *
     FIND(gl, void, Uniform1f, (int, float), "glUniform1f");
     FIND(gl, void, Uniform1i, (int, int), "glUniform1i");
     FIND(gl, void, Uniform2f, (int, float, float), "glUniform2f");
+    FIND(gl, void, Uniform4fv, (int, int, const float *), "glUniform4fv");
     FIND(gl, void, GenTextures, (int, unsigned *), "glGenTextures");
     FIND(gl, void, BindTexture, (unsigned, unsigned), "glBindTexture");
     FIND(gl, void, TexStorage, (unsigned, int, unsigned, int, int), "glTexStorage2D");
+    FIND(gl, void, TexSub, (unsigned, int, int, int, int, int, unsigned, unsigned, const void *), "glTexSubImage2D");
+    FIND(gl, void, TexStorage3, (unsigned, int, unsigned, int, int, int), "glTexStorage3D");
+    FIND(gl, void, TexSub3, (unsigned, int, int, int, int, int, int, int, unsigned, unsigned, const void *), "glTexSubImage3D");
+    FIND(gl, void, TexParameter, (unsigned, unsigned, int), "glTexParameteri");
+    FIND(gl, void, ActiveTexture, (unsigned), "glActiveTexture");
+    FIND(gl, void, GenBuffers, (int, unsigned *), "glGenBuffers");
+    FIND(gl, void, BindBuffer, (unsigned, unsigned), "glBindBuffer");
+    FIND(gl, void, BufferData, (unsigned, ptrdiff_t, const void *, unsigned), "glBufferData");
+    FIND(gl, void, EnableAttribute, (unsigned), "glEnableVertexAttribArray");
+    FIND(gl, void, Attribute, (unsigned, int, unsigned, unsigned char, int, const void *), "glVertexAttribPointer");
     FIND(gl, void, GenFramebuffers, (int, unsigned *), "glGenFramebuffers");
     FIND(gl, void, BindFramebuffer, (unsigned, unsigned), "glBindFramebuffer");
     FIND(gl, void, FramebufferTexture, (unsigned, unsigned, unsigned, unsigned, int), "glFramebufferTexture2D");
@@ -43,6 +54,8 @@ int draw(const char *vertex, const char *fragment, int wide, int high, uint8_t *
     FIND(gl, void, GenVertexArrays, (int, unsigned *), "glGenVertexArrays");
     FIND(gl, void, BindVertexArray, (unsigned), "glBindVertexArray");
     FIND(gl, void, Viewport, (int, int, int, int), "glViewport");
+    FIND(gl, void, ClearColor, (float, float, float, float), "glClearColor");
+    FIND(gl, void, Clear, (unsigned), "glClear");
     FIND(gl, void, DrawArrays, (unsigned, int, int), "glDrawArrays");
     FIND(gl, void, ReadPixels, (int, int, int, int, unsigned, unsigned, void *), "glReadPixels");
 #undef FIND
@@ -78,6 +91,27 @@ int draw(const char *vertex, const char *fragment, int wide, int high, uint8_t *
     Uniform1i(Uniform(program, "u_kinds"), 3);
     Uniform2f(Uniform(program, "u_middle"), 30.25f, 20.5f);
     Uniform1f(Uniform(program, "u_wide"), 5.0f);
+    float tints[20];
+    for (int i = 0; i < 5; i++) { tints[i * 4] = 0.2f * (float)i; tints[i * 4 + 1] = 1; tints[i * 4 + 2] = 0.5f; tints[i * 4 + 3] = 1 - 0.1f * (float)i; }
+    Uniform4fv(Uniform(program, "u_tints[0]"), 5, tints);
+    static const char *const names[4] = { "u_flat_one", "u_layers", "u_block", "u_depth" };
+    static const unsigned kinds[4] = { TEXTURE, 0x8C1A, 0x806F, TEXTURE };
+    for (int i = 0; i < 4; i++) {
+        unsigned t;
+        GenTextures(1, &t);
+        ActiveTexture(0x84C0u + (unsigned)i);
+        BindTexture(kinds[i], t);
+        if (i == 0) { TexStorage(TEXTURE, 1, RGBA8, 8, 4); TexSub(TEXTURE, 0, 0, 0, 8, 4, RGBA, BYTES, texels); }
+        else if (i == 3) { TexStorage(TEXTURE, 1, 0x8CAC, 8, 4); TexSub(TEXTURE, 0, 0, 0, 8, 4, 0x1902, 0x1406, depths); }
+        else { TexStorage3(kinds[i], 1, RGBA8, 8, 4, 2); TexSub3(kinds[i], 0, 0, 0, 0, 8, 4, 2, RGBA, BYTES, texels); }
+        TexParameter(kinds[i], 0x2801, 0x2601); /* linear */
+        TexParameter(kinds[i], 0x2800, 0x2601);
+        for (unsigned way = 0; way < 2; way++) TexParameter(kinds[i], 0x2802 + way, 0x2901); /* repeat */
+        TexParameter(kinds[i], 0x8072, 0x2901);
+        if (i == 3) { TexParameter(TEXTURE, 0x884C, 0x884E); TexParameter(TEXTURE, 0x884D, 0x0203); } /* compare, <= */
+        Uniform1i(Uniform(program, names[i]), i);
+    }
+    ActiveTexture(0x84C4);
     GenTextures(1, &picture);
     BindTexture(TEXTURE, picture);
     TexStorage(TEXTURE, 1, RGBA8, wide, high);
@@ -87,7 +121,15 @@ int draw(const char *vertex, const char *fragment, int wide, int high, uint8_t *
     if (CheckFramebuffer(FRAMEBUFFER) != WHOLE) return 77;
     GenVertexArrays(1, &array);
     BindVertexArray(array);
+    unsigned buffer;
+    GenBuffers(1, &buffer);
+    BindBuffer(0x8892, buffer);
+    BufferData(0x8892, 21 * 4, corners, 0x88E4);
+    static const int sizes[3] = { 2, 2, 3 }, starts[3] = { 0, 8, 16 };
+    for (unsigned i = 0; i < 3; i++) { EnableAttribute(i); Attribute(i, sizes[i], 0x1406, 0, 28, (const char *)0 + starts[i]); }
     Viewport(0, 0, wide, high);
+    ClearColor(0, 0, 0, 0);
+    Clear(0x4000);
     DrawArrays(TRIANGLES, 0, 3);
     ReadPixels(0, 0, wide, high, RGBA, BYTES, pixels);
     return 0;
