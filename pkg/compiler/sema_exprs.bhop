@@ -1,0 +1,2231 @@
+import "std/fmt";
+import "std/fs";
+import "std/hash";
+
+fn expr_mentions_ident(ast: AstModule, eid: u32, name: str) bool {
+    if (eid == AST_NONE) { return false; }
+    let e = ast.exprs[eid as usize];
+    if (e.kind == .Ident) { return e.name == name; }
+    if (e.kind == .Paren || e.kind == .Unary || e.kind == .Field || e.kind == .TupleIndex || e.kind == .Cast) {
+        return expr_mentions_ident(ast, e.a, name);
+    }
+    if (e.kind == .Binary || e.kind == .Coalesce) {
+        return expr_mentions_ident(ast, e.a, name) || expr_mentions_ident(ast, e.b, name);
+    }
+    return false;
+}
+
+fn is_opt_chain_expr(ast: AstModule, eid: u32) bool {
+    var cur = eid;
+    var steps: usize = 0;
+    while (cur != AST_NONE && steps < 32) {
+        steps += 1;
+        let e = ast.exprs[cur as usize];
+        if (e.kind == .Field || e.kind == .TupleIndex || e.kind == .Index) {
+            if (e.flag) { return true; }
+            cur = e.a;
+        } else if (e.kind == .Call || e.kind == .Unwrap) {
+            cur = e.a;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+fn is_temp_rvalue(ast: AstModule, eid: u32) bool {
+    if (eid == AST_NONE) { return false; }
+    let e = ast.exprs[eid as usize];
+    if (e.kind == .StructLit || e.kind == .ArrayLit || e.kind == .Call || e.kind == .AnonStructLit || e.kind == .TupleLit) {
+        return true;
+    }
+    if (e.kind == .Unary && e.op == .KwMove) {
+        return true;
+    }
+    if (e.kind == .Field || e.kind == .Index || e.kind == .TupleIndex || e.kind == .Paren) {
+        return is_temp_rvalue(ast, e.a);
+    }
+    return false;
+}
+
+/// True if `eid` refers to a mutable place or a view expression rooted in a mutable source (spec 3.6, 3.10).
+fn Checker.is_mutable_source(self, ast: AstModule, eid: u32) bool {
+    if (eid == AST_NONE) { return false; }
+    let e = ast.exprs[eid as usize];
+    if (e.kind == .Ident) {
+        let li = self.find_local(e.name);
+        if (li >= 0) {
+            let loc = self.locals[li as usize];
+            if ((loc.ty as usize) < self.types.items.len()) {
+                let lt = self.types.items[loc.ty as usize];
+                if (lt.kind == .Slice || lt.kind == .View) {
+                    return (lt.flags & TYF_MUT) != 0;
+                }
+            }
+            return loc.is_mut && !(self.in_shared_lambda && (li as usize) < self.literal_local_floor);
+        }
+        let sid = self.find_sym(e.name);
+        if (sid != SYM_NONE && self.syms[sid as usize].kind == .Global) {
+            return self.syms[sid as usize].is_mut;
+        }
+        return false;
+    }
+    if (e.kind == .Index || e.kind == .TupleIndex || e.kind == .Unwrap || e.kind == .Paren) {
+        return self.is_mutable_source(ast, e.a);
+    }
+    if (e.kind == .Field) {
+        let base_ty = self.expressions[e.a as usize].ty;
+        let base = self.types.items[base_ty as usize];
+        if (base.kind == .Shared || record_rule_uses_field(self.types, self.syms[..], base_ty, e.name)) { return false; }
+        if (base.kind == .Ptr) { return (base.flags & TYF_CONST) == 0; }
+        return self.is_mutable_source(ast, e.a);
+    }
+    if (e.kind == .Ident) {
+        let li = self.find_local(e.name);
+        if (li >= 0) {
+            if (self.in_shared_lambda && (li as usize) < self.literal_local_floor) { return false; }
+            return self.locals[li as usize].is_mut;
+        }
+        let sid = self.find_sym(e.name);
+        if (sid != SYM_NONE && self.syms[sid as usize].kind == .Global) {
+            if (!self.syms[sid as usize].is_const) { return false; }
+        }
+        return true;
+    }
+    if (e.kind == .Call) {
+        let ce = ast.exprs[e.a as usize];
+        if (ce.kind == .Field && ce.name == "buf_slice_mut") { return true; }
+        let result = self.types.items[self.expressions[eid as usize].ty as usize];
+        if (result.kind == .Slice && (result.flags & TYF_MUT) != 0) { return true; }
+        if (ce.kind == .Field && (ce.name == "reshape" || ce.name == "transpose" || ce.name == "reshape_col_major" || ce.name == "strided")) {
+            return self.is_mutable_source(ast, ce.a);
+        }
+        return false;
+    }
+    if (e.kind == .Unary && e.op == .Star) {
+        let sub_ty = self.expressions[e.a as usize].ty;
+        if ((sub_ty as usize) < self.types.items.len()) {
+            let st = self.types.items[sub_ty as usize];
+            if (st.kind == .Shared) { return false; }
+            if (st.kind == .Borrow) { return (st.flags & TYF_MUT) != 0; }
+            if (st.kind == .Ptr) { return (st.flags & TYF_CONST) == 0; }
+            if (st.kind == .Box) { return self.is_mutable_source(ast, e.a); }
+        }
+        return false;
+    }
+    if (e.kind == .Paren || e.kind == .Unwrap) {
+        return self.is_mutable_source(ast, e.a);
+    }
+    return false;
+}
+
+fn Checker.check_mut_operand(self, ast: AstModule, arg: AstArg, diags: mut DiagBag) {
+    self.check_loan_write(ast, arg.expr, arg.span, mut diags);
+    if (!arg.is_mut) {
+        diags.error("missing-mut-marker", "this argument is mutated; write `mut` at the call site", arg.span);
+    } else if (!self.is_mutable_source(ast, arg.expr)) {
+        diags.error("mut-of-immutable", "cannot pass an immutable value as `mut`; declare it with `var` or accept a `mut` parameter", arg.span);
+    }
+}
+
+fn Checker.check_assignable_place(self, ast: AstModule, eid: u32, diags: mut DiagBag) {
+    if (is_opt_chain_expr(ast, eid)) {
+        diags.error("chain-not-assignable", "cannot assign through an optional chain (`?.`); unwrap with `if let` first", ast.exprs[eid as usize].span);
+        return;
+    }
+    let e = ast.exprs[eid as usize];
+    if (e.kind == .Ident) {
+        let li = self.find_local(e.name);
+        if (li >= 0) {
+            if (!self.locals[li as usize].is_mut || (self.in_shared_lambda && (li as usize) < self.literal_local_floor)) {
+                diags.error("assign-to-immutable", fmt.str("cannot assign to immutable binding `{}`; declare it with `var` instead of `let`", e.name), e.span);
+            }
+            self.check_mutation_root(ast, eid, e.span, mut diags);
+            return;
+        }
+        let sid = self.find_sym(e.name);
+        if (sid != SYM_NONE && self.syms[sid as usize].kind == .Global && !self.syms[sid as usize].is_mut) {
+            diags.error("assign-to-immutable", fmt.str("cannot assign to immutable global `{}`; declare it with `var` instead of `let`/`const`", e.name), e.span);
+        }
+    } else if (e.kind == .Index) {
+        let base_ty = self.expressions[e.a as usize].ty;
+        if ((base_ty as usize) < self.types.items.len()) {
+            let bt = self.types.items[base_ty as usize];
+            if (bt.kind == .Slice || bt.kind == .View) {
+                if ((bt.flags & TYF_MUT) == 0) {
+                    diags.error("assign-to-immutable", "cannot modify elements of a read-only slice or view; use `[]mut T` for mutable elements", e.span);
+                }
+                return;
+            }
+        }
+        self.check_assignable_place(ast, e.a, mut diags);
+    } else if (e.kind == .Unary && e.op == .Star) {
+        let sub_ty = self.expressions[e.a as usize].ty;
+        if ((sub_ty as usize) < self.types.items.len()) {
+            let st = self.types.items[sub_ty as usize];
+            if (st.kind == .Shared) {
+                diags.error("assign-to-immutable", "cannot modify a `shared` value; `shared` handles are immutable (use `unshare` or a `Cell`/`Mutex`)", e.span);
+                return;
+            }
+            if (st.kind == .Ptr && (st.flags & TYF_CONST) != 0) {
+                diags.error("assign-to-immutable", "cannot assign through a `*const` pointer; use a mutable `*T` pointer", e.span);
+                return;
+            }
+            if (st.kind == .Borrow && (st.flags & TYF_MUT) == 0) {
+                diags.error("assign-to-immutable", "cannot assign through a read-only reference `&T`; use `&mut T`", e.span);
+            }
+            if (st.kind == .Ptr || st.kind == .Borrow) { return; }
+        }
+        self.check_assignable_place(ast, e.a, mut diags);
+    } else if (e.kind == .Field || e.kind == .TupleIndex || e.kind == .Paren || e.kind == .Unwrap) {
+        if (e.kind == .Field) {
+            let base_ty = self.expressions[e.a as usize].ty;
+            let base = self.types.items[base_ty as usize];
+            if (record_rule_uses_field(self.types, self.syms[..], base_ty, e.name)) {
+                diags.error("invalid-edit", "use edit to change a refined struct field", e.span);
+                return;
+            }
+            if (base.kind == .Vector && validate_swizzle(e.name, base.n) > 1) {
+                for (i in 0..e.name.byte_len()) {
+                    if (e.name.bytes()[0..i].contains(e.name.bytes()[i])) {
+                        diags.error("assign-to-immutable", "cannot assign to a vector swizzle that repeats a lane", e.span);
+                        return;
+                    }
+                }
+            }
+            if (base.kind == .Ptr) {
+                if ((base.flags & TYF_CONST) != 0) {
+                    diags.error("assign-to-immutable", "cannot assign through a `*const` pointer; use a mutable `*T` pointer", e.span);
+                }
+                return;
+            }
+        }
+        self.check_assignable_place(ast, e.a, mut diags);
+    } else if (e.kind == .Call) {
+        diags.error("assign-to-call-result", "cannot assign to a field or element of a temporary call result; bind it to a `var` first", e.span);
+    }
+}
+
+// =========================================================================
+// Expression Type Checking
+// =========================================================================
+
+/// Validate a vector swizzle name (`x/y/z/w` or `r/g/b/a`, len 1..4, same set, lanes < `lanes`).
+/// Returns `0` if invalid, or the swizzle length `1..4` if valid.
+fn validate_swizzle(name: str, lanes: u64) usize {
+    return validate_swizzle_bytes(name.bytes(), lanes);
+}
+
+fn validate_swizzle_bytes(bytes: []u8, lanes: u64) usize {
+    if (lanes > 4 || bytes.len() > 4) { return 0; }
+    for (b in bytes) {
+        let lane: u64 = match (b) { b'x' => 0, b'y' => 1, b'z' => 2, b'w' => 3, _ => 4 };
+        if (lane >= lanes) { return 0; }
+    }
+    return bytes.len();
+}
+
+/// Resolve an `AstArg` inside `Type[arg1, arg2]` brackets as a `TypeId`.
+// Error can be shadowed; builtin.Error always names the predeclared type.
+fn Checker.visible_primitive(self, name: str, qualified: bool) TypeId {
+    let prim = primitive_type_by_name(name);
+    if (!qualified && prim == TY_ANYERROR && (self.find_type_param(name) >= 0 || self.find_sym(name) != SYM_NONE)) { return TY_NONE; }
+    return prim;
+}
+
+fn Checker.resolve_expr_type_arg(mut self, ast: AstModule, arg: AstArg, diags: mut DiagBag) TypeId {
+    if (arg.ty != AST_NONE) {
+        return self.resolve_type(ast, arg.ty, mut diags);
+    }
+    if (arg.expr != AST_NONE) {
+        let ae = ast.exprs[arg.expr as usize];
+        if (ae.kind == .Unary && ae.op == .Star) { return self.layout_type_expr(ast, arg.expr, mut diags); }
+        if (ae.kind == .TupleLit) {
+            var elems = List[TypeId].new();
+            for (i in 0..(ae.range.len as usize)) {
+                elems.push(self.resolve_expr_type_arg(ast, ast.args[(ae.range.start as usize) + i], mut diags));
+            }
+            return self.types.mk_tuple(elems[..]);
+        }
+        if (ae.kind == .Ident) {
+            let prim = self.visible_primitive(ae.name, false);
+            if (prim != TY_NONE) { return prim; }
+            let tpi = self.find_type_param(ae.name);
+            if (tpi >= 0) { return self.types.intern_simple(.Param, 0, 0, 0, tpi as u64); }
+            let sid = self.find_sym(ae.name);
+            if (sid != SYM_NONE && self.syms[sid as usize].ty != TY_NONE) {
+                return self.syms[sid as usize].ty;
+            }
+            let prel = self.resolve_prelude_type(ast, ae.name, AstRange.empty(), ae.span, mut diags);
+            if (prel != TY_NONE) { return prel; }
+        }
+        return self.check_expr(ast, arg.expr, TY_NONE, mut diags);
+    }
+    return TY_ERROR;
+}
+
+/// Full assignability check including real `dyn I` interface conformance and composite conversions.
+fn Checker.is_assignable(mut self, expected: TypeId, actual: TypeId) bool {
+    if (expected == TY_ERROR || actual == TY_ERROR || expected == TY_NONE || actual == TY_NONE) { return true; }
+    if ((expected as usize) < self.types.items.len() && (actual as usize) < self.types.items.len()) {
+        let et = self.types.items[expected as usize];
+        let at = self.types.items[actual as usize];
+        if (et.kind == .Dyn) {
+            if (actual == TY_NEVER) { return true; }
+            return self.satisfies_interface(default_concrete_type(actual), et.a, self.cur_mod_id);
+        }
+        if (et.kind == .Optional && at.kind == .Optional) {
+            return self.types.assignable(expected, actual);
+        }
+        if (et.kind == .Vector && at.kind == .Vector) {
+            if ((et.a as usize) < self.types.items.len() && self.types.items[et.a as usize].kind == .Param) {
+                return true;
+            }
+        }
+        if (et.kind == .Box && at.kind == .Box) {
+            return self.is_assignable(et.a, at.a);
+        }
+        if (et.kind == .Shared && at.kind == .Shared) {
+            return self.is_assignable(et.a, at.a);
+        }
+        if (et.kind == .Array && at.kind == .Array && et.n == at.n && et.b == at.b) {
+            return self.is_assignable(et.a, at.a);
+        }
+        if (et.kind == .Tuple && at.kind == .Tuple && et.list_len == at.list_len) {
+            for (i in 0..(et.list_len as usize)) {
+                let ee = self.types.list_pool[(et.list_start as usize) + i];
+                let ae = self.types.list_pool[(at.list_start as usize) + i];
+                if (!self.is_assignable(ee, ae)) { return false; }
+            }
+            return true;
+        }
+    }
+    return self.types.assignable(expected, actual);
+}
+
+fn Checker.record_loop_edge(mut self, ast: AstModule, label: str, exits: bool, diags: mut DiagBag) {
+    var i = self.loop_labels.len();
+    while (i > 0) {
+        i -= 1;
+        if (label != "" && self.loop_labels[i] != label) { continue; }
+        if (exits) { self.loop_breaks[i] = true; }
+        if (self.unreachable_code || i >= self.loop_moves.len()) { return; }
+        for (j in 0..self.loop_moves[i].len()) {
+            if (!self.locals[j].moved) { continue; }
+            if (exits) { self.loop_moves[i][j].moved = true; }
+            else if (!self.loop_moves[i][j].moved && self.locals[j].moved_at != AST_NONE) {
+                diags.error("use-after-move", "the next iteration would reuse a moved value", ast.exprs[self.locals[j].moved_at as usize].span);
+                self.locals[j].moved_at = AST_NONE;
+            }
+        }
+        return;
+    }
+}
+
+fn Checker.refinement_base(self, ty: TypeId) TypeId {
+    return if (self.transparent(ty)) self.types.items[ty as usize].b else ty;
+}
+
+// Widen a value, never a place. Keep the original type on the expression for
+// lowering; do not make mutable references or containers covariant.
+fn Checker.widen_value(mut self, eid: u32, ty: TypeId) TypeId {
+    return self.widen_to(eid, ty, self.refinement_base(ty));
+}
+
+// Return true if `eid` projects into a field/element of a refined record type
+// (so taking a mutable borrow would allow mutating constrained fields unchecked).
+fn Checker.place_projects_refined_record(self, ast: AstModule, eid: u32) bool {
+    var cur = ast.unparenthesized(eid);
+    for (_ in 0..(32 as usize)) {
+        if (cur == AST_NONE) { break; }
+        let e = ast.exprs[cur as usize];
+        if (e.kind == .Field || e.kind == .TupleIndex || e.kind == .Index) {
+            let base_id = ast.unparenthesized(e.a);
+            if (base_id != AST_NONE) {
+                let bty = self.expressions[base_id as usize].ty;
+                if (bty != TY_NONE && bty != TY_ERROR && record_rule_of(self.types, self.syms[..], bty).len != 0) {
+                    return true;
+                }
+            }
+            cur = e.a;
+        } else {
+            break;
+        }
+    }
+    return false;
+}
+
+fn Checker.check_value(mut self, ast: AstModule, eid: u32, expected: TypeId, diags: mut DiagBag) TypeId {
+    let ty = self.check_expr(ast, eid, expected, mut diags);
+    if (ty == TY_UNTYPED_INT && expected != TY_NONE && expected != TY_ERROR) {
+        let inner = self.unwrap_injection_target(expected);
+        if (inner != expected && type_is_int(self.types.underlying(inner)) && self.bounds_of(inner).base != TY_NONE) {
+            if (!self.constant_fits_target(ast, eid, inner, 0)) {
+                diags.error("constant-does-not-fit", "integer constant does not fit in target type", ast.exprs[eid as usize].span);
+            }
+        }
+    }
+    return self.adapt_value(ast, eid, ty, expected);
+}
+
+// A null return supplies no type for an inferred closure. Check it once the
+// other returns and the trailing expression have determined the result.
+fn Checker.check_return_value(mut self, ast: AstModule, eid: u32, diags: mut DiagBag) TypeId {
+    if (self.cur_ret_ty == TY_NONE && ast.exprs[ast.unparenthesized(eid) as usize].kind == .NullLit) {
+        self.deferred_returns.push(eid);
+        return TY_NEVER;
+    }
+    let actual = self.check_value(ast, eid, self.cur_ret_ty, mut diags);
+    if (self.cur_ret_ty == TY_NONE && actual == TY_UNTYPED_INT) { self.deferred_returns.push(eid); }
+    return actual;
+}
+
+// Unwrap implicit optional/error-union injection layers to find the underlying
+// target type that receives a coerced untyped integer constant.
+fn Checker.unwrap_injection_target(self, target: TypeId) TypeId {
+    var cur = target;
+    for (_ in 0..(4 as usize)) {
+        let u = self.types.underlying(cur);
+        if ((u as usize) >= self.types.items.len()) { break; }
+        let it = self.types.items[u as usize];
+        if (it.kind == .Optional || it.kind == .ErrUnion) { cur = it.a; continue; }
+        break;
+    }
+    return cur;
+}
+
+// Check whether an untyped integer constant fits both the underlying integer
+// representation and any refinement bounds on `target`. Fails CLOSED when
+// `target` is refined and no evaluator can prove the predicate.
+fn Checker.constant_fits_target(self, ast: AstModule, id: u32, target: TypeId, depth: u32) bool {
+    let base = self.types.underlying(target);
+    if (!type_is_int(base) || base == TY_UNTYPED_INT) { return true; }
+    let bounds = self.bounds_of(target);
+    let uid = ast.unparenthesized(id);
+    if (uid == AST_NONE) { return bounds.base == TY_NONE; }
+    let e = ast.exprs[uid as usize];
+    if (depth < 16) {
+        if (e.kind == .IfExpr) {
+            return self.constant_fits_target(ast, e.b, target, depth + 1) &&
+                self.constant_fits_target(ast, e.c, target, depth + 1);
+        }
+        if (e.kind == .Match) {
+            for (i in 0..(e.range.len as usize)) {
+                let arm = ast.match_arms[(e.range.start as usize) + i];
+                if (!self.constant_fits_target(ast, arm.body, target, depth + 1)) { return false; }
+            }
+            return true;
+        }
+    }
+    let exact = self.expressions[uid as usize].exact;
+    if (exact != 0) {
+        let ei = (exact - 1) as usize;
+        if (bounds.base != TY_NONE) {
+            return bounds.contains_exact(self.exact_values[ei]);
+        }
+        let bits = exact_to_int_bits(self.exact_values[ei]) ?? return false;
+        let (lo, hi) = bits;
+        let raw: u128 = ((hi as u128) << 64) | (lo as u128);
+        if (self.exact_values[ei].negative) {
+            let mag: u128 = (0 as u128) -% raw;
+            return integer_magnitude_fits(base, true, mag);
+        }
+        return integer_magnitude_fits(base, false, raw);
+    }
+    let (negative, magnitude, too_large) = self.integer_magnitude(ast, uid);
+    if let (m = magnitude) {
+        if (!integer_magnitude_fits(base, negative, m)) { return false; }
+        if (bounds.base != TY_NONE) {
+            if (negative) {
+                if (m > ((1 as u128) << 127)) { return false; }
+                let val: i128 = if (m == ((1 as u128) << 127)) i128.MIN else -(m as i128);
+                if (!bounds.contains(val)) { return false; }
+            } else {
+                if (m > (i128.MAX as u128)) { return false; }
+                if (!bounds.contains(m as i128)) { return false; }
+            }
+        }
+        return true;
+    }
+    if (too_large) { return false; }
+    let (ok, value) = self.eval_const_i64(ast, uid);
+    if (ok) {
+        if (!int_const_fits_type(value, base)) { return false; }
+        if (bounds.base != TY_NONE && !bounds.contains(value as i128)) { return false; }
+        return true;
+    }
+    if let (wide = wide_integer(ast, uid, 0)) {
+        if (!wide_fits(wide, base)) { return false; }
+        if (bounds.base != TY_NONE && !bounds.contains(wide)) { return false; }
+        return true;
+    }
+    // Fail closed for refined targets: inability to prove the refinement is not a proof.
+    return bounds.base == TY_NONE;
+}
+
+// An earlier integer branch may precede the first concrete candidate.
+fn Checker.check_branch_integer(mut self, ast: AstModule, id: u32, target: TypeId, diags: mut DiagBag) {
+    let inner = self.unwrap_injection_target(target);
+    let t = self.types.underlying(inner);
+    if (!type_is_int(t) || t == TY_UNTYPED_INT) { return; }
+    if (!self.constant_fits_target(ast, id, inner, 0)) {
+        diags.error("constant-does-not-fit", "integer branch does not fit in the inferred type", ast.exprs[id as usize].span);
+    }
+}
+
+fn Checker.check_expr(mut self, ast: AstModule, eid: u32, expected: TypeId, diags: mut DiagBag) TypeId {
+    if (eid == AST_NONE) { return TY_VOID; }
+    if (ast.exprs[eid as usize].kind == .Binary && ast.exprs[ast.exprs[eid as usize].a as usize].kind == .Binary) {
+        return self.check_binary_chain(ast, eid, expected, mut diags);
+    }
+    return self.check_expr_node(ast, eid, expected, false, mut diags);
+}
+
+// A left-associative operator chain can be arbitrarily long. Preserve the
+// expected type at each node and fix operands from left to right.
+fn Checker.check_binary_chain(mut self, ast: AstModule, eid: u32, expected: TypeId, diags: mut DiagBag) TypeId {
+    var nodes = List[(u32, TypeId)].new();
+    var cur = eid;
+    var exp = expected;
+    while (ast.exprs[ast.exprs[cur as usize].a as usize].kind == .Binary) {
+        nodes.push((cur, exp));
+        let e = ast.exprs[cur as usize];
+        if (e.op != .Percent && e.op != .Amp && e.op != .Pipe && e.op != .Caret &&
+            e.op != .PlusPct && e.op != .MinusPct && e.op != .StarPct &&
+            e.op != .Shl && e.op != .Shr) { exp = TY_NONE; }
+        cur = e.a;
+    }
+    var result = self.check_expr_node(ast, cur, exp, false, mut diags);
+    while (nodes.len() > 0) {
+        let (id, context) = nodes.pop()!;
+        result = self.check_expr_node(ast, id, context, true, mut diags);
+    }
+    return result;
+}
+
+fn Checker.cast_numeric(mut self, ty: TypeId) bool {
+    if (type_is_numeric(ty)) { return true; }
+    return self.param_has(ty, "Integer") || self.param_has(ty, "Float");
+}
+
+fn Checker.valid_cast(mut self, src: TypeId, dst: TypeId) bool {
+    if (src == dst || (self.transparent(src) && self.transparent(dst) && self.refinement_base(src) == self.refinement_base(dst))) { return true; }
+    let st = self.types.items[src as usize];
+    let dt = self.types.items[dst as usize];
+    if (st.kind == .Slice && dt.kind == .Slice && (st.n != 0 || dt.n != 0 || st.b != 0 || dt.b != 0)) {
+        return st.a == dt.a && (st.flags & TYF_MUT) == 0 && (dt.flags & TYF_MUT) == 0;
+    }
+    if (src == TY_UNTYPED_INT || src == TY_UNTYPED_FLOAT) {
+        let repr = self.types.underlying(dst);
+        let t = self.types.items[repr as usize];
+        return self.cast_numeric(repr) || (src == TY_UNTYPED_INT && (repr == TY_CHAR ||
+            (t.kind == .Enum && self.syms[t.a as usize].enum_backing != TY_NONE)));
+    }
+    if (st.kind == .Distinct || dt.kind == .Distinct) {
+        if (self.transparent(src) && dt.kind != .Distinct) { return self.valid_cast(self.refinement_base(src), dst); }
+        return (st.kind == .Distinct && st.b == dst) || (dt.kind == .Distinct && dt.b == src);
+    }
+    if (st.kind == .Vector && dt.kind == .Vector) {
+        return st.b == dt.b && st.n == dt.n && self.valid_cast(st.a, dt.a);
+    }
+    if (st.kind == .Enum && self.syms[st.a as usize].enum_backing != TY_NONE) { return type_is_int(dst); }
+    if (dt.kind == .Enum && self.syms[dt.a as usize].enum_backing != TY_NONE) { return type_is_int(src); }
+    if (src == TY_BOOL || src == TY_CHAR) { return type_is_int(dst); }
+    if (dst == TY_CHAR) { return type_is_int(src); }
+    return self.cast_numeric(src) && self.cast_numeric(dst);
+}
+
+fn Checker.check_expr_node(mut self, ast: AstModule, eid: u32, expected: TypeId, checked_left: bool, diags: mut DiagBag) TypeId {
+    // Nested parentheses and binary operands must not retain the stack
+    // space for unrelated cases such as calls and function literals.
+    let e = ast.exprs[eid as usize];
+    if (e.kind == .Paren) {
+        let ty = self.check_expr(ast, e.a, expected, mut diags);
+        return self.finish_expr(ast, eid, expected, ty, mut diags);
+    }
+    if (e.kind == .Binary) {
+        let ty = self.check_binary(ast, e, expected, checked_left, mut diags);
+        return self.finish_expr(ast, eid, expected, ty, mut diags);
+    }
+    let saved = self.projection_base;
+    let projection = e.kind == .Field || e.kind == .TupleIndex;
+    if (projection) { self.projection_base = ast.unparenthesized(e.a); }
+    let result = self.check_other_expr(ast, eid, expected, mut diags);
+    self.projection_base = saved;
+    if (eid != saved && (projection || e.kind == .Ident)) {
+        self.check_partial(ast, eid, mut diags);
+        if (self.lexical_loans.len() > 0) {
+            if let (read = self.local_place(ast, eid)) {
+                for (loan in self.lexical_loans) {
+                    if (loan.pattern && loan.writable && places_overlap(ast, loan.place, read)) {
+                        diags.error("overlapping-arguments", "cannot read a mutably matched operand", e.span);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return result;
+}
+
+fn Checker.check_other_expr(mut self, ast: AstModule, eid: u32, expected: TypeId, diags: mut DiagBag) TypeId {
+    let e = ast.exprs[eid as usize];
+    var ty: TypeId = TY_ERROR;
+
+    if (e.kind == .FloatLit && !decimal_in_bounds(e.name)) {
+        diags.error("constant-too-large", "floating literal exceeds the bounds of exact evaluation", e.span);
+        ty = TY_ERROR;
+    } else if ((e.kind == .IntLit || e.kind == .FloatLit) && self.param_has(expected, "Number")) {
+        self.check_param_literal(ast, eid, expected, mut diags);
+        ty = expected;
+    } else if (e.kind == .IntLit) {
+        if (expected != TY_NONE) {
+            let exp_u = self.types.underlying(expected);
+            if (type_is_int(exp_u) && exp_u != TY_UNTYPED_INT) {
+                let tag = self.types.items[expected as usize];
+                if (tag.kind == .Distinct) {
+                    let bounds = self.syms[tag.a as usize].refinement;
+                    if (!bounds.contains((literal_u64(e.name) ?? 0) as i128)) {
+                        diags.error("constant-does-not-fit", "integer constant violates refinement", e.span);
+                        return TY_ERROR;
+                    }
+                }
+                if (!integer_literal_fits(e.name, false, exp_u)) {
+                    diags.error("constant-does-not-fit", "integer constant does not fit in target type", e.span);
+                    return TY_ERROR;
+                }
+                ty = expected;
+            } else if (type_is_float(exp_u) && exp_u != TY_UNTYPED_FLOAT) {
+                let magnitude = literal_u128(e.name);
+                if (magnitude == null || !magnitude_fits_float(magnitude!, exp_u)) {
+                    diags.error("constant-does-not-fit", "integer constant cannot be represented exactly in float type", e.span);
+                }
+                ty = expected;
+            } else if (type_is_numeric(exp_u)) {
+                ty = expected;
+            } else {
+                ty = TY_UNTYPED_INT;
+            }
+        } else {
+            ty = TY_UNTYPED_INT;
+        }
+    } else if (e.kind == .FloatLit) {
+        if (expected != TY_NONE) {
+            let exp_u = self.types.underlying(expected);
+            if (exp_u == TY_F16) {
+                let (known, mantissa, exponent) = eval_const_f64(ast, eid);
+                if (known && float_val_overflows(mantissa, exponent, exp_u)) {
+                    diags.error("constant-does-not-fit", "floating-point constant does not fit in `f16`", e.span);
+                    return TY_ERROR;
+                }
+            }
+            ty = if (type_is_float(exp_u)) expected else TY_UNTYPED_FLOAT;
+        } else {
+            ty = TY_UNTYPED_FLOAT;
+        }
+    } else if (e.kind == .CharLit) {
+        ty = TY_CHAR;
+    } else if (e.kind == .StrLit) {
+        let want = self.unwrap_injection_target(expected);
+        let bounds = self.bounds_of(want);
+        if (bounds.base == TY_STR) {
+            let bytes = decode_str_lit_bytes(e.name);
+            if (!bounds.contains(bytes.len() as i128)) {
+                diags.error("constant-does-not-fit", "string literal length does not satisfy refinement", e.span);
+            }
+            ty = want;
+        } else {
+            ty = TY_STR;
+        }
+    } else if (e.kind == .CStrLit) {
+        ty = TY_CSTR;
+    } else if (e.kind == .BStrLit) {
+        let bytes = decode_str_lit_bytes(e.name.slice_bytes(1, e.name.byte_len()));
+        ty = self.types.mk_array(TY_U8, bytes.len() as u64);
+    } else if (e.kind == .BoolLit) {
+        ty = TY_BOOL;
+    } else if (e.kind == .NullLit) {
+        let want = self.success_context(expected);
+        if (self.types.items[want as usize].kind == .Optional) { ty = want; }
+        else if (want != TY_ERROR) {
+            diags.error("type-mismatch", "`null` needs an expected optional type", e.span);
+        }
+    } else if (e.kind == .Ident) {
+        ty = self.check_ident_expr(ast, eid, e, mut diags);
+    } else if (e.kind == .ImplicitMember) {
+        if (expected == TY_NONE) {
+            diags.error("missing-expected-type", "`.Variant` needs a known enum type from context; write `EnumName.Variant` or add a type annotation", e.span);
+            ty = TY_ERROR;
+        } else if (expected == TY_ERROR) {
+            ty = TY_ERROR;
+        } else {
+            var u_exp = expected;
+            var is_err_enum = false;
+            if ((u_exp as usize) < self.types.items.len() && self.types.items[u_exp as usize].kind == .ErrUnion) {
+                let eb = self.types.items[u_exp as usize].b;
+                if ((eb as usize) < self.types.items.len() && self.types.items[eb as usize].kind == .Enum) { is_err_enum = true; }
+                u_exp = self.types.items[u_exp as usize].a;
+            }
+            if ((u_exp as usize) < self.types.items.len() && self.types.items[u_exp as usize].kind == .Optional) {
+                u_exp = self.types.items[u_exp as usize].a;
+            }
+            if (!is_err_enum && ((u_exp as usize) >= self.types.items.len() || self.types.items[u_exp as usize].kind != .Enum)) {
+                diags.error("type-mismatch", "`.Variant` requires an enum expected type", e.span);
+                ty = TY_ERROR;
+            } else {
+                if (!self.in_variant_callee && (u_exp as usize) < self.types.items.len() && self.types.items[u_exp as usize].kind == .Enum && (self.types.items[u_exp as usize].a as usize) < self.syms.len()) {
+                    let esym_im = self.syms[self.types.items[u_exp as usize].a as usize];
+                    var found_variant = false;
+                    for (vi in 0..(esym_im.var_len as usize)) {
+                        let sv = self.sym_variants[(esym_im.var_start as usize) + vi];
+                        if (sv.name == e.name) {
+                            if (sv.deprecated) { diags.warning("deprecated", "use of a deprecated variant", e.span); }
+                            found_variant = true;
+                            if (!(sv.kind is .Unit)) {
+                                diags.error("type-mismatch", "payload or value variant requires initializer or argument", e.span);
+                            }
+                            break;
+                        }
+                    }
+                    if (!found_variant && !is_err_enum && esym_im.var_len > 0) {
+                        diags.error("unknown-member", "no such variant in the expected enum", e.span);
+                    }
+                }
+                ty = expected;
+            }
+        }
+    } else if (e.kind == .Unary) {
+        ty = self.check_unary_expr(ast, eid, e, expected, mut diags);
+    } else if (e.kind == .Range) {
+        ty = self.check_range(ast, e, expected, mut diags);
+    } else if (e.kind == .Cast) {
+        ty = self.check_cast_expr(ast, eid, e, mut diags);
+    } else if (e.kind == .IsVariant) {
+        let lhs_e = ast.exprs[e.a as usize];
+        if (lhs_e.kind == .ImplicitMember || lhs_e.kind == .NullLit || (lhs_e.kind == .StructLit && ast.exprs[lhs_e.a as usize].kind == .ImplicitMember)) {
+            diags.error("missing-expected-type", "left operand of `is` has no type of its own", lhs_e.span);
+            ty = TY_BOOL;
+        } else {
+            let lhs_ty = self.check_expr(ast, e.a, TY_NONE, mut diags);
+            let end = e.span.start + e.span.len;
+            let variant_span = Span.new(e.span.file, end - (e.name.byte_len() as u32), e.name.byte_len() as u32);
+            var cur_t = lhs_ty;
+            var guard_v: u32 = 0;
+            while ((cur_t as usize) < self.types.items.len() && self.types.items[cur_t as usize].kind == .Optional && guard_v < 8) {
+                cur_t = self.types.items[cur_t as usize].a;
+                guard_v += 1;
+            }
+            if (cur_t != TY_ERROR && cur_t != TY_NONE) {
+                if ((cur_t as usize) >= self.types.items.len() || self.types.items[cur_t as usize].kind != .Enum) {
+                    diags.error("invalid-operand-type", "`is` variant test requires an enum or optional of an enum", e.span);
+                } else if ((self.types.items[cur_t as usize].a as usize) < self.syms.len()) {
+                    let esym = self.syms[self.types.items[cur_t as usize].a as usize];
+                    var vname = e.name;
+                    var bad_prefix = false;
+                    if let (dot = e.name.find_bytes(".")) {
+                        let pref = e.name.slice_bytes(0, dot);
+                        vname = e.name.slice_bytes_from((dot + 1));
+                        if (pref.byte_len() > 0 && pref != esym.name) {
+                            diags.error("type-mismatch", "variant test enum name does not match operand enum", variant_span);
+                            bad_prefix = true;
+                        }
+                    }
+                    if (!bad_prefix && vname.byte_len() > 0) {
+                        var found_v = false;
+                        for (vi in 0..(esym.var_len as usize)) {
+                            if (self.sym_variants[(esym.var_start as usize) + vi].name == vname) { found_v = true; break; }
+                        }
+                        if (!found_v) {
+                            diags.error("unknown-member", "enum has no such variant", variant_span);
+                        }
+                    }
+                }
+            }
+            ty = TY_BOOL;
+        }
+    } else if (e.kind == .IfExpr) {
+        let cty = self.check_expr(ast, e.a, TY_BOOL, mut diags);
+        if (!self.types.assignable(TY_BOOL, cty)) {
+            diags.error("condition-not-bool", "`if` condition must be `bool`; BunnyHopper has no implicit truthiness, so write an explicit comparison (e.g. `x != 0` or `opt != null`)", e.span);
+        }
+        var bt = TY_ERROR;
+        var ct = TY_ERROR;
+        if (expected == TY_NONE && ast.exprs[ast.unparenthesized(e.b) as usize].kind == .NullLit) {
+            ct = self.check_conditional_value(ast, e.a, false, e.c, TY_NONE, mut diags);
+            bt = self.check_conditional_value(ast, e.a, true, e.b, ct, mut diags);
+        } else {
+            bt = self.check_conditional_value(ast, e.a, true, e.b, expected, mut diags);
+            // An else-if chain has its own branch candidate, not the preceding then-arm's.
+            let nested = ast.exprs[e.c as usize].kind == .IfExpr;
+            ct = self.check_conditional_value(ast, e.a, false, e.c, if (expected != TY_NONE || nested) expected else bt, mut diags);
+        }
+        if (expected != TY_NONE && expected != TY_UNTYPED_INT && type_is_int(self.types.underlying(expected)) &&
+            (bt == TY_UNTYPED_FLOAT || ct == TY_UNTYPED_FLOAT)) {
+            if (bt == TY_UNTYPED_FLOAT) { diags.error("float-constant-to-integer", "floating-point branch cannot have an integer type", ast.exprs[e.b as usize].span); }
+            if (ct == TY_UNTYPED_FLOAT) { diags.error("float-constant-to-integer", "floating-point branch cannot have an integer type", ast.exprs[e.c as usize].span); }
+            return TY_ERROR;
+        }
+        if (bt == TY_ERROR || ct == TY_ERROR) { return TY_ERROR; }
+        if (bt == TY_UNTYPED_INT) { self.check_branch_integer(ast, e.b, ct, mut diags); }
+        if (expected != TY_NONE && self.is_assignable(expected, bt) && self.is_assignable(expected, ct)) {
+            ty = expected;
+        } else if (!self.is_assignable(bt, ct) && !self.is_assignable(ct, bt)) {
+            let context = self.types.items[expected as usize];
+            let callback = context.kind == .Fn || (context.kind == .Shared && self.types.items[context.a as usize].kind == .Fn);
+            diags.error(if (callback) "type-mismatch" else "branch-type-mismatch", "`if` expression branches have incompatible types", ast.exprs[e.c as usize].span);
+            ty = TY_ERROR;
+        } else {
+            if (bt == TY_NEVER) { ty = ct; }
+            else if (ct == TY_NEVER) { ty = bt; }
+            else { ty = if (bt == TY_UNTYPED_INT || bt == TY_UNTYPED_FLOAT) ct else bt; }
+        }
+        // An `if` expression always produces a value, consuming its arms
+        // (matching `MatchExpr`), even when used as a `for` iterable or
+        // method/index receiver.
+        if (bt != TY_NEVER && bt != TY_ERROR) { self.check_transfer(ast, e.b, mut diags); }
+        if (ct != TY_NEVER && ct != TY_ERROR) { self.check_transfer(ast, e.c, mut diags); }
+    } else if (e.kind == .Try) {
+        if (self.in_parallel > 0) { diags.error("parallel-control-flow", "try cannot leave a parallel body", e.span); }
+        let saved_try = self.try_target_expr;
+        self.try_target_expr = ast.unparenthesized(e.a);
+        ty = self.check_try(ast, e, expected, mut diags);
+        self.try_target_expr = saved_try;
+    } else if (e.kind == .Coalesce) {
+        let lt = self.check_expr(ast, e.a, TY_NONE, mut diags);
+        var inner = lt;
+        var l_is_opt = false;
+        if ((lt as usize) < self.types.items.len() && self.types.items[lt as usize].kind == .Optional) {
+            inner = self.types.items[lt as usize].a;
+            l_is_opt = true;
+        } else if (lt != TY_ERROR && lt != TY_NONE) {
+            diags.error("coalesce-not-optional", "`??` requires an optional (`?T`) on the left; for error unions (`T ! E`), use `catch` instead", e.span);
+        }
+        let before_fallback = self.local_flow();
+        let rt = self.check_value(ast, e.b, inner, mut diags);
+        if (rt == TY_NEVER) {
+            for (i in 0..before_fallback.len()) { self.locals[i].moved = before_fallback[i].moved; }
+        }
+        var r_is_opt = (rt as usize) < self.types.items.len() && self.types.items[rt as usize].kind == .Optional;
+        if (!r_is_opt && (rt as usize) < self.types.items.len() && self.types.items[rt as usize].kind == .Param) {
+            let be = ast.exprs[e.b as usize];
+            if (be.kind == .Call && ast.exprs[be.a as usize].kind == .Index) {
+                let ie = ast.exprs[be.a as usize];
+                if (ie.range.len >= 1) {
+                    let ta = self.resolve_expr_type_arg(ast, ast.args[ie.range.start as usize], mut diags);
+                    if ((ta as usize) < self.types.items.len() && self.types.items[ta as usize].kind == .Optional) { r_is_opt = true; }
+                }
+            }
+        }
+        if (!l_is_opt) {
+            ty = TY_ERROR;
+        } else if (self.is_assignable(inner, rt)) {
+            ty = inner;
+        } else if (r_is_opt && self.is_assignable(lt, rt)) {
+            ty = lt;
+        } else if (rt != TY_ERROR) {
+            diags.error("type-mismatch", "fallback must match the optional or its contained type", ast.exprs[e.b as usize].span);
+            ty = TY_ERROR;
+        } else {
+            ty = inner;
+        }
+    } else if (e.kind == .Catch) {
+        ty = self.check_catch(ast, eid, e, expected, mut diags);
+    } else if (e.kind == .Unwrap) {
+        let sub = self.check_expr(ast, e.a, TY_NONE, mut diags);
+        if ((sub as usize) < self.types.items.len() && self.types.items[sub as usize].kind == .Optional) {
+            ty = self.types.items[sub as usize].a;
+        } else {
+            if (sub != TY_ERROR && sub != TY_NONE) {
+                diags.error("unwrap-non-optional", "postfix `!` only unwraps optionals (`?T`); for error unions (`T ! E`), use `try` or `catch`", e.span);
+            }
+            ty = TY_ERROR;
+        }
+    } else if (e.kind == .Field) {
+        return self.check_field_expr(ast, eid, expected, mut diags);
+    } else if (e.kind == .StructLit) {
+        return self.check_struct_lit_expr(ast, eid, expected, mut diags);
+    } else if (e.kind == .Call) {
+        return self.check_call_expr(ast, eid, expected, mut diags);
+    } else if (e.kind == .Index) {
+        return self.check_index_expr(ast, eid, expected, mut diags);
+    } else if (e.kind == .ArrayLit) {
+        ty = self.check_array_literal(ast, e, expected, mut diags);
+    } else if (e.kind == .TupleLit) {
+        var target = expected;
+        while (self.types.items[target as usize].kind == .Optional || self.types.items[target as usize].kind == .ErrUnion) {
+            target = self.types.items[target as usize].a;
+        }
+        let tuple = self.types.items[target as usize];
+        let contextual = tuple.kind == .Tuple;
+        if (contextual && tuple.list_len != e.range.len) {
+            diags.error("type-mismatch", "tuple literal has the wrong number of elements", e.span);
+        }
+        var elems = List[TypeId].new();
+        for (i in 0..e.range.len) {
+            let arg = ast.args[(e.range.start + i) as usize];
+            let slot = if (contextual && i < tuple.list_len) self.types.list_pool[(tuple.list_start + i) as usize] else TY_NONE;
+            let actual = if (arg.expr != AST_NONE) self.check_value(ast, arg.expr, slot, mut diags) else TY_ERROR;
+            if (slot != TY_NONE && !self.is_assignable(slot, actual)) {
+                diags.error("type-mismatch", "tuple element does not match its expected type", arg.span);
+            } else if (slot == TY_NONE && actual == TY_UNTYPED_INT) {
+                check_default_integer(ast, arg.expr, mut diags);
+            }
+            elems.push(default_concrete_type(actual));
+        }
+        ty = if (contextual) target else self.types.mk_tuple(elems[..]);
+    } else if (e.kind == .TupleIndex) {
+        var recv_ty = self.check_expr(ast, e.a, TY_NONE, mut diags);
+        let opt_ti = is_opt_chain_expr(ast, eid) && (recv_ty as usize) < self.types.items.len() && self.types.items[recv_ty as usize].kind == .Optional;
+        if (e.flag && !opt_ti && recv_ty != TY_ERROR) { diags.error("chain-on-non-optional", "optional projection requires an optional receiver", e.span); }
+        if (opt_ti) { recv_ty = self.types.items[recv_ty as usize].a; }
+        let idx = parse_dec_i64(e.name);
+        if ((recv_ty as usize) < self.types.items.len() && self.types.items[recv_ty as usize].kind == .Tuple) {
+            let tt = self.types.items[recv_ty as usize];
+            if (idx >= 0 && (idx as usize) < (tt.list_len as usize)) {
+                ty = self.types.list_pool[(tt.list_start as usize) + (idx as usize)];
+            } else {
+                diags.error("tuple-index-out-of-range", "tuple index out of range", e.span);
+                ty = TY_ERROR;
+            }
+        } else {
+            ty = TY_ERROR;
+        }
+        if (opt_ti && ty != TY_ERROR && ((ty as usize) >= self.types.items.len() || self.types.items[ty as usize].kind != .Optional)) {
+            ty = self.types.mk_optional(ty);
+        }
+    } else if (e.kind == .AnonStructLit) {
+        ty = self.check_anon_struct_lit_expr(ast, eid, e, expected, mut diags);
+    } else if (e.kind == .Match) {
+        ty = self.check_match_expr(ast, eid, e, expected, mut diags);
+    } else if (e.kind == .Lambda) {
+        ty = self.check_lambda_expr(ast, eid, e, expected, mut diags);
+    } else if (e.kind == .SelectCall) {
+        ty = self.check_wait(ast, e, mut diags);
+    } else if (e.kind == .Spawn) {
+        if (self.in_pure > 0) { diags.error("impure-operation", "pure and hermetic code cannot spawn tasks", e.span); }
+        ty = self.check_spawn(ast, e, mut diags);
+    } else if (e.kind == .ValueBlock || e.kind == .UnsafeBlock) {
+        if (e.kind == .UnsafeBlock) { self.enter_unsafe(e.span, mut diags); }
+        self.push_scope();
+        let saved_region = take(mut self.propagation);
+        self.propagation = TryRegion.new();
+        var blk_div = false;
+        for (i in 0..(e.range.len as usize)) {
+            let child = ast.id_pool[(e.range.start as usize) + i];
+            if (self.check_stmt(ast, child, mut diags)) { blk_div = true; }
+        }
+        ty = if (e.a != AST_NONE) self.check_expr(ast, e.a, expected, mut diags) else if (blk_div) TY_NEVER else TY_VOID;
+        self.propagation = move saved_region;
+        self.pop_scope();
+        if (e.kind == .UnsafeBlock) { self.in_unsafe -= 1; }
+    } else if (e.kind == .Builtin) {
+        if (e.name == "define" || e.name == "version" || e.name == "defined") {
+            diags.error("invalid-define", "expected a package predicate in `@when` or `@define` as a module-level `const` initializer", e.span);
+            return TY_ERROR;
+        }
+        var embed_len: u64 = 0;
+        if (e.name == "embed_bytes" || e.name == "embed_str") {
+            if (!self.in_top_const_init || self.scope_depth > 0) {
+                diags.error("invalid-embed", "`@embed_bytes` / `@embed_str` is only allowed as a module-level `const` initializer", e.span);
+            } else if (e.range.len != 1) {
+                diags.error("invalid-embed", "`@embed_bytes` / `@embed_str` expects 1 path argument", e.span);
+            } else {
+                let a0 = ast.args[e.range.start as usize];
+                if (a0.expr == AST_NONE || ast.exprs[a0.expr as usize].kind != .StrLit) {
+                    diags.error("invalid-embed", "`@embed_bytes` / `@embed_str` requires a string literal path", e.span);
+                } else {
+                    let p_raw = ast.exprs[a0.expr as usize].name;
+                    if (p_raw.starts_with("\"/") || p_raw.contains("..")) {
+                        diags.error("invalid-embed", "`@embed_bytes` / `@embed_str` path must be relative within the module", e.span);
+                    } else if (self.cur_mod_dir.byte_len() > 0 && p_raw.byte_len() >= 2) {
+                        let rel = p_raw.slice_bytes(1, (p_raw.byte_len() - 1));
+                        let full = fmt.str("{}/{}", self.cur_mod_dir, rel);
+                        match (fs.read(full)) {
+                            ok(bs) => {
+                                embed_len = bs.len() as u64;
+                                if (e.name == "embed_str") {
+                                    match (str.from_utf8(bs[..])) {
+                                        ok(_) => {},
+                                        err(_) => diags.error("embed-read", "embedded string file is not valid UTF-8", e.span),
+                                    }
+                                }
+                            },
+                            err(_) => diags.error("embed-read", "embedded file could not be read", e.span),
+                        }
+                    }
+                }
+            }
+        } else {
+            diags.error("invalid-embed", "unknown `@` compile-time builtin", e.span);
+        }
+        for (ai in 0..(e.range.len as usize)) {
+            let arg = ast.args[(e.range.start as usize) + ai];
+            if (arg.expr != AST_NONE) { let _ = self.check_expr(ast, arg.expr, TY_NONE, mut diags); }
+        }
+        if (!self.in_top_const_init || self.scope_depth > 0) { return TY_ERROR; }
+        ty = if (e.name == "embed_str") TY_STR else self.types.mk_array(TY_U8, embed_len);
+    } else if (e.kind == .Jump && self.in_parallel > 0 && (e.op == .KwReturn || e.op == .KwFail ||
+        ((e.op == .KwBreak || e.op == .KwContinue) && self.leaves_parallel(e.name)))) {
+        diags.error("parallel-control-flow", "control cannot leave a parallel body", e.span);
+        if (e.a != AST_NONE) { _ = self.check_expr(ast, e.a, TY_NONE, mut diags); }
+        ty = TY_NEVER;
+    } else if (e.kind == .Jump && e.op == .KwFail) {
+        self.check_fail(ast, e.a, e.span, mut diags);
+        ty = TY_NEVER;
+    } else if (e.kind == .Jump) {
+        if (self.in_assert > 0) { diags.error("contract-leaves-clause", "a jump cannot leave an assertion", e.span); }
+        if (self.in_defer > 0) {
+            diags.error("exit-from-defer", "jump expression cannot leave a `defer` or `errdefer`", e.span);
+        }
+        if (e.op == .KwBreak || e.op == .KwContinue) {
+            self.record_loop_edge(ast, e.name, e.op == .KwBreak, mut diags);
+            if (self.in_loop_header > 0 && e.name.byte_len() == 0) {
+                diags.error("jump-in-loop-header", "unlabeled `break` or `continue` is not allowed in a loop header", e.span);
+            } else if (self.in_loop == 0) {
+                if (e.name.byte_len() > 0) {
+                    diags.error("undefined-label", "loop label is not in scope", e.span);
+                } else {
+                    diags.error("break-outside-loop", "`break` or `continue` outside a loop", e.span);
+                }
+            } else if (e.name.byte_len() > 0) {
+                var found = false;
+                for (li in 0..self.loop_labels.len()) {
+                    if (self.loop_labels[li] == e.name) { found = true; break; }
+                }
+                if (!found) {
+                    diags.error("undefined-label", "loop label is not in scope", e.span);
+                }
+            }
+        }
+        if (e.a != AST_NONE) {
+            let jt = if (e.op == .KwReturn) self.check_return_value(ast, e.a, mut diags) else self.check_expr(ast, e.a, self.cur_ret_ty, mut diags);
+            if (e.op == .KwReturn && self.cur_ret_ty == TY_NONE && jt != TY_NEVER && jt != TY_ERROR) {
+                if (self.inferred_lambda_ret == TY_NONE || self.inferred_lambda_ret == TY_UNTYPED_INT || self.inferred_lambda_ret == TY_UNTYPED_FLOAT) {
+                    self.inferred_lambda_ret = jt;
+                }
+            }
+        }
+        ty = TY_NEVER;
+    }
+
+    return self.finish_expr(ast, eid, expected, ty, mut diags);
+}
+
+
+fn Checker.check_struct_lit_expr(mut self, ast: AstModule, eid: u32, expected: TypeId, diags: mut DiagBag) TypeId {
+    let e = ast.exprs[eid as usize];
+    var ty: TypeId = TY_ERROR;
+    let lit_exp = if (ast.exprs[e.a as usize].kind == .ImplicitMember) expected else TY_NONE;
+    let saved_vc_sl = self.in_variant_callee;
+    self.in_variant_callee = true;
+    let constructed = self.check_expr(ast, e.a, lit_exp, mut diags);
+    let callee_ty = self.value_type(constructed, e.span, mut diags);
+    self.in_variant_callee = saved_vc_sl;
+    if (record_rule_of(self.types, self.syms[..], callee_ty).len != 0) {
+        diags.error("invalid-refinement", "construct the base struct and cast to the refinement", e.span);
+        return TY_ERROR;
+    }
+    if (ast.exprs[e.a as usize].kind == .Field) {
+        let fe_sl = ast.exprs[e.a as usize];
+        let rt_sl = self.expressions[fe_sl.a as usize].ty;
+        if ((rt_sl as usize) < self.types.items.len() && self.types.items[rt_sl as usize].kind == .Enum && (self.types.items[rt_sl as usize].a as usize) < self.syms.len()) {
+            let esym_sl = self.syms[self.types.items[rt_sl as usize].a as usize];
+            for (vi in 0..(esym_sl.var_len as usize)) {
+                let sv = self.sym_variants[(esym_sl.var_start as usize) + vi];
+                if (sv.name == fe_sl.name && !(sv.kind is .Struct)) {
+                    diags.error("type-mismatch", "unit or value variant cannot be constructed with `{ ... }`", e.span);
+                    break;
+                }
+            }
+        }
+    } else if (ast.exprs[e.a as usize].kind == .ImplicitMember && expected != TY_NONE && expected != TY_ERROR) {
+        var u_sl = expected;
+        if ((u_sl as usize) < self.types.items.len() && self.types.items[u_sl as usize].kind == .ErrUnion) { u_sl = self.types.items[u_sl as usize].a; }
+        if ((u_sl as usize) < self.types.items.len() && self.types.items[u_sl as usize].kind == .Optional) { u_sl = self.types.items[u_sl as usize].a; }
+        if ((u_sl as usize) < self.types.items.len() && self.types.items[u_sl as usize].kind == .Enum && (self.types.items[u_sl as usize].a as usize) < self.syms.len()) {
+            let esym_sl = self.syms[self.types.items[u_sl as usize].a as usize];
+            let vname_sl = ast.exprs[e.a as usize].name;
+            var resolved = false;
+            for (vi in 0..(esym_sl.var_len as usize)) {
+                let sv = self.sym_variants[(esym_sl.var_start as usize) + vi];
+                if (sv.name == vname_sl) { resolved = true; }
+                if (sv.name == vname_sl && !(sv.kind is .Struct)) {
+                    diags.error("type-mismatch", "unit or value variant cannot be constructed with `{ ... }`", e.span);
+                    break;
+                }
+            }
+            if (!resolved) { diags.error("unknown-member", "enum has no such variant", e.span); }
+        }
+    }
+    if (callee_ty == TY_ERROR) {
+        for (i in 0..e.range.len) {
+            let init = ast.inits[(e.range.start + i) as usize];
+            if (self.check_expr(ast, init.expr, TY_NONE, mut diags) == TY_UNTYPED_INT) {
+                check_default_integer(ast, init.expr, mut diags);
+            }
+        }
+        self.expressions[eid as usize].ty = TY_ERROR;
+        return TY_ERROR;
+    }
+    let is_union = (callee_ty as usize) < self.types.items.len() && self.types.items[callee_ty as usize].kind == .Union;
+    let is_complex = (callee_ty as usize) < self.types.items.len() && self.types.items[callee_ty as usize].kind == .Complex;
+    if ((callee_ty as usize) < self.types.items.len()) {
+        let ct0 = self.types.items[callee_ty as usize];
+        if (ct0.kind == .Vector && e.range.len > 0 && (e.range.len as u64) != ct0.n) {
+            diags.error("array-literal-length", "vector literal lane count does not match vector type", e.span);
+        } else if (ct0.kind == .Matrix && e.range.len > 0 && (e.range.len as u64) != ((ct0.n >> 8) & 0xFF)) {
+            diags.error("array-literal-length", "matrix literal column count does not match matrix type", e.span);
+        } else if (ct0.kind == .Slice) {
+            diags.error("type-mismatch", "slice type does not have a composite literal", e.span);
+        } else if (ct0.kind == .Array && e.range.len == 0 && ct0.n > 0 && !self.has_zero_value(ct0.a, 0)) {
+            diags.error("no-zero-value", "array element type has no zero value", e.span);
+        }
+    }
+    if (is_union && e.range.len != 1) {
+        diags.error("union-literal-fields", "union literal must initialize exactly one field", e.span);
+    }
+    // Spec 4.4 / 5.8: check for missing non-default struct fields
+    if ((callee_ty as usize) < self.types.items.len() && self.types.items[callee_ty as usize].kind == .Struct) {
+        let s_id = self.types.items[callee_ty as usize].a;
+        self.check_construction(s_id, e.span, mut diags);
+        if ((s_id as usize) < self.syms.len()) {
+            let sym = self.syms[s_id as usize];
+            for (fi in 0..(sym.field_len as usize)) {
+                let sf = self.sym_fields[(sym.field_start as usize) + fi];
+                if (sf.has_default) { continue; }
+                var supplied = false;
+                for (ii in 0..(e.range.len as usize)) {
+                    if (ast.inits[(e.range.start as usize) + ii].name == sf.name) { supplied = true; break; }
+                }
+                if (!supplied) {
+                    diags.error("missing-field", fmt.str("missing required field `{}` in struct literal", sf.name), e.span);
+                }
+            }
+        }
+    }
+    let constructed_type = self.types.items[callee_ty as usize];
+    if (constructed_type.kind == .Payload) {
+        let owner = self.syms[constructed_type.a as usize];
+        let variant = self.sym_variants[(owner.var_start as usize) + (constructed_type.n as usize)];
+        for (fi in 0..variant.field_len) {
+            let field = self.sym_fields[(variant.field_start + fi) as usize];
+            var supplied = false;
+            for (ii in 0..e.range.len) {
+                if (ast.inits[(e.range.start + ii) as usize].name == field.name) { supplied = true; break; }
+            }
+            if (!supplied) { diags.error("missing-field", fmt.str("missing required field `{}` in `{}.{}` literal", field.name, owner.name, variant.name), e.span); }
+        }
+    }
+    for (i in 0..(e.range.len as usize)) {
+        let init = ast.inits[(e.range.start as usize) + i];
+        if (init.name.byte_len() > 0) {
+            for (j in 0..i) {
+                if (ast.inits[(e.range.start as usize) + j].name == init.name) {
+                    diags.error("duplicate-field", "duplicate field in struct literal", init.span);
+                    break;
+                }
+            }
+        }
+        if (is_union && init.name.byte_len() == 0) {
+            diags.error("union-literal-fields", "union literal initializer must name a field", init.span);
+        }
+        if (is_complex && init.name != "" && init.name != "re" && init.name != "im") {
+            diags.error("unknown-member", "complex coordinates are re and im", init.span);
+        }
+        if (is_complex && init.name.byte_len() == 0) {
+            diags.error("type-mismatch", "complex literal requires named `re`/`im` fields", init.span);
+        }
+        var f_exp: TypeId = TY_NONE;
+        var eff_callee_ty = callee_ty;
+        if (ast.exprs[e.a as usize].kind == .ImplicitMember && (eff_callee_ty as usize) < self.types.items.len()) {
+            if (self.types.items[eff_callee_ty as usize].kind == .ErrUnion) { eff_callee_ty = self.types.items[eff_callee_ty as usize].a; }
+            if (self.types.items[eff_callee_ty as usize].kind == .Optional) { eff_callee_ty = self.types.items[eff_callee_ty as usize].a; }
+        }
+        if ((eff_callee_ty as usize) < self.types.items.len()) {
+            let ct = self.types.items[eff_callee_ty as usize];
+            if ((ct.kind == .Struct || ct.kind == .Union) && (ct.a as usize) < self.syms.len()) {
+                let ssym = self.syms[ct.a as usize];
+                for (fi in 0..(ssym.field_len as usize)) {
+                    let sf = self.sym_fields[(ssym.field_start as usize) + fi];
+                    if (sf.name == init.name) { if (sf.deprecated) { diags.warning("deprecated", "use of a deprecated field", init.span); } f_exp = self.member_type(callee_ty, sf.ty); break; }
+                }
+                if (ct.kind == .Struct && ssym.fields_resolved && f_exp == TY_NONE && init.name.byte_len() != 0) {
+                    diags.error("unknown-member", fmt.str("struct `{}` has no field `{}`", ssym.name, init.name), init.span);
+                }
+            } else if (ct.kind == .Enum && ast.exprs[e.a as usize].kind == .ImplicitMember && (ct.a as usize) < self.syms.len()) {
+                let esym = self.syms[ct.a as usize];
+                let vname = ast.exprs[e.a as usize].name;
+                for (vi in 0..(esym.var_len as usize)) {
+                    let sv = self.sym_variants[(esym.var_start as usize) + vi];
+                    if (sv.name == vname) {
+                        for (fi in 0..(sv.field_len as usize)) {
+                            let sf = self.sym_fields[(sv.field_start as usize) + fi];
+                            if (sf.name == init.name) { if (sf.deprecated) { diags.warning("deprecated", "use of a deprecated field", init.span); } f_exp = self.member_type(eff_callee_ty, sf.ty); break; }
+                        }
+                        break;
+                    }
+                }
+            } else if (ct.kind == .Payload && (ct.a as usize) < self.syms.len()) {
+                let esym = self.syms[ct.a as usize];
+                let sv = self.sym_variants[(esym.var_start as usize) + (ct.n as usize)];
+                for (fi in 0..(sv.field_len as usize)) {
+                    let sf = self.sym_fields[(sv.field_start as usize) + fi];
+                    if (sf.name == init.name) { if (sf.deprecated) { diags.warning("deprecated", "use of a deprecated field", init.span); } f_exp = self.member_type(callee_ty, sf.ty); break; }
+                }
+                if (f_exp == TY_NONE && init.name.byte_len() != 0) { diags.error("unknown-member", fmt.str("variant `{}.{}` has no field `{}`", esym.name, sv.name, init.name), init.span); }
+            } else if (ct.kind == .Matrix) {
+                let rows = ct.n & 0xFF;
+                f_exp = self.types.mk_vector(ct.a, rows);
+            } else if (ct.kind == .Vector || ct.kind == .Complex) {
+                f_exp = ct.a;
+            }
+        }
+        let it = self.check_value(ast, init.expr, f_exp, mut diags);
+        if (f_exp != TY_ERROR && f_exp != TY_NONE) { self.check_transfer(ast, init.expr, mut diags); }
+        if (f_exp != TY_NONE) {
+            if (it == TY_UNTYPED_FLOAT && type_is_int(f_exp)) {
+                diags.error("float-constant-to-integer", "floating-point constant cannot initialize an integer field", init.span);
+            } else if (self.types.items[it as usize].kind == .BlockFn) {
+                diags.error("parameter-only-type", "a block cannot be stored", init.span);
+            } else if (!self.types.assignable(f_exp, it)) {
+                diags.error("type-mismatch", "struct field initializer type mismatch", init.span);
+            }
+        }
+    }
+    // Spec 3.3: `E.Variant{...}` has payload type `E.Variant` when expected (including through `?` / `!`), else enum `E`
+    if ((callee_ty as usize) < self.types.items.len() && self.types.items[callee_ty as usize].kind == .Payload) {
+        var exp_unwrapped = expected;
+        if ((exp_unwrapped as usize) < self.types.items.len() && self.types.items[exp_unwrapped as usize].kind == .ErrUnion) {
+            exp_unwrapped = self.types.items[exp_unwrapped as usize].a;
+        }
+        if ((exp_unwrapped as usize) < self.types.items.len() && self.types.items[exp_unwrapped as usize].kind == .Optional) {
+            exp_unwrapped = self.types.items[exp_unwrapped as usize].a;
+        }
+        if (exp_unwrapped == callee_ty) {
+            ty = callee_ty;
+        } else {
+            ty = self.variant_type(callee_ty, .Enum, 0);
+        }
+    } else if (constructed_type.kind == .Struct && self.prelude_module != MOD_NONE &&
+        self.syms[constructed_type.a as usize].mod_id == self.prelude_module &&
+        self.syms[constructed_type.a as usize].name == "StringBuilder") {
+        // Validate the private fields above, then expose the intrinsic type
+        // used by signatures referring to the prelude builder.
+        ty = TY_STRING_BUILDER;
+    } else {
+        ty = callee_ty;
+    }
+    return self.finish_expr(ast, eid, expected, ty, mut diags);
+}
+
+
+fn Checker.check_index_expr(mut self, ast: AstModule, eid: u32, expected: TypeId, diags: mut DiagBag) TypeId {
+    let e = ast.exprs[eid as usize];
+    var ty: TypeId = TY_ERROR;
+    // Check if `e.a` is a generic type constructor (`Box[T]`, `List[T]`, `Map[K, V]`, `Cell[T]`, `vec[T, N]`, `mat[T, R, C]`, `complex[T]`)
+    let ae = ast.exprs[e.a as usize];
+    if (ae.kind == .Ident && self.find_sym(ae.name) == SYM_NONE && (ae.name == "Box" || ae.name == "List" || ae.name == "Map" ||
+        ae.name == "Task" || ae.name == "Cell" || ae.name == "vec" || ae.name == "mat" || ae.name == "complex")) {
+        let arity: u32 = if (ae.name == "Map" || ae.name == "vec") 2 else if (ae.name == "mat") 3 else 1;
+        if (!application_shape(arity, e.range.len, e.span, mut diags)) {
+            self.expressions[eid as usize].ty = TY_ERROR;
+            return TY_ERROR;
+        }
+        let t0 = if (e.range.len >= 1) self.resolve_expr_type_arg(ast, ast.args[e.range.start as usize], mut diags) else TY_ERROR;
+        if ((ae.name == "List" || ae.name == "Box" || ae.name == "Cell" || ae.name == "Map") && self.types.is_param_only(t0) && !(ae.name == "Box" && self.types.items[t0 as usize].kind == .Dyn)) {
+            diags.error("parameter-only-type", "a container cannot hold a parameter-only type", e.span);
+        }
+        if ((ae.name == "List" || ae.name == "Box" || ae.name == "Cell" || ae.name == "Map") && self.type_is_scoped(t0)) {
+            diags.error("lexical-reference-signature", "scoped type cannot be a container argument", e.span);
+        }
+        if (ae.name == "Box") {
+            ty = self.types.mk_box(t0);
+        } else if (ae.name == "List") {
+            ty = self.types.mk_list(t0);
+        } else if (ae.name == "Task") {
+            ty = self.task_type(t0);
+        } else if (ae.name == "Cell") {
+            ty = self.types.mk_cell(t0);
+        } else if (ae.name == "Map") {
+            let t1 = if (e.range.len >= 2) self.resolve_expr_type_arg(ast, ast.args[(e.range.start as usize) + 1], mut diags) else TY_ERROR;
+            if (self.type_is_scoped(t1) && !self.type_is_scoped(t0)) {
+                diags.error("lexical-reference-signature", "scoped type cannot be a map value", e.span);
+            }
+            ty = self.types.mk_map(t0, t1);
+        } else if (ae.name == "vec") {
+            var count_param: u32 = 0;
+            var lanes: u64 = 4;
+            if (e.range.len >= 2) {
+                let arg = ast.args[(e.range.start as usize) + 1];
+                if (arg.expr != AST_NONE && ast.exprs[arg.expr as usize].kind == .Ident) {
+                    let index = self.find_type_param(ast.exprs[arg.expr as usize].name);
+                    if (index >= 0) { count_param = index as u32 + 1; }
+                }
+                let v = self.eval_const_u64(ast, arg.expr);
+                if (v > 0) { lanes = v as u64; }
+            }
+            if ((!is_valid_vec_elem(t0) && !self.cast_numeric(t0)) || (count_param == 0 && (lanes < 2 || lanes > 64))) {
+                diags.error("invalid-builtin-type-argument", "invalid vector lane type or count", e.span);
+                ty = TY_ERROR;
+            } else { ty = self.types.intern_simple(.Vector, 0, t0, count_param, lanes); }
+        } else if (ae.name == "mat") {
+            var rows: u64 = 4;
+            var cols: u64 = 4;
+            if (e.range.len >= 2) {
+                let v = self.eval_const_u64(ast, ast.args[(e.range.start as usize) + 1].expr);
+                if (v > 0) { rows = v as u64; }
+            }
+            if (e.range.len >= 3) {
+                let v = self.eval_const_u64(ast, ast.args[(e.range.start as usize) + 2].expr);
+                if (v > 0) { cols = v as u64; }
+            }
+            if (!self.is_valid_mat_elem(t0) || rows < 2 || rows > 4 || cols < 2 || cols > 4) {
+                diags.error("invalid-builtin-type-argument", "invalid matrix type or dimensions", e.span);
+                ty = TY_ERROR;
+            } else { ty = self.types.mk_matrix(t0, rows, cols); }
+        } else if (!is_valid_complex_elem(t0)) {
+            diags.error("invalid-builtin-type-argument", "invalid complex component", e.span);
+            ty = TY_ERROR;
+        } else {
+            ty = self.types.mk_complex(t0);
+        }
+    } else {
+        let base_ty = self.check_application_base(ast, e.a, mut diags);
+        let base_sym = self.expressions[e.a as usize].sym;
+        let base_is_call = ast.exprs[e.a as usize].kind == .Call;
+        if (ae.kind == .Field && ae.name == "spec" && self.expressions[ae.a as usize].ty == TY_FORMATTER) {
+            diags.error("type-argument-count", "`spec` takes no type parameters", e.span);
+            ty = TY_ERROR;
+        } else if (self.error_query(ast, eid)) {
+            // The call validates both the type application and the value arguments.
+            ty = base_ty;
+        } else if (base_sym == SYM_NONE && base_ty == TY_VOID && conversion_builtin(ast, e) != "") {
+            // Conversion built-in type arguments (e.g. `bitcast[*u32](p)`) are
+            // validated by `check_conversion_builtin` / `check_shared_raw`.
+            ty = base_ty;
+        } else if (self.is_error_from(ast, eid)) {
+            ty = self.instantiate_error_from(ast, e, mut diags);
+        } else if (!base_is_call && base_sym != SYM_NONE && ((is_parameterized_kind(self.types.items[base_ty as usize].kind) && self.syms[base_sym as usize].kind != .Global) || self.syms[base_sym as usize].kind == .TypeAlias)) {
+            ty = self.written_application(ast, eid, self.syms[base_sym as usize], base_ty, mut diags);
+        } else if (ae.kind == .Field && base_sym == SYM_NONE && self.types.items[base_ty as usize].kind == .Fn &&
+            (self.types.items[self.expressions[ae.a as usize].ty as usize].kind == .Param || scalar_codec(self.expressions[ae.a as usize].ty, ae.name))) {
+            let recv = self.expressions[ae.a as usize].ty;
+            let member = self.bound_method(recv, ae.name);
+            if let (req = member) {
+                if (!application_shape(req.method_params, e.range.len, e.span, mut diags)) {
+                    self.expressions[eid as usize].ty = TY_ERROR;
+                    return TY_ERROR;
+                }
+                var args = List[TypeId].new();
+                for (i in 0..(e.range.len as usize)) {
+                    let arg = ast.args[(e.range.start as usize) + i];
+                    var resolved = TY_NONE;
+                    if (i < req.method_params as usize) {
+                        let bounds = self.binders[(req.binder_start as usize) + i];
+                        if (bounds.len == 1 && type_is_int(self.binder_types[bounds.start as usize])) {
+                            resolved = self.constant_argument(ast, arg, self.binder_types[bounds.start as usize], mut diags);
+                        }
+                    }
+                    if (resolved == TY_NONE) {
+                        resolved = self.resolve_expr_type_arg(ast, arg, mut diags);
+                    }
+                    args.push(resolved);
+                }
+                self.expressions[eid as usize].application = self.types.mk_tuple(args[..]);
+                self.check_method_arguments(req, args[..], e.span, mut diags);
+                ty = self.instantiate_requirement(req, recv, args[..]);
+            } else { ty = base_ty; }
+        } else if (!base_is_call && base_sym != SYM_NONE && (self.syms[base_sym as usize].kind == .Method || self.syms[base_sym as usize].kind == .Fn)) {
+            let decl = self.syms[base_sym as usize];
+            if (decl.mod_id == self.math_module && (decl.name == "truncate" || decl.name == "try_as")) {
+                self.expressions[eid as usize].sym = base_sym;
+                ty = base_ty;
+            } else { ty = self.written_application(ast, eid, decl, base_ty, mut diags); }
+        } else {
+            let opt_idx = is_opt_chain_expr(ast, eid) && (base_ty as usize) < self.types.items.len() && self.types.items[base_ty as usize].kind == .Optional;
+            if (e.flag && !opt_idx && base_ty != TY_ERROR) { diags.error("chain-on-non-optional", "optional index requires an optional receiver", e.span); }
+            let raw_eff = self.prelude_result(if (opt_idx) self.types.items[base_ty as usize].a else base_ty);
+            let eff_base = if (self.refinement_base(raw_eff) == TY_STR) TY_STR else raw_eff;
+            let base_is_seq = (eff_base as usize) < self.types.items.len() &&
+                (self.types.items[eff_base as usize].kind == .List ||
+                self.types.items[eff_base as usize].kind == .Vector ||
+                self.types.items[eff_base as usize].kind == .Array ||
+                self.types.items[eff_base as usize].kind == .Slice ||
+                self.types.items[eff_base as usize].kind == .Matrix);
+            var range_cnt: u64 = 0;
+            for (ai in 0..(e.range.len as usize)) {
+                let arg = ast.args[(e.range.start as usize) + ai];
+                if (arg.expr != AST_NONE && ast.exprs[arg.expr as usize].kind == .Range) { range_cnt += 1; }
+            }
+            var bad_arity = false;
+            if ((eff_base as usize) < self.types.items.len() && self.types.items[eff_base as usize].kind == .View) {
+                let vrank = self.types.items[eff_base as usize].n;
+                if ((e.range.len as u64) != vrank || (range_cnt > 1 && range_cnt != vrank)) {
+                    bad_arity = true;
+                    diags.error("index-arity", "number of index arguments does not match view rank", e.span);
+                }
+            }
+            if (base_is_seq && e.range.len != 1) {
+                bad_arity = true;
+                diags.error("index-arity", "sequence requires one index", e.span);
+            }
+            let saved_sup_idx = self.suppress_unassigned;
+            self.suppress_unassigned = false;
+            for (ai in 0..(e.range.len as usize)) {
+                let arg = ast.args[(e.range.start as usize) + ai];
+                if (arg.ty != AST_NONE && base_ty == TY_ERROR) {
+                    let target = self.resolve_type(ast, arg.ty, mut diags);
+                    self.check_stored_type(ast, arg.ty, target, mut diags);
+                }
+                if (arg.expr != AST_NONE) {
+                    let index = ast.exprs[arg.expr as usize];
+                    if (index.kind == .Range) {
+                        self.check_offset(ast, index.a, mut diags);
+                        self.check_offset(ast, index.b, mut diags);
+                        let range_ty = self.types.mk_range(TY_USIZE);
+                        self.expressions[arg.expr as usize].ty = range_ty;
+                    } else if (base_is_seq || self.types.items[eff_base as usize].kind == .View || eff_base == TY_STR) {
+                        self.check_offset(ast, arg.expr, mut diags);
+                    } else {
+                        _ = self.check_expr(ast, arg.expr, TY_USIZE, mut diags);
+                    }
+                }
+            }
+            self.suppress_unassigned = saved_sup_idx;
+            if (range_cnt > 0 && (eff_base as usize) < self.types.items.len() && self.types.items[eff_base as usize].kind == .Array) {
+                self.check_packed_field_ref(ast, e.a, self.types.items[eff_base as usize].a, e.span, mut diags);
+            }
+            if (self.in_const_eval && range_cnt == 0 && e.range.len == 1 && (eff_base as usize) < self.types.items.len()) {
+                let bt_c = self.types.items[eff_base as usize];
+                var bound: i64 = -1;
+                if (bt_c.kind == .Vector || bt_c.kind == .Array) { bound = bt_c.n as i64; }
+                else if (bt_c.kind == .Matrix) { bound = ((bt_c.n >> 8) & 0xFF) as i64; }
+                if (bound >= 0) {
+                    let a0 = ast.args[e.range.start as usize];
+                    if (a0.expr != AST_NONE) {
+                        let (ok_i, iv) = self.eval_const_i64(ast, a0.expr);
+                        if (ok_i && (iv < 0 || iv >= bound)) {
+                            diags.error("constant-index-out-of-bounds", "constant index is out of bounds", a0.span);
+                        }
+                    }
+                }
+            }
+            if ((eff_base as usize) < self.types.items.len()) {
+                let bt = self.types.items[eff_base as usize];
+                if (bad_arity) { ty = TY_ERROR; }
+                else if (range_cnt > 0 && (bt.kind == .Slice || bt.kind == .Array || bt.kind == .List)) {
+                    // Spec 3.6: every view/slice expression gives a read-only slice
+                    ty = self.types.mk_slice(bt.a, false);
+                } else if (range_cnt > 0 && bt.kind == .View) {
+                    ty = if (range_cnt == 1) self.types.mk_slice(bt.a, false) else self.types.mk_view(bt.a, range_cnt, false);
+                } else if (range_cnt > 0 && eff_base == TY_STR) {
+                    ty = TY_STR;
+                } else if (range_cnt > 0 && eff_base == TY_STRING_BUILDER) {
+                    ty = self.types.mk_slice(TY_U8, false);
+                } else if (eff_base == TY_STR) {
+                    ty = TY_CHAR;
+                } else if (bt.kind == .Matrix) {
+                    ty = self.types.mk_vector(bt.a, bt.n & 0xFF);
+                } else if (bt.kind == .Slice || bt.kind == .Array || bt.kind == .View || bt.kind == .Vector || bt.kind == .List) {
+                    ty = bt.a;
+                } else if (bt.kind == .Map && range_cnt == 0) {
+                    ty = bt.b;
+                } else if (bt.kind == .Param || eff_base == TY_ERROR || eff_base == TY_NONE) {
+                    ty = eff_base;
+                } else if (ast.exprs[e.a as usize].kind == .Field && ast.exprs[e.a as usize].name == "len" && bt.kind == .Fn) {
+                    diags.error("type-argument-count", "`len` takes no type arguments", e.span);
+                    ty = base_ty;
+                } else {
+                    let base_is_type_or_builtin = (base_sym != SYM_NONE && (self.syms[base_sym as usize].kind == .Struct || self.syms[base_sym as usize].kind == .Enum || self.syms[base_sym as usize].kind == .Union || self.syms[base_sym as usize].kind == .TypeAlias || self.syms[base_sym as usize].kind == .Interface)) ||
+                        (ast.exprs[e.a as usize].kind == .Ident && is_prelude_builtin_fn(ast.exprs[e.a as usize].name)) ||
+                        (ast.exprs[e.a as usize].kind == .Field && (ast.exprs[e.a as usize].name == "from" || (ast.exprs[ast.exprs[e.a as usize].a as usize].kind == .Ident && ast.exprs[ast.exprs[e.a as usize].a as usize].name == "builtin")));
+                    if (ast.exprs[e.a as usize].kind == .Ident && (ast.exprs[e.a as usize].name == "take" || ast.exprs[e.a as usize].name == "replace" || ast.exprs[e.a as usize].name == "swap" || ast.exprs[e.a as usize].name == "share" || ast.exprs[e.a as usize].name == "unshare")) {
+                        diags.error("type-argument-count", "predeclared built-in function takes no explicit type arguments", e.span);
+                        ty = base_ty;
+                    } else if (range_cnt > 0 || !base_is_type_or_builtin) {
+                        diags.error("invalid-operand-type", "cannot index or slice this type", e.span);
+                        ty = TY_ERROR;
+                    } else {
+                        ty = base_ty;
+                    }
+                }
+            }
+            if (opt_idx && ty != TY_ERROR && ((ty as usize) >= self.types.items.len() || self.types.items[ty as usize].kind != .Optional)) {
+                ty = self.types.mk_optional(ty);
+            }
+        }
+    }
+    return self.finish_expr(ast, eid, expected, ty, mut diags);
+}
+
+fn Checker.finish_expr(mut self, ast: AstModule, eid: u32, expected: TypeId, result: TypeId, diags: mut DiagBag) TypeId {
+    let e = ast.exprs[eid as usize];
+    var ty = result;
+    // Nominal arithmetic produces a fresh refined value, not a copy of
+    // either operand. Static data cannot use the runtime result guard.
+    if (self.in_const_eval && (e.kind == .Unary || e.kind == .Binary) && self.bounds_of(ty).base != TY_NONE) {
+        let (known, value) = self.eval_const_i64(ast, eid);
+        if (!known || !self.bounds_of(ty).contains(value as i128)) {
+            diags.error("constant-does-not-fit", "cannot establish refinement for constant operation", e.span);
+        }
+    }
+    if (ty == TY_UNTYPED_INT || ty == TY_UNTYPED_FLOAT) {
+        ty = self.check_exact(e, eid, ty, mut diags);
+        let ex_idx = self.expressions[eid as usize].exact;
+        if (ty == TY_UNTYPED_INT && self.bounds_of(expected).base != TY_NONE) {
+            if (ex_idx == 0 || !self.bounds_of(expected).contains_exact(self.exact_values[(ex_idx - 1) as usize])) {
+                diags.error("constant-does-not-fit", "cannot establish refinement for integer expression", e.span);
+            }
+        }
+        if (ex_idx != 0 && self.exact_values[(ex_idx - 1) as usize].num.len() != 0 &&
+            expected != TY_NONE && expected != TY_ERROR && expected != TY_UNTYPED_INT && expected != TY_UNTYPED_FLOAT) {
+            let eu = self.types.underlying(expected);
+            let ei = (ex_idx - 1) as usize;
+            if (eu == TY_F64 || eu == TY_F32 || eu == TY_F16 || eu == TY_BF16) {
+                let bits = exact_to_float_bits(self.exact_values[ei], eu);
+                self.expressions[eid as usize].has_const_bits = true;
+                self.expressions[eid as usize].const_bits_lo = bits;
+                self.expressions[eid as usize].const_bits_hi = 0;
+                self.expressions[eid as usize].const_bits_ty = expected;
+            } else if (type_is_int(eu)) {
+                if let (pair = exact_to_int_bits(self.exact_values[ei])) {
+                    let (lo, hi) = pair;
+                    self.expressions[eid as usize].has_const_bits = true;
+                    self.expressions[eid as usize].const_bits_lo = lo;
+                    self.expressions[eid as usize].const_bits_hi = hi;
+                    self.expressions[eid as usize].const_bits_ty = expected;
+                }
+            }
+        }
+    } else if (e.kind == .FloatLit) {
+        let tu = self.types.underlying(ty);
+        if (tu == TY_F16 || tu == TY_BF16 || tu == TY_F32 || tu == TY_F64) {
+            if let (ev = exact_literal(e.name, true)) {
+                if (ev.num.len() != 0) {
+                    self.expressions[eid as usize].has_const_bits = true;
+                    self.expressions[eid as usize].const_bits_lo = exact_to_float_bits(ev, tu);
+                    self.expressions[eid as usize].const_bits_hi = 0;
+                    self.expressions[eid as usize].const_bits_ty = ty;
+                }
+            }
+        }
+    } else if (e.kind == .Cast && e.a != AST_NONE) {
+        let tu = self.types.underlying(ty);
+        let a_ex = self.expressions[e.a as usize].exact;
+        if (a_ex != 0 && self.exact_values[(a_ex - 1) as usize].num.len() != 0 &&
+            (tu == TY_F16 || tu == TY_BF16 || tu == TY_F32 || tu == TY_F64)) {
+            self.expressions[eid as usize].has_const_bits = true;
+            self.expressions[eid as usize].const_bits_lo = exact_to_float_bits(self.exact_values[(a_ex - 1) as usize], tu);
+            self.expressions[eid as usize].const_bits_hi = 0;
+            self.expressions[eid as usize].const_bits_ty = ty;
+        }
+    }
+    if (self.in_kernel) {
+        if (e.kind == .UnsafeBlock || e.kind == .Spawn || e.kind == .SelectCall) { self.kernel_operation(e.span, mut diags); }
+        // A generic callee can still contain its own unresolved parameters.
+        // Check the substituted result at the call, not the template here.
+        let data_index = e.kind == .Index && self.expressions[eid as usize].sym == SYM_NONE &&
+            self.expressions[eid as usize].application == TY_NONE;
+        if (e.kind == .Call || e.kind == .StructLit || e.kind == .ArrayLit || data_index) {
+            if (!self.kernel_type(ty)) { self.kernel_stmt.bad_type = true; }
+        }
+        if (e.kind == .Call) {
+            let method = ast.exprs[e.a as usize];
+            if (method.kind == .Field && method.name != "len" && self.expressions[e.a as usize].sym == SYM_NONE &&
+                self.types.items[self.expressions[method.a as usize].ty as usize].kind == .List && self.kernel_type(ty)) {
+                self.kernel_calls.push(e.span);
+            }
+        }
+        if (e.kind == .Unary && e.op == .Star && self.literal_local_floor > 0) {
+            let base = self.expressions[e.a as usize].ty;
+            if (!self.kernel_type(base)) { self.kernel_stmt.bad_type = true; }
+        }
+    }
+    if (e.kind == .Field && e.name == "drop" && self.expressions[eid as usize].sym != SYM_NONE &&
+        self.syms[self.expressions[eid as usize].sym as usize].kind == .Method) {
+        diags.error("drop-called-directly", "cannot call `.drop()` directly; values are dropped automatically at scope exit (or discard with `_ = move x`)", e.span);
+    }
+    if (self.types.items[ty as usize].parts > 4096) {
+        diags.error("type-too-complex", "expression type has more than 4096 parts", e.span);
+        ty = TY_ERROR;
+    }
+    if (!self.in_alias_argument && self.types.items[ty as usize].open && self.active_decl != SYM_NONE) {
+        self.instance_types.push(NeededType{ context = self.active_decl, ty = ty });
+    }
+    let primary = self.expressions[eid as usize].sym;
+    // A qualified name used as a value is not a direct call. It must bind
+    // its own parameters, even when the expected function type is known.
+    if (e.kind == .Field && primary != SYM_NONE && self.application_base != eid && ty != TY_ERROR) {
+        let target = self.syms[primary as usize];
+        let remaining = if (target.kind == .Method) target.method_gen_param_len else target.gen_param_len;
+        if (remaining > 0) {
+            _ = application_shape(remaining, 0, e.span, mut diags);
+            ty = TY_ERROR;
+        } else if (target.kind == .Method && target.gen_param_len > 0) {
+            let args = self.receiver_arguments(target, self.expressions[e.a as usize].ty);
+            self.expressions[eid as usize].application = self.types.mk_tuple(args[..]);
+            self.record_instance_use(primary, args[..], e.span);
+            ty = self.subst_type_params(target.ty, args[..]);
+        }
+    }
+    let application = self.expressions[eid as usize].application;
+    if (primary != SYM_NONE && application != TY_NONE && self.application_base != eid) {
+        self.expressions[eid as usize].sym = self.selected_body(primary, application);
+    }
+    if (self.collect_dependencies && self.expressions[eid as usize].sym != SYM_NONE) {
+        let target = self.syms[self.expressions[eid as usize].sym as usize];
+        if (target.kind == .Fn || target.kind == .Method || target.kind == .Global) { self.body_dependencies.push(target.id); }
+    }
+    if (self.operation_outside_head(ast, eid, ty)) {
+        diags.error("op-outside-select", "an operation is only allowed as a select arm head", e.span);
+        ty = TY_ERROR;
+    }
+    if (self.propagation.root != AST_NONE && self.spawn_call != eid && self.select_head != eid) {
+        ty = self.propagate_value(ast, eid, ty, expected);
+    }
+    if (self.callback_depth > 0) { self.capture_read(ast, eid); }
+    let ends = self.expression_exit(ast, e, ty);
+    self.expressions[eid as usize].ends_path = ends;
+    self.expressions[eid as usize].ty = ty;
+    return ty;
+}
+
+fn Checker.check_ident_expr(mut self, ast: AstModule, eid: u32, e: AstExpr, diags: mut DiagBag) TypeId {
+    var ty: TypeId = TY_ERROR;
+    let li = self.find_local(e.name);
+    if (li >= 0) {
+        if (self.locals[li as usize].editing) {
+            diags.error("invalid-edit", "use the draft while this value is being edited", e.span);
+        }
+        self.locals[li as usize].used = true;
+        if ((eid as usize) < self.expressions.len()) {
+            self.expressions[eid as usize].local_id = self.locals[li as usize].local_id;
+        }
+        for (bi in 0..self.mut_borrowed_locals.len()) {
+            if (self.mut_borrowed_locals[bi] == e.name) {
+                diags.error("overlapping-arguments", "cannot read or write a collection while mutably iterating over it", e.span);
+                break;
+            }
+        }
+        if (!self.in_shared_lambda && (li as usize) < self.literal_local_floor &&
+            self.types.items[self.locals[li as usize].ty as usize].kind == .BlockFn) {
+            diags.error("parameter-only-type", "a function cannot capture a block", e.span);
+        }
+        if (self.in_shared_lambda && (li as usize) < self.literal_local_floor && !self.captured_locals[..].contains(li as u32)) {
+            self.captured_locals.push(li as u32);
+            if (self.types.is_param_only(self.locals[li as usize].ty)) {
+                diags.error("parameter-only-type", "cannot capture parameter-only type in a `shared fn` literal", e.span);
+            } else if (self.type_is_scoped(self.locals[li as usize].ty)) {
+                diags.error("lexical-reference-use", "stored closures cannot capture scoped references", e.span);
+            } else if (!self.sendable(self.locals[li as usize].ty)) {
+                diags.error("capture-not-sendable", "stored closure captures must satisfy Send", e.span);
+            } else if (self.type_is_owned(self.locals[li as usize].ty)) {
+                self.locals[li as usize].moved = true;
+            }
+        }
+        if (!self.unreachable_code && self.locals[li as usize].moved && !(self.in_shared_lambda && (li as usize) < self.literal_local_floor)) {
+            diags.error("use-after-move", "value used after being moved", e.span);
+        } else if (!self.locals[li as usize].assigned && !self.suppress_unassigned && !self.unreachable_code) {
+            diags.error("use-before-assign", "variable used before being assigned", e.span);
+            self.locals[li as usize].assigned = true;
+        }
+        ty = self.locals[li as usize].ty;
+    } else if (e.name == "self") {
+        diags.error("self-outside-method", "`self` is only valid inside a method", e.span);
+        ty = TY_ERROR;
+    } else {
+        let sid = self.find_sym(e.name);
+        if (sid != SYM_NONE) {
+            self.expressions[eid as usize].sym = sid;
+            self.warn_deprecated(sid, e.span, mut diags);
+            let sym_r = self.syms[sid as usize];
+            if (self.in_pure > 0 && sym_r.kind == .Global && (sym_r.is_mut || sym_r.is_extern || sym_r.effectful_init)) {
+                diags.error("impure-operation", "pure and hermetic code cannot access module variables", e.span);
+            }
+            if (self.in_kernel && sym_r.kind == .Global && (sym_r.is_mut || sym_r.is_extern || sym_r.is_once || sym_r.is_task_local)) {
+                self.kernel_operation(e.span, mut diags);
+            }
+            if (sym_r.kind == .Global && (sym_r.is_mut || sym_r.is_extern) && sym_r.decl_id != AST_NONE && !sym_r.is_task_local && self.in_unsafe == 0) {
+                diags.error("unsafe-required", "accessing a module-level `var` or `extern` global requires `unsafe`", e.span);
+            }
+            ty = if (sym_r.invalid_constant) TY_ERROR else sym_r.ty;
+            if (self.application_base != eid && sym_r.gen_param_len > 0 && sym_r.kind != .Method && sym_r.kind != .Global) {
+                _ = application_shape(sym_r.gen_param_len, 0, e.span, mut diags);
+                ty = TY_ERROR;
+            }
+        } else if (e.name == "from_utf8" || e.name == "from_utf8_unchecked") {
+            ty = self.utf8_constructor(e, eid, mut diags);
+        } else if (is_prelude_builtin_fn(e.name) || e.name == "builtin") {
+            ty = TY_VOID;
+        } else {
+            let mid = self.find_import_alias(e.name);
+            if (mid != MOD_NONE) {
+                ty = self.types.mk_module(mid);
+            } else {
+                let prim = primitive_type_by_name(e.name);
+                if (prim != TY_NONE) {
+                    ty = prim;
+                } else {
+                    let tpi = self.find_type_param(e.name);
+                    if (tpi >= 0) {
+                        if ((self.active_decl as usize) < self.syms.len()) {
+                            let decl = self.syms[self.active_decl as usize];
+                            if ((tpi as u32) < decl.gen_param_len + decl.method_gen_param_len) {
+                                ty = primitive_type_by_name(self.gen_kinds[(decl.gen_kind_start as usize) + tpi as usize]);
+                            }
+                        }
+                        if (ty == TY_NONE || ty == TY_ERROR) {
+                            ty = self.types.intern_simple(.Param, 0, 0, 0, tpi as u64);
+                        }
+                    } else {
+                        let prel = self.resolve_prelude_type(ast, e.name, AstRange.empty(), e.span, mut diags);
+                        if (prel != TY_NONE) {
+                            ty = prel;
+                        } else {
+                            let is_std_mod = e.name == "io" || e.name == "fmt" || e.name == "fs" || e.name == "os" ||
+                                e.name == "math" || e.name == "mem" || e.name == "net" || e.name == "sort" ||
+                                e.name == "sync" || e.name == "time" || e.name == "testing" || e.name == "bytes" ||
+                                e.name == "utf8" || e.name == "encoding" || e.name == "target" || e.name == "runtime" ||
+                                e.name == "wait" || e.name == "atomic" || e.name == "simd" || e.name == "hash" ||
+                                e.name == "hint" || e.name == "rand" || e.name == "path";
+                            let msg = if (is_std_mod)
+                                fmt.str("`{}` is not declared; add `import \"std/{}\";`", e.name, e.name)
+                            else
+                                fmt.str("`{}` is not declared in this scope", e.name);
+                            diags.error("undefined-name", msg, e.span);
+                            ty = TY_ERROR;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return ty;
+}
+
+fn Checker.check_unary_expr(mut self, ast: AstModule, eid: u32, e: AstExpr, expected: TypeId, diags: mut DiagBag) TypeId {
+    var ty: TypeId = TY_ERROR;
+    if (self.in_assert > 0 && e.op == .KwMove) { diags.error("contract-side-effect", "an assertion cannot move a value", e.span); }
+    if (e.op == .Minus && expected != TY_NONE && ast.exprs[ast.unparenthesized(e.a) as usize].kind == .IntLit) {
+        let sub_e = ast.exprs[ast.unparenthesized(e.a) as usize];
+        let exp_u = self.types.underlying(expected);
+        if (self.param_has(expected, "Number")) {
+            self.check_param_literal(ast, eid, expected, mut diags);
+            var inner = e.a;
+            while (ast.exprs[inner as usize].kind == .Paren) {
+                self.expressions[inner as usize].ty = expected;
+                inner = ast.exprs[inner as usize].a;
+            }
+            self.expressions[inner as usize].ty = expected;
+            ty = expected;
+        } else if (type_is_int(exp_u) && exp_u != TY_UNTYPED_INT) {
+            if (!integer_literal_fits(sub_e.name, true, exp_u) || !self.bounds_of(expected).contains(-((literal_u64(sub_e.name) ?? 0) as i128))) {
+                diags.error("constant-does-not-fit", "negative integer constant does not fit in target type", e.span);
+            }
+            var inner = e.a;
+            self.expressions[inner as usize].ty = expected;
+            while (ast.exprs[inner as usize].kind == .Paren) {
+                inner = ast.exprs[inner as usize].a;
+                self.expressions[inner as usize].ty = expected;
+            }
+            ty = expected;
+        } else {
+            ty = self.check_expr(ast, e.a, expected, mut diags);
+        }
+    } else {
+        let sub = self.check_expr(ast, e.a, expected, mut diags);
+        if (e.op == .Bang) {
+            let so = self.types.op_type(sub);
+            let is_bool_vec = (sub as usize) < self.types.items.len() && self.types.items[sub as usize].kind == .Vector && self.types.items[sub as usize].a == TY_BOOL;
+            if (so == TY_NONE) {
+                diags.error("invalid-operand-type", "logical `!` cannot be applied to this type", e.span);
+                ty = TY_ERROR;
+            } else if (so != TY_BOOL && !is_bool_vec && sub != TY_ERROR) {
+                diags.error("invalid-operand-type", "logical `!` requires `bool`", e.span);
+                ty = TY_BOOL;
+            } else {
+                ty = sub;
+            }
+        } else if (e.op == .Minus) {
+            let su = self.types.op_type(sub);
+            var is_unsigned = su == TY_U8 || su == TY_U16 || su == TY_U32 || su == TY_U64 || su == TY_USIZE;
+            if (!is_unsigned && (su as usize) < self.types.items.len() && self.types.items[su as usize].kind == .Vector) {
+                let lt_v = self.types.items[su as usize].a;
+                if (lt_v == TY_U8 || lt_v == TY_U16 || lt_v == TY_U32 || lt_v == TY_U64 || lt_v == TY_USIZE) { is_unsigned = true; }
+            }
+            let neg_ok = sub == TY_ERROR || self.param_has(su, "Float") || (!is_unsigned && su != TY_NONE && (type_is_numeric(su) ||
+                ((su as usize) < self.types.items.len() && (self.types.items[su as usize].kind == .Vector ||
+                self.types.items[su as usize].kind == .Matrix ||
+                self.types.items[su as usize].kind == .Complex))));
+            if (!neg_ok) {
+                diags.error("invalid-operand-type", "unary `-` requires a signed numeric operand", e.span);
+            } else if ((su as usize) < self.types.items.len() && self.types.items[su as usize].kind == .Vector && type_is_int(self.types.items[su as usize].a)) {
+                let lane_t = self.types.items[su as usize].a;
+                let (ok_v, vals) = self.eval_const_vec_i64(ast, e.a);
+                if (ok_v) {
+                    for (vi in 0..vals.len()) {
+                        let lv = vals[vi];
+                        if (lv == i64.MIN || !int_val_fits(-lv, lane_t)) {
+                            diags.error("constant-overflow", "negation of constant vector lane overflows lane type", e.span);
+                            break;
+                        }
+                    }
+                }
+            }
+            ty = self.widen_value(e.a, sub);
+        } else if (e.op == .Tilde) {
+            let su = self.types.op_type(sub);
+            let is_int_vec = (su as usize) < self.types.items.len() && self.types.items[su as usize].kind == .Vector && type_is_int(self.types.items[su as usize].a);
+            if (sub != TY_ERROR && (su == TY_NONE || (!self.integer_operand(su) && !is_int_vec))) {
+                diags.error("invalid-operand-type", "bitwise `~` requires an integer operand", e.span);
+            }
+            ty = self.widen_value(e.a, sub);
+        } else if (e.op == .KwMove) {
+            var place = e.a;
+            while (ast.exprs[place as usize].kind == .Paren) { place = ast.exprs[place as usize].a; }
+            let sub_e = ast.exprs[place as usize];
+            self.check_loan_write(ast, place, e.span, mut diags);
+            let deref = sub_e.kind == .Unary && sub_e.op == .Star;
+            if (is_opt_chain_expr(ast, place) || (!deref && sub_e.kind != .Unwrap && sub_e.kind != .Ident &&
+                sub_e.kind != .Field && sub_e.kind != .TupleIndex && sub_e.kind != .Index)) {
+                if (sub != TY_ERROR) { diags.error("move-not-a-place", "move requires a place", e.span); }
+            } else {
+                self.transfer_place(ast, place, true, mut diags);
+            }
+            ty = sub;
+        } else if (e.op == .Amp) {
+            if (e.flag && self.place_projects_refined_record(ast, e.a)) {
+                diags.error("invalid-refinement", "cannot mutably borrow a field of a refined record; use `edit`", e.span);
+            }
+            let source = self.types.items[sub as usize];
+            let base = ast.exprs[e.a as usize];
+            if (source.kind == .Slice && base.kind == .Index && base.range.len == 1 &&
+                ast.exprs[ast.args[base.range.start as usize].expr as usize].kind == .Range) {
+                ty = self.types.mk_slice(source.a, e.flag);
+            } else { ty = self.types.mk_borrow(sub, e.flag); }
+        } else if (e.op == .Star) {
+            if ((sub as usize) < self.types.items.len()) {
+                let st = self.types.items[sub as usize];
+                if (st.kind == .Ptr) {
+                    if (self.in_unsafe == 0) {
+                        diags.error("unsafe-required", "dereferencing a raw pointer requires `unsafe`", e.span);
+                    }
+                    if (st.a == TY_CVOID) {
+                        diags.error("invalid-operand-type", "cannot dereference a pointer to c_void", e.span);
+                    } else { ty = st.a; }
+                } else if (st.kind == .Borrow || st.kind == .Box || st.kind == .Shared) {
+                    ty = st.a;
+                } else if (st.kind == .Param) {
+                    ty = TY_ERROR;
+                } else if (sub != TY_ERROR) {
+                    diags.error("invalid-operand-type", "cannot dereference non-pointer type", e.span);
+                    ty = TY_ERROR;
+                }
+            } else if (sub != TY_ERROR) {
+                diags.error("invalid-operand-type", "cannot dereference non-pointer type", e.span);
+                ty = TY_ERROR;
+            }
+        }
+    }
+    return ty;
+}
+
+fn Checker.check_cast_expr(mut self, ast: AstModule, eid: u32, e: AstExpr, diags: mut DiagBag) TypeId {
+    var ty: TypeId = TY_ERROR;
+    let src = self.check_expr(ast, e.a, TY_NONE, mut diags);
+    let dst = self.resolve_type(ast, e.ty, mut diags);
+    if (src != TY_ERROR && dst != TY_ERROR && self.types.items[self.types.underlying(dst) as usize].kind == .Slice) {
+        let sb = self.slice_alias_bounds(ast, e.ty);
+        if (sb.base != TY_NONE) {
+            self.expressions[eid as usize].cast_slice_bounds = sb;
+        }
+    }
+    if (src != TY_ERROR && dst != TY_ERROR && src != dst) {
+        let du = self.types.underlying(dst);
+        if (self.in_const_eval && record_rule_of(self.types, self.syms[..], dst).len != 0) {
+            diags.error("invalid-refinement", "record refinements require runtime validation", e.span);
+        }
+        if (self.in_const_eval && self.bounds_of(dst).base != TY_NONE) {
+            let bounds = self.bounds_of(dst);
+            var fits = false;
+            if (bounds.base == TY_STR) {
+                let se = ast.exprs[ast.unparenthesized(e.a) as usize];
+                if (se.kind == .StrLit) {
+                    let bytes = decode_str_lit_bytes(se.name);
+                    fits = bounds.contains(bytes.len() as i128);
+                }
+            } else {
+                let exact = self.expressions[e.a as usize].exact;
+                if (exact != 0) {
+                    fits = bounds.contains_exact(self.exact_values[(exact - 1) as usize]);
+                } else {
+                    let (known, value) = self.eval_const_i64(ast, e.a);
+                    fits = known && bounds.contains(value as i128);
+                }
+            }
+            if (!fits) {
+                diags.error("constant-does-not-fit", "cannot establish refinement for constant cast", e.span);
+            }
+        }
+        if (!self.valid_cast(src, dst)) {
+            diags.error("invalid-conversion", "`as` cannot convert between these types; use `math.truncate[T](x)`, `math.try_as[T](x)`, or `unsafe { bitcast[T](x) }` for narrowing or bit-level conversions", e.span);
+        } else if (src == TY_UNTYPED_INT && self.types.items[du as usize].kind == .Enum) {
+            let sym = self.syms[self.types.items[du as usize].a as usize];
+            let (negative, magnitude, too_large) = self.integer_magnitude(ast, e.a);
+            if let (m = magnitude) {
+                let bits = if (negative)(0 as u128) -% m else m;
+                var valid = false;
+                if (integer_magnitude_fits(sym.enum_backing, negative, m)) {
+                    for (i in 0..sym.var_len) {
+                        let tag = self.sym_variants[(sym.var_start + i) as usize].tag;
+                        if let (v = tag) { if (v == bits) { valid = true; break; } }
+                        else { valid = true; } // Its constant expression has not been evaluated.
+                    }
+                }
+                if (!valid) { diags.error("constant-overflow", "no variant of the enum has this value", e.span); }
+            } else if (too_large) {
+                diags.error("constant-overflow", "integer constant overflows enum backing type", e.span);
+            }
+        } else if ((dst == TY_F16 || dst == TY_F32) && (type_is_float(src) || src == TY_UNTYPED_FLOAT)) {
+            var c_eid = e.a;
+            if (ast.exprs[c_eid as usize].kind == .Ident) {
+                let gsid = self.find_sym(ast.exprs[c_eid as usize].name);
+                if (gsid != SYM_NONE && self.syms[gsid as usize].kind == .Global && self.syms[gsid as usize].mod_id == self.cur_mod_id && self.syms[gsid as usize].file_idx == self.cur_file_idx) {
+                    let gd = ast.decls[self.syms[gsid as usize].decl_id as usize];
+                    if (gd.kind == .Binding && gd.bind_op == .KwConst && gd.expr != AST_NONE) { c_eid = gd.expr; }
+                }
+            }
+            let (fok, fv, fe10) = eval_const_f64(ast, c_eid);
+            if (fok && float_val_overflows(fv, fe10, dst)) {
+                diags.error("constant-overflow", "floating-point constant overflows target float type", e.span);
+            }
+        } else if ((src == TY_UNTYPED_INT || src == TY_UNTYPED_FLOAT) && (type_is_int(du) || du == TY_CHAR)) {
+            if (src == TY_UNTYPED_INT) {
+                let (negative, magnitude, too_large) = self.integer_magnitude(ast, e.a);
+                var overflow = too_large;
+                if let (m = magnitude) {
+                    if (du == TY_CHAR) {
+                        overflow = negative && m != 0 || m > 0x10ffff || (m >= 0xd800 && m <= 0xdfff);
+                    } else { overflow = !integer_magnitude_fits(du, negative, m); }
+                }
+                if (overflow) { diags.error("constant-overflow", "integer constant out of range in `as`", e.span); }
+            } else {
+                let (ok_f, fv) = self.eval_const_f64_num(ast, e.a);
+                if (ok_f) {
+                    var f_ovf = false;
+                    if (du == TY_U8) { f_ovf = fv <= -1.0 || fv >= 256.0; }
+                    else if (du == TY_U16) { f_ovf = fv <= -1.0 || fv >= 65536.0; }
+                    else if (du == TY_U32) { f_ovf = fv <= -1.0 || fv >= 4294967296.0; }
+                    else if (du == TY_U64 || du == TY_USIZE) { f_ovf = fv <= -1.0; }
+                    else if (du == TY_I8) { f_ovf = fv <= -129.0 || fv >= 128.0; }
+                    else if (du == TY_I16) { f_ovf = fv <= -32769.0 || fv >= 32768.0; }
+                    else if (du == TY_I32) { f_ovf = fv <= -2147483649.0 || fv >= 2147483648.0; }
+                    if (f_ovf) {
+                        diags.error("constant-overflow", "floating-point constant overflows target integer type in `as`", e.span);
+                    }
+                }
+            }
+        }
+    }
+    ty = dst;
+    return ty;
+}
+
+fn Checker.check_anon_struct_lit_expr(mut self, ast: AstModule, eid: u32, e: AstExpr, expected: TypeId, diags: mut DiagBag) TypeId {
+    var ty: TypeId = TY_ERROR;
+    var target_u: TypeId = TY_NONE;
+    if (expected == TY_NONE) {
+        diags.error("missing-expected-type", "`.{ ... }` needs a known struct type from context; write `StructName{ ... }` or add a type annotation", e.span);
+    } else if (expected != TY_ERROR) {
+        var u_exp = expected;
+        if ((u_exp as usize) < self.types.items.len() && self.types.items[u_exp as usize].kind == .ErrUnion) {
+            u_exp = self.types.items[u_exp as usize].a;
+        }
+        if ((u_exp as usize) < self.types.items.len() && self.types.items[u_exp as usize].kind == .Optional) {
+            u_exp = self.types.items[u_exp as usize].a;
+        }
+        target_u = u_exp;
+        if ((u_exp as usize) < self.types.items.len() && self.types.items[u_exp as usize].kind != .Struct && self.types.items[u_exp as usize].kind != .Payload && self.types.items[u_exp as usize].kind != .Param) {
+            diags.error("type-mismatch", "`.{ ... }` requires an expected struct type", e.span);
+            target_u = TY_NONE;
+        }
+    }
+    for (i in 0..(e.range.len as usize)) {
+        let init = ast.inits[(e.range.start as usize) + i];
+        if (init.name.byte_len() > 0) {
+            for (j in 0..i) {
+                if (ast.inits[(e.range.start as usize) + j].name == init.name) {
+                    diags.error("duplicate-field", "duplicate field in struct literal", init.span);
+                    break;
+                }
+            }
+        }
+        var f_exp: TypeId = TY_NONE;
+        if (target_u != TY_NONE && (target_u as usize) < self.types.items.len() && init.name.byte_len() > 0) {
+            let ut = self.types.items[target_u as usize];
+            if (ut.kind == .Struct && (ut.a as usize) < self.syms.len()) {
+                let ssym = self.syms[ut.a as usize];
+                var found_f = false;
+                for (fi in 0..(ssym.field_len as usize)) {
+                    let sf = self.sym_fields[(ssym.field_start as usize) + fi];
+                    if (sf.name == init.name) { if (sf.deprecated) { diags.warning("deprecated", "use of a deprecated field", init.span); } f_exp = sf.ty; found_f = true; break; }
+                }
+                if (!found_f) { diags.error("unknown-member", fmt.str("struct `{}` has no field `{}`", ssym.name, init.name), init.span); }
+            } else if (ut.kind == .Payload && (ut.a as usize) < self.syms.len()) {
+                let esym = self.syms[ut.a as usize];
+                let sv = self.sym_variants[(esym.var_start as usize) + (ut.n as usize)];
+                var found_f = false;
+                for (fi in 0..(sv.field_len as usize)) {
+                    let sf = self.sym_fields[(sv.field_start as usize) + fi];
+                    if (sf.name == init.name) { if (sf.deprecated) { diags.warning("deprecated", "use of a deprecated field", init.span); } f_exp = sf.ty; found_f = true; break; }
+                }
+                if (!found_f) { diags.error("unknown-member", fmt.str("variant `{}.{}` has no field `{}`", esym.name, sv.name, init.name), init.span); }
+            }
+        }
+        let _ = self.check_value(ast, init.expr, f_exp, mut diags);
+    }
+    if (target_u != TY_NONE && (target_u as usize) < self.types.items.len()) {
+        let ut = self.types.items[target_u as usize];
+        if (ut.kind == .Struct && (ut.a as usize) < self.syms.len()) {
+            self.check_construction(ut.a, e.span, mut diags);
+            let ssym = self.syms[ut.a as usize];
+            for (fi in 0..(ssym.field_len as usize)) {
+                let sf = self.sym_fields[(ssym.field_start as usize) + fi];
+                if (sf.has_default) { continue; }
+                var provided = false;
+                for (i in 0..(e.range.len as usize)) {
+                    if (ast.inits[(e.range.start as usize) + i].name == sf.name) { provided = true; break; }
+                }
+                if (!provided) {
+                    diags.error("missing-field", fmt.str("missing required field `{}` in `{}` literal", sf.name, ssym.name), e.span);
+                }
+            }
+        } else if (ut.kind == .Payload && (ut.a as usize) < self.syms.len()) {
+            let esym = self.syms[ut.a as usize];
+            let sv = self.sym_variants[(esym.var_start as usize) + (ut.n as usize)];
+            for (fi in 0..(sv.field_len as usize)) {
+                let sf = self.sym_fields[(sv.field_start as usize) + fi];
+                var provided = false;
+                for (i in 0..(e.range.len as usize)) {
+                    if (ast.inits[(e.range.start as usize) + i].name == sf.name) { provided = true; break; }
+                }
+                if (!provided) {
+                    diags.error("missing-field", fmt.str("missing required field `{}` in `{}.{}` literal", sf.name, esym.name, sv.name), e.span);
+                }
+            }
+        }
+    }
+    ty = if (expected != TY_NONE) expected else TY_ERROR;
+    return ty;
+}
+
+fn Checker.check_match_expr(mut self, ast: AstModule, eid: u32, e: AstExpr, expected: TypeId, diags: mut DiagBag) TypeId {
+    var ty: TypeId = TY_ERROR;
+    let scrut_ty = self.check_kept_union(ast, e.a, TY_NONE, mut diags);
+    if (scrut_ty != TY_ERROR && e.flag && !is_temp_rvalue(ast, e.a) && !self.is_mutable_source(ast, e.a)) {
+        diags.error("mut-of-immutable", "`match (mut e)` requires a mutable place or temporary", e.span);
+    }
+    let incoming = self.local_flow();
+    var joined = List[LocalFlow].with_capacity(incoming.len());
+    var arm_ty = expected;
+    var pending_ints = List[u32].new();
+    var has_pat_err = false;
+    for (i in 0..(e.range.len as usize)) {
+        let arm = ast.match_arms[(e.range.start as usize) + i];
+        self.push_scope();
+        if (self.type_is_owned(scrut_ty)) { self.retain_source(ast, e.a, e.flag, true, mut diags); }
+        let pre_arm_locs = self.locals.len();
+        if (self.bind_alternatives(ast, arm.pats, scrut_ty, e.flag, mut diags)) { has_pat_err = true; }
+        if (!is_temp_rvalue(ast, e.a) || self.type_has_drop(scrut_ty)) {
+            for (li in pre_arm_locs..self.locals.len()) { self.locals[li].is_borrowed_loop = true; }
+        }
+        if (arm.guard != AST_NONE) {
+            if (e.flag) {
+                for (li in pre_arm_locs..self.locals.len()) { self.locals[li].is_mut = false; }
+            }
+            let gty = self.check_expr(ast, arm.guard, TY_BOOL, mut diags);
+            if (e.flag) {
+                for (li in pre_arm_locs..self.locals.len()) { self.locals[li].is_mut = true; }
+            }
+            if (!self.types.assignable(TY_BOOL, gty)) {
+                diags.error("condition-not-bool", "match guard condition must be `bool`", ast.exprs[arm.guard as usize].span);
+            }
+        }
+        let bt = self.check_value(ast, arm.body, arm_ty, mut diags);
+        // Match results consume their arms. Check while pattern bindings
+        // are still in scope, before cleanup can drop an unmarked copy.
+        if (bt != TY_NEVER && bt != TY_ERROR) { self.check_transfer(ast, arm.body, mut diags); }
+        self.finish_match_arm(incoming[..], mut joined, bt == TY_NEVER, i + 1 == (e.range.len as usize));
+        if (bt != TY_NEVER && bt != TY_ERROR) {
+            if (bt == TY_UNTYPED_INT && (arm_ty == TY_NONE || arm_ty == TY_UNTYPED_INT)) { pending_ints.push(arm.body); }
+            if (arm_ty == TY_NONE) {
+                arm_ty = bt;
+            } else if (arm_ty == TY_UNTYPED_INT && (bt == TY_UNTYPED_FLOAT || type_is_numeric(self.types.underlying(self.unwrap_injection_target(bt))))) {
+                for (id in pending_ints) { self.check_branch_integer(ast, id, bt, mut diags); }
+                pending_ints.clear();
+                arm_ty = bt;
+            } else if (arm_ty == TY_UNTYPED_FLOAT && type_is_float(self.types.underlying(bt))) {
+                arm_ty = bt;
+            } else if (!self.is_assignable(arm_ty, bt) && !self.is_assignable(bt, arm_ty)) {
+                let body = ast.exprs[arm.body as usize];
+                if (expected != TY_NONE && expected != TY_UNTYPED_INT && expected != TY_UNTYPED_FLOAT) {
+                    let span = if (body.kind == .ValueBlock && body.a != AST_NONE) ast.exprs[body.a as usize].span else body.span;
+                    if (bt == TY_UNTYPED_FLOAT && type_is_int(self.types.underlying(expected))) {
+                        diags.error("float-constant-to-integer", "floating-point constant cannot have an integer type", span);
+                    } else {
+                        diags.error("type-mismatch", "match arm does not have the expected type", span);
+                    }
+                } else {
+                    diags.error("branch-type-mismatch", "`match` expression arms have incompatible types", body.span);
+                    if (arm_ty == TY_UNTYPED_INT || arm_ty == TY_UNTYPED_FLOAT) { arm_ty = bt; }
+                }
+            }
+        }
+        self.check_unused_pat_bindings(mut diags);
+        self.pop_scope();
+    }
+    if (!has_pat_err) {
+        self.check_match_arms(ast, scrut_ty, e.range, e.span, mut diags);
+    }
+    ty = if (arm_ty != TY_NONE) arm_ty else TY_VOID;
+    return ty;
+}
+
+fn Checker.check_lambda_expr(mut self, ast: AstModule, eid: u32, e: AstExpr, expected: TypeId, diags: mut DiagBag) TypeId {
+    var ty: TypeId = TY_ERROR;
+    var exp_fn = expected;
+    if ((exp_fn as usize) < self.types.items.len() && self.types.items[exp_fn as usize].kind == .Optional) {
+        exp_fn = self.types.items[exp_fn as usize].a;
+    }
+    if ((exp_fn as usize) < self.types.items.len() && self.types.items[exp_fn as usize].kind == .Shared) {
+        exp_fn = self.types.items[exp_fn as usize].a;
+    }
+    let saved_floor = self.lambda_local_floor;
+    let saved_task_depth = self.task_depth;
+    self.task_depth = 0;
+    let saved_operand_floor = self.operand_floor;
+    self.operand_floor = self.fixed_operands.len();
+    let saved_literal_floor = self.literal_local_floor;
+    self.literal_local_floor = self.locals.len();
+    let saved_shared_lam = self.in_shared_lambda;
+    let saved_once = self.in_once_lambda;
+    self.lambda_local_floor = self.locals.len();
+    let saved_captures = take(mut self.captured_locals);
+    let once_literal = self.types.items[exp_fn as usize].kind == .Fn && (self.types.items[exp_fn as usize].flags & TYF_ONCE) != 0;
+    self.in_once_lambda = once_literal;
+    self.in_shared_lambda = once_literal || expected == TY_NONE || ((expected as usize) < self.types.items.len() && self.types.items[expected as usize].kind == .Shared);
+    self.push_scope();
+    var mutable: u64 = 0;
+    var ptypes = List[u32].new();
+    for (pi in 0..(e.range.len as usize)) {
+        let p = ast.params[(e.range.start as usize) + pi];
+        var pname = p.name;
+        var pty: TypeId = TY_ERROR;
+        var inferred_mut = false;
+        if (pname.byte_len() > 0) {
+            pty = self.resolve_type(ast, p.ty, mut diags);
+        } else if (p.ty != AST_NONE && ast.types[p.ty as usize].kind == .Named) {
+            pname = ast.types[p.ty as usize].name;
+            if ((exp_fn as usize) < self.types.items.len() && self.types.items[exp_fn as usize].kind == .Fn) {
+                let ft = self.types.items[exp_fn as usize];
+                if (pi < (ft.list_len as usize)) {
+                    pty = self.types.list_pool[(ft.list_start as usize) + pi];
+                    if (pi < 64 && ((ft.n >> (pi as u64)) & 1) != 0) { inferred_mut = true; }
+                }
+            }
+            if (pty == TY_ERROR && expected != TY_ERROR && self.types.items[exp_fn as usize].kind != .Fn) {
+                diags.error("cannot-infer-type", "function literal parameter requires a type annotation", p.span);
+            }
+        }
+        if (pi < 64 && (p.mode == .Mut || inferred_mut)) { mutable |= (1 as u64) << (pi as u64); }
+        ptypes.push(pty);
+        var actual_param = p;
+        if (inferred_mut) { actual_param.mode = .Mut; }
+        self.check_pure_param(e.mods, actual_param, pty, mut diags);
+        if (pname.byte_len() > 0) {
+            self.add_local(pname, pty, p.mode == .Mut || p.mode == .Move || inferred_mut);
+            self.fn_locals[self.fn_locals.len() - 1].span = p.span;
+            if (p.mode == .Default && !inferred_mut && (pty as usize) < self.types.items.len() && self.types.items[pty as usize].kind == .Slice) {
+                var alias_bounds = if (p.ty != AST_NONE) self.slice_alias_bounds(ast, p.ty) else IntegerInterval{};
+                if (alias_bounds.base == TY_NONE && self.types.items[pty as usize].b != 0) {
+                    alias_bounds = self.types.slice_bounds_of(pty);
+                }
+                if (alias_bounds.base != TY_NONE) {
+                    self.fn_locals[self.fn_locals.len() - 1].length_bounds = alias_bounds;
+                }
+            }
+        }
+    }
+    let saved_ret = self.cur_ret_ty;
+    var exp_ret = if (e.ty != AST_NONE) self.resolve_type(ast, e.ty, mut diags) else TY_NONE;
+    if (exp_ret == TY_NONE && (exp_fn as usize) < self.types.items.len() && self.types.items[exp_fn as usize].kind == .Fn) {
+        let cand_ret = self.types.items[exp_fn as usize].a;
+        if ((cand_ret as usize) < self.types.items.len() && !self.types.items[cand_ret as usize].open) {
+            exp_ret = cand_ret;
+        }
+    }
+    self.cur_ret_ty = if (exp_ret != TY_NONE) exp_ret else TY_NONE;
+    let saved_inf_ret = self.inferred_lambda_ret;
+    self.inferred_lambda_ret = TY_NONE;
+    let saved_pure = self.in_pure;
+    let saved_loop = self.in_loop;
+    let saved_parallel = self.in_parallel;
+    let saved_assert = self.in_assert;
+    let saved_defer = self.in_defer;
+    self.in_parallel = 0;
+    self.in_assert = 0;
+    self.in_defer = 0;
+    var saved_labels = List[str].new();
+    for (li in 0..self.loop_labels.len()) { saved_labels.push(self.loop_labels[li]); }
+    self.in_loop = 0;
+    self.loop_labels.clear();
+    let saved_breaks = take(mut self.loop_breaks);
+    let saved_moves = take(mut self.loop_moves);
+    let null_start = self.deferred_returns.len();
+    if ((e.mods & (FN_MOD_PURE | FN_MOD_HERMETIC)) != 0) { self.in_pure += 1; }
+    let outer_region = take(mut self.propagation);
+    self.propagation = TryRegion.new();
+    let body_ty = self.check_value(ast, e.a, exp_ret, mut diags);
+    if (exp_ret != TY_NONE && body_ty != TY_VOID && !self.is_assignable(exp_ret, body_ty)) {
+        diags.error("type-mismatch", "function literal result does not match the expected return type", ast.exprs[e.a as usize].span);
+    }
+    self.propagation = move outer_region;
+    let inf_r = self.inferred_lambda_ret;
+    self.inferred_lambda_ret = saved_inf_ret;
+    self.in_pure = saved_pure;
+    self.in_loop = saved_loop;
+    self.in_parallel = saved_parallel;
+    self.in_assert = saved_assert;
+    self.in_defer = saved_defer;
+    self.loop_labels = move saved_labels;
+    self.loop_breaks = move saved_breaks;
+    self.loop_moves = move saved_moves;
+    self.cur_ret_ty = saved_ret;
+    self.pop_scope();
+    self.lambda_local_floor = saved_floor;
+    self.literal_local_floor = saved_literal_floor;
+    self.operand_floor = saved_operand_floor;
+    self.task_depth = saved_task_depth;
+    self.in_once_lambda = saved_once;
+    self.in_shared_lambda = saved_shared_lam;
+    self.captured_locals = move saved_captures;
+    var merged_ret = body_ty;
+    if (inf_r != TY_NONE && inf_r != TY_NEVER) {
+        if (merged_ret == TY_NEVER || merged_ret == TY_VOID || merged_ret == TY_UNTYPED_INT || (merged_ret == TY_UNTYPED_FLOAT && inf_r != TY_UNTYPED_INT)) {
+            merged_ret = inf_r;
+        } else if (merged_ret != TY_ERROR && inf_r != TY_ERROR && !self.is_assignable(merged_ret, inf_r) && !self.is_assignable(inf_r, merged_ret)) {
+            diags.error("type-mismatch", "function literal return type does not match body expression", e.span);
+        }
+    }
+    let ret_ty = if (exp_ret != TY_NONE) exp_ret else default_concrete_type(merged_ret);
+    while (self.deferred_returns.len() > null_start) {
+        let id = self.deferred_returns.pop()!;
+        if (ast.exprs[ast.unparenthesized(id) as usize].kind == .NullLit) {
+            _ = self.check_expr(ast, id, ret_ty, mut diags);
+        } else { self.check_branch_integer(ast, id, ret_ty, mut diags); }
+    }
+    let fn_ty = self.types.intern_list_with_modes(.Fn, fn_mods_to_tyf(e.mods) | (if (once_literal) TYF_ONCE else 0), ret_ty, ptypes[..], mutable);
+    let want_shared = expected == TY_NONE || ((expected as usize) < self.types.items.len() && self.types.items[expected as usize].kind == .Shared);
+    ty = if (want_shared) self.types.mk_shared(fn_ty) else fn_ty;
+    return ty;
+}
