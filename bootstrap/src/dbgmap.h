@@ -26,6 +26,8 @@
  *   through the assembly failed.
  * - DM_COMMENTS: DM_PLAIN with each mark written as a comment giving its
  *   span, for --emit-c.
+ * - DM_STRIP: no symbol renaming or column marks; strips symbol marks so
+ *   the C compiler compiles plain C identifiers directly (--no-debug).
  *
  * Symbols. A declaration of a function of the program is followed by a
  * symbol mark, DM_MARK `=` its C identifier, a space, its symbol in
@@ -35,7 +37,8 @@
  * wherever the assembly names it, a clone of the function (`.isra.0`,
  * `.cold`) too: `kf_<h>_mark.isra.0` is `pkg/json.Decoder.mark.isra.0`.
  * DM_PLAIN and DM_COMMENTS write it as an asm label, `BHOP_SYM("sym")`, or
- * BHOP_SYMQ for a symbol that the assembler takes only quoted. */
+ * BHOP_SYMQ for a symbol that the assembler takes only quoted. DM_STRIP
+ * omits it. */
 #ifndef BHOP_DBGMAP_H
 #define BHOP_DBGMAP_H
 
@@ -48,7 +51,7 @@
 #define DM_MARK_END '\x1f'
 #define DM_BASE (1u << 24)
 
-typedef enum { DM_IDS, DM_NAMES, DM_PLAIN, DM_COMMENTS } DmMode;
+typedef enum { DM_IDS, DM_NAMES, DM_PLAIN, DM_COMMENTS, DM_STRIP } DmMode;
 
 typedef struct DmSeg {
     uint32_t ccol;              /* the C column where it starts, from 1 */

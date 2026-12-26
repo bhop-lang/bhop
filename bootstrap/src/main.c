@@ -1312,7 +1312,7 @@ static int compile_marked(Compiler *c, const Options *o, const char *dir, const 
         if (!r)
             return 0;
     }
-    if (!write_c(marked, text, len, cpath, DM_PLAIN, NULL)) {
+    if (!write_c(marked, text, len, cpath, o->no_debug ? DM_STRIP : DM_PLAIN, NULL)) {
         tool_fail("cannot-write", "cannot write %s", cpath);
         return 2;
     }

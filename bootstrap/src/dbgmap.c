@@ -481,11 +481,11 @@ bool dm_convert(FILE *in, FILE *out, DmMode mode, DbgMap *m)
             size_t cl, sl;
             if (end && buf[i + 1] == '='
                 && parse_sym(buf + i + 1, (size_t)(end - buf) - i - 1, &cn, &cl, &sym, &sl)) {
-                /* A symbol: no C text with the map, else an asm label. */
+                /* A symbol: no C text with the map or when stripped, else an asm label. */
                 i = (size_t)(end - buf) + 1;
                 if (names)
                     ok = syms_put(&m->syms, cn, cl, sym, sl);
-                else
+                else if (mode != DM_STRIP)
                     put_label(out, sym, sl);
                 continue;
             }
