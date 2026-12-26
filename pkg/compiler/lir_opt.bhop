@@ -839,12 +839,13 @@ fn opt_lower_small_memops(f: mut LirFunc) {
 /// Post-SSA loop, SIMD, peephole, and memory-forwarding passes (run once per function).
 fn opt_late_passes(f: mut LirFunc, simd: ReductionSimd) {
     opt_if_convert(mut f);
+    opt_fold_select_cmp(mut f);
     opt_fold_const_slots(mut f);
     opt_reassoc_and_strength_reduce(mut f);
     opt_simplify_bitwise_select(mut f);
     opt_simplify_bitwise_majority(mut f);
     opt_fold_copy_latches(mut f);
-    let vectorize = (f.codegen_flags & CG_NO_VECTORIZE) == 0;
+    let vectorize = (f.codegen_flags & CG_NO_VECTORIZE) == 0 && !(simd is .None);
     if (vectorize) {
         opt_vec_i32_minmax(mut f);
         opt_vec_i32_min_3load(mut f);
@@ -852,10 +853,13 @@ fn opt_late_passes(f: mut LirFunc, simd: ReductionSimd) {
     }
     opt_fold_guard_chains(mut f);
     opt_rotate_loops(mut f, true);
+    if (vectorize) { opt_vec_i32_minmax(mut f); }
     if ((f.codegen_flags & CG_NO_UNROLL) == 0) {
         opt_unroll_strided_store(mut f);
-        if (vectorize && !(simd is .None)) { opt_simd_dot(mut f, simd); }
-        opt_unroll_reductions(mut f, if (vectorize) simd else .None);
+        var prune = false;
+        if (vectorize && !(simd is .None)) { opt_simd_dot(mut f, simd, mut prune); }
+        opt_unroll_reductions(mut f, if (vectorize) simd else .None, mut prune);
+        if (prune) { opt_simplify_cfg(mut f); }
     }
     opt_local_byte_or(mut f);
     opt_forward_loop_adj_store(mut f);
@@ -870,6 +874,7 @@ fn opt_late_passes(f: mut LirFunc, simd: ReductionSimd) {
     opt_forward_temp_memcpy(mut f);
     opt_forward_memcpy_slot(mut f);
     opt_fold_global_ptr_offsets(mut f);
+    opt_reuse_frame_address(mut f);
     opt_coalesce_dead_inplace(mut f);
 }
 
@@ -1243,13 +1248,13 @@ fn if_conv_check_arm_ex(prefer_selects: bool, miss: mut SelectMiss, blk: LirBloc
         miss.budget = max_n;
         return false;
     }
-    var has_slot_addr = false;
+    var slot_addr_v: u32 = VREG_NONE;
     for (k in 0..n) {
         let ik = blk.insts[k];
         if (ik.dst == VREG_NONE) { miss.unsafe_arm = true; return false; }
         if (if_conv_pure_op(ik.op)) { continue; }
-        if (allow_slot_load && ik.op == .SlotAddr) { has_slot_addr = true; continue; }
-        if (allow_slot_load && ik.op == .Load && has_slot_addr) { continue; }
+        if (allow_slot_load && ik.op == .SlotAddr) { slot_addr_v = ik.dst; continue; }
+        if (allow_slot_load && ik.op == .Load && slot_addr_v != VREG_NONE && ik.a == slot_addr_v) { continue; }
         miss.unsafe_arm = true;
         return false;
     }
@@ -2973,37 +2978,94 @@ fn opt_forward_temp_memcpy(f: mut LirFunc) {
 fn opt_local_byte_or(f: mut LirFunc) {
     if (f.asm_sites.len() != 0 || f.slots.len() == 0) { return; }
     for (bi in (1 as usize)..f.blocks.len()) {
-        if (f.blocks[bi].insts.len() != 3) { continue; }
+        let blen = f.blocks[bi].insts.len();
+        if (blen != 3 && blen != 4) { continue; }
         if let (.BrZero(bz) = f.blocks[bi].term) {
             let a = bz.zero_bb as usize;
             let b = bz.nonzero_bb as usize;
-            if (a == 0 || b == 0 || f.blocks[a].insts.len() != 4 || f.blocks[b].insts.len() != 1) { continue; }
+            let alen = f.blocks[a].insts.len();
+            let b_len = f.blocks[b].insts.len();
+            if (a == 0 || b == 0 || alen < 3 || alen > 5 || (b_len != 1 && b_len != 2)) { continue; }
             var join = VREG_NONE;
             if let (.Br(x) = f.blocks[a].term) { join = x.target; } else { continue; }
             if let (.Br(x) = f.blocks[b].term) { if (x.target != join) { continue; } } else { continue; }
-            let dec = f.blocks[bi].insts[0];
-            let off = f.blocks[a].insts[0];
-            let base = f.blocks[a].insts[1];
-            let addr = f.blocks[a].insts[2];
-            let ld = f.blocks[a].insts[3];
-            let k = f.blocks[b].insts[0];
-            if (dec.op != .Sub || dec.imm != 320 || dec.dst != dec.a || off.op != .Sub || off.imm != 320 || off.a != dec.dst ||
-                base.op != .SlotAddr || base.imm != 0 || (base.extra_a as usize) >= f.slots.len() ||
-                addr.op != .Add || addr.imm != 0 || addr.a != base.dst || addr.b != off.dst || off.dst == base.dst ||
-                ld.op != .Load || ld.width != .Byte || ld.imm != 0 || ld.a != addr.dst ||
-                k.op != .ConstI64 || k.imm != 1 || k.dst != ld.dst) { continue; }
-            let slot = f.slots[base.extra_a as usize];
-            if (dec.dst <= f.num_params || dec.b <= f.num_params || dec.dst == off.b || dec.dst == dec.b) { continue; }
-            let first = f.blocks[bi].insts[1];
-            let lhs = f.blocks[bi].insts[2];
+            var dec_idx: usize = 0;
+            if (blen == 4) {
+                let c1 = f.blocks[bi].insts[0];
+                if (c1.op != .ConstI64 || c1.imm != 1) { continue; }
+                dec_idx = 1;
+            }
+            let dec = f.blocks[bi].insts[dec_idx];
+            let first = f.blocks[bi].insts[dec_idx + 1];
+            let lhs = f.blocks[bi].insts[dec_idx + 2];
+            if (blen == 4 && dec.b != f.blocks[bi].insts[0].dst) { continue; }
             if (first.op != .Add || first.imm != 0 || first.b != dec.dst || first.a <= f.num_params ||
                 lhs.op != .Load || lhs.width != .Byte || lhs.a != first.dst || lhs.dst != bz.a || lhs.imm != 0) { continue; }
+            // Unwrap optional trailing Copy in arms `a` and `b` (from SSA phi destruction).
+            var a_core = alen;
+            var a_out = f.blocks[a].insts[alen - 1].dst;
+            if (f.blocks[a].insts[alen - 1].op == .Copy) {
+                if (alen < 4 || f.blocks[a].insts[alen - 1].a != f.blocks[a].insts[alen - 2].dst) { continue; }
+                a_core = alen - 1;
+            }
+            if (a_core != 3 && a_core != 4) { continue; }
+            var b_out = f.blocks[b].insts[b_len - 1].dst;
+            let k = f.blocks[b].insts[0];
+            if (b_len == 2) {
+                let bc = f.blocks[b].insts[1];
+                if (bc.op != .Copy || bc.a != k.dst) { continue; }
+            }
+            let off = f.blocks[a].insts[0];
+            let addr = f.blocks[a].insts[a_core - 2];
+            let ld = f.blocks[a].insts[a_core - 1];
+            var base_v: u32 = first.a;
+            var base_slot: i64 = -1;
+            if (a_core == 4) {
+                let base = f.blocks[a].insts[1];
+                if (base.op != .SlotAddr || base.imm != 0 || (base.extra_a as usize) >= f.slots.len()) { continue; }
+                base_v = base.dst;
+                base_slot = base.extra_a as i64;
+            }
+            if (dec.op != .Sub || (dec.imm != 0 && dec.imm != 64 && dec.imm != 320 && dec.imm != 832) || dec.dst != dec.a ||
+                off.op != .Sub || (off.imm != 0 && off.imm != 64 && off.imm != 320 && off.imm != 832) || off.a != dec.dst ||
+                addr.op != .Add || addr.imm != 0 || addr.a != base_v || addr.b != off.dst || off.dst == base_v ||
+                ld.op != .Load || ld.width != .Byte || ld.imm != 0 || ld.a != addr.dst ||
+                k.op != .ConstI64 || k.imm != 1 || b_out != a_out) { continue; }
+            if (dec.dst <= f.num_params || dec.b <= f.num_params || dec.dst == off.b || dec.dst == dec.b) { continue; }
             // Every definition must preserve the bound, not just the one on
             // the entry edge. Neither load may change the index or weight.
             var ok = true;
             var init = false;
             var unit = false;
             var same_base = false;
+            var slot_sz: u64 = 0;
+            var base_reg = first.a;
+            for (_ in 0..(4 as usize)) {
+                var next_reg = VREG_NONE;
+                var defs: u32 = 0;
+                for (block in f.blocks) {
+                    for (x in block.insts) {
+                        if (x.dst == base_reg) {
+                            defs += 1;
+                            if (x.op == .Copy) { next_reg = x.a; }
+                        }
+                    }
+                }
+                if (defs == 1 && next_reg != VREG_NONE) { base_reg = next_reg; } else { break; }
+            }
+            for (pi, block in f.blocks) {
+                for (ii, x in block.insts) {
+                    if (x.dst == base_reg) {
+                        if (x.op != .SlotAddr || x.imm != 0 || (x.extra_a as usize) >= f.slots.len() ||
+                            (base_slot >= 0 && (x.extra_a as i64) != base_slot)) { ok = false; }
+                        else {
+                            slot_sz = f.slots[x.extra_a as usize].size as u64;
+                            same_base = true;
+                        }
+                    }
+                }
+            }
+            if (!ok || !same_base) { continue; }
             for (pi, block in f.blocks) {
                 let edges = successors(block.term);
                 for (j in 0..edges.count) {
@@ -3013,14 +3075,28 @@ fn opt_local_byte_or(f: mut LirFunc) {
                     } else { ok = false; }
                 }
                 for (ii, x in block.insts) {
-                    if (x.dst == first.a) {
-                        if (x.op != .SlotAddr || x.imm != 0 || x.extra_a != base.extra_a) { ok = false; }
-                        same_base = true;
-                    }
-                    if (pi == bi && ii == 0) { continue; }
+                    if (pi == bi && ii == dec_idx) { continue; }
                     if (pi == bi && x.dst == off.b) { ok = false; }
                     if (x.dst == dec.dst) {
-                        if (x.op != .ConstI64 || (x.imm as u64) > slot.size as u64) { ok = false; }
+                        var cv: ?i64 = null;
+                        if (x.op == .ConstI64) { cv = x.imm; }
+                        else if (x.op == .Copy) {
+                            var src_r = x.a;
+                            for (_ in 0..(4 as usize)) {
+                                var nxt = VREG_NONE;
+                                for (b2 in f.blocks) {
+                                    for (x2 in b2.insts) {
+                                        if (x2.dst == src_r) {
+                                            if (x2.op == .ConstI64) { cv = x2.imm; }
+                                            else if (x2.op == .Copy) { nxt = x2.a; }
+                                        }
+                                    }
+                                }
+                                if (cv != null || nxt == VREG_NONE) { break; }
+                                src_r = nxt;
+                            }
+                        }
+                        if (cv == null || (cv! as u64) > slot_sz) { ok = false; }
                         init = true;
                     }
                     if (x.dst == dec.b) {
@@ -3032,10 +3108,13 @@ fn opt_local_byte_or(f: mut LirFunc) {
             if (!ok || !init || !unit || !same_base) { continue; }
             var uses = List[u32].new();
             lir_use_counts(f, mut uses);
-            var dst = VREG_NONE;
-            var reads = false;
-            var ignored = SelectMiss{};
-            if (!if_conv_check_arm_ex(false, mut ignored, f.blocks[a], uses[..], true, mut dst, mut reads)) { continue; }
+            // Verify intermediate temporaries in arm `a` are only used inside arm `a`
+            // (so replacing the branch with a speculative load in `bi` cannot break any other user).
+            if ((off.dst as usize) >= uses.len() || uses[off.dst as usize] != 1 ||
+                (addr.dst as usize) >= uses.len() || uses[addr.dst as usize] != 1 ||
+                off.dst == a_out || addr.dst == a_out) { continue; }
+            if (a_core == 4 && ((base_v as usize) >= uses.len() || uses[base_v as usize] != 1 || base_v == a_out)) { continue; }
+            if (a_core < alen && ((ld.dst as usize) >= uses.len() || uses[ld.dst as usize] != 1)) { continue; }
             // Use fresh temporaries: the original arms may have other callers.
             let idx = f.num_vregs; f.num_vregs += 1;
             let ptr = f.num_vregs; f.num_vregs += 1;
@@ -3046,7 +3125,7 @@ fn opt_local_byte_or(f: mut LirFunc) {
             f.blocks[bi].insts.push(load);
             let zero = f.num_vregs; f.num_vregs += 1;
             f.blocks[bi].insts.push(LirInst.make(.ConstI64, zero, VREG_NONE, VREG_NONE, 0));
-            var sel = LirInst.make(.Select, k.dst, bz.a, zero, 0);
+            var sel = LirInst.make(.Select, b_out, bz.a, zero, 0);
             sel.cond = .Eq; sel.extra_a = rhs; sel.extra_b = dec.b;
             f.blocks[bi].insts.push(sel);
             f.blocks[bi].term = .Br{ target = join };
@@ -3054,41 +3133,67 @@ fn opt_local_byte_or(f: mut LirFunc) {
     }
 }
 
-// Match the two-slice loop left by rotation. The first load is followed
-// by an unsigned bounds check for the second slice. Keep that entire loop
-// for tails and any input where the full range cannot be proved safe.
-fn opt_simd_dot(f: mut LirFunc, simd: ReductionSimd) {
+// Match the two-slice loop left by rotation. Either a bounds check
+// separates the loads or both are in one check-free block. The latter
+// needs no second-range guard. Always retain a nonempty scalar tail.
+fn opt_simd_dot(f: mut LirFunc, simd: ReductionSimd, prune: mut bool) {
     if (f.asm_sites.len() != 0 || f.codegen_limits.unroll != 4) { return; }
     let nb = f.blocks.len();
     for (bi in (1 as usize)..nb) {
-        let n = f.blocks[bi].insts.len();
+        let size = f.blocks[bi].insts.len();
+        if (vectorize_affine_dot(mut f, bi)) { prune = true; continue; }
+        let checked_bytes = size == 6;
+        let fused = size == 8 || checked_bytes;
+        let n: usize = if (checked_bytes) 2 else if (fused) 3 else size;
         if (n != 2 && n != 3) { continue; }
         let lhs = f.blocks[bi].insts[n - 1];
         if (lhs.op != .Load || lhs.imm != 0 || lhs.width == .Double) { continue; }
         var idx = VREG_NONE;
         var bound = VREG_NONE;
         var next = nb;
-        if let (.BrCond(b) = f.blocks[bi].term) {
+        if (fused) {
+            if let (.BrCond(b) = f.blocks[bi].term) {
+                if (b.cond != .Eq) { continue; }
+                idx = b.a; next = bi;
+            } else { continue; }
+        } else if let (.BrCond(b) = f.blocks[bi].term) {
             if (b.cond != .Ult) { continue; }
             idx = b.a; bound = b.b; next = b.true_bb as usize;
         } else { continue; }
-        if (next >= nb || f.blocks[next].insts.len() != n + 2) { continue; }
-        let rhs = f.blocks[next].insts[n - 1];
-        let mul = f.blocks[next].insts[n];
-        let sum = f.blocks[next].insts[n + 1];
+        let start: usize = if (fused) n else 0;
+        if (next >= nb || f.blocks[next].insts.len() != start + n + 2) { continue; }
+        let rhs = f.blocks[next].insts[start + n - 1];
+        let mul = f.blocks[next].insts[start + n];
+        let sum = f.blocks[next].insts[start + n + 1];
         if (rhs.op != .Load || rhs.imm != 0 || rhs.width != lhs.width || rhs.signed_load != lhs.signed_load ||
-            mul.op != .Mul || mul.a != lhs.dst || mul.b != rhs.dst || sum.op != .Add ||
+            mul.a != lhs.dst || mul.b != rhs.dst ||
             sum.a != sum.dst || sum.b != mul.dst || (mul.imm != 0 && sum.imm != mul.imm)) { continue; }
+        if (checked_bytes) {
+            if (lhs.width != .Byte) { continue; }
+        } else {
+            if (mul.op != .Mul || sum.op != .Add) { continue; }
+            if (fused && (lhs.width != .Word || mul.imm != 288 || sum.imm != 288)) { continue; }
+        }
         let shift = (lhs.width as u8) as i64;
         let bits = sum.imm & 255;
-        if (bits != (8 << shift) && bits != (16 << shift)) { continue; }
+        if (!checked_bytes && bits != (8 << shift) && bits != (16 << shift)) { continue; }
         // SSE2 has PMULUDQ, but no direct signed widening dword multiply.
         if (simd is .Sse2 && shift == 2 && bits == 64 && lhs.signed_load) { continue; }
         let left = f.blocks[bi].insts[n - 2];
-        let right = f.blocks[next].insts[n - 2];
+        let right = f.blocks[next].insts[start + n - 2];
         if (left.op != .Add || right.op != .Add || left.imm != 0 || right.imm != 0 ||
             left.dst != lhs.a || right.dst != rhs.a) { continue; }
-        if (n == 2) {
+        var second_scale = right.b;
+        if (fused && !checked_bytes) {
+            // Local CSE leaves a copy of the first index scale; both
+            // addresses use the original. Include the copy in the
+            // distinct-register test even though its value is dead.
+            let x = f.blocks[bi].insts[0];
+            let y = f.blocks[bi].insts[start];
+            if (x.op != .ShlImm || x.imm != shift || x.a != idx || x.dst != left.b ||
+                y.op != .Copy || y.a != x.dst || right.b != x.dst) { continue; }
+            second_scale = y.dst;
+        } else if (n == 2) {
             if (shift != 0 || left.b != idx || right.b != idx) { continue; }
         } else {
             let x = f.blocks[bi].insts[0];
@@ -3111,7 +3216,7 @@ fn opt_simd_dot(f: mut LirFunc, simd: ReductionSimd) {
         // Only the accumulator and index may be loop-carried. Invariant
         // inputs (including the two bases) may alias one another.
         let regs = [_]u32{ left.a, right.a, last, bound, inc.b, idx, sum.dst, left.dst, right.dst,
-            lhs.dst, rhs.dst, mul.dst, left.b, right.b };
+            lhs.dst, rhs.dst, mul.dst, left.b, second_scale };
         var safe = true;
         let end: usize = if (n == 2) 12 else 14;
         for (i in 5..end) {
@@ -3129,39 +3234,98 @@ fn opt_simd_dot(f: mut LirFunc, simd: ReductionSimd) {
             }
         }
         if (pre == nb) { continue; }
+        if (checked_bytes) {
+            let limit = checked_byte_dot_limit(mul, lhs, rhs, sum, f.value_bounds[..]) ?? continue;
+            guarded_sum_prefix(mut f, pre, bi, idx, last, left.a, lhs, sum, right.a, limit, mut prune);
+            continue;
+        }
         let guard = f.blocks.len() as u32;
         f.blocks[pre].term = .BrCond{ cond = .Ule, a = idx, b = last, true_bb = guard, false_bb = bi as u32 };
-        var check = LirBlock.new(guard);
-        check.term = .BrCond{ cond = .Ult, a = last, b = bound, true_bb = guard + 1, false_bb = bi as u32 };
-        f.blocks.push(move check);
-        var setup = LirBlock.new(guard + 1);
+        if (!fused) {
+            var check = LirBlock.new(guard);
+            check.term = .BrCond{ cond = .Ult, a = last, b = bound, true_bb = guard + 1, false_bb = bi as u32 };
+            f.blocks.push(move check);
+        }
+        let setup_id = f.blocks.len();
+        var setup = LirBlock.new(setup_id as u32);
         let remaining = f.num_vregs; f.num_vregs += 1;
         setup.insts.push(LirInst.make(.Sub, remaining, last, idx, 320));
         f.blocks.push(move setup);
-        let tail = simd_reduce_prefix(mut f, (guard + 1) as usize, idx, left.a, remaining, lhs, sum, bits, right.a);
+        let tail = simd_reduce_prefix(mut f, setup_id, idx, left.a, remaining, lhs, sum, bits, right.a, false);
         f.blocks[tail].term = .Br{ target = bi as u32 };
     }
 }
 
+// Version a zero-seeded checked u32 reduction. No failure here is a
+// contract violation: all guard misses re-enter the original scalar loop.
+fn guarded_sum_prefix(f: mut LirFunc, pre: usize, bi: usize, idx: u32, last: u32, base: u32,
+                       load: LirInst, sum: LirInst, other: u32, limit: u64, prune: mut bool) {
+    let chunk = 64 >> (load.width as u8);
+    if (limit < (chunk as u64) || limit > (u32.MAX as u64)) { return; }
+    var exit = VREG_NONE;
+    if let (.BrCond(b) = f.blocks[bi].term) {
+        if (reduction_exit_safe(f, bi, b.true_bb as usize, idx, sum.dst)) { exit = b.true_bb; }
+    }
+    if (exit != VREG_NONE) {
+        if let (length = whole_chunk_length(f, pre, idx, last, sum.dst, chunk as u64, limit)) {
+            // Every path here has a positive, safe, whole number of chunks.
+            let tail = simd_reduce_prefix(mut f, pre, idx, base, length, load, sum, 32, other, true);
+            f.blocks[tail].term = .Br{ target = exit };
+            prune = true;
+            return;
+        }
+    }
+    let guard = f.blocks.len() as u32;
+    f.blocks[pre].term = .BrCond{ cond = .Ule, a = idx, b = last, true_bb = guard, false_bb = bi as u32 };
+    var seed = LirBlock.new(guard);
+    seed.term = .BrZero{ a = sum.dst, zero_bb = guard + 1, nonzero_bb = bi as u32 };
+    f.blocks.push(move seed);
+    var setup = LirBlock.new(guard + 1);
+    let remaining = f.num_vregs; f.num_vregs += 1;
+    let cap = f.num_vregs; f.num_vregs += 1;
+    setup.insts.push(LirInst.make(.Sub, remaining, last, idx, 320));
+    setup.insts.push(LirInst.make(.ConstI64, cap, VREG_NONE, VREG_NONE, limit as i64));
+    // remaining excludes the final element; compare strictly, never add one.
+    setup.term = .BrCond{ cond = .Ult, a = remaining, b = cap, true_bb = guard + 2, false_bb = bi as u32 };
+    f.blocks.push(move setup);
+    var prefix = LirBlock.new(guard + 2);
+    if (exit != VREG_NONE) {
+        // Dominated by remaining < limit <= u32.MAX, so count fits u64.
+        let one = f.num_vregs; f.num_vregs += 1;
+        prefix.insts.push(LirInst.make(.ConstI64, one, VREG_NONE, VREG_NONE, 1));
+        prefix.insts.push(LirInst.make(.Add, remaining, remaining, one, 320));
+    }
+    f.blocks.push(move prefix);
+    let tail = simd_reduce_prefix(mut f, (guard + 2) as usize, idx, base, remaining, load, sum, 32, other, false);
+    if (exit != VREG_NONE) {
+        f.blocks[tail].term = .BrZero{ a = remaining, zero_bb = exit, nonzero_bb = bi as u32 };
+    } else { f.blocks[tail].term = .Br{ target = bi as u32 }; }
+}
+
 // Peel complete 64-byte chunks, then reuse the scalar batch and tail.
-// remaining excludes the final element, so count is positive on the SIMD edge.
-fn simd_reduce_prefix(f: mut LirFunc, pre: usize, idx: u32, base: u32, remaining: u32, load: LirInst, sum: LirInst, bits: i64, other: u32) usize {
+// Only a positive chunk count reaches the SIMD edge. The caller handles the residual count.
+fn simd_reduce_prefix(f: mut LirFunc, pre: usize, idx: u32, base: u32, remaining: u32, load: LirInst, sum: LirInst, bits: i64, other: u32, whole: bool) usize {
     let shift = (load.width as u8) as i64;
     let vec = f.blocks.len() as u32;
     let log = f.num_vregs; f.num_vregs += 1;
     let count = f.num_vregs; f.num_vregs += 1;
     f.blocks[pre].insts.push(LirInst.make(.ConstI64, log, VREG_NONE, VREG_NONE, 6 - shift));
     f.blocks[pre].insts.push(LirInst.make(.ShiftRight, count, remaining, log, 320));
-    f.blocks[pre].term = .BrZero{ a = count, zero_bb = vec + 1, nonzero_bb = vec };
+    if (whole) { f.blocks[pre].term = .Br{ target = vec }; }
+    else { f.blocks[pre].term = .BrZero{ a = count, zero_bb = vec + 1, nonzero_bb = vec }; }
     var body = LirBlock.new(vec);
     var offset = idx;
-    if (shift != 0) {
+    if (!whole && shift != 0) {
         offset = f.num_vregs; f.num_vregs += 1;
         body.insts.push(LirInst.make(.ShlImm, offset, idx, VREG_NONE, shift));
     }
-    let ptr = f.num_vregs; f.num_vregs += 1;
-    body.insts.push(LirInst.make(.Add, ptr, base, offset, 0));
-    let partial = f.num_vregs; f.num_vregs += 1;
+    var ptr = base;
+    var partial = sum.dst;
+    if (!whole) {
+        ptr = f.num_vregs; f.num_vregs += 1;
+        body.insts.push(LirInst.make(.Add, ptr, base, offset, 0));
+        partial = f.num_vregs; f.num_vregs += 1;
+    }
     var call = LirInst.make(.CallExternal, partial, VREG_NONE, VREG_NONE, f.extern_names.len() as i64);
     let name = match (sum.op) {
         .BitAnd => "__bhop_simd_fold_and", .BitOr => "__bhop_simd_fold_or", .BitXor => "__bhop_simd_fold_xor",
@@ -3169,7 +3333,8 @@ fn simd_reduce_prefix(f: mut LirFunc, pre: usize, idx: u32, base: u32, remaining
         _ => if (bits == 64) "__bhop_simd_sum_64bytes_64" else if (bits == 32) "__bhop_simd_sum_64bytes_32"
             else if (bits == 16) "__bhop_simd_sum_64bytes_16" else "__bhop_simd_sum_64bytes_8",
     };
-    f.extern_names.push(if (other == VREG_NONE) name else if (bits == (8 << shift)) "__bhop_simd_dot" else "__bhop_simd_dot_wide");
+    f.extern_names.push(if (other == VREG_NONE) name else if (sum.op == .AddOvf) "__bhop_simd_dot_u8_u32"
+        else if (bits == (8 << shift)) "__bhop_simd_dot" else "__bhop_simd_dot_wide");
     call.extra_a = f.call_args.len() as u32;
     call.extra_b = 2;
     call.width = load.width;
@@ -3177,12 +3342,20 @@ fn simd_reduce_prefix(f: mut LirFunc, pre: usize, idx: u32, base: u32, remaining
     f.call_args.push(ptr);
     f.call_args.push(count);
     if (other != VREG_NONE) {
-        let second = f.num_vregs; f.num_vregs += 1;
-        body.insts.push(LirInst.make(.Add, second, other, offset, 0));
+        var second = if (other == base) ptr else other;
+        if (!whole && other != base) {
+            second = f.num_vregs; f.num_vregs += 1;
+            body.insts.push(LirInst.make(.Add, second, other, offset, 0));
+        }
         f.call_args.push(second);
         call.extra_b = 3;
     }
     body.insts.push(call);
+    if (whole) {
+        // Zero start, zero seed, and no live-out other than the exact sum.
+        f.blocks.push(move body);
+        return vec as usize;
+    }
     var merge = sum;
     if (sum.op == .Select) {
         merge.a = partial;
@@ -3201,9 +3374,9 @@ fn simd_reduce_prefix(f: mut LirFunc, pre: usize, idx: u32, base: u32, remaining
 
 // A rotated slice reduction tests i == last before incrementing i. Batch
 // only iterations strictly before last, leaving the original loop to compute
-// the final element, all live-outs and any short tail. Only modular Add is
-// associative here: never split checked or floating-point reductions.
-fn opt_unroll_reductions(f: mut LirFunc, simd: ReductionSimd) {
+// the final element, all live-outs and any short tail. Checked sums take
+// a separately guarded path; never unroll them as modular arithmetic.
+fn opt_unroll_reductions(f: mut LirFunc, simd: ReductionSimd, prune: mut bool) {
     if (f.asm_sites.len() != 0) { return; }
     let nb = f.blocks.len();
     let factor: i64 = f.codegen_limits.unroll as i64;
@@ -3221,7 +3394,7 @@ fn opt_unroll_reductions(f: mut LirFunc, simd: ReductionSimd) {
             if (load.signed_load) {
                 if (sum.cond != .Slt && sum.cond != .Sgt) { continue; }
             } else if (sum.cond != .Ult && sum.cond != .Ugt) { continue; }
-        } else if ((sum.op != .Add && sum.op != .BitAnd && sum.op != .BitOr && sum.op != .BitXor) ||
+        } else if ((sum.op != .Add && sum.op != .AddOvf && sum.op != .BitAnd && sum.op != .BitOr && sum.op != .BitXor) ||
                    sum.a != sum.dst || sum.b != load.dst) { continue; }
         // Byte slices use the index directly; wider loads scale it by log2(sizeof(T)).
         let shift = (load.width as u8) as i64;
@@ -3268,6 +3441,13 @@ fn opt_unroll_reductions(f: mut LirFunc, simd: ReductionSimd) {
         let bits = if (sum.imm == 0) 64 else sum.imm & 255;
         let same_width = bits == (8 << shift);
         let vector = factor == 4 && !(simd is .None);
+        if (sum.op == .AddOvf) {
+            if (!vector || !(simd is .Neon) || shift > 1) { continue; }
+            let term = unsigned_load_range_with_bounds(load, f.value_bounds[..]) ?? continue;
+            let limit = checked_sum_limit(sum, term) ?? continue;
+            guarded_sum_prefix(mut f, pre, bi, idx, last, addr.a, load, sum, VREG_NONE, limit, mut prune);
+            continue;
+        }
         if (sum.op != .Add) {
             if (!vector || (sum.op != .Select && !same_width)) { continue; }
             // SSE2 has no packed qword comparison.
@@ -3278,7 +3458,7 @@ fn opt_unroll_reductions(f: mut LirFunc, simd: ReductionSimd) {
         f.blocks[pre].insts.push(LirInst.make(.Sub, remaining, last, idx, 320));
         // Accumulate at the result width, extending according to the load.
         if (sum.op != .Add) {
-            let tail = simd_reduce_prefix(mut f, pre, idx, addr.a, remaining, load, sum, bits, VREG_NONE);
+            let tail = simd_reduce_prefix(mut f, pre, idx, addr.a, remaining, load, sum, bits, VREG_NONE, false);
             f.blocks[tail].term = .Br{ target = bi as u32 };
             continue;
         }
@@ -3289,7 +3469,7 @@ fn opt_unroll_reductions(f: mut LirFunc, simd: ReductionSimd) {
         // Keep the cheaper scalar unroll for that widening case.
         let costly = simd is .Sse2 && load.signed_load && shift == 2 && bits == 64;
         if (vector && !costly && (same_width || (bits > (8 << shift) && (bits == 16 || bits == 32 || bits == 64)))) {
-            entry = simd_reduce_prefix(mut f, pre, idx, addr.a, remaining, load, sum, bits, VREG_NONE);
+            entry = simd_reduce_prefix(mut f, pre, idx, addr.a, remaining, load, sum, bits, VREG_NONE, false);
         }
         let batch = f.blocks.len() as u32;
         f.blocks[entry].term = .BrCond{ cond = .Uge, a = remaining, b = step, true_bb = batch, false_bb = bi as u32 };
@@ -3517,58 +3697,75 @@ fn opt_vec_i32_minmax(f: mut LirFunc) {
     let nb0 = f.blocks.len();
     if (nb0 < 3 || f.asm_sites.len() != 0) { return; }
     for (bi in (1 as usize)..nb0) {
-        // Match `body` (`bi`) ending in `BrCond(Eq/Ne, j_v, end_v, exit_bb, inc_bb)` where
-        // `inc_bb` is a 1-inst latch `j_v = Add(j_v, 1); Br(bi)`.
+        // Match `body` (`bi`) ending in either:
+        //  (a) `BrCond(Eq/Ne, j_v, end_v, exit_bb, inc_bb)` where `inc_bb` is a 1-inst latch `j_v = Add(j_v, 1); Br(bi)`, or
+        //  (b) a 1-block self-loop `BrCond(Ult, j_v, end_v, bi, exit_bb)` (`for (j, mut x in row)`) with `j_v = Add(j_v, 1)` in `bi`.
         var j_v: u32 = VREG_NONE;
         var end_v: u32 = VREG_NONE;
         var exit_bb: u32 = 0;
         var inc_bb: usize = nb0;
+        var self_loop_ult = false;
         match (f.blocks[bi].term) {
             .BrCond(bc) => {
                 if (bc.cond == .Eq && (bc.false_bb as usize) < nb0 && (bc.false_bb as usize) != bi) {
                     j_v = bc.a; end_v = bc.b; exit_bb = bc.true_bb; inc_bb = bc.false_bb as usize;
                 } else if (bc.cond == .Ne && (bc.true_bb as usize) < nb0 && (bc.true_bb as usize) != bi) {
                     j_v = bc.a; end_v = bc.b; exit_bb = bc.false_bb; inc_bb = bc.true_bb as usize;
+                } else if (bc.cond == .Ult && (bc.true_bb as usize) == bi && (bc.false_bb as usize) < nb0) {
+                    j_v = bc.a; end_v = bc.b; exit_bb = bc.false_bb; inc_bb = bi; self_loop_ult = true;
+                } else if (bc.cond == .Uge && (bc.false_bb as usize) == bi && (bc.true_bb as usize) < nb0) {
+                    j_v = bc.a; end_v = bc.b; exit_bb = bc.true_bb; inc_bb = bi; self_loop_ult = true;
                 } else {
                     continue;
                 }
             },
             _ => continue,
         }
-        var inc_back = false;
-        if let (.Br(ibr) = f.blocks[inc_bb].term) {
-            if ((ibr.target as usize) == bi) { inc_back = true; }
-        }
-        if (!inc_back) { continue; }
-        // Find `j_v = Add(j_v, 1)` or `tmp = Add(j_v, 1); ...; j_v = Copy(tmp)` in `inc_bb`
-        // (ignoring dead/pure ConstI64/Copy instructions before final DCE).
         var inc_in: ?LirInst = null;
-        var inc_ok = true;
-        var j_copy_src: u32 = VREG_NONE;
-        for (ci in f.blocks[inc_bb].insts) {
-            if (ci.op == .Copy && ci.dst == j_v) { j_copy_src = ci.a; }
-            else if (ci.op != .Add && ci.op != .ConstI64 && ci.op != .Copy) { inc_ok = false; break; }
-        }
-        if (!inc_ok) { continue; }
-        for (ci in f.blocks[inc_bb].insts) {
-            if (ci.op == .Add && (ci.a == j_v || ci.b == j_v) &&
-                (ci.dst == j_v || (j_copy_src != VREG_NONE && ci.dst == j_copy_src))) {
-                inc_in = ci;
-                break;
+        var one_is_1 = false;
+        if (self_loop_ult) {
+            for (ci in f.blocks[bi].insts) {
+                if (ci.op == .Add && ci.dst == j_v && (ci.a == j_v || ci.b == j_v)) {
+                    inc_in = ci;
+                    break;
+                }
             }
+            if (inc_in == null) { continue; }
+        } else {
+            var inc_back = false;
+            if let (.Br(ibr) = f.blocks[inc_bb].term) {
+                if ((ibr.target as usize) == bi) { inc_back = true; }
+            }
+            if (!inc_back) { continue; }
+            // Find `j_v = Add(j_v, 1)` or `tmp = Add(j_v, 1); ...; j_v = Copy(tmp)` in `inc_bb`
+            // (ignoring dead/pure ConstI64/Copy instructions before final DCE).
+            var inc_ok = true;
+            var j_copy_src: u32 = VREG_NONE;
+            for (ci in f.blocks[inc_bb].insts) {
+                if (ci.op == .Copy && ci.dst == j_v) { j_copy_src = ci.a; }
+                else if (ci.op != .Add && ci.op != .ConstI64 && ci.op != .Copy) { inc_ok = false; break; }
+            }
+            if (!inc_ok) { continue; }
+            for (ci in f.blocks[inc_bb].insts) {
+                if (ci.op == .Add && (ci.a == j_v || ci.b == j_v) &&
+                    (ci.dst == j_v || (j_copy_src != VREG_NONE && ci.dst == j_copy_src))) {
+                    inc_in = ci;
+                    break;
+                }
+            }
+            if (inc_in == null) { continue; }
         }
-        if (inc_in == null) { continue; }
         let inc_inst = inc_in!;
         let one_v = if (inc_inst.a == j_v) inc_inst.b else inc_inst.a;
-        var one_is_1 = false;
         var end_const: ?i64 = null;
         for (bk in f.blocks) {
             for (ci in bk.insts) {
-                if (ci.op == .ConstI64 && ci.dst == one_v && ci.imm == 1) { one_is_1 = true; }
+                if (one_v != VREG_NONE && ci.op == .ConstI64 && ci.dst == one_v && ci.imm == 1) { one_is_1 = true; }
                 if (ci.op == .ConstI64 && ci.dst == end_v) { end_const = ci.imm; }
             }
         }
         if (!one_is_1) { continue; }
+        if (self_loop_ult && (end_const == null || end_const! < 4)) { continue; }
         let n = f.blocks[bi].insts.len();
         if (n < 6) { continue; }
 
@@ -3626,16 +3823,67 @@ fn opt_vec_i32_minmax(f: mut LirFunc) {
         }
         if (sum_v == VREG_NONE) { continue; }
 
-        // Match `sum_v = Add(via_v, ldb.dst)` (32-bit signed `imm == 32` or wrapping `imm == 544`).
+        // Match `sum_v = Add(via_v, ldb.dst)` (32-bit signed `imm == 32`, wrapping `imm == 544`, or range-proven `imm == 0`).
         var via_v: u32 = VREG_NONE;
         for (ii in 0..(sel_i as usize)) {
             let ci = f.blocks[bi].insts[ii];
-            if (ci.op == .Add && ci.dst == sum_v && (ci.imm == 32 || ci.imm == 544)) {
+            if (ci.op == .Add && ci.dst == sum_v && (ci.imm == 0 || ci.imm == 32 || ci.imm == 544)) {
                 if (ci.a == ldb.dst) { via_v = ci.b; }
                 else if (ci.b == ldb.dst) { via_v = ci.a; }
             }
         }
-        if (via_v == VREG_NONE) { continue; }
+        if (via_v == VREG_NONE || via_v == ldb.dst || via_v == lda.dst || via_v == j_v || via_v == sum_v || via_v == sel.dst) { continue; }
+
+        // Verify `via_v`, `end_v`, and `one_v` are loop-invariant, and no instruction in `bi`
+        // (or `inc_bb`) updates a loop-carried or live-out register other than `j_v`.
+        var body_defs = List[bool].with_capacity(f.num_vregs as usize);
+        for (_ in 0..(f.num_vregs as usize)) { body_defs.push(false); }
+        var body_safe = true;
+        for (ci in f.blocks[bi].insts) {
+            if (ci.dst == VREG_NONE || (ci.dst as usize) >= body_defs.len()) { continue; }
+            if (ci.dst == via_v || ci.dst == end_v || ci.dst == one_v) { body_safe = false; break; }
+            if (ci.dst != j_v && body_defs[ci.dst as usize]) { body_safe = false; break; }
+            body_defs[ci.dst as usize] = true;
+        }
+        if (body_safe && inc_bb != bi) {
+            for (ci in f.blocks[inc_bb].insts) {
+                if (ci.dst == VREG_NONE || (ci.dst as usize) >= body_defs.len()) { continue; }
+                if (ci.dst == via_v || ci.dst == end_v || ci.dst == one_v) { body_safe = false; break; }
+            }
+        }
+        if (!body_safe) { continue; }
+        body_defs[j_v as usize] = false;
+        var seen_def = List[bool].with_capacity(f.num_vregs as usize);
+        for (_ in 0..(f.num_vregs as usize)) { seen_def.push(false); }
+        var body_reads = List[u32].new();
+        for (ci in f.blocks[bi].insts) {
+            ci.inputs(f.call_args[..], mut body_reads);
+            for (rv in body_reads) {
+                if ((rv as usize) < body_defs.len() && body_defs[rv as usize] && !seen_def[rv as usize]) {
+                    body_safe = false; break;
+                }
+            }
+            if (!body_safe) { break; }
+            if (ci.dst != VREG_NONE && (ci.dst as usize) < seen_def.len()) { seen_def[ci.dst as usize] = true; }
+        }
+        if (!body_safe) { continue; }
+        for (ki, bk in f.blocks) {
+            if (ki == bi) { continue; }
+            for (ci in bk.insts) {
+                ci.inputs(f.call_args[..], mut body_reads);
+                for (rv in body_reads) {
+                    if ((rv as usize) < body_defs.len() && body_defs[rv as usize]) { body_safe = false; break; }
+                }
+                if (!body_safe) { break; }
+            }
+            if (!body_safe) { break; }
+            bk.term.inputs(mut body_reads);
+            for (rv in body_reads) {
+                if ((rv as usize) < body_defs.len() && body_defs[rv as usize]) { body_safe = false; break; }
+            }
+            if (!body_safe) { break; }
+        }
+        if (!body_safe) { continue; }
 
         // Match `lda.a = Add(base_a, off_v)`, `ldb.a = Add(base_b, off_v)`, and `st.a == lda.a` (or same `base_a + off_v`).
         var base_a: u32 = VREG_NONE;
@@ -3716,7 +3964,21 @@ fn opt_vec_i32_minmax(f: mut LirFunc) {
                 has_entry = true;
                 if (f.blocks[pi].insts.len() == 0) {
                     if let (.BrCond(pbc) = f.blocks[pi].term) {
-                        if (pbc.false_bb == exit_bb || pbc.true_bb == exit_bb) { already_vec = true; break; }
+                        if (pbc.false_bb == exit_bb || pbc.true_bb == exit_bb) {
+                            // Only treat as `tail_chk` if fed by a vectorized block (`CallExternal`), not a loop-rotation guard.
+                            for (ppi in 0..f.blocks.len()) {
+                                let pe = successors(f.blocks[ppi].term);
+                                var feeds_pi = false;
+                                for (pk in 0..pe.count) { if (pe.targets[pk] == pi) { feeds_pi = true; break; } }
+                                if (feeds_pi) {
+                                    for (pin in f.blocks[ppi].insts) {
+                                        if (pin.op == .CallExternal) { already_vec = true; break; }
+                                    }
+                                    if (already_vec) { break; }
+                                }
+                            }
+                            if (already_vec) { break; }
+                        }
                     }
                 }
             }
@@ -3758,7 +4020,8 @@ fn opt_vec_i32_minmax(f: mut LirFunc) {
             }
         }
 
-        let use_16 = end_const != null && end_const! >= 15;
+        let eff_end: ?i64 = if (end_const != null) (if (self_loop_ult) end_const! - 1 else end_const!) else null;
+        let use_16 = eff_end != null && eff_end! >= 15;
         var pre = LirBlock.new(pre_bi);
         for (ii in inv_insts) { pre.insts.push(ii); }
         let guard_lo: i64 = if (use_16) 63 else 15;
@@ -3775,8 +4038,8 @@ fn opt_vec_i32_minmax(f: mut LirFunc) {
         let c4 = f.num_vregs; f.num_vregs += 1; pre2.insts.push(LirInst.make(.ConstI64, c4, VREG_NONE, VREG_NONE, if (use_16) 16 else 4));
         let c2 = f.num_vregs; f.num_vregs += 1; pre2.insts.push(LirInst.make(.ConstI64, c2, VREG_NONE, VREG_NONE, 2));
         let lim_v = f.num_vregs; f.num_vregs += 1;
-        if (end_const != null && end_const! >= 3) {
-            pre2.insts.push(LirInst.make(.ConstI64, lim_v, VREG_NONE, VREG_NONE, end_const! - (if (use_16) 15 else 3)));
+        if (eff_end != null && eff_end! >= 3) {
+            pre2.insts.push(LirInst.make(.ConstI64, lim_v, VREG_NONE, VREG_NONE, eff_end! - (if (use_16) 15 else 3)));
             pre2.term = .BrCond{ cond = .Ule, a = j_v, b = lim_v, true_bb = vec_bi, false_bb = bi as u32 };
         } else {
             let pre3_bi = tail_chk_bi + 1;
@@ -3827,7 +4090,7 @@ fn opt_vec_i32_minmax(f: mut LirFunc) {
         vec.term = .BrCond{ cond = .Ule, a = j_v, b = lim_v, true_bb = vec_bi, false_bb = tail_chk_bi };
 
         var tail_chk = LirBlock.new(tail_chk_bi);
-        tail_chk.term = .BrCond{ cond = .Ule, a = j_v, b = end_v, true_bb = bi as u32, false_bb = exit_bb };
+        tail_chk.term = .BrCond{ cond = if (self_loop_ult) .Ult else .Ule, a = j_v, b = end_v, true_bb = bi as u32, false_bb = exit_bb };
 
         f.blocks.push(move pre);
         f.blocks.push(move pre2);
@@ -3969,7 +4232,7 @@ fn opt_vec_i32_minmax_down(f: mut LirFunc) {
         var val_v: u32 = VREG_NONE;
         for (ii in 0..(sel_i as usize)) {
             let ci = f.blocks[bi].insts[ii];
-            if (ci.op == .Add && ci.dst == sum_v && (ci.imm == 32 || ci.imm == 544)) {
+            if (ci.op == .Add && ci.dst == sum_v && (ci.imm == 0 || ci.imm == 32 || ci.imm == 544)) {
                 if (ci.a == ldb.dst) { val_v = ci.b; }
                 else if (ci.b == ldb.dst) { val_v = ci.a; }
             }
@@ -4129,22 +4392,51 @@ fn opt_vec_i32_min_3load(f: mut LirFunc) {
         let inc_n = f.blocks[inc_bb].insts.len();
         if (inc_n == 0 || inc_n > 3) { continue; }
         var k1_v: u32 = VREG_NONE;
-        var has_k_copy = false;
+        var has_k_step = false;
+        var k1_is_add1 = false;
         for (ii in 0..inc_n) {
             let ci = f.blocks[inc_bb].insts[ii];
             if (ci.op == .Copy) {
-                if (ci.dst == k_v) { k1_v = ci.a; has_k_copy = true; }
-                else if (ci.dst == end_v) { let tmp = k_v; k_v = end_v; end_v = tmp; k1_v = ci.a; has_k_copy = true; }
+                if (ci.dst == k_v) { k1_v = ci.a; has_k_step = true; }
+                else if (ci.dst == end_v) { let tmp = k_v; k_v = end_v; end_v = tmp; k1_v = ci.a; has_k_step = true; }
+            } else if (ci.op == .Add && (ci.dst == k_v || ci.dst == end_v)) {
+                if (ci.dst == end_v) { let tmp = k_v; k_v = end_v; end_v = tmp; }
+                if (ci.a == k_v || ci.b == k_v) {
+                    let cv = if (ci.a == k_v) ci.b else ci.a;
+                    for (bk in f.blocks) {
+                        for (ki in bk.insts) {
+                            if (ki.op == .ConstI64 && ki.dst == cv && ki.imm == 1) {
+                                has_k_step = true;
+                                k1_is_add1 = true;
+                            }
+                        }
+                    }
+                }
             }
         }
-        if (!has_k_copy || k1_v == VREG_NONE) { continue; }
-        var k1_is_add1 = false;
-        for (ci in f.blocks[bi].insts) {
-            if (ci.op == .Add && ci.dst == k1_v && (ci.a == k_v || ci.b == k_v)) {
-                let cv = if (ci.a == k_v) ci.b else ci.a;
-                for (bk in f.blocks) {
-                    for (ki in bk.insts) {
-                        if (ki.op == .ConstI64 && ki.dst == cv && ki.imm == 1) { k1_is_add1 = true; }
+        if (!has_k_step) { continue; }
+        if (k1_v == VREG_NONE) {
+            for (ci in f.blocks[bi].insts) {
+                if (ci.op == .Add && (ci.a == k_v || ci.b == k_v)) {
+                    let cv = if (ci.a == k_v) ci.b else ci.a;
+                    for (bk in f.blocks) {
+                        for (ki in bk.insts) {
+                            if (ki.op == .ConstI64 && ki.dst == cv && ki.imm == 1) { k1_v = ci.dst; }
+                        }
+                    }
+                    if (k1_v != VREG_NONE) { break; }
+                }
+            }
+            if (k1_v == VREG_NONE) { continue; }
+        }
+        if (!k1_is_add1) {
+            for (ci in f.blocks[bi].insts) {
+                if (ci.op == .Add && ci.dst == k1_v && (ci.a == k_v || ci.b == k_v)) {
+                    let cv = if (ci.a == k_v) ci.b else ci.a;
+                    for (bk in f.blocks) {
+                        for (ki in bk.insts) {
+                            if (ki.op == .ConstI64 && ki.dst == cv && ki.imm == 1) { k1_is_add1 = true; }
+                        }
                     }
                 }
             }
@@ -4204,7 +4496,7 @@ fn opt_vec_i32_min_3load(f: mut LirFunc) {
         var add_outer_b: u32 = VREG_NONE;
         for (ii in 0..(sel_i as usize)) {
             let ci = f.blocks[bi].insts[ii];
-            if (ci.op == .Add && ci.dst == cand_v && (ci.imm == 32 || ci.imm == 544)) {
+            if (ci.op == .Add && ci.dst == cand_v && (ci.imm == 0 || ci.imm == 32 || ci.imm == 544)) {
                 add_outer_a = ci.a; add_outer_b = ci.b;
             }
         }
@@ -4213,7 +4505,7 @@ fn opt_vec_i32_min_3load(f: mut LirFunc) {
         var found_inner_add = false;
         for (ii in 0..(sel_i as usize)) {
             let ci = f.blocks[bi].insts[ii];
-            if (ci.op == .Add && (ci.imm == 32 || ci.imm == 544)) {
+            if (ci.op == .Add && (ci.imm == 0 || ci.imm == 32 || ci.imm == 544)) {
                 if (ci.dst == add_outer_a) {
                     terms[0] = ci.a; terms[1] = ci.b; terms[2] = add_outer_b; found_inner_add = true;
                 } else if (ci.dst == add_outer_b) {
@@ -4246,13 +4538,13 @@ fn opt_vec_i32_min_3load(f: mut LirFunc) {
         var inv2: u32 = VREG_NONE;
         for (ii in 0..(sel_i as usize)) {
             let ci = f.blocks[bi].insts[ii];
-            if (ci.op == .Mul && ci.dst == mul_term && (ci.imm == 32 || ci.imm == 544)) {
+            if (ci.op == .Mul && ci.dst == mul_term && (ci.imm == 0 || ci.imm == 32 || ci.imm == 544)) {
                 if (ci.a == ld_mul_dst) { inv1 = ci.b; }
                 else if (ci.b == ld_mul_dst) { inv1 = ci.a; }
                 else {
                     for (jj in 0..ii) {
                         let cj = f.blocks[bi].insts[jj];
-                        if (cj.op == .Mul && (cj.imm == 32 || cj.imm == 544)) {
+                        if (cj.op == .Mul && (cj.imm == 0 || cj.imm == 32 || cj.imm == 544)) {
                             if (cj.dst == ci.a && (cj.a == ld_mul_dst || cj.b == ld_mul_dst)) {
                                 inv1 = if (cj.a == ld_mul_dst) cj.b else cj.a;
                                 inv2 = ci.b;
@@ -4687,7 +4979,21 @@ fn opt_vec_byte_count(f: mut LirFunc) {
                 has_entry = true;
                 if (f.blocks[pi].insts.len() == 0) {
                     if let (.BrCond(pbc) = f.blocks[pi].term) {
-                        if (pbc.false_bb == exit_bb || pbc.true_bb == exit_bb) { already_vec = true; break; }
+                        if (pbc.false_bb == exit_bb || pbc.true_bb == exit_bb) {
+                            // Only treat as `tail_chk` if fed by a vectorized block (`CallExternal`), not a loop-rotation guard.
+                            for (ppi in 0..f.blocks.len()) {
+                                let pe = successors(f.blocks[ppi].term);
+                                var feeds_pi = false;
+                                for (pk in 0..pe.count) { if (pe.targets[pk] == pi) { feeds_pi = true; break; } }
+                                if (feeds_pi) {
+                                    for (pin in f.blocks[ppi].insts) {
+                                        if (pin.op == .CallExternal) { already_vec = true; break; }
+                                    }
+                                    if (already_vec) { break; }
+                                }
+                            }
+                            if (already_vec) { break; }
+                        }
                     }
                 }
             }
@@ -4921,7 +5227,11 @@ fn opt_fold_guard_chains(f: mut LirFunc) {
 }
 
 // Would storing this result to a word and reloading it signed be a no-op?
-fn row_signed_word(x: LirInst, known: []bool) bool {
+fn row_signed_word(x: LirInst, known: []bool, value_bounds: []IntegerInterval) bool {
+    if (x.range_idx != 0 && (x.range_idx as usize) <= value_bounds.len()) {
+        let vb = value_bounds[(x.range_idx - 1) as usize];
+        if (vb.lo >= -2147483648 && vb.hi <= 2147483647 && vb.lo <= vb.hi) { return true; }
+    }
     return (x.op == .ConstI64 && x.imm >= -2147483648 && x.imm <= 2147483647) ||
         (x.op == .Load && x.width == .Word && x.signed_load) ||
         ((x.op == .Add || x.op == .Sub || x.op == .Mul) && x.imm == 32) ||
@@ -4949,6 +5259,7 @@ fn opt_forward_loop_adj_store(f: mut LirFunc) {
         var j_v: u32 = VREG_NONE;
         var j1_v: u32 = VREG_NONE;
         var hdr_inc_pos: usize = 0;
+        var j_upd_pos: usize = 0;
         var matched_shape = false;
         var copied_latch = false;
 
@@ -4963,14 +5274,69 @@ fn opt_forward_loop_adj_store(f: mut LirFunc) {
                     cand_hdr = bc.false_bb as usize;
                     j1_v = bc.a;
                 }
-                // A rotated slice loop tests j after the final j = next copy.
-                // Match addresses against next, not against the updated j.
+                // A rotated slice loop tests j after either a final `j = Copy(j1)` or an in-place `j = Add(j, 1)`.
+                // Match addresses against `j1 = Add(j, 1)` computed before `j` is updated.
                 if (cand_hdr == bi && f.blocks[bi].insts.len() > 0) {
                     let last = f.blocks[bi].insts[f.blocks[bi].insts.len() - 1];
                     if (last.op == .Copy && last.dst == j1_v) {
                         copied_latch = true;
                         j_v = last.dst;
                         j1_v = last.a;
+                        j_upd_pos = f.blocks[bi].insts.len() - 1;
+                    } else {
+                        // Look for a single in-place `j = Add(j, 1)` and an earlier `j1 = Add(j, 1)` in `bi`.
+                        var inplace_pos: i64 = -1;
+                        var inplace_cnt: usize = 0;
+                        for (ii, ci in f.blocks[bi].insts) {
+                            if (ci.dst == j1_v) {
+                                inplace_cnt += 1;
+                                if (ci.op == .Add && (ci.a == j1_v || ci.b == j1_v)) {
+                                    let cv = if (ci.a == j1_v) ci.b else ci.a;
+                                    for (bk in f.blocks) {
+                                        for (ki in bk.insts) {
+                                            if (ki.op == .ConstI64 && ki.dst == cv && ki.imm == 1) {
+                                                inplace_pos = ii as i64;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (inplace_cnt == 1 && inplace_pos > 0) {
+                            var earlier_j1 = VREG_NONE;
+                            for (ii in 0..(inplace_pos as usize)) {
+                                let ci = f.blocks[bi].insts[ii];
+                                if (ci.op == .Add && ci.dst != j1_v && (ci.a == j1_v || ci.b == j1_v)) {
+                                    let cv = if (ci.a == j1_v) ci.b else ci.a;
+                                    for (bk in f.blocks) {
+                                        for (ki in bk.insts) {
+                                            if (ki.op == .ConstI64 && ki.dst == cv && ki.imm == 1) {
+                                                earlier_j1 = ci.dst;
+                                            }
+                                        }
+                                    }
+                                    if (earlier_j1 != VREG_NONE) { break; }
+                                }
+                            }
+                            if (earlier_j1 != VREG_NONE) {
+                                // Ensure `j` is not read after `inplace_pos` (except by the loop terminator).
+                                var read_after = false;
+                                for (ii in ((inplace_pos as usize) + 1)..f.blocks[bi].insts.len()) {
+                                    let ci = f.blocks[bi].insts[ii];
+                                    if (ci.a == j1_v || ci.b == j1_v ||
+                                        (ci.op == .Select && (ci.extra_a == j1_v || ci.extra_b == j1_v))) {
+                                        read_after = true;
+                                        break;
+                                    }
+                                }
+                                if (!read_after) {
+                                    copied_latch = true;
+                                    j_v = j1_v;
+                                    j1_v = earlier_j1;
+                                    j_upd_pos = inplace_pos as usize;
+                                }
+                            }
+                        }
                     }
                 }
                 if (cand_hdr < nb) {
@@ -5007,8 +5373,8 @@ fn opt_forward_loop_adj_store(f: mut LirFunc) {
                         }
                         if (j_v != VREG_NONE && found_j != j_v) { continue; }
                         if (found_j != VREG_NONE) {
-                            // Verify `found_j` is updated from `j1_v` (either `found_j == j1_v` or `found_j = Copy(j1_v)` in `bi` or `cand_hdr`).
-                            var upd_ok = found_j == j1_v;
+                            // Verify `found_j` is updated from `j1_v` (either `found_j == j1_v`, `copied_latch`, or `found_j = Copy(j1_v)` in `bi`).
+                            var upd_ok = found_j == j1_v || copied_latch;
                             if (!upd_ok) {
                                 for (ci in f.blocks[bi].insts) {
                                     if (ci.op == .Copy && ci.dst == found_j && ci.a == j1_v) { upd_ok = true; break; }
@@ -5076,7 +5442,7 @@ fn opt_forward_loop_adj_store(f: mut LirFunc) {
             if (j_v == j1_v || (inc.imm != 320 && inc.imm != 0 && inc.imm != 832)) { continue; }
             var valid = true;
             for (ii, x in f.blocks[bi].insts) {
-                if (x.dst == j_v && ii + 1 != f.blocks[bi].insts.len()) { valid = false; }
+                if (x.dst == j_v && ii != j_upd_pos) { valid = false; }
                 if (x.dst == j1_v && ii != hdr_inc_pos) { valid = false; }
             }
             if (!valid) { continue; }
@@ -5216,10 +5582,10 @@ fn opt_forward_loop_adj_store(f: mut LirFunc) {
                 var back = List[bool].with_capacity(nv);
                 for (_ in 0..nv) { back.push(false); }
                 for (x in f.blocks[init_bi].insts) {
-                    if (vreg_defined(x.dst, nv)) { signed32[x.dst as usize] = row_signed_word(x, signed32[..]); }
+                    if (vreg_defined(x.dst, nv)) { signed32[x.dst as usize] = row_signed_word(x, signed32[..], f.value_bounds[..]); }
                 }
                 for (x in f.blocks[body_bi].insts) {
-                    if (vreg_defined(x.dst, nv)) { back[x.dst as usize] = row_signed_word(x, back[..]); }
+                    if (vreg_defined(x.dst, nv)) { back[x.dst as usize] = row_signed_word(x, back[..], f.value_bounds[..]); }
                 }
                 for (r in 0..nv) { signed32[r] = signed32[r] && back[r]; }
             }
@@ -5227,13 +5593,13 @@ fn opt_forward_loop_adj_store(f: mut LirFunc) {
             for (bk in f.blocks) {
                 for (x in bk.insts) {
                     if (x.op == .ConstI64 && defs[x.dst as usize] == 1) {
-                        signed32[x.dst as usize] = row_signed_word(x, signed32[..]);
+                        signed32[x.dst as usize] = row_signed_word(x, signed32[..], f.value_bounds[..]);
                     }
                 }
             }
             for (ii in 0..(st_i as usize)) {
                 let x = f.blocks[body_bi].insts[ii];
-                if (vreg_defined(x.dst, nv)) { signed32[x.dst as usize] = row_signed_word(x, signed32[..]); }
+                if (vreg_defined(x.dst, nv)) { signed32[x.dst as usize] = row_signed_word(x, signed32[..], f.value_bounds[..]); }
             }
             if (!signed32[st.b as usize]) { continue; }
         }
@@ -7508,4 +7874,161 @@ fn dce_round(f: mut LirFunc, uses: []u32) bool {
         f.blocks[bi].insts = move kept;
     }
     return removed;
+}
+
+// LICM can lift two equivalent SlotAddr definitions to different registers.
+// Reuse a nearby computed address for a store, never the loaded value. Keep
+// both index and first address single-definition so intervening assignments
+// cannot change their meaning. DCE discards the redundant address if dead.
+// Fold `Select(Eq/Ne, ICmp(cond, a, b), 0, ea, eb)` directly into `Select(cond / !cond, a, b, ea, eb)`
+// when neither `a` nor `b` is redefined between the `ICmp` and the `Select`.
+fn opt_fold_select_cmp(f: mut LirFunc) {
+    let nv = f.num_vregs as usize;
+    if (nv == 0 || f.asm_sites.len() != 0) { return; }
+    var cval = List[?i64].with_capacity(nv);
+    var def_cnt = List[u32].with_capacity(nv);
+    for (_ in 0..nv) { cval.push(null); def_cnt.push(0); }
+    for (blk in f.blocks) {
+        for (inst in blk.insts) {
+            if (lir_op_has_dst(inst.op) && (inst.dst as usize) < nv) {
+                def_cnt[inst.dst as usize] += 1;
+                if (inst.op == .ConstI64) { cval[inst.dst as usize] = inst.imm; }
+            }
+        }
+    }
+    for (v in 0..nv) {
+        if (def_cnt[v] != 1) { cval[v] = null; }
+    }
+    var uses = List[u32].new();
+    lir_use_counts(f, mut uses);
+    for (bi in 0..f.blocks.len()) {
+        let n = f.blocks[bi].insts.len();
+        var changed = false;
+        for (ii in 0..n) {
+            let sel = f.blocks[bi].insts[ii];
+            if (sel.op != .Select || (sel.cond != .Eq && sel.cond != .Ne)) { continue; }
+            if (!vreg_defined(sel.a, nv) || !vreg_defined(sel.b, nv)) { continue; }
+            var cmp_v = VREG_NONE;
+            if let (cb = cval[sel.b as usize]) {
+                if (cb == 0) { cmp_v = sel.a; }
+            }
+            if (cmp_v == VREG_NONE) {
+                if let (ca = cval[sel.a as usize]) {
+                    if (ca == 0) { cmp_v = sel.b; }
+                }
+            }
+            if (cmp_v == VREG_NONE || !vreg_defined(cmp_v, nv) || def_cnt[cmp_v as usize] != 1) { continue; }
+            // Find the defining ICmp earlier in the same block and ensure its operands are not redefined.
+            var cmp_pos: i64 = -1;
+            var jj = ii;
+            while (jj > 0) {
+                jj -= 1;
+                let prev = f.blocks[bi].insts[jj];
+                if (prev.dst == cmp_v) {
+                    if (prev.op == .ICmp && prev.imm == 0 && vreg_defined(prev.a, nv) && vreg_defined(prev.b, nv)) {
+                        cmp_pos = jj as i64;
+                    }
+                    break;
+                }
+            }
+            if (cmp_pos < 0) { continue; }
+            let cmp_in = f.blocks[bi].insts[cmp_pos as usize];
+            var clobbered = false;
+            for (k in ((cmp_pos as usize) + 1)..ii) {
+                let d = f.blocks[bi].insts[k].dst;
+                if (d != VREG_NONE && (d == cmp_in.a || d == cmp_in.b)) { clobbered = true; break; }
+            }
+            if (clobbered) { continue; }
+            let folded_cond: LirCond = if (sel.cond == .Ne) cmp_in.cond else match (cmp_in.cond) {
+                .Eq => LirCond.Ne, .Ne => LirCond.Eq,
+                .Slt => LirCond.Sge, .Sle => LirCond.Sgt,
+                .Sgt => LirCond.Sle, .Sge => LirCond.Slt,
+                .Ult => LirCond.Uge, .Ule => LirCond.Ugt,
+                .Ugt => LirCond.Ule, .Uge => LirCond.Ult,
+            };
+            f.blocks[bi].insts[ii].cond = folded_cond;
+            f.blocks[bi].insts[ii].a = cmp_in.a;
+            f.blocks[bi].insts[ii].b = cmp_in.b;
+            if ((cmp_v as usize) < uses.len() && uses[cmp_v as usize] > 0) { uses[cmp_v as usize] -= 1; }
+            changed = true;
+        }
+        if (changed) {
+            var out_v = List[LirInst].with_capacity(n);
+            for (inst in f.blocks[bi].insts) {
+                if (inst.op == .ICmp && vreg_defined(inst.dst, nv) && (inst.dst as usize) < uses.len() && uses[inst.dst as usize] == 0) {
+                    continue;
+                }
+                out_v.push(inst);
+            }
+            f.blocks[bi].insts = move out_v;
+        }
+    }
+}
+
+fn opt_reuse_frame_address(f: mut LirFunc) {
+    let nv = f.num_vregs as usize;
+    if (f.slots.len() == 0 || nv > 4096 || f.asm_sites.len() != 0) { return; }
+    var defs = List[u32].with_capacity(nv);
+    var bases = List[u32].with_capacity(nv);
+    for (v in 0..nv) {
+        defs.push(if (v < f.num_params as usize + 2) 1 else 0);
+        bases.push(VREG_NONE);
+    }
+    for (block in f.blocks) {
+        for (x in block.insts) {
+            if (!vreg_defined(x.dst, nv)) { continue; }
+            defs[x.dst as usize] += 1;
+            if (x.op == .SlotAddr && x.imm == 0) { bases[x.dst as usize] = x.extra_a; }
+        }
+    }
+    var uses = List[u32].new();
+    lir_use_counts(f, mut uses);
+    for (bi in 0..f.blocks.len()) {
+        var changed = false;
+        for (i in 2..f.blocks[bi].insts.len()) {
+            let store = f.blocks[bi].insts[i];
+            if (store.op != .Store || !vreg_defined(store.a, nv) || defs[store.a as usize] != 1) { continue; }
+            var addr_idx: i64 = -1;
+            var kk = i;
+            while (kk > 0) {
+                kk -= 1;
+                if (f.blocks[bi].insts[kk].dst == store.a) { addr_idx = kk as i64; break; }
+            }
+            if (addr_idx <= 0) { continue; }
+            let addr = f.blocks[bi].insts[addr_idx as usize];
+            if (addr.op != .Add || addr.imm != 0 || !vreg_defined(addr.a, nv) ||
+                !vreg_defined(addr.b, nv) || defs[addr.a as usize] != 1 || defs[addr.b as usize] != 1) { continue; }
+            let slot = bases[addr.a as usize];
+            if (slot == VREG_NONE) { continue; }
+            for (j in 0..(addr_idx as usize)) {
+                let prev = f.blocks[bi].insts[j];
+                if (prev.op == .Add && prev.imm == 0 && prev.b == addr.b && vreg_defined(prev.a, nv) &&
+                    bases[prev.a as usize] == slot && defs[prev.a as usize] == 1 &&
+                    vreg_defined(prev.dst, nv) && defs[prev.dst as usize] == 1) {
+                    f.blocks[bi].insts[i].a = prev.dst;
+                    if ((addr.dst as usize) < uses.len() && uses[addr.dst as usize] > 0) { uses[addr.dst as usize] -= 1; }
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (changed) {
+            var out_v = List[LirInst].with_capacity(f.blocks[bi].insts.len());
+            for (x in f.blocks[bi].insts) {
+                if (x.op == .Add && x.imm == 0 && vreg_defined(x.dst, nv) && (x.dst as usize) < uses.len() && uses[x.dst as usize] == 0) {
+                    if (vreg_defined(x.a, nv) && (x.a as usize) < uses.len() && uses[x.a as usize] > 0) { uses[x.a as usize] -= 1; }
+                    continue;
+                }
+                out_v.push(x);
+            }
+            var out2 = List[LirInst].with_capacity(out_v.len());
+            for (x in out_v) {
+                if (x.op == .SlotAddr && x.imm == 0 && vreg_defined(x.dst, nv) && (x.dst as usize) < uses.len() && uses[x.dst as usize] == 0) {
+                    continue;
+                }
+                out2.push(x);
+            }
+            f.blocks[bi].insts = move out2;
+        }
+    }
 }

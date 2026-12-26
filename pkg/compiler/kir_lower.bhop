@@ -1263,6 +1263,7 @@ fn lower_one_body(
             is_user = true,
             is_workgroup = false,
             is_flag = false,
+            length_contract = rl.length_bounds,
             span = rl.span,
         });
     }
@@ -1344,6 +1345,77 @@ fn lower_one_body(
         }
         kl.set_term(.Return);
         return move kl.body;
+    }
+    // Validate before trusting a minimum, including indirect calls. Never
+    // cache a length for a writable descriptor or a projected place.
+    for (li in 1..kl.body.locals.len()) {
+        let local = kl.body.locals[li];
+        if (!local.is_param || local.is_mut || local.is_out_param || local.is_move_param) { continue; }
+        let t = types.items[local.ty as usize];
+        if (t.kind == .Distinct && syms[t.a as usize].record_rule.len != 0) {
+            kl.guard_record(types, syms[t.a as usize].record_rule, KirPlace.local(local.id, t.b), local.span);
+            kl.body.locals[li].checked_record = true;
+        }
+        let param = fn_locals[(sym.local_start as usize) + li - 1];
+        let target = param.index_for;
+        // TYF_MUT permits element writes, not rebinding the descriptor.
+        if (t.kind == .Slice && !local.by_pointer) {
+            kl.body.locals[li].length_group = local.id;
+            let bounds = param.length_bounds;
+            if (bounds.base != TY_NONE && !bounds.includes(integer_domain(types, TY_USIZE))) {
+                let len = KirPlace.local(kl.new_temp(TY_USIZE), TY_USIZE);
+                kl.emit_assign(len, .Len{ op = .Copy{ place = KirPlace.local(local.id, local.ty) } }, local.span);
+                kl.guard_refinement(types, bounds, .Copy{ place = len }, local.span);
+                kl.body.locals[li].length_contract = bounds;
+            }
+            if (target != LOCAL_NONE) {
+                let a = KirPlace.local(kl.new_temp(TY_USIZE), TY_USIZE);
+                let b = KirPlace.local(kl.new_temp(TY_USIZE), TY_USIZE);
+                kl.emit_assign(a, .Len{ op = .Copy{ place = KirPlace.local(local.id, local.ty) } }, local.span);
+                kl.emit_assign(b, .Len{ op = .Copy{ place = KirPlace.local(target, kl.body.locals[target as usize].ty) } }, local.span);
+                kl.guard_comparison(.Copy{ place = a }, .EqEq, .Copy{ place = b }, local.span, AST_NONE);
+                kl.body.locals[li].length_group = kl.body.locals[target as usize].length_group;
+            }
+        } else {
+            if (param.length_bounds.base != TY_NONE) {
+                kl.guard_refinement(types, param.length_bounds, .Copy{ place = KirPlace.local(local.id, local.ty) }, local.span);
+            }
+            for (pk in 0..param.pair_len) {
+                let pair = types.scalar_pairs[(param.pair_start + pk) as usize];
+                let value = KirPlace.local(local.id, local.ty);
+                let earlier = KirPlace.local(pair.earlier, local.ty);
+                kl.guard_comparison(.Copy{ place = value }, pair.op, .Copy{ place = earlier }, local.span, AST_NONE);
+            }
+            if (target != LOCAL_NONE && param.index_field != AST_NONE) {
+                let root = KirPlace.local(target, kl.body.locals[target as usize].ty);
+                let bound = kl.project(root, KirProj{ kind = .Field, a = param.index_field, b = 0 }, TY_USIZE);
+                kl.guard_comparison(.Copy{ place = KirPlace.local(local.id, TY_USIZE) }, .Lt, .Copy{ place = bound }, local.span, AST_NONE);
+                let limit = kl.record_upper(types, syms, bound);
+                if (limit != u64.MAX) { kl.body.locals[li].index_limit = limit; }
+            } else if (target != LOCAL_NONE) {
+                let slice = kl.body.locals[target as usize];
+                let len = KirPlace.local(kl.new_temp(TY_USIZE), TY_USIZE);
+                kl.emit_assign(len, .Len{ op = .Copy{ place = KirPlace.local(target, slice.ty) } }, local.span);
+                if (param.index_inclusive) {
+                    kl.guard_comparison(.Copy{ place = KirPlace.local(local.id, TY_USIZE) }, .LtEq, .Copy{ place = len }, local.span, AST_NONE);
+                } else {
+                    // Check the mathematical offset without ever adding to unchecked i.
+                    var end = len;
+                    if (param.index_slack != 0) {
+                        let slack = KirOperand.ConstInt{ val = param.index_slack as i64, ty = TY_USIZE };
+                        kl.guard_comparison(.Copy{ place = len }, .Gt, slack, local.span, AST_NONE);
+                        end = KirPlace.local(kl.new_temp(TY_USIZE), TY_USIZE);
+                        kl.emit_assign(end, .Binary{ op = .MinusPct, lhs = .Copy{ place = len }, rhs = slack, ty = TY_USIZE }, local.span);
+                        kl.body.locals[li].index_slack = param.index_slack;
+                    }
+                    kl.guard_comparison(.Copy{ place = KirPlace.local(local.id, TY_USIZE) }, .Lt, .Copy{ place = end }, local.span, AST_NONE);
+                    kl.body.locals[li].checked_index_for = slice.length_group;
+                }
+            }
+        }
+        if (t.kind != .Slice || t.n == 0) { continue; }
+        kl.guard_slice_length(.Copy{ place = KirPlace.local(local.id, local.ty) }, t.n, local.span);
+        kl.body.locals[li].checked_min_len = t.n;
     }
     if (sym.dec_len > 0 && !getter) {
         try kl.emit_decorator_layer_call(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, decorators, mut insts, sym, targs, 0, result_ty);
@@ -1894,6 +1966,19 @@ fn KirLower.lower_place(
     return null;
 }
 
+// A checked index belongs to a descriptor group, never to the bytes it
+// addresses. A projection (including a subslice) needs its own proof.
+fn KirLower.checked_slice_index(self, base: KirPlace, index: KirOperand) bool {
+    if (base.base_kind != .Local || base.nproj != 0) { return false; }
+    let group = self.body.locals[base.base as usize].length_group;
+    if (group == LOCAL_NONE) { return false; }
+    return match (index) {
+        .Copy(c) => c.place.base_kind == .Local && c.place.nproj == 0 &&
+            self.body.locals[c.place.base as usize].checked_index_for == group,
+        _ => false,
+    };
+}
+
 fn KirLower.lower_lvalue(
     mut self,
     ast: AstModule,
@@ -1977,12 +2062,14 @@ fn KirLower.lower_lvalue(
                 let idx_op = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, idx_eid);
                 let idx_loc = self.new_temp(TY_USIZE);
                 self.emit_assign(KirPlace.local(idx_loc, TY_USIZE), .Use{ op = idx_op }, e.span);
-                let len_loc = self.new_temp(TY_USIZE);
-                self.emit_assign(KirPlace.local(len_loc, TY_USIZE), .Len{ op = .Copy{ place = base_p } }, e.span);
-                self.body.blocks[self.cur_bb as usize].stmts.push(KirStmt{
-                    span = e.span,
-                    kind = .CheckBounds{ index = .Copy{ place = KirPlace.local(idx_loc, TY_USIZE) }, len = .Copy{ place = KirPlace.local(len_loc, TY_USIZE) } },
-                });
+                if (!self.checked_slice_index(base_p, idx_op)) {
+                    let len_loc = self.new_temp(TY_USIZE);
+                    self.emit_assign(KirPlace.local(len_loc, TY_USIZE), .Len{ op = .Copy{ place = base_p } }, e.span);
+                    self.body.blocks[self.cur_bb as usize].stmts.push(KirStmt{
+                        span = e.span,
+                        kind = .CheckBounds{ index = .Copy{ place = KirPlace.local(idx_loc, TY_USIZE) }, len = .Copy{ place = KirPlace.local(len_loc, TY_USIZE) } },
+                    });
+                }
                 let elem_ty = self.concrete(mut types, expressions[uid as usize].ty);
                 let proj_b: u32 = if (types.items[types.underlying(base_p.ty) as usize].kind == .Matrix) elem_ty else 0;
                 return self.project(base_p, KirProj{ kind = .Index, a = idx_loc, b = proj_b }, elem_ty);
@@ -2033,7 +2120,7 @@ base: KirPlace, member: AstExpr, ty: TypeId) ?KirPlace {
         if (idx >= t.list_len as u64) { return null; }
         projection = KirProj{ kind = .Tuple, a = idx as u32, b = 0 };
     } else {
-        let idx = kir_find_field_index(types, syms, sym_fields, sym_variants, base.ty, member.name);
+        let idx = kir_find_field_index(types, syms, sym_fields, sym_variants, types.underlying(base.ty), member.name);
         if (idx < 0) { return null; }
         projection = KirProj{ kind = .Field, a = idx as u32, b = 0 };
     }
@@ -2537,6 +2624,75 @@ fn KirLower.lower_stmt(
     fail KirLowerError{ span = s.span, message = "unsupported statement" };
 }
 
+// Do not trust a nominal tag alone. The prototype also guards projection:
+// inherited distinct operations and implicit literals are not sealed yet.
+fn KirLower.guard_refinement(mut self, types: TypeStore, bounds: IntegerInterval, value: KirOperand, sp: Span) {
+    self.validate_refinement(types, bounds, value, sp, AST_NONE);
+}
+
+fn KirLower.validate_refinement(mut self, types: TypeStore, bounds: IntegerInterval, value: KirOperand, sp: Span, reject: u32) {
+    if (bounds.base == TY_NONE) { return; }
+    if (bounds.base == TY_STR) {
+        let rp = KirPlace.local(self.new_temp(TY_STR), TY_STR);
+        self.emit_assign(rp, .Use{ op = value }, sp);
+        let astart = self.body.call_args.len() as u32;
+        self.body.call_args.push(.Copy{ place = rp });
+        let len_tmp = KirPlace.local(self.new_temp(TY_USIZE), TY_USIZE);
+        self.emit_assign(len_tmp, .BuiltinCall{ name = "str_byte_len", ty = TY_USIZE, args_start = astart, args_len = 1 }, sp);
+        var len_bounds = bounds;
+        len_bounds.base = TY_USIZE;
+        self.validate_refinement(types, len_bounds, .Copy{ place = len_tmp }, sp, reject);
+        return;
+    }
+    if (bounds.lo > bounds.hi) {
+        // Explicit casts between disjoint refinements always fail.
+        self.guard_bound(.ConstInt{ val = 0, ty = TY_U8 }, .BangEq, 0, TY_U8, sp, reject);
+        return;
+    }
+    var domain = integer_domain(types, bounds.base);
+    if (bounds.mask != 0) {
+        let bits = KirPlace.local(self.new_temp(bounds.base), bounds.base);
+        self.emit_assign(bits, .Binary{ op = .Amp, lhs = value,
+            rhs = .ConstInt{ val = bounds.mask, ty = bounds.base }, ty = bounds.base }, sp);
+        self.guard_bound(.Copy{ place = bits }, .EqEq, 0, bounds.base, sp, reject);
+        domain.mask = bounds.mask;
+        domain = domain.normalized();
+    }
+    if (bounds.nonzero && bounds.lo < 0 && bounds.hi > 0) {
+        self.guard_bound(value, .BangEq, 0, bounds.base, sp, reject);
+    }
+    if (bounds.hi < domain.hi) { self.guard_bound(value, .LtEq, bounds.hi, bounds.base, sp, reject); }
+    if (bounds.lo > domain.lo) { self.guard_bound(value, .GtEq, bounds.lo, bounds.base, sp, reject); }
+}
+
+fn KirLower.guard_slice_length(mut self, op: KirOperand, n: u64, sp: Span) {
+    let len = KirPlace.local(self.new_temp(TY_USIZE), TY_USIZE);
+    self.emit_assign(len, .Len{ op = op }, sp);
+    self.guard_bound(.Copy{ place = len }, .GtEq, n as i128, TY_USIZE, sp, AST_NONE);
+}
+
+fn KirLower.guard_bound(mut self, value: KirOperand, op: TokKind, bound: i128, base: TypeId, sp: Span, reject: u32) {
+    let limit = if (bound > (i64.MAX as i128)) unsafe { bitcast[i64](bound as u64) } else bound as i64;
+    self.guard_comparison(value, op, .ConstInt{ val = limit, ty = base }, sp, reject);
+}
+
+fn KirLower.guard_comparison(mut self, value: KirOperand, op: TokKind, rhs: KirOperand, sp: Span, reject: u32) {
+    let cond = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+    self.emit_assign(cond, .Binary{ op = op, lhs = value, rhs = rhs, ty = TY_BOOL }, sp);
+    let ok = self.new_block();
+    if (reject != AST_NONE) {
+        self.set_term(.Branch{ cond = .Copy{ place = cond }, true_bb = ok, false_bb = reject });
+        self.cur_bb = ok;
+        return;
+    }
+    let bad = self.new_block();
+    self.set_term(.Branch{ cond = .Copy{ place = cond }, true_bb = ok, false_bb = bad });
+    self.cur_bb = bad;
+    self.body.blocks[bad as usize].stmts.push(KirStmt{ span = sp, kind = .Panic{ kind = "invalid-argument", msg = null } });
+    self.set_term(.Unreachable);
+    self.cur_bb = ok;
+}
+
 fn cast_repr(types: TypeStore, syms: []Symbol, ty: TypeId) TypeId {
     let base = types.underlying(ty);
     if (base == TY_CHAR) { return TY_U32; }
@@ -2639,6 +2795,11 @@ fn KirLower.lower_simple_binary(
                 let dst = KirPlace.local(self.new_temp(ty), ty);
                 self.emit_assign(dst, .Binary{ op = op_list[idx], lhs = acc, rhs = rhs, ty = ty }, sp_list[idx]);
                 acc = .Copy{ place = dst };
+                // The outermost result is checked by lower_expr. A flattened
+                // chain must also validate each intermediate before reuse.
+                if (idx != 0 && types.items[ty as usize].kind == .Distinct) {
+                    self.guard_refinement(types, refinement_of(types, syms, ty), acc, sp_list[idx]);
+                }
             }
             return acc;
         }
@@ -2670,6 +2831,15 @@ fn KirLower.lower_expr(
         raw = fast;
     } else {
         raw = try self.lower_expr_raw(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, cur_eid);
+    }
+    // Inherited distinct operators can manufacture invalid values. Validate
+    // before assignment, passing, or any other observation, not on readback.
+    let op_expr = ast.exprs[cur_eid as usize];
+    if (op_expr.kind == .Binary || op_expr.kind == .Unary) {
+        let result_ty = raw.value_type();
+        if (types.items[result_ty as usize].kind == .Distinct) {
+            self.guard_refinement(types, refinement_of(types, syms, result_ty), raw, op_expr.span);
+        }
     }
     if ((cur_eid as usize) < expressions.len() && expressions[cur_eid as usize].unwrap_from != TY_NONE) {
         let e = ast.exprs[cur_eid as usize];
@@ -2727,6 +2897,21 @@ fn KirLower.lower_expr(
         } else {
             self.pending_out_inits.clear();
         }
+    }
+    let widened = expressions[eid as usize].widen_refinement;
+    if (widened != TY_NONE) {
+        // Snapshot once: a later operand may mutate the original place.
+        let sp = ast.exprs[eid as usize].span;
+        let dst = KirPlace.local(self.new_temp(widened), widened);
+        self.emit_assign(dst, .Use{ op = raw }, sp);
+        let original = refinement_of(types, syms, expressions[eid as usize].ty);
+        let target_b = refinement_of(types, syms, widened);
+        let sealed_widen = original.base != TY_NONE && original.base != TY_STR &&
+            (target_b.base == TY_NONE || target_b.includes(original));
+        if (!sealed_widen) {
+            self.guard_refinement(types, original.intersect(target_b), .Copy{ place = dst }, sp);
+        }
+        return .Copy{ place = dst };
     }
     return raw;
 }
@@ -3196,7 +3381,26 @@ fn KirLower.lower_binary_expr(
     }
     let tmp = self.new_temp(ty);
     let dst = KirPlace.local(tmp, ty);
-    self.emit_assign(dst, .Binary{ op = e.op, lhs = flhs, rhs = frhs, ty = ty }, e.span);
+    var op = e.op;
+    if (ty == TY_USIZE && op == .Plus) {
+        if let (.Copy(c) = flhs) {
+            if (c.place.base_kind == .Local && c.place.nproj == 0 && c.place.ty == TY_USIZE) {
+                let src = self.body.locals[c.place.base as usize];
+                if let (.ConstInt(k) = frhs) {
+                    let edge = OrderFact{ lhs = c.place.base, rhs = src.checked_index_for, gap = (src.index_slack as i64) + 1 };
+                    if let (rest = edge.advance(k.val)) {
+                        // Consume strict slack only on this fresh temporary.
+                        if (rest.rhs != LOCAL_NONE && rest.gap > 0) {
+                            op = .PlusPct;
+                            self.body.locals[tmp as usize].checked_index_for = rest.rhs;
+                            self.body.locals[tmp as usize].index_slack = (rest.gap - 1) as u32;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    self.emit_assign(dst, .Binary{ op = op, lhs = flhs, rhs = frhs, ty = ty }, e.span);
     return .Copy{ place = dst };
     fail KirLowerError{ span = e.span, message = "unsupported expression" };
 }
@@ -3728,12 +3932,28 @@ fn KirLower.lower_expr_other(
         }
         let idx_loc = self.new_temp(TY_USIZE);
         self.emit_assign(KirPlace.local(idx_loc, TY_USIZE), .Use{ op = idx_op }, e.span);
-        let len_loc = self.new_temp(TY_USIZE);
-        self.emit_assign(KirPlace.local(len_loc, TY_USIZE), .Len{ op = .Copy{ place = base_p } }, e.span);
-        self.body.blocks[self.cur_bb as usize].stmts.push(KirStmt{
-            span = e.span,
-            kind = .CheckBounds{ index = .Copy{ place = KirPlace.local(idx_loc, TY_USIZE) }, len = .Copy{ place = KirPlace.local(len_loc, TY_USIZE) } },
-        });
+        var proven = self.checked_slice_index(base_p, idx_op);
+        if (base_p.base_kind == .Local && base_p.nproj == 0 && arg_e.kind == .IntLit) {
+            let minimum = self.body.locals[base_p.base as usize].checked_min_len;
+            if (minimum != 0) {
+                if let (index = literal_u64(arg_e.name)) { proven = index < minimum; }
+            }
+        }
+        let indexed = types.items[base_p.ty as usize];
+        if (indexed.kind == .Array && indexed.b == 0) {
+            proven = match (idx_op) {
+                .Copy(c) => self.record_index_fits(types, syms, c.place, indexed.n),
+                _ => false,
+            };
+        }
+        if (!proven) {
+            let len_loc = self.new_temp(TY_USIZE);
+            self.emit_assign(KirPlace.local(len_loc, TY_USIZE), .Len{ op = .Copy{ place = base_p } }, e.span);
+            self.body.blocks[self.cur_bb as usize].stmts.push(KirStmt{
+                span = e.span,
+                kind = .CheckBounds{ index = .Copy{ place = KirPlace.local(idx_loc, TY_USIZE) }, len = .Copy{ place = KirPlace.local(len_loc, TY_USIZE) } },
+            });
+        }
         let proj_b: u32 = if (types.items[types.underlying(base_p.ty) as usize].kind == .Matrix) ty else 0;
         let elem_p = self.project(base_p, KirProj{ kind = .Index, a = idx_loc, b = proj_b }, ty);
         let out_lid = self.new_temp(ty);
@@ -3848,6 +4068,21 @@ fn KirLower.lower_expr_other(
             let val_op = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, e.a);
             return self.lower_simd_cast(mut types, insts.packed_vectors, val_op, src_u, dst_u, e.span);
         }
+        if (types.items[src_u as usize].kind == .Slice && types.items[dst_u as usize].kind == .Slice) {
+            let op = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, e.a);
+            let dst = KirPlace.local(self.new_temp(ty), ty);
+            self.emit_assign(dst, .Use{ op = op }, e.span);
+            let sb = expressions[eid as usize].cast_slice_bounds;
+            if (sb.base != TY_NONE) {
+                let len_tmp = KirPlace.local(self.new_temp(TY_USIZE), TY_USIZE);
+                self.emit_assign(len_tmp, .Len{ op = .Copy{ place = dst } }, e.span);
+                self.guard_refinement(types, sb, .Copy{ place = len_tmp }, e.span);
+            } else {
+                let minimum = types.items[dst_u as usize].n;
+                if (minimum != 0) { self.guard_slice_length(.Copy{ place = dst }, minimum, e.span); }
+            }
+            return .Copy{ place = dst };
+        }
         let same_repr = src_u == dst_u;
         let is_wide_conv = src_u == TY_I128 || src_u == TY_U128 || dst_u == TY_I128 || dst_u == TY_U128;
         let is_float_conv = (is_native_float(src_u) || is_native_float(dst_u)) &&
@@ -3880,6 +4115,13 @@ fn KirLower.lower_expr_other(
             self.body.locals[dst_lid as usize].name = "_lit_copy";
             let dst = KirPlace.local(dst_lid, ty);
             self.emit_assign(dst, .Use{ op = value }, e.span);
+            if (types.items[src_u as usize].kind == .Struct) {
+                let repr = KirPlace.local(dst_lid, src_u);
+                self.guard_record(types, record_rule_of(types, syms, source), repr, e.span);
+                if (source != ty) { self.guard_record(types, record_rule_of(types, syms, ty), repr, e.span); }
+            }
+            let bounds = refinement_of(types, syms, source).intersect(refinement_of(types, syms, ty));
+            self.guard_refinement(types, bounds, .Copy{ place = dst }, e.span);
             return .Move{ place = dst };
         }
         let dst = KirPlace.local(self.new_temp(ty), ty);
@@ -3894,6 +4136,7 @@ fn KirLower.lower_expr_other(
         }
         self.emit_assign(dst, .Cast{ val = value, src = cast_repr(types, syms, value.value_type()),
         dst = cast_repr(types, syms, ty), tags = tags }, e.span);
+        self.guard_refinement(types, refinement_of(types, syms, ty), .Copy{ place = dst }, e.span);
         return .Copy{ place = dst };
     }
     if (e.kind == .Paren) {
@@ -4602,6 +4845,69 @@ fn KirLower.lower_call_expr(
     ty: TypeId
 ) KirOperand ! KirLowerError {
     let e = ast.exprs[eid as usize];
+    if (expressions[eid as usize].refinement_check) {
+        let arg = ast.args[e.range.start as usize].expr;
+        let value = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, arg);
+        let dest = types.items[ty as usize].a;
+        let base = types.underlying(dest);
+        let candidate = KirPlace.local(self.new_temp(base), base);
+        self.emit_assign(candidate, .Use{ op = value }, e.span);
+        let result = KirPlace.local(self.new_temp(ty), ty);
+        let reject = self.new_block();
+        let join = self.new_block();
+        let sb = expressions[eid as usize].cast_slice_bounds;
+        if (sb.base != TY_NONE) {
+            let len_tmp = KirPlace.local(self.new_temp(TY_USIZE), TY_USIZE);
+            self.emit_assign(len_tmp, .Len{ op = .Copy{ place = candidate } }, e.span);
+            self.validate_refinement(types, sb, .Copy{ place = len_tmp }, e.span, reject);
+        } else {
+            self.validate_refinement(types, refinement_of(types, syms, dest), .Copy{ place = candidate }, e.span, reject);
+        }
+        self.validate_record(types, record_rule_of(types, syms, dest), candidate, e.span, reject);
+        self.emit_assign(result, .OptSome{ val = .Copy{ place = candidate }, ty = ty }, e.span);
+        self.set_term(.Goto{ target = join });
+        self.cur_bb = reject;
+        self.emit_assign(result, .OptNull{ ty = ty }, e.span);
+        self.set_term(.Goto{ target = join });
+        self.cur_bb = join;
+        return .Copy{ place = result };
+    }
+    if (expressions[eid as usize].refinement_edit) {
+        let arg = ast.args[e.range.start as usize].expr;
+        let target = try self.lower_lvalue(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, arg) ??
+            fail KirLowerError{ span = e.span, message = "missing edit destination" };
+        let bounds = refinement_of(types, syms, target.ty);
+        let rule = record_rule_of(types, syms, target.ty);
+        let draft = KirPlace.local(expressions[eid as usize].local_id, types.underlying(target.ty));
+        self.guard_refinement(types, bounds, .Copy{ place = target }, e.span);
+        self.emit_assign(draft, .Use{ op = .Copy{ place = target } }, e.span);
+        self.guard_record(types, rule, draft, e.span);
+        // Body cleanup (including defers) precedes validation. Transfers out
+        // of the block bypass the only write to the original place.
+        _ = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, e.b);
+        if (ty == TY_BOOL) {
+            if (!self.term_is_open()) { return .ConstBool{ val = false }; }
+            let result = KirPlace.local(self.new_temp(TY_BOOL), TY_BOOL);
+            let reject = self.new_block();
+            let join = self.new_block();
+            self.validate_refinement(types, bounds, .Copy{ place = draft }, e.span, reject);
+            self.validate_record(types, rule, draft, e.span, reject);
+            self.emit_assign(target, .Use{ op = .Copy{ place = draft } }, e.span);
+            self.emit_assign(result, .Use{ op = .ConstBool{ val = true } }, e.span);
+            self.set_term(.Goto{ target = join });
+            self.cur_bb = reject;
+            self.emit_assign(result, .Use{ op = .ConstBool{ val = false } }, e.span);
+            self.set_term(.Goto{ target = join });
+            self.cur_bb = join;
+            return .Copy{ place = result };
+        }
+        if (self.term_is_open()) {
+            self.validate_refinement(types, bounds, .Copy{ place = draft }, e.span, AST_NONE);
+            self.validate_record(types, rule, draft, e.span, AST_NONE);
+            self.emit_assign(target, .Use{ op = .Copy{ place = draft } }, e.span);
+        }
+        return .ConstInt{ val = 0, ty = TY_VOID };
+    }
     var csym_id = expressions[eid as usize].sym;
     if (csym_id != SYM_NONE && (csym_id as usize) < syms.len()) {
         let cs = syms[csym_id as usize];
@@ -4673,6 +4979,13 @@ fn KirLower.lower_call_expr(
             let rop = try self.lower_expr(ast, mut types, syms, fn_params, fn_param_modes, sym_fields, sym_variants, expressions, stmt_locals, mut insts, target.a);
             let dst = KirPlace.local(self.new_temp(TY_USIZE), TY_USIZE);
             self.emit_assign(dst, .Len{ op = rop }, e.span);
+            if (rk == .Slice) {
+                if let (.Copy(c) = rop) {
+                    if (c.place.base_kind == .Local && c.place.nproj == 0) {
+                        self.body.locals[dst.base as usize].length_group = self.body.locals[c.place.base as usize].length_group;
+                    }
+                }
+            }
             return .Copy{ place = dst };
         }
     }
@@ -4948,22 +5261,24 @@ fn KirLower.lower_call_expr(
                             break;
                         }
                     }
-                } else if (raw_t.name == "hash") {
-                    let howner = if (ru == TY_I8) "HashI8"
-                    else if (ru == TY_I16) "HashI16"
-                    else if (ru == TY_I32) "HashI32"
-                    else if (ru == TY_I64) "HashI64"
-                    else if (ru == TY_I128) "HashI128"
-                    else if (ru == TY_ISIZE) "HashIsize"
-                    else if (ru == TY_U8) "HashU8"
-                    else if (ru == TY_U16) "HashU16"
-                    else if (ru == TY_U32) "HashU32"
-                    else if (ru == TY_U64) "HashU64"
-                    else if (ru == TY_U128) "HashU128"
-                    else if (ru == TY_USIZE) "HashUsize"
-                    else if (ru == TY_BOOL) "HashBool"
-                    else if (ru == TY_CHAR) "HashChar"
-                    else if (ru == TY_STR) "HashStr"
+                }
+                let hash_ru = if (recv_is_distinct && syms[types.items[recv_ty as usize].a as usize].transparent_refinement) types.underlying(recv_ty) else ru;
+                if (csym_id == SYM_NONE && raw_t.name == "hash") {
+                    let howner = if (hash_ru == TY_I8) "HashI8"
+                    else if (hash_ru == TY_I16) "HashI16"
+                    else if (hash_ru == TY_I32) "HashI32"
+                    else if (hash_ru == TY_I64) "HashI64"
+                    else if (hash_ru == TY_I128) "HashI128"
+                    else if (hash_ru == TY_ISIZE) "HashIsize"
+                    else if (hash_ru == TY_U8) "HashU8"
+                    else if (hash_ru == TY_U16) "HashU16"
+                    else if (hash_ru == TY_U32) "HashU32"
+                    else if (hash_ru == TY_U64) "HashU64"
+                    else if (hash_ru == TY_U128) "HashU128"
+                    else if (hash_ru == TY_USIZE) "HashUsize"
+                    else if (hash_ru == TY_BOOL) "HashBool"
+                    else if (hash_ru == TY_CHAR) "HashChar"
+                    else if (hash_ru == TY_STR) "HashStr"
                     else "";
                     if (howner.byte_len() > 0) {
                         for (s in syms) {
@@ -4973,26 +5288,26 @@ fn KirLower.lower_call_expr(
                             }
                         }
                     }
-                } else if ((raw_t.name == "encode" || raw_t.name == "decode") && e.range.len == 1) {
-                    let eowner = if (ru == TY_I8) "EncI8"
-                    else if (ru == TY_I16) "EncI16"
-                    else if (ru == TY_I32) "EncI32"
-                    else if (ru == TY_I64) "EncI64"
-                    else if (ru == TY_I128) "EncI128"
-                    else if (ru == TY_ISIZE) "EncIsize"
-                    else if (ru == TY_U8) "EncU8"
-                    else if (ru == TY_U16) "EncU16"
-                    else if (ru == TY_U32) "EncU32"
-                    else if (ru == TY_U64) "EncU64"
-                    else if (ru == TY_U128) "EncU128"
-                    else if (ru == TY_USIZE) "EncUsize"
-                    else if (ru == TY_F16) "EncF16"
-                    else if (ru == TY_BF16) "EncBf16"
-                    else if (ru == TY_F32) "EncF32"
-                    else if (ru == TY_F64) "EncF64"
-                    else if (ru == TY_BOOL) "EncBool"
-                    else if (ru == TY_CHAR) "EncChar"
-                    else if (ru == TY_STR) "EncStr"
+                } else if (csym_id == SYM_NONE && (raw_t.name == "encode" || raw_t.name == "decode") && e.range.len == 1) {
+                    let eowner = if (hash_ru == TY_I8) "EncI8"
+                    else if (hash_ru == TY_I16) "EncI16"
+                    else if (hash_ru == TY_I32) "EncI32"
+                    else if (hash_ru == TY_I64) "EncI64"
+                    else if (hash_ru == TY_I128) "EncI128"
+                    else if (hash_ru == TY_ISIZE) "EncIsize"
+                    else if (hash_ru == TY_U8) "EncU8"
+                    else if (hash_ru == TY_U16) "EncU16"
+                    else if (hash_ru == TY_U32) "EncU32"
+                    else if (hash_ru == TY_U64) "EncU64"
+                    else if (hash_ru == TY_U128) "EncU128"
+                    else if (hash_ru == TY_USIZE) "EncUsize"
+                    else if (hash_ru == TY_F16) "EncF16"
+                    else if (hash_ru == TY_BF16) "EncBf16"
+                    else if (hash_ru == TY_F32) "EncF32"
+                    else if (hash_ru == TY_F64) "EncF64"
+                    else if (hash_ru == TY_BOOL) "EncBool"
+                    else if (hash_ru == TY_CHAR) "EncChar"
+                    else if (hash_ru == TY_STR) "EncStr"
                     else "";
                     if (eowner.byte_len() > 0) {
                         for (s in syms) {

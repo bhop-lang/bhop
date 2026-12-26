@@ -40,6 +40,7 @@ make bhopc-ng                Alias for make compiler
 make test                    Run driver and incremental-build tests
 make test-driver PATTERN=... Run matching driver cases
 make test-build PATTERN=...  Run matching incremental-build scenarios
+make refinement-conformance  Check refinement conformance tests at opt 1 and 3
 make conformance PATTERN=... Run conformance tests against build/bhopc
 make lean                    Build the Lean proofs and oracle
 make bench-build BENCH=...   Build benchmark binaries into BENCH_DIR
@@ -112,6 +113,11 @@ test-driver: bootstrap
 
 test-build: bootstrap
 	$(PYTHON) tests/build/run.py --jobs $(JOBS) --pattern "$(PATTERN)" $(TEST_ARGS)
+
+.PHONY: refinement-conformance
+refinement-conformance: compiler
+	$(PYTHON) tests/run.py --compiler ./build/bhopc$(EXE) --opt 1 --jobs $(JOBS) tests/conformance/03-types/refinements
+	$(PYTHON) tests/run.py --compiler ./build/bhopc$(EXE) --opt 3 --jobs $(JOBS) tests/conformance/03-types/refinements
 
 ifeq ($(OS),Windows_NT)
 conformance: compiler
