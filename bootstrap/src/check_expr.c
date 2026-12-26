@@ -407,6 +407,13 @@ Path resolve_path(Checker *k, NodeId e)
             note_use(c, k->ast, e, md);
             return (Path){ P_DECL, md, t };
         }
+        if (strcmp(sym(k, n->b), "check") == 0) {
+            DeclId rd = bp.id;
+            if (!rd && type_kind(c, t) == TY_DISTINCT)
+                rd = type_decl(c, t);
+            if (rd && decl_get(c, rd)->is_refinement)
+                return (Path){ P_BUILTIN, BI_REFINE_CHECK, rd };
+        }
         {
             /* `T.clone(x)`, `T.eq(a, b)`, `T.cmp(a, b)` of a type that has
              * them built in (8.5), called through the type. */
@@ -477,7 +484,7 @@ void check_var_access(Checker *k, NodeId use, DeclId d)
     if ((decl_get(k->c, d)->kind == DK_VAR || decl_get(k->c, d)->kind == DK_TASK_LOCAL) && k->pure)
         kerr(k, use, "impure-operation", "pure and hermetic code cannot access the module-level var `%s`",
              sym(k, decl_get(k->c, d)->name));
-    if (decl_get(k->c, d)->kind == DK_VAR && k->unsafe_depth == 0 && k->fn)
+    if ((decl_get(k->c, d)->kind == DK_VAR || (decl_get(k->c, d)->attrs & DA_EXTERN)) && k->unsafe_depth == 0 && k->fn)
         kerr(k, use, "unsafe-required", "access to the module-level var `%s` requires `unsafe`",
              sym(k, decl_get(k->c, d)->name));
 }
@@ -1356,8 +1363,53 @@ static bool coerce_base(Checker *k, NodeId e, TypeId got, TypeId want)
         ok = unify(k, g->a, w->a);
     else if (w->kind == TY_SLICE && !(w->flags & TYF_MUT) && (se = std_seq_elem(c, got, NULL)))
         ok = unify(k, se, w->a);    /* a List or StringBuilder, borrowed (3.10) */
-    else if (w->kind == TY_SLICE && g->kind == TY_SLICE && (g->flags & TYF_MUT) && !(w->flags & TYF_MUT))
-        ok = unify(k, g->a, w->a);
+    else if (w->kind == TY_SLICE && g->kind == TY_SLICE
+             && (!(w->flags & TYF_MUT) || (g->flags & TYF_MUT))
+             && g->n >= w->n && unify(k, g->a, w->a))
+        ok = true;
+    else if (w->kind == TY_SLICE && g->kind == TY_SLICE
+             && !(w->flags & TYF_MUT) && !(g->flags & TYF_MUT)
+             && w->n > g->n && unify(k, g->a, w->a) && e) {
+        NodeId ue = ast_unparen(k->ast, e);
+        if (k->t->res[ue].kind == RES_LOCAL) {
+            IntegerInterval decl_iv = ii_domain(c, TY_USIZE);
+            if (g->n > 0) decl_iv.lo = (__int128)g->n;
+            IntegerInterval kl = known_length(k, k->t->res[ue].id, decl_iv);
+            if (kl.lo >= (__int128)w->n)
+                ok = true;
+        }
+    }
+    else if (type_is_transparent_refinement(c, got)
+             && (want == type_refinement_base(c, got)
+                 || (type_is_transparent_refinement(c, want)
+                     && ii_includes(type_refinement(c, want), type_refinement(c, got)))))
+        ok = true;
+    else if (type_is_transparent_refinement(c, want) && e) {
+        IntegerInterval want_iv = type_refinement(c, want);
+        NodeId ue = ast_unparen(k->ast, e);
+        if (k->t->res[ue].kind == RES_LOCAL) {
+            uint32_t li = k->t->res[ue].id;
+            if (want_iv.base == TY_STR && type_refinement_base(c, got) == TY_STR) {
+                IntegerInterval decl_iv = ii_domain(c, TY_USIZE);
+                if (type_refinement(c, got).base == TY_STR) {
+                    decl_iv = type_refinement(c, got);
+                    decl_iv.base = TY_USIZE;
+                }
+                want_iv.base = TY_USIZE;
+                IntegerInterval kl = known_length(k, li, decl_iv);
+                if (ii_includes(want_iv, kl))
+                    ok = true;
+            } else if (want_iv.base != TY_NONE && want_iv.base != TY_STR
+                       && type_refinement_base(c, got) == want_iv.base) {
+                IntegerInterval decl_iv = type_is_transparent_refinement(c, got)
+                    ? type_refinement(c, got)
+                    : ii_domain(c, want_iv.base);
+                IntegerInterval kb = known_bounds(k, li, decl_iv);
+                if (ii_includes(want_iv, kb))
+                    ok = true;
+            }
+        }
+    }
     else if (w->kind == TY_BORROW && g->kind == TY_BORROW && (g->flags & TYF_MUT) && !(w->flags & TYF_MUT))
         ok = unify(k, g->a, w->a);
     else if (w->kind == TY_VIEW && g->kind == TY_VIEW && (g->flags & TYF_MUT) && !(w->flags & TYF_MUT))
@@ -1912,6 +1964,8 @@ static bool lexical_access(Checker *k, NodeId e, uint32_t id, bool writing)
             continue;
         if (!loan.is_mut && !writing)
             continue;
+        if (loan.field && k->lexical_field && loan.field != k->lexical_field)
+            continue;
         if (local->lexical_ref)
             kerr(k, e, "lexical-borrow-conflict",
                  "`%s` is suspended by a reborrow until the reborrow's block ends",
@@ -2158,8 +2212,10 @@ static bool check_inits(Checker *k, NodeId lit, ListId inits, uint32_t first, ui
             /* A call (4.4) runs at each literal: no constant. */
             if (field_default_is_call(c, first + f))
                 *calls = true;
-            else
+            else {
+                k->t->flags[lit] |= NFL_CONST | NFL_BAD;
                 ok = false;
+            }
         }
     }
     return ok;
@@ -3023,6 +3079,16 @@ static TypeId binary_node(Checker *k, NodeId e, TypeId lt, TypeId expected)
         return r;
     }
     bool lv = type_kind(c, lt) == TY_VAR, rv = type_kind(c, rt) == TY_VAR;
+    if (type_is_transparent_refinement(c, lt)) {
+        TypeId b = type_refinement_base(c, lt);
+        record_coerce(k, n->a, lt, b);
+        lt = b;
+    }
+    if (type_is_transparent_refinement(c, rt)) {
+        TypeId b = type_refinement_base(c, rt);
+        record_coerce(k, n->b, rt, b);
+        rt = b;
+    }
     if ((op == BOP_EQ || op == BOP_NE) && !unify(k, lt, rt)) {
         /* `?T == T` and `T == ?T`: the `T` converts to `?T` (5.4). */
         if (type_kind(c, lt) == TY_OPTIONAL && coerce_to(k, n->b, rt, lt))
@@ -3145,6 +3211,12 @@ static TypeId binary_node(Checker *k, NodeId e, TypeId lt, TypeId expected)
         TypeId hint = shorthand_type(k, expected);
         if (type_is_integer(hint))
             unify(k, result, hint);
+    }
+    if (shift && lv && var_class(k, lt) == VC_INT) {
+        TypeId hint = shorthand_type(k, expected);
+        if (type_is_integer(hint))
+            unify(k, result, hint);
+        return result;
     }
     /* This is a value, rather than an untyped constant expression (2.7,
      * 8.2). Finish its numeric type here, before an enclosing operator or
@@ -3500,10 +3572,18 @@ static bool cast_valid(Checker *k, TypeId from, TypeId to)
     Compiler *c = k->c;
     if (from == to)
         return true;
+    if (type_kind(c, from) == TY_SLICE && type_kind(c, to) == TY_SLICE
+        && (!(type_get(c, to)->flags & TYF_MUT) || (type_get(c, from)->flags & TYF_MUT))
+        && unify(k, type_elem(c, from), type_elem(c, to)))
+        return true;
     if (type_kind(c, from) == TY_DISTINCT && decl_get(c, type_decl(c, from))->base == to)
         return true;
     if (type_kind(c, to) == TY_DISTINCT && decl_get(c, type_decl(c, to))->base == from)
         return true;
+    if (type_is_transparent_refinement(c, from))
+        return cast_valid(k, type_refinement_base(c, from), to);
+    if (type_is_transparent_refinement(c, to))
+        return cast_valid(k, from, type_refinement_base(c, to));
     /* T converts to `distinct T` also while T is still being inferred,
      * as `List.from(a) as L` or `List.new() as L` is (5.6). */
     if (type_kind(c, to) == TY_DISTINCT && type_mentions_var(c, from)
@@ -3567,6 +3647,23 @@ static TypeId check_cast(Checker *k, NodeId e)
             k->t->flags[e] |= NFL_CONST | NFL_BAD;
             return to;
         }
+        {
+            IntegerInterval iv = type_refinement(c, to);
+            if (iv.base != TY_NONE && !ii_contains_exact(iv, k->t->exact[n->a])) {
+                if (!k->fn) {
+                    kerr(k, e, "constant-does-not-fit", "constant does not satisfy refinement of `%s`", type_name(c, to));
+                    k->t->flags[e] |= NFL_CONST | NFL_BAD;
+                    return to;
+                }
+                /* Inside a function body: do not fold an invalid refinement cast;
+                 * lower it with a runtime guard so it panics with invalid-argument. */
+                set_type(k, n->a, type_underlying(c, to));
+                k->t->konst[n->a] = v;
+                k->t->flags[n->a] |= NFL_DONE;
+                k->t->res[e] = (Res){ RES_DECL, type_decl(c, to), 0 };
+                return to;
+            }
+        }
         const_done(k, e, v);
         return to;
     }
@@ -3589,6 +3686,13 @@ static TypeId check_cast(Checker *k, NodeId e)
         k->t->flags[e] |= NFL_CONST | NFL_BAD;
     else if (is_const(k, n->a))
         mark_const(k, e);
+    {
+        DeclId rd = refinement_type_decl(c, k->file, n->b);
+        if (!rd && type_kind(c, to) == TY_DISTINCT && decl_get(c, type_decl(c, to))->is_refinement)
+            rd = type_decl(c, to);
+        if (rd)
+            k->t->res[e] = (Res){ RES_DECL, rd, 0 };
+    }
     return to;
 }
 
@@ -3894,6 +3998,11 @@ static TypeId field_access(Checker *k, NodeId e, TypeId bt)
     if (bt == TY_ERROR || !type_decidable(k, n->a, bt))
         return bad(k, e);
     /* A distinct type's lanes and parts are reached through `as` (3.3). */
+    TypeId rec_refine_ty = 0;
+    if (type_kind(c, bt) == TY_DISTINCT && type_record_rules(c, bt).len > 0) {
+        rec_refine_ty = bt;
+        bt = type_underlying(c, bt);
+    }
     TypeKind bk = type_kind(c, bt);
     if (bk == TY_VECTOR || bk == TY_COMPLEX)
         return simd_member(k, e, bt);
@@ -3935,6 +4044,12 @@ static TypeId field_access(Checker *k, NodeId e, TypeId bt)
         if (!f->pub && !file_in_module(c, k->file, mod)) {
             kerr(k, e, "private-field", "the field `%s` is private", sym(k, n->b));
             return bad(k, e);
+        }
+        if (rec_refine_ty && ((k->t->flags[e] & NFL_WRITE) || k->in_mut_arg)
+            && type_record_rule_uses_field(c, rec_refine_ty, n->b)) {
+            kerr(k, e, "invalid-refinement",
+                 "cannot directly mutate constrained field `%s` of refined record `%s`; use `edit`",
+                 sym(k, n->b), tname(k, rec_refine_ty));
         }
         k->t->res[e] = (Res){ RES_FIELD, i, 0 };
         note_member_use(c, k->ast, e, f->deprecated, ofile, f->item, f->name);
@@ -4029,7 +4144,11 @@ static TypeId check_member(Checker *k, NodeId e, TypeId expected)
     if (base.kind == P_LOCAL && k->body->locals.items[base.id].is_param
         && type_is_lexical_struct(c, k->body->locals.items[base.id].type))
         k->lexical_receiver = x;
+    Sym saved_field = k->lexical_field;
+    if (base.kind == P_LOCAL)
+        k->lexical_field = ast_node(k->ast, spine.items[spine.len - 1])->b;
     TypeId t = check_expr(k, x, TY_NONE);
+    k->lexical_field = saved_field;
     k->lexical_receiver = saved_receiver;
     while (spine.len) {
         NodeId m = spine.items[--spine.len];
@@ -4079,6 +4198,10 @@ void check_index_expr(Checker *k, NodeId i)
     TypeId t = find_type(k, check_expr(k, i, TY_USIZE));
     if (t == TY_ERROR || t == TY_NEVER)
         return;
+    if (type_is_transparent_refinement(k->c, t) && type_refinement_base(k->c, t) == TY_USIZE) {
+        record_coerce(k, i, t, TY_USIZE);
+        return;
+    }
     if (!unify(k, t, TY_USIZE)) {
         if (var_class(k, t) == VC_FLOAT)
             kerr(k, i, "float-constant-to-integer", "an index must be `usize`");
@@ -4229,6 +4352,32 @@ static void check_arg0(Checker *k, NodeId a, TypeId pt, ParamMode mode, bool str
     const Node *an = ast_node(k->ast, a);
     if (mode != PM_MOVE)
         note_value_use(k, an->kind == N_MUT_ARG ? an->a : a, MU_BORROW);
+    bool want_out = mode == PM_OUT;
+    bool is_out_arg = an->kind == N_MUT_ARG && (an->flags & NF_OUT) != 0;
+    if (want_out || is_out_arg) {
+        NodeId inner = an->kind == N_MUT_ARG ? an->a : a;
+        if (want_out && !is_out_arg) {
+            kerr(k, a, "missing-out-marker", "an `out` parameter needs `out` at the call site");
+            check_expect(k, inner, pt);
+            set_type(k, a, pt);
+            return;
+        }
+        if (!want_out && is_out_arg) {
+            kerr(k, a, "unexpected-out-marker", "this parameter is not `out`");
+            check_expect(k, inner, pt);
+            set_type(k, a, pt);
+            return;
+        }
+        if (k->contract)
+            kerr(k, a, "contract-side-effect", "the expression of an `assert` has no side effects: no `out` arguments");
+        TypeId g = find_type(k, check_expr(k, inner, pt));
+        if (g != TY_ERROR && g != TY_NEVER && !unify(k, g, find_type(k, pt)))
+            kerr(k, inner, "type-mismatch", "expected `%s`, found `%s`", tname(k, pt), tname(k, g));
+        if (g != TY_ERROR && place_status(k, inner, NULL) != PS_MUTABLE)
+            kerr(k, a, immutable_slug(k, inner, "mut-of-immutable"), "`out` argument requires a mutable place");
+        set_type(k, a, pt);
+        return;
+    }
     bool want_mut = mode == PM_MUT || type_grants_mut(c, pt);
     /* A decorator forwards a parameter of a mutable-view type with the
      * marker its parameter takes (4.8). */
@@ -4502,6 +4651,8 @@ static void check_arg0(Checker *k, NodeId a, TypeId pt, ParamMode mode, bool str
              * parameter (3.7), its result a type argument inferred. */
             if (coerce_to(k, a, t, pt))
                 return;
+        } else if (is_untyped(k, a) && type_kind(c, pk) == TY_OPTIONAL && coerce_optional(k, a, t, pt)) {
+            return;
         } else if (unify(k, t, pt)) {
             return;
         }
@@ -4613,6 +4764,20 @@ static void call_effects(Checker *k, NodeId e, DeclId d)
         kerr(k, e, "unsafe-required", "calling the C function `%s` requires `unsafe`", sym(k, dp->name));
     else if ((fflags & NF_UNSAFE) && k->unsafe_depth == 0)
         kerr(k, e, "unsafe-required", "calling the unsafe function `%s` requires `unsafe`", sym(k, dp->name));
+    else if (dp->target_features != 0 && k->unsafe_depth == 0) {
+        uint64_t caller_tf = k->fn ? decl_get(c, k->fn)->target_features : 0;
+        if ((dp->target_features & ~caller_tf) != 0)
+            kerr(k, e, "unsafe-required", "calling `@target_feature` function `%s` requires `unsafe` or matching `@target_feature`",
+                 sym(k, dp->name));
+    }
+    if (dp->attrs & DA_INLINE_ALWAYS) {
+        if (k->fn == d) {
+            dp->inline_always_recursive = true;
+            kerr(k, e, "inline-always-unsatisfied", "recursive `@inline(always)` function `%s` cannot be inlined", sym(k, dp->name));
+        } else if (dp->inline_always_recursive) {
+            kerr(k, e, "inline-always-unsatisfied", "recursive `@inline(always)` function `%s` cannot be inlined", sym(k, dp->name));
+        }
+    }
 }
 
 /* A call e of function d (0 for a function an interface provides to a
@@ -5014,11 +5179,20 @@ TypeId check_call_to(Checker *k, NodeId e, const CallTo *ct)
         }
     }
     /* Give arguments their parameter context and bind unresolved
-     * variables before the caller can supply any result context. */
+     * variables before the caller can supply any result context.
+     * Defer bare integer literals whose parameter is an unconstrained type
+     * variable until concrete arguments have constrained it. */
+    uint32_t deferred_ints[32];
+    uint32_t n_deferred_ints = 0;
     for (uint32_t i = 0; i < na; i++) {
         NodeId a = ast_list(k->ast, n->b)[i];
         ParamMode mode = type_fn_param_mode(c, sig, i + off);
         TypeId pt = type_fn_param(c, sig, i + off);
+        if (ct->infer && mode == PM_BORROW && type_kind(c, find_type(k, pt)) == TY_VAR
+            && ast_node(k->ast, ast_unparen(k->ast, a))->kind == N_INT_LIT && n_deferred_ints < 32) {
+            deferred_ints[n_deferred_ints++] = i;
+            continue;
+        }
         if (type_kind(c, pt) == TY_BORROW) {
             const Node *an = ast_node(k->ast, a);
             bool explicit_borrow = an->kind == N_UNARY && (an->op == UOP_LEXICAL_MUT || an->op == UOP_LEXICAL_REF);
@@ -5073,6 +5247,18 @@ TypeId check_call_to(Checker *k, NodeId e, const CallTo *ct)
         }
         if (mode == PM_MOVE)
             note_move(k, a, false);
+    }
+    for (uint32_t di = 0; di < n_deferred_ints; di++) {
+        uint32_t i = deferred_ints[di];
+        NodeId a = ast_list(k->ast, n->b)[i];
+        ParamMode mode = type_fn_param_mode(c, sig, i + off);
+        TypeId pt = type_fn_param(c, sig, i + off);
+        bool infer = ct->infer && type_has_var(k, pt);
+        if (ct->infer && !infer)
+            pt = zonk(k, pt, 0);
+        check_arg(k, a, pt, mode, infer,
+                  ct->d && decl_get(c, ct->d)->kind == DK_FN && i + off < decl_get(c, ct->d)->count
+                      ? decl_param(c, ct->d, i + off)->type : 0);
     }
     if (ct->infer) {
         const Decl *d = decl_get(c, ct->d);
@@ -5238,6 +5424,11 @@ static TypeId check_table_method(Checker *k, NodeId e, NodeId callee, TypeId bt,
     Compiler *c = k->c;
     const Node *n = ast_node(k->ast, e);
     const Node *cn = ast_node(k->ast, callee);
+    if (type_is_transparent_refinement(c, bt)) {
+        TypeId b = type_refinement_base(c, bt);
+        record_coerce(k, cn->a, bt, b);
+        bt = b;
+    }
     const char *m = sym(k, cn->b);
     k->t->res[callee] = (Res){ RES_BUILTIN_METHOD, bs->bm, 0 };
     if (targs_at) {
@@ -5523,6 +5714,11 @@ static TypeId check_method_on(Checker *k, NodeId e, NodeId callee, TypeId raw, T
     Compiler *c = k->c;
     const Node *n = ast_node(k->ast, e);
     const Node *cn = ast_node(k->ast, callee);
+    if (type_is_transparent_refinement(c, bt)) {
+        TypeId b = type_refinement_base(c, bt);
+        record_coerce(k, cn->a, bt, b);
+        bt = b;
+    }
     {
         {
             BuiltinSig bs;
@@ -5534,6 +5730,38 @@ static TypeId check_method_on(Checker *k, NodeId e, NodeId callee, TypeId raw, T
             TypeId r = check_ptr_method(k, e, callee, bt, targs_at);
             if (!r)
                 r = check_to_array(k, e, callee, bt, targs_at, expected);
+            if (!r && type_kind(c, type_underlying(c, bt)) == TY_VECTOR
+                && strcmp(sym(k, cn->b), "store") == 0) {
+                uint32_t na = ast_list_len(k->ast, n->b);
+                const uint32_t *args = ast_list(k->ast, n->b);
+                TypeId u = type_underlying(c, bt);
+                TypeId lane = type_elem(c, u);
+                if (na != 2) {
+                    kerr(k, e, "type-mismatch", "`store` takes 2 arguments");
+                    return bad_call(k, e);
+                }
+                if (ast_node(k->ast, args[0])->kind != N_MUT_ARG) {
+                    kerr(k, args[0], "missing-mut-marker", "`store` requires `mut` on its slice argument");
+                    check_expr(k, args[0], TY_NONE);
+                } else {
+                    NodeId inner = ast_node(k->ast, args[0])->a;
+                    bool saved_mut = k->in_mut_arg;
+                    k->in_mut_arg = true;
+                    TypeId st = find_type(k, check_expr(k, inner, type_slice(c, lane, true)));
+                    k->in_mut_arg = saved_mut;
+                    if (st != TY_ERROR && type_kind(c, st) == TY_SLICE
+                        && !(type_get(c, st)->flags & TYF_MUT)
+                        && ast_node(k->ast, inner)->kind == N_INDEX) {
+                        st = type_slice(c, type_elem(c, st), true);
+                        set_type(k, inner, st);
+                    }
+                    if (st != TY_ERROR && !coerce_to(k, inner, st, type_slice(c, lane, true)))
+                        report_mismatch(k, inner, st, type_slice(c, lane, true), "type-mismatch");
+                }
+                check_expect(k, args[1], TY_USIZE);
+                k->t->res[callee] = (Res){ RES_BUILTIN_METHOD, BM_VEC_STORE, 0 };
+                return set_type(k, e, TY_VOID);
+            }
             if (r)
                 return r;
         }
@@ -5836,7 +6064,8 @@ static TypeId check_index_call(Checker *k, NodeId e, TypeId expected)
             return check_value_method(k, e, cn->a, callee, expected);
         break;
     case P_BUILTIN:
-        if (p.id == BI_TAKE || p.id == BI_REPLACE || p.id == BI_SWAP || p.id == BI_SHARE || p.id == BI_UNSHARE) {
+        if (p.id == BI_TAKE || p.id == BI_REPLACE || p.id == BI_SWAP || p.id == BI_SHARE || p.id == BI_UNSHARE
+            || p.id == BI_VOLATILE_LOAD || p.id == BI_VOLATILE_STORE) {
             /* They take their type from their first argument (5.10). */
             kerr(k, callee, "type-argument-count", "this builtin takes its type from its first argument, and no "
                  "type argument is written for it (5.10)");
@@ -5988,12 +6217,100 @@ static TypeId check_call(Checker *k, NodeId e, TypeId expected)
     return t;
 }
 
+static TypeId check_refine_check(Checker *k, NodeId e, DeclId rd)
+{
+    Compiler *c = k->c;
+    const Node *n = ast_node(k->ast, e);
+    Decl *dp = decl_get(c, rd);
+    uint32_t na = ast_list_len(k->ast, n->b);
+    if (na != 1 || n->c) {
+        for (uint32_t i = 0; i < na; i++) {
+            NodeId a = ast_list(k->ast, n->b)[i];
+            check_expr(k, ast_node(k->ast, a)->kind == N_MUT_ARG ? ast_node(k->ast, a)->a : a, TY_NONE);
+        }
+        kerr(k, e, "type-mismatch", "refinement `check` requires one base value");
+        return bad(k, e);
+    }
+    NodeId arg = ast_list(k->ast, n->b)[0];
+    if (ast_node(k->ast, arg)->kind == N_MUT_ARG) {
+        kerr(k, arg, "type-mismatch", "refinement `check` requires a by-value argument");
+        return bad(k, e);
+    }
+    TypeId base = type_kind(c, dp->type) == TY_SLICE
+        ? type_slice(c, type_elem(c, dp->type), (type_get(c, dp->type)->flags & TYF_MUT) != 0)
+        : type_underlying(c, dp->type);
+    check_expect(k, arg, base);
+    k->t->res[n->a] = (Res){ RES_BUILTIN, BI_REFINE_CHECK, rd };
+    return set_type(k, e, type_optional(c, dp->type));
+}
+
+static TypeId check_refine_edit(Checker *k, NodeId e, bool recoverable)
+{
+    Compiler *c = k->c;
+    const Node *n = ast_node(k->ast, e);
+    const Node *blk = ast_node(k->ast, n->c);
+    uint32_t na = ast_list_len(k->ast, n->b);
+    uint32_t np = ast_list_len(k->ast, blk->a);
+    if (na != 1 || np != 1) {
+        kerr(k, e, "invalid-edit", "`edit` requires one `mut` refined place and one `do (mut draft)` parameter");
+        k->t->res[n->c] = (Res){ RES_CLOSURE, UINT32_MAX, 0 };
+        return bad(k, e);
+    }
+    NodeId arg = ast_list(k->ast, n->b)[0];
+    const Node *an = ast_node(k->ast, arg);
+    NodeId dp_node = ast_list(k->ast, blk->a)[0];
+    const Node *dp = ast_node(k->ast, dp_node);
+    Sym dname = dp->a ? dp->a : (dp->b && ast_node(k->ast, dp->b)->kind == N_NAME ? ast_node(k->ast, dp->b)->a : 0);
+    if (an->kind != N_MUT_ARG || !(dp->flags & NF_MUT) || !dname) {
+        kerr(k, e, "invalid-edit", "`edit` requires `edit(mut target) do (mut draft) { ... }`");
+        k->t->res[n->c] = (Res){ RES_CLOSURE, UINT32_MAX, 0 };
+        return bad(k, e);
+    }
+    bool saved_mut = k->in_mut_arg;
+    k->in_mut_arg = true;
+    TypeId ty = find_type(k, check_expr(k, an->a, TY_NONE));
+    k->in_mut_arg = saved_mut;
+    if (ty == TY_ERROR) {
+        k->t->res[n->c] = (Res){ RES_CLOSURE, UINT32_MAX, 0 };
+        return bad(k, e);
+    }
+    if (type_kind(c, ty) != TY_DISTINCT || !decl_get(c, type_decl(c, ty))->is_refinement) {
+        kerr(k, an->a, "invalid-edit", "`edit` target must be a refined integer or struct place");
+        k->t->res[n->c] = (Res){ RES_CLOSURE, UINT32_MAX, 0 };
+        return bad(k, e);
+    }
+    if (place_status(k, an->a, NULL) != PS_MUTABLE) {
+        kerr(k, an->a, "assign-to-immutable", "cannot edit an immutable place");
+    }
+    TypeId draft_ty = type_underlying(c, ty);
+    scope_open(k);
+    uint32_t draft_id = add_local(k, dname, draft_ty, dp_node, LK_VALUE, true);
+    declare(k, dname, draft_id, dp_node);
+    k->t->res[dp_node] = (Res){ RES_LOCAL, draft_id, 0 };
+    k->t->type[dp_node] = draft_ty;
+    check_block(k, blk->b, false);
+    scope_close(k);
+    k->t->res[n->a] = (Res){ RES_BUILTIN, recoverable ? BI_REFINE_TRY_EDIT : BI_REFINE_EDIT, type_decl(c, ty) };
+    k->t->res[e] = (Res){ RES_LOCAL, draft_id, 0 };
+    k->t->res[n->c] = (Res){ RES_CLOSURE, UINT32_MAX, 0 };
+    return set_type(k, e, recoverable ? TY_BOOL : TY_VOID);
+}
+
 static TypeId check_call_(Checker *k, NodeId e, TypeId expected)
 {
     Compiler *c = k->c;
     const Node *n = ast_node(k->ast, e);
     const Node *cn = ast_node(k->ast, n->a);
     k->priv_at = 0;
+    if (n->c && cn->kind == N_NAME) {
+        const char *nm = sym(k, cn->a);
+        uint32_t dummy_l;
+        if ((!strcmp(nm, "edit") || !strcmp(nm, "try_edit")) && !lookup_local(k, cn->a, &dummy_l)) {
+            NameRef nr = lookup_file_name(c, k->file, cn->a);
+            if (nr.kind == NK_NONE)
+                return check_refine_edit(k, e, nm[0] == 't');
+        }
+    }
     if (is_simd_constructor(k, n->a)) {
         TypeId t = resolve_local_type(k, n->a);
         if (t == TY_ERROR) {
@@ -6018,6 +6335,8 @@ static TypeId check_call_(Checker *k, NodeId e, TypeId expected)
             }
             return bad(k, e);
         case P_BUILTIN:
+            if (p.id == BI_REFINE_CHECK)
+                return check_refine_check(k, e, (DeclId)p.type);
             if (p.id == BI_VEC_FROM_ARRAY || p.id == BI_VEC_LOAD || p.id == BI_VEC_STORE
                 || p.id == BI_VEC_ZIP_LO || p.id == BI_VEC_ZIP_HI
                 || p.id == BI_VEC_SQRT || p.id == BI_VEC_ABS || p.id == BI_VEC_FLOOR
@@ -6096,9 +6415,9 @@ static TypeId join_arms(Checker *k, const NodeId *br, uint32_t nb)
         if (!bt || bt == TY_ERROR) {
             err = true;
         } else if ((int)i < gi) {
-            if (!unify(k, bt, t))
+            if (!unify(k, bt, t) && !coerce_optional(k, br[i], bt, t))
                 pre = err = true;
-        } else if (!unify(k, t, bt)) {
+        } else if (!unify(k, t, bt) && !coerce_optional(k, br[i], bt, t)) {
             kerr(k, br[i], "branch-type-mismatch", "the branches have types `%s` and `%s`", tname(k, t),
                  tname(k, bt));
             err = true;
@@ -6265,6 +6584,10 @@ static TypeId join_if_chain(Checker *k, NodeId e, const NodeId *br, uint32_t na)
             t = bt;
         } else if (unify(k, bt, t)) {
             t = find_type(k, bt);
+        } else if (coerce_optional(k, br[i], bt, t)) {
+            /* t stays ?U */
+        } else if (coerce_optional(k, br[i + 1], t, bt)) {
+            t = bt;
         } else {
             kerr(k, at, "branch-type-mismatch", "the branches have types `%s` and `%s`", tname(k, bt),
                  tname(k, t));
@@ -6760,6 +7083,8 @@ void check_fail(Checker *k, NodeId s)
         kerr(k, n->a, "type-mismatch", "this expression has no value");
         return;
     }
+    if (type_kind(k->c, fe) == TY_OPTIONAL && coerce_optional(k, n->a, got, fe))
+        return;
     error_conv(k, s, got, fe);
 }
 

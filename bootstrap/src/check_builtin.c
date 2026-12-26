@@ -318,6 +318,7 @@ TypeId check_ptr_builtin(Checker *k, NodeId e, Builtin b, TypeId targ)
         t = zonk(k, t, 0);      /* an inferred array length, as in `[N]u8` */
         uint64_t fs, fa, ts, ta;
         if (type_class(c, t) != TC_PLAIN || type_class(c, targ) != TC_PLAIN
+            || (type_kind(c, targ) == TY_DISTINCT && decl_get(c, type_decl(c, targ))->is_refinement)
             || !type_layout(c, t, &fs, &fa) || !type_layout(c, targ, &ts, &ta)) {
             kerr(k, e, "type-mismatch", "`bitcast` converts between plain types, not `%s` and `%s`",
                  tname(k, t), tname(k, targ));
@@ -817,6 +818,200 @@ TypeId check_builtin_call(Checker *k, NodeId e, Builtin b, TypeId expected)
         set_type(k, e, TY_USIZE);
         const_done(k, e, cv_int(false, b == BI_SIZEOF ? size : align));
         return TY_USIZE;
+    }
+    case BI_OFFSETOF: {
+        if (na != 2) {
+            kerr(k, e, "argument-count", "`offsetof` takes a type and a field name");
+            return bad(k, e);
+        }
+        TypeId t = resolve_local_type(k, args[0]);
+        const Node *fn = ast_node(k->ast, args[1]);
+        if (t == TY_ERROR)
+            return bad(k, e);
+        if (fn->kind != N_NAME || fn->flags) {
+            kerr(k, args[1], "type-mismatch", "`offsetof` second argument must be a field name");
+            return bad(k, e);
+        }
+        TypeId u = type_underlying(c, t);
+        TypeKind uk = type_kind(c, u);
+        if (uk != TY_STRUCT && uk != TY_UNION) {
+            kerr(k, args[0], "type-mismatch", "`offsetof` requires a struct or union type");
+            return bad(k, e);
+        }
+        if (type_is_open(c, u)) {
+            set_type(k, e, TY_USIZE);
+            k->t->flags[e] |= NFL_CONST | NFL_BAD | NFL_TYPED;
+            return TY_USIZE;
+        }
+        DeclId d = type_decl(c, u);
+        const Decl *dp = decl_get(c, d);
+        uint32_t fi = UINT32_MAX;
+        for (uint32_t i = 0; i < dp->count; i++) {
+            if (decl_field(c, d, i)->name == fn->a) { fi = i; break; }
+        }
+        if (fi == UINT32_MAX) {
+            kerr(k, args[1], "unknown-member", "`%s` has no field `%s`", tname(k, t), sym(k, fn->a));
+            return bad(k, e);
+        }
+        uint64_t off = 0;
+        if (uk == TY_STRUCT && !type_struct_field_offset(c, u, fi, &off, NULL)) {
+            kerr(k, e, "type-mismatch", "`%s` has no layout", tname(k, t));
+            return bad(k, e);
+        }
+        set_type(k, e, TY_USIZE);
+        const_done(k, e, cv_int(false, off));
+        return TY_USIZE;
+    }
+    case BI_DISPATCH: {
+        k->t->res[n->a] = (Res){ RES_BUILTIN, BI_DISPATCH, 0 };
+        if (na < 4) {
+            for (uint32_t i = 0; i < na; i++)
+                check_expr(k, ast_node(k->ast, args[i])->kind == N_MUT_ARG ? ast_node(k->ast, args[i])->a : args[i], TY_NONE);
+            kerr(k, e, "type-mismatch", "`dispatch` requires encoder, kernel, groups, and workgroup arguments");
+            return bad(k, e);
+        }
+        /* 1. Encoder argument (mut enc) with `encode_dispatch` method. */
+        const Node *en = ast_node(k->ast, args[0]);
+        bool enc_mut = en->kind == N_MUT_ARG && !(en->flags & NF_OUT);
+        NodeId enc_inner = enc_mut ? en->a : args[0];
+        if (!enc_mut)
+            kerr(k, args[0], "missing-mut-marker", "`dispatch` encoder must be passed with `mut`");
+        TypeId enc_t = find_type(k, check_expr(k, enc_inner, TY_NONE));
+        TypeId enc_sig = 0;
+        DeclId enc_m = 0;
+        TypeId bind_ty = TY_ERROR;
+        if (enc_t != TY_ERROR) {
+            enc_m = method_n(k, enc_t, "encode_dispatch", 6, args[0], args[0], &enc_sig);
+            if (!enc_m) {
+                kerr(k, args[0], "unknown-member", "`%s` has no method `encode_dispatch`", tname(k, enc_t));
+            } else {
+                TypeId bufs_sl = type_fn_param(c, enc_sig, 2);
+                if (type_kind(c, bufs_sl) == TY_SLICE)
+                    bind_ty = type_elem(c, bufs_sl);
+            }
+        }
+        /* 2. Target kernel function. */
+        TypeId kt = find_type(k, check_expr(k, args[1], TY_NONE));
+        Res kr = k->t->res[args[1]];
+        DeclId kd = (kr.kind == RES_DECL && decl_get(c, kr.id)->kind == DK_FN) ? kr.id : 0;
+        const Decl *kdp = kd ? decl_get(c, kd) : NULL;
+        bool is_kern = kdp && (ast_node(file_ast(c, kdp->file), kdp->node)->flags & NF_KERNEL) != 0;
+        if (kt != TY_ERROR && !is_kern)
+            kerr(k, args[1], "type-mismatch", "`dispatch` target must be a `kernel fn`");
+        /* 3. Groups and workgroup (`[3]u32`). */
+        TypeId u32x3 = type_array(c, TY_U32, 3);
+        check_expect(k, args[2], u32x3);
+        check_expect(k, args[3], u32x3);
+        if (!is_kern) {
+            for (uint32_t i = 4; i < na; i++)
+                check_expr(k, ast_node(k->ast, args[i])->kind == N_MUT_ARG ? ast_node(k->ast, args[i])->a : args[i], TY_NONE);
+            return set_type(k, e, TY_VOID);
+        }
+        uint32_t kargs = na - 4;
+        if (kargs != kdp->count) {
+            kerr(k, e, "type-mismatch", "`dispatch` expected %u kernel argument%s, got %u",
+                 kdp->count, kdp->count == 1 ? "" : "s", kargs);
+            for (uint32_t i = 4; i < na; i++)
+                check_expr(k, ast_node(k->ast, args[i])->kind == N_MUT_ARG ? ast_node(k->ast, args[i])->a : args[i], TY_NONE);
+            return set_type(k, e, TY_VOID);
+        }
+        uint32_t mut_locals[64];
+        uint32_t n_mut_locals = 0;
+        for (uint32_t pi = 0; pi < kdp->count; pi++) {
+            const Param *kp_p = decl_param(c, kd, pi);
+            NodeId an = args[4 + pi];
+            const Node *anode = ast_node(k->ast, an);
+            bool has_mut = anode->kind == N_MUT_ARG && !(anode->flags & NF_OUT);
+            NodeId inner = has_mut ? anode->a : an;
+            TypeId pty = kp_p->type;
+            if (type_kind(c, pty) == TY_SLICE) {
+                bool want_mut = (type_get(c, pty)->flags & TYF_MUT) != 0;
+                if (want_mut && !has_mut)
+                    kerr(k, an, "missing-mut-marker", "mutable kernel buffer parameter requires `mut`");
+                else if (!want_mut && has_mut)
+                    kerr(k, an, "unexpected-mut-marker", "read-only kernel buffer parameter does not take `mut`");
+                TypeId at = find_type(k, check_expr(k, inner, TY_NONE));
+                if (at != TY_ERROR) {
+                    if (want_mut && has_mut) {
+                        if (place_status(k, inner, NULL) != PS_MUTABLE)
+                            kerr(k, an, immutable_slug(k, inner, "mut-of-immutable"), "mutable kernel buffer requires a mutable place");
+                        Res ar = k->t->res[inner];
+                        if (ar.kind == RES_LOCAL) {
+                            for (uint32_t mi = 0; mi < n_mut_locals; mi++) {
+                                if (mut_locals[mi] == ar.id) {
+                                    kerr(k, an, "overlapping-arguments", "mutable kernel buffer passed more than once");
+                                    break;
+                                }
+                            }
+                            if (n_mut_locals < 64) mut_locals[n_mut_locals++] = ar.id;
+                        }
+                    }
+                    TypeId expected_elem = type_elem(c, pty);
+                    bool elem_ok = (bind_ty != TY_ERROR && type_underlying(c, at) == type_underlying(c, bind_ty));
+                    if (!elem_ok && type_kind(c, at) == TY_STRUCT) {
+                        const Decl *adp = decl_get(c, type_decl(c, at));
+                        if (adp->generic && decl_get(c, adp->generic)->ntparams >= 1 && adp->targs[0] == expected_elem)
+                            elem_ok = true;
+                        TypeId bsig = 0;
+                        Res saved_r = k->t->res[an];
+                        if (!method_n(k, at, "bind", 1, an, an, &bsig))
+                            kerr(k, an, "unknown-member", "`%s` has no method `bind`", tname(k, at));
+                        k->t->res[an] = saved_r;
+                    }
+                    if (!elem_ok)
+                        kerr(k, an, "type-mismatch", "buffer element type does not match `%s`", tname(k, pty));
+                }
+            } else {
+                if (has_mut)
+                    kerr(k, an, "unexpected-mut-marker", "scalar kernel parameter does not take `mut`");
+                check_expect(k, inner, pty);
+            }
+        }
+        return set_type(k, e, TY_VOID);
+    }
+    case BI_VOLATILE_LOAD: case BI_VOLATILE_STORE: {
+        bool is_store = b == BI_VOLATILE_STORE;
+        const char *vname = is_store ? "volatile_store" : "volatile_load";
+        uint32_t want_n = is_store ? 2 : 1;
+        k->t->res[n->a] = (Res){ RES_BUILTIN, b, 0 };
+        if (na != want_n) {
+            for (uint32_t i = 0; i < na; i++)
+                check_expr(k, args[i], TY_NONE);
+            kerr(k, e, "argument-count", "`%s` takes %u argument%s", vname, want_n, want_n == 1 ? "" : "s");
+            return bad(k, e);
+        }
+        if (k->unsafe_depth == 0)
+            kerr(k, e, "unsafe-required", "`%s` requires `unsafe`", vname);
+        TypeId pt = find_type(k, check_expr(k, args[0], TY_NONE));
+        if (pt == TY_ERROR) {
+            if (is_store) check_expr(k, args[1], TY_NONE);
+            return bad(k, e);
+        }
+        if (type_kind(c, pt) != TY_PTR) {
+            kerr(k, args[0], "type-mismatch", "`%s` requires a raw pointer, found `%s`", vname, tname(k, pt));
+            if (is_store) check_expr(k, args[1], TY_NONE);
+            return bad(k, e);
+        }
+        if (is_store && (type_get(c, pt)->flags & TYF_CONST)) {
+            kerr(k, args[0], "type-mismatch", "`volatile_store` requires a mutable raw pointer `*T`");
+            check_expr(k, args[1], TY_NONE);
+            return bad(k, e);
+        }
+        TypeId et = type_elem(c, pt);
+        TypeId eu = type_underlying(c, et);
+        bool ok_scalar = (type_is_integer(eu) && eu != TY_I128 && eu != TY_U128)
+                         || eu == TY_BOOL || eu == TY_CHAR || eu == TY_F32 || eu == TY_F64
+                         || type_kind(c, eu) == TY_PTR;
+        if (!ok_scalar || (!is_store && type_kind(c, et) == TY_DISTINCT && decl_get(c, type_decl(c, et))->is_refinement)) {
+            kerr(k, args[0], "type-mismatch", "`%s` only supports scalar types up to 64 bits, found `%s`", vname, tname(k, et));
+            if (is_store) check_expr(k, args[1], TY_NONE);
+            return bad(k, e);
+        }
+        if (is_store) {
+            check_expect(k, args[1], et);
+            return set_type(k, e, TY_VOID);
+        }
+        return set_type(k, e, et);
     }
     case BI_ARRAY_FROM_OPTIONAL: {
         if (na != 1) {

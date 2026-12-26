@@ -1923,6 +1923,12 @@ static bool sat(Compiler *c, uint32_t file, TypeId t, TypeId iface, int depth)
 {
     if (depth > 64 || t == TY_ERROR || iface == TY_ERROR)
         return true;
+    if (type_is_transparent_refinement(c, t)) {
+        const Type *it = type_get(c, iface);
+        if ((it->flags & TYF_PRED) && it->n == PI_DECODE)
+            return false;
+        t = type_refinement_base(c, t);
+    }
     Program *p = c->prog;
     uint32_t mod = file == FILE_ANY ? 0xFFFFFFFFu : file == FILE_NONE ? 0xFFFFFFFEu : p->files.items[file].module;
     TypeId kv[4] = { type_constarg(c, TY_U32, mod), type_constarg(c, TY_U32, p->open_owner), t, iface };

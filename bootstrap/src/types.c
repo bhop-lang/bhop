@@ -185,9 +185,14 @@ TypeId type_array(Compiler *c, TypeId elem, uint64_t len)
     return type_intern(c, (Type){ .kind = TY_ARRAY, .a = elem, .n = len }, NULL, 0);
 }
 
+TypeId type_slice_min(Compiler *c, TypeId elem, bool mut, uint64_t min_len)
+{
+    return type_intern(c, (Type){ .kind = TY_SLICE, .flags = mut ? TYF_MUT : 0, .a = elem, .n = min_len }, NULL, 0);
+}
+
 TypeId type_slice(Compiler *c, TypeId elem, bool mut)
 {
-    return type_intern(c, (Type){ .kind = TY_SLICE, .flags = mut ? TYF_MUT : 0, .a = elem }, NULL, 0);
+    return type_slice_min(c, elem, mut, 0);
 }
 
 TypeId type_view(Compiler *c, TypeId elem, uint64_t rank, bool mut)
@@ -966,7 +971,11 @@ static bool c_compat_rec(const Compiler *c, TypeId t)
     switch (ty->kind) {
     case TY_BOOL: case TY_I8: case TY_I16: case TY_I32: case TY_I64: case TY_ISIZE:
     case TY_U8: case TY_U16: case TY_U32: case TY_U64: case TY_USIZE: case TY_F32: case TY_F64:
-    case TY_PTR: case TY_CSTR: case TY_EXTFN:
+    case TY_CSTR: case TY_EXTFN:
+        return true;
+    case TY_PTR:
+        if (type_kind(c, ty->a) == TY_DISTINCT && c->prog->decls.items[ty->a ? type_decl(c, ty->a) : 0].is_refinement)
+            return false;
         return true;
     case TY_OPTIONAL: {
         TypeKind k = type_kind(c, ty->a);
@@ -2114,7 +2123,7 @@ static void name_into(Compiler *c, CharBuf *b, TypeId t, int depth, unsigned mod
             if (i)
                 put(c, b, ", ");
             ParamMode m = type_fn_param_mode(c, t, i);
-            put(c, b, m == PM_MUT ? "mut " : m == PM_MOVE ? "move " : "");
+            put(c, b, m == PM_MUT ? "mut " : m == PM_MOVE ? "move " : m == PM_OUT ? "out " : "");
             name_into(c, b, type_fn_param(c, t, i), depth + 1, mode);
         }
         put(c, b, ")");

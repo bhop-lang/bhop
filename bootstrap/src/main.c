@@ -27,9 +27,6 @@
 
 #include "bundle.h"
 #include "cgen.h"
-#include "lir.h"
-#include "dwarf_emit.h"
-#include "native.h"
 #include "kernel_target.h"
 #include "check.h"
 #include "compiler.h"
@@ -63,9 +60,9 @@ static const char usage[] =
     "                   [--lto | --lto-incremental] [--kernel-target=<target[:ver,...]>]\n"
     "                   [--cache=<dir|auto>] [--build-log=<file>] [<c-options>]\n"
     "       bhopc run [<path>] [--bin <name>] [--manifest <file>] [--opt=<level>]\n"
-    "                 [--backend=c|native] [-- <args>...]\n"
+    "                 [--backend=c] [-- <args>...]\n"
     "       bhopc test [<dir>] [--filter <substr>] [--manifest <file>] [--opt=<level>] [--watch]\n"
-    "                  [--backend=c|native]\n"
+    "                  [--backend=c]\n"
     "       bhopc fetch [<manifest>]\n"
     "       bhopc fmt [<path>...] [--check] [--diff]\n"
     "       bhopc init [<dir>] [--lib] [--dry-run] [--force]\n"
@@ -115,17 +112,11 @@ typedef struct Options {
     /* Undocumented, for debugging the compiler; not part of any contract. */
     bool dump_ast;          /* check: print the syntax trees */
     bool dump_kir;          /* check, build: print the KIR of every body */
-    bool dump_lir;          /* check, build: print the LIR of every function */
-    bool dump_lir_opt;      /* build: print the LIR after lir_opt_program */
-    bool lir_stats;         /* build: print LIR optimization statistics to stderr */
-    bool native_backend;    /* build: native emitter (default on supported targets) */
-    bool backend_explicit;  /* build: --backend=c|native or --emit-obj was passed */
     const TargetSpec *target; /* build: --target=<arch>-<os> (default host) */
     TargetSpec resolved_target; /* storage for target with --target-cpu applied */
     const char *target_cpu; /* build: --target-cpu=<cpu> (default target baseline) */
     bool target_cpu_explicit; /* true if --target-cpu was given on CLI */
-    const char *emit_obj;   /* build: --emit-obj <path> (emit native .o only, skip linking) */
-    KernelTargetSet kernel_targets; /* build: --kernel-target=ptx:sm_80,sm_89 (repeatable) */
+    KernelTargetSet kernel_targets; /* build: --kernel-target=cpu */
     const char *emit_c;     /* build: also write the generated C here */
     /* Project manifest (`bhop.manifest`) options. */
     bool select_lib;        /* --lib: select library target or check dir as library */
@@ -222,19 +213,10 @@ static Options parse_args(int argc, char **argv)
             o.dump_ast = true;
         else if (strcmp(a, "--dump-kir") == 0)
             o.dump_kir = true;
-        else if (strcmp(a, "--dump-lir") == 0)
-            o.dump_lir = true;
-        else if (strcmp(a, "--dump-lir-opt") == 0)
-            o.dump_lir_opt = true;
-        else if (strcmp(a, "--lir-stats") == 0)
-            o.lir_stats = true;
-        else if (strcmp(a, "--backend=native") == 0 && o.build) {
-            o.native_backend = true;
-            o.backend_explicit = true;
-        } else if (strcmp(a, "--backend=c") == 0 && o.build) {
-            o.native_backend = false;
-            o.backend_explicit = true;
-        }
+        else if (strcmp(a, "--backend=native") == 0 && o.build)
+            usage_error("bootstrap compiler supports --backend=c only; use the self-hosted compiler for --backend=native", NULL);
+        else if (strcmp(a, "--backend=c") == 0 && o.build)
+            (void)0;
         else if (strncmp(a, "--target=", 9) == 0 && o.build) {
             const TargetSpec *t = target_find(a + 9);
             if (!t)
@@ -248,11 +230,8 @@ static Options parse_args(int argc, char **argv)
             o.target_cpu = cpu;
             o.target_cpu_explicit = true;
         }
-        else if (strcmp(a, "--emit-obj") == 0 && o.build && i + 1 < argc && !o.emit_obj) {
-            o.emit_obj = argv[++i];
-            o.native_backend = true;
-            o.backend_explicit = true;
-        }
+        else if (strcmp(a, "--emit-obj") == 0 && o.build)
+            usage_error("bootstrap compiler supports --backend=c only; use the self-hosted compiler for --emit-obj", NULL);
         else if (strcmp(a, "--emit-lib=static") == 0 && o.build)
             o.emit_lib = EMIT_STATIC_LIB;
         else if (strcmp(a, "--emit-lib=shared") == 0 && o.build)
@@ -719,7 +698,7 @@ static bool cc_unopt_one(Compiler *c, const Options *o, const char *dir, const c
     FILE *f = platform_open_write(probe);
     if (!f)
         return false;
-    fputs("#if !defined(__GNUC__) || defined(__clang__)\n#error not gcc\n#endif\n", f);
+    fputs("#if !defined(__GNUC__) && !defined(__clang__)\n#error no per-fn unopt\n#endif\n", f);
     if (fclose(f) != 0)
         return false;
     vec_push(&c->arena, temps, probe);
@@ -1916,8 +1895,6 @@ static bool emit_c_header(Compiler *c, const char *path)
     return true;
 }
 
-static int compile_native(Compiler *c, KirProgram *kp, const Options *o);
-
 /* Keeps `@export` and user `--keep-symbol`/`keep-symbol` symbols alive under
  * `-dead_strip` / `--gc-sections`, and emits whole-archive flags for `lib-whole`. */
 static void push_linker_controls(Compiler *c, const Options *o, TargetOs os, CStrs *args)
@@ -2989,7 +2966,7 @@ static int run(Compiler *c, const Options *o)
     KernelPlan top_kplan;
     if (!collect_manifest_kernels(c, o, &top_kplan))
         return 2;
-    if (o->cache_dir && !o->emit_c && !o->native_backend && !kernel_plan_needs_device(&top_kplan)) {
+    if (o->cache_dir && !o->emit_c && !kernel_plan_needs_device(&top_kplan)) {
         IncrTu *tus = NULL;
         uint32_t ntus = 0;
         bool c_exports = false;
@@ -3009,246 +2986,10 @@ static int run(Compiler *c, const Options *o)
             return status == 0 && c->unimplemented ? 2 : status;
         }
     }
-    if (o->native_backend) {
-        int status = compile_native(c, kp, o);
-        if (status == 0 && c->unimplemented)
-            status = 2;
-        return status;
-    }
     int status = compile_c(c, kp, o);
     if (status == 0 && c->unimplemented)
         status = 2;
     return status;
-}
-
-static int compile_native(Compiler *c, KirProgram *kp, const Options *o)
-{
-    const TargetSpec *tgt = o->target ? o->target : target_host();
-    const ObjWriter *writer = native_obj_writer(tgt->obj_fmt);
-    if (!writer) {
-        tool_fail("native-backend", "no object file writer for target '%s'", tgt->name);
-        return 2;
-    }
-    const ArchBackend *arch = native_arch_backend(tgt);
-    if (!arch) {
-        tool_fail("native-backend", "no native code emitter for target architecture '%s'",
-                  target_arch_name(tgt->arch));
-        return 2;
-    }
-
-    /* Emit device kernels (PTX/MSL/ANE) before kir_opt_program mutates KIR
-     * bodies for host native lowering. */
-    char dir[4096] = { 0 };
-    char *kernel_c = NULL;
-    char *runtime = NULL;
-    const char *rt_input = NULL;
-    if (!o->emit_obj && target_is_host(tgt)) {
-        runtime = find_runtime(c);
-        if (tgt->os != BHOP_OS_WINDOWS)
-            rt_input = find_prebuilt_runtime_archive(c, o);
-        if (!runtime && !rt_input) {
-            tool_fail("cannot-read", "native backend requires prebuilt libbhop_rt.a or runtime sources");
-            return 2;
-        }
-        if (runtime) {
-            KernelPlan kplan;
-            if (!collect_manifest_kernels(c, o, &kplan))
-                return 2;
-            if (kernel_plan_needs_device(&kplan)) {
-                if (!platform_build_temp_dir(o->output, dir, sizeof dir)) {
-                    tool_fail("cannot-write", "cannot create temporary directory: %s", strerror(errno));
-                    return 2;
-                }
-                kernel_c = path_in(c, dir, "kernels_table.c", 0);
-                FILE *kf = platform_open_write(kernel_c);
-                if (!kf) {
-                    tool_fail("cannot-write", "cannot write kernel table %s", kernel_c);
-                    platform_remove_entry(dir);
-                    return 2;
-                }
-                bool ok = kernel_emit_table_c(c, kp, &kplan, kf);
-                fclose(kf);
-                if (!ok) {
-                    platform_unlink_file(kernel_c);
-                    platform_remove_entry(dir);
-                    return 2;
-                }
-            }
-        }
-    }
-
-    kir_opt_program(c, kp);
-
-    LirProgram *lp = lir_lower_program(c, kp, tgt);
-    if (!lp) {
-        if (kernel_c) { platform_unlink_file(kernel_c); platform_remove_entry(dir); }
-        tool_fail("native-backend", "failed to lower program to LIR");
-        return 2;
-    }
-    if (o->dump_lir)
-        lir_dump(lp, stdout);
-
-    LirOptStats lir_stats = { 0 };
-    if (o->opt > 0)
-        lir_opt_program(&c->arena, lp, &lir_stats);
-    if (tgt->arch == TARGET_ARCH_X86_64 && o->opt == 3)
-        x86_64_vectorize_scans(&c->arena, lp);
-    if (o->dump_lir_opt)
-        lir_dump(lp, stdout);
-    if (o->lir_stats)
-        lir_opt_stats_dump(&lir_stats, stderr);
-
-    NativeObj obj = { 0 };
-    if (!arch->emit_program(c, tgt, lp, &obj)) {
-        if (kernel_c) { platform_unlink_file(kernel_c); platform_remove_entry(dir); }
-        tool_fail("native-backend", "failed to emit %s machine code", arch->name);
-        return 2;
-    }
-    native_apply_debug_syms(lp, &obj);
-
-    if (o->emit_obj) {
-        if (!writer->write_obj(tgt, &obj, o->emit_obj)) {
-            tool_fail("cannot-write", "cannot write %s object %s", writer->name, o->emit_obj);
-            return 2;
-        }
-        return 0;
-    }
-
-    if (!target_is_host(tgt)) {
-        tool_fail("native-backend",
-                  "cannot link non-host target '%s' directly; pass --emit-obj <file.o> and link with a target toolchain",
-                  tgt->name);
-        return 2;
-    }
-
-    if (!dir[0]) {
-        if (!platform_build_temp_dir(o->output, dir, sizeof dir)) {
-            tool_fail("cannot-write", "cannot create temporary directory: %s", strerror(errno));
-            return 2;
-        }
-    }
-    char *obj_path = path_in(c, dir, "program.o", 0);
-    char *log = path_in(c, dir, "ld.log", 0);
-    if (!writer->write_obj(tgt, &obj, obj_path)) {
-        tool_fail("cannot-write", "cannot write %s object %s", writer->name, obj_path);
-        return 2;
-    }
-
-    CStrs temps = { 0 };
-    CStrs objects = { 0 };
-    CStrs extra_libs = { 0 };
-    vec_push(&c->arena, &temps, obj_path);
-    vec_push(&c->arena, &temps, log);
-    if (kernel_c)
-        vec_push(&c->arena, &temps, kernel_c);
-
-    if (!stage_runtime_archive(c, dir, &temps, &rt_input))
-        return 2;
-    if (runtime) {
-        char inc[4200];
-        snprintf(inc, sizeof inc, "-I%s", runtime);
-        const char *maps[4];
-        source_prefix_maps(c, dir, runtime, maps);
-        if (!rt_input) {
-            char *rt_c = path_in(c, runtime, runtime_source(tgt->os), 0);
-            char *rt_o = path_in(c, dir, "runtime.o", 0);
-            if (o->emit_lib != EMIT_EXE) {
-                CStrs rflags = { 0 };
-                vec_push(&c->arena, &rflags, "-DBHOP_RT_NO_MAIN");
-                if (compile_c_source_flags(c, o, log, maps, inc, rt_c, &rflags, rt_o, &temps, &objects, NULL))
-                    return 2;
-            } else {
-                if (compile_c_source(c, o, log, maps, inc, rt_c, rt_o, &temps, &objects, NULL))
-                    return 2;
-            }
-        }
-        if (compile_shims(c, o, dir, log, maps, inc, &temps, &objects, &extra_libs, NULL,
-                          std_uses_prebuilt_shims(c, rt_input)))
-            return 2;
-        if (kernel_c) {
-            if (compile_c_source(c, o, log, maps, inc, kernel_c, path_in(c, dir, "kernels_table.o", 0),
-                                 &temps, &objects, NULL))
-                return 2;
-        }
-    }
-
-    if (o->emit_header && !emit_c_header(c, o->emit_header))
-        return 2;
-
-    if (o->emit_lib == EMIT_STATIC_LIB) {
-        platform_unlink_file(o->output);
-        CStrs aargs = { 0 };
-        vec_push(&c->arena, &aargs, target_host()->os == BHOP_OS_WINDOWS ? "llvm-ar" : "ar");
-        vec_push(&c->arena, &aargs, "rcs");
-        vec_push(&c->arena, &aargs, (char *)o->output);
-        vec_push(&c->arena, &aargs, obj_path);
-        for (uint32_t i = 0; i < objects.len; i++)
-            vec_push(&c->arena, &aargs, objects.items[i]);
-        vec_push(&c->arena, &aargs, NULL);
-        int ar_rc = run_command(aargs.items, log);
-        if (ar_rc != 0) {
-            cc_failed(ar_rc, "archiving native static library", o->output, log);
-            return 2;
-        }
-        for (uint32_t i = 0; i < temps.len; i++)
-            platform_unlink_file(temps.items[i]);
-        platform_remove_entry(dir);
-        return 0;
-    }
-
-    CStrs args = { 0 };
-    cc_words(c, &args);
-    if (tgt->os == BHOP_OS_WINDOWS)
-        vec_push(&c->arena, &args, "-Wl,/debug");
-    if (o->emit_lib == EMIT_SHARED_LIB) {
-        vec_push(&c->arena, &args, "-shared");
-#ifdef __APPLE__
-        const char *slash = strrchr(o->output, '/');
-        const char *base = slash ? slash + 1 : o->output;
-        size_t in_len = strlen(base) + 28;
-        char *iname = arena_alloc(&c->arena, in_len);
-        snprintf(iname, in_len, "-Wl,-install_name,@rpath/%s", base);
-        vec_push(&c->arena, &args, iname);
-#endif
-    }
-    if (o->sanitize)
-        vec_push(&c->arena, &args, o->sanitize == 2 ? "-fsanitize=undefined,thread" : "-fsanitize=undefined,address");
-    vec_push(&c->arena, &args, obj_path);
-    for (uint32_t i = 0; i < objects.len; i++)
-        vec_push(&c->arena, &args, objects.items[i]);
-    if (rt_input)
-        vec_push(&c->arena, &args, (char *)rt_input);
-    vec_push(&c->arena, &args, "-o");
-    vec_push(&c->arena, &args, (char *)o->output);
-    push_all(c, &args, o->libs, o->nlibs);
-    for (uint32_t i = 0; i < extra_libs.len; i++)
-        vec_push(&c->arena, &args, extra_libs.items[i]);
-    runtime_link_flags(c, tgt->os, &args);
-#ifdef __APPLE__
-    if (tgt->os == BHOP_OS_MACOS && o->emit_lib == EMIT_EXE)
-        vec_push(&c->arena, &args, BHOP_DARWIN_MAIN_STACK_FLAG);
-#endif
-    push_linker_controls(c, o, tgt->os, &args);
-    if (kernel_c) {
-        vec_push(&c->arena, &args, tgt->os == BHOP_OS_WINDOWS ? "-Wl,/include:bhop_kernel_table"
-                                 : tgt->os == BHOP_OS_MACOS   ? "-Wl,-u,_bhop_kernel_table"
-                                                              : "-Wl,-u,bhop_kernel_table");
-    }
-    link_identity_flags(c, &args);
-    link_debug_flags(c, dir, &args);
-    vec_push(&c->arena, &args, NULL);
-
-    int r = run_linker(c, o, &args, dir, log);
-    if (r != 0) {
-        cc_failed(r, "linking native object", obj_path, log);
-        return 2;
-    }
-    if (finish_debug(o, dir, log) != 0)
-        return 2;
-    for (uint32_t i = 0; i < temps.len; i++)
-        platform_unlink_file(temps.items[i]);
-    platform_remove_entry(dir);
-    return 0;
 }
 
 /* The root module's name in symbols (test-contract 1, "Debugging and
@@ -3311,15 +3052,8 @@ static int run_single_target(Options o, const DepRoot *dep_roots, uint32_t ndep_
         auto_cache = heap_strndup(def, strlen(def));
         o.cache_dir = auto_cache;
     }
-    if (o.build && !o.backend_explicit) {
-        const TargetSpec *tgt = o.target ? o.target : target_host();
-        if (native_arch_backend(tgt) && native_obj_writer(tgt->obj_fmt) &&
-            !o.emit_c && !o.cache_dir && o.lto == LTO_OFF && !o.sanitize && o.opt != OPT_DEBUG)
-            o.native_backend = true;
-    }
-    /* The C driver compiles for the host. Native object builds may target
-     * another ABI, including when evaluating sizeof during type checking. */
-    const TargetSpec *layout_target = o.build && !o.native_backend ? target_host() : o.target;
+    /* The C-only bootstrap driver compiles for the host. */
+    const TargetSpec *layout_target = o.build ? target_host() : o.target;
     c.empty_record_size = layout_target->empty_record_size;
     c.ms_record_layout = layout_target->os == BHOP_OS_WINDOWS;
     c.json_diagnostics = o.json;
@@ -3347,7 +3081,7 @@ static int run_single_target(Options o, const DepRoot *dep_roots, uint32_t ndep_
         IncrOptions io = {
             .cache_dir = o.cache_dir, .log_path = o.log_path, .command = o.command,
             .path = o.path, .output = o.output, .runtime = runtime,
-            .build = o.build, .native_backend = o.native_backend, .json = o.json, .sanitize = o.sanitize, .opt = o.opt, .lto = o.lto,
+            .build = o.build, .json = o.json, .sanitize = o.sanitize, .opt = o.opt, .lto = o.lto,
             .csrcs = o.csrcs, .ncsrcs = o.ncsrcs, .nlibs = o.nlibs, .libs = o.libs,
             .memo_ok = !o.stop_after_parse && !o.dump_ast && !o.dump_kir && !o.emit_c,
         };
@@ -3509,7 +3243,7 @@ static int print_command_help(const char *cmd, char *prog)
         printf("usage: bhopc build [<path>] [-o <executable>] [--lib] [--bin <name>]\n"
                "                   [--manifest <file>] [--diagnostics=json|xcode]\n"
                "                   [--sanitize | --sanitize=thread] [--opt=<level>]\n"
-               "                   [--backend=c|native] [--target=<arch>-<os>] [--target-cpu=<cpu>]\n"
+               "                   [--backend=c] [--target=<arch>-<os>] [--target-cpu=<cpu>]\n"
                "                   [--lto | --lto-incremental] [--kernel-target=<target[:ver,...]>]\n"
                "                   [--cache=<dir|auto>] [--build-log=<file>] [<c-options>]\n"
                "  Compile and link a BunnyHopper program or library (level: 1, 2, 3, or debug).\n");
@@ -3517,13 +3251,13 @@ static int print_command_help(const char *cmd, char *prog)
     }
     if (strcmp(cmd, "run") == 0) {
         printf("usage: bhopc run [<path>] [--bin <name>] [--manifest <file>] [--opt=<level>]\n"
-               "                 [--backend=c|native] [-- <args>...]\n"
+               "                 [--backend=c] [-- <args>...]\n"
                "  Build and run a BunnyHopper executable, forwarding arguments after '--'.\n");
         return 0;
     }
     if (strcmp(cmd, "test") == 0) {
         printf("usage: bhopc test [<dir>] [--filter <substr>] [--manifest <file>] [--opt=<level>] [--watch]\n"
-               "                  [--backend=c|native]\n"
+               "                  [--backend=c]\n"
                "  Discover and run `pub fn test_*()` functions in `*_test.bhop` files.\n");
         return 0;
     }
@@ -3686,7 +3420,7 @@ static int bhopc_main(int argc, char **argv)
         }
     }
     const char *out_base = path_is_pkg ? "." : pm.project_dir;
-    if (o.path && !path_is_pkg && o.build && !o.run_cmd && !o.test_cmd && !o.output && !o.emit_obj && !o.select_lib) {
+    if (o.path && !path_is_pkg && o.build && !o.run_cmd && !o.test_cmd && !o.output && !o.select_lib) {
         free_options(&o);
         arena_release(&m_arena);
         usage_error("build needs -o <executable>", NULL);
@@ -3939,7 +3673,7 @@ static int bhopc_main(int argc, char **argv)
                 }
             } else {
                 char out_buf[DRIVER_PATH_CAP];
-                if (to.build && !to.output && !to.emit_obj) {
+                if (to.build && !to.output) {
                     if (!manifest_output(out_buf, out_base, "", mt->name, "")) {
                         status = 2;
                         goto done;

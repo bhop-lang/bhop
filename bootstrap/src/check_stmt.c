@@ -28,6 +28,8 @@ void scope_close(Checker *k)
     uint32_t mark = k->scope_marks.items[--k->scope_marks.len];
     while (k->lexical_loans.len && k->lexical_loans.items[k->lexical_loans.len - 1].depth == k->scope_ids.len)
         k->lexical_loans.len--;
+    while (k->integer_facts.len && k->integer_facts.items[k->integer_facts.len - 1].depth == k->scope_ids.len)
+        k->integer_facts.len--;
     k->scope_has_defer.len--;
     k->scope_ids.len--;
     while (k->entries.len > mark) {
@@ -205,15 +207,17 @@ static bool lexical_binding(Checker *k, const Node *n, int kind)
 }
 
 /* These contexts can already hold aliases beyond the lexical name check. */
-static const char *lexical_context(Checker *k)
+static const char *lexical_context(Checker *k, bool is_mut)
 {
-    if (k->collection_loops)
+    if (is_mut && k->collection_loops)
         return "a collection loop";
-    for (uint32_t i = 0; i < k->mframes.len; i++) {
-        if (!k->mframes.items[i].scoped_if_let)
-            return "a pattern arm";
+    if (is_mut) {
+        for (uint32_t i = 0; i < k->mframes.len; i++) {
+            if (!k->mframes.items[i].scoped_if_let)
+                return "a pattern arm";
+        }
     }
-    if (k->lits.len)
+    if (is_mut && k->lits.len)
         return "a function literal or block argument";
     if (k->task_frames.len)
         return "a task scope";
@@ -224,14 +228,20 @@ static const char *lexical_context(Checker *k)
     return NULL;
 }
 
-/* Walks projection nodes (fields, tuple indices, element indexing, `!`, and
+/* Walks projection nodes (fields, tuple indices, element indexing, `!`, `*`, and
  * std's `builtin.buf_slice`/`buf_slice_mut`) down to the owning base node. */
-static NodeId unwrap_borrow_base(Checker *k, NodeId e)
+static NodeId unwrap_borrow_base(Checker *k, NodeId e, bool *reborrow)
 {
     for (int guard = 0; guard < 128; guard++) {
         const Node *n = ast_node(k->ast, e);
         if (n->kind == N_PAREN || n->kind == N_MEMBER || n->kind == N_TUPLE_INDEX
             || n->kind == N_INDEX || n->kind == N_UNWRAP) {
+            e = n->a;
+            continue;
+        }
+        if (n->kind == N_UNARY && n->op == UOP_DEREF) {
+            if (reborrow)
+                *reborrow = true;
             e = n->a;
             continue;
         }
@@ -258,12 +268,12 @@ TypeId check_lexical_loan(Checker *k, NodeId e)
         kerr(k, e, "lexical-reference-use", "expected an explicit `&` or `&mut` borrow");
         return TY_ERROR;
     }
-    const char *context = lexical_context(k);
+    bool is_mut = init->op == UOP_LEXICAL_MUT;
+    const char *context = lexical_context(k, is_mut);
     if (context) {
         kerr(k, e, "lexical-reference-use", "cannot start a lexical borrow inside %s", context);
         return TY_ERROR;
     }
-    bool is_mut = init->op == UOP_LEXICAL_MUT;
     const Node *operand = ast_node(k->ast, init->a);
     bool reborrow = operand->kind == N_UNARY && operand->op == UOP_DEREF;
     NodeId root_node = reborrow ? operand->a : init->a;
@@ -279,7 +289,7 @@ TypeId check_lexical_loan(Checker *k, NodeId e)
             base_node = rn->a;
         }
     }
-    base_node = unwrap_borrow_base(k, base_node);
+    base_node = unwrap_borrow_base(k, base_node, &reborrow);
     const Node *name = ast_node(k->ast, base_node);
     uint32_t id;
     bool self = name->kind == N_SELF_VALUE && k->self_local;
@@ -324,7 +334,26 @@ TypeId check_lexical_loan(Checker *k, NodeId e)
             return TY_ERROR;
         }
     }
-    vec_push(&c->arena, &k->lexical_loans, ((LexicalLoan){ .local = id, .depth = k->scope_ids.len, .is_mut = is_mut }));
+    Sym loan_field = 0;
+    {
+        NodeId cur = init->a;
+        while (cur) {
+            const Node *cn = ast_node(k->ast, cur);
+            if (cn->kind == N_PAREN) { cur = cn->a; continue; }
+            if (cn->kind == N_MEMBER) {
+                loan_field = cn->b;
+                cur = cn->a;
+                continue;
+            }
+            if (cn->kind == N_INDEX || cn->kind == N_TUPLE_INDEX || (cn->kind == N_UNARY && cn->op == UOP_DEREF)) {
+                loan_field = 0;
+                cur = cn->a;
+                continue;
+            }
+            break;
+        }
+    }
+    vec_push(&c->arena, &k->lexical_loans, ((LexicalLoan){ .local = id, .depth = k->scope_ids.len, .is_mut = is_mut, .field = loan_field }));
     if (slice_borrow && type_kind(c, t) == TY_SLICE) {
         TypeId st = is_mut ? type_slice(c, type_elem(c, t), true) : t;
         k->t->type[init->a] = st;
@@ -499,7 +528,7 @@ static void check_binding(Checker *k, NodeId s)
     }
     if (n->c) {
         NodeId saved = k->lexical_init;
-        bool direct = !lexical_context(k);
+        bool direct = !lexical_context(k, true);
         k->lexical_init = direct ? n->c : 0;
         if (declared) {
             t = check_expect(k, n->c, declared);
@@ -594,6 +623,7 @@ static void check_assign(Checker *k, NodeId s)
         if (!lookup_local(k, tn->a, &l)) {
             /* A `void` value may be discarded too (3.2). */
             check_expr(k, n->b, TY_NONE);
+            note_value_use(k, n->b, MU_BORROW);
             return;
         }
     }
@@ -966,11 +996,11 @@ static void bind_for_tuple(Checker *k, NodeId b, TypeId t, int seq, bool view, i
 /* A method `name` of nominal type t taking np parameters, its receiver
  * included: its DeclId and signature, and for a method of a generic type,
  * the use of its instantiation recorded at node `res` (generic_finish). */
-static DeclId method_n(Checker *k, TypeId t, const char *name, uint32_t np, NodeId at, NodeId res, TypeId *sig);
+DeclId method_n(Checker *k, TypeId t, const char *name, uint32_t np, NodeId at, NodeId res, TypeId *sig);
 static DeclId method_in(Checker *k, uint32_t file, TypeId t, const char *name, uint32_t np, NodeId at, NodeId res,
                         TypeId *sig);
 
-static DeclId method_n(Checker *k, TypeId t, const char *name, uint32_t np, NodeId at, NodeId res, TypeId *sig)
+DeclId method_n(Checker *k, TypeId t, const char *name, uint32_t np, NodeId at, NodeId res, TypeId *sig)
 {
     return method_in(k, vis_file(k), t, name, np, at, res, sig);
 }
@@ -1006,11 +1036,20 @@ static DeclId method_in(Checker *k, uint32_t file, TypeId t, const char *name, u
 
 
 static bool has_mut_name(Checker *k, NodeId b, int depth);
+static bool has_ref_name(Checker *k, NodeId b, int depth);
 
 static bool for_has_mut(Checker *k, const uint32_t *vars, uint32_t nv)
 {
     for (uint32_t i = 0; i < nv; i++)
         if (has_mut_name(k, vars[i], 0))
+            return true;
+    return false;
+}
+
+static bool for_has_ref(Checker *k, const uint32_t *vars, uint32_t nv)
+{
+    for (uint32_t i = 0; i < nv; i++)
+        if (has_ref_name(k, vars[i], 0))
             return true;
     return false;
 }
@@ -1025,6 +1064,19 @@ static bool has_mut_name(Checker *k, NodeId b, int depth)
         return false;
     for (uint32_t i = 0; i < ast_list_len(k->ast, n->a); i++)
         if (has_mut_name(k, ast_list(k->ast, n->a)[i], depth + 1))
+            return true;
+    return false;
+}
+
+static bool has_ref_name(Checker *k, NodeId b, int depth)
+{
+    const Node *n = ast_node(k->ast, b);
+    if (n->kind == N_FOR_VAR)
+        return (n->flags & NF_FOR_REF) != 0;
+    if (n->kind != N_FOR_TUPLE || depth > 100)
+        return false;
+    for (uint32_t i = 0; i < ast_list_len(k->ast, n->a); i++)
+        if (has_ref_name(k, ast_list(k->ast, n->a)[i], depth + 1))
             return true;
     return false;
 }
@@ -1234,7 +1286,15 @@ static void check_for_each(Checker *k, NodeId s, NodeId e, TypeId t, const uint3
         x = ast_node(k->ast, x)->a;
     bool moving = ast_node(k->ast, x)->kind == N_UNARY && ast_node(k->ast, x)->op == UOP_MOVE;
     bool want_mut = for_has_mut(k, vars, nv);
-    const char *name = moving ? "each_move" : want_mut ? "each_mut" : "each";
+    bool want_ref = for_has_ref(k, vars, nv);
+    if (moving && want_ref) {
+        kerr(k, e, "not-iterable", "`for (&x in move e)` cannot iterate a moved collection by reference");
+        uint32_t ci = check_block_body(k, s, n->b, 0, vars, nv, true);
+        if (ci != UINT32_MAX)
+            k->t->res[n->b] = (Res){ RES_CLOSURE, ci, 0 };
+        return;
+    }
+    const char *name = moving ? "each_move" : want_mut ? "each_mut" : want_ref ? "each_ref" : "each";
     TypeId sig = 0, bt = 0;
     DeclId md = 0;
     bool ok = false;
@@ -1254,9 +1314,16 @@ static void check_for_each(Checker *k, NodeId s, NodeId e, TypeId t, const uint3
     if (ok) {
         bt = type_fn_param(c, sig, type_fn_param_count(c, sig) - 1);
         ok = type_fn_param_count(c, sig) == 2 && type_is_block(c, bt) && type_fn_param_count(c, bt) == nv;
-        for (uint32_t i = 0; ok && i < nv; i++)
+        for (uint32_t i = 0; ok && i < nv; i++) {
             if (has_mut_name(k, vars[i], 0) && type_fn_param_mode(c, bt, i) == PM_BORROW)
                 ok = false;
+            if (has_ref_name(k, vars[i], 0)) {
+                TypeId pt = type_fn_param(c, bt, i);
+                if (type_fn_param_mode(c, bt, i) != PM_BORROW ||
+                    type_kind(c, pt) != TY_BORROW || (type_get(c, pt)->flags & TYF_MUT) != 0)
+                    ok = false;
+            }
+        }
     }
     if (!ok) {
         kerr(k, e, "not-iterable", "`%s` cannot be iterated: it has no method `%s` whose last parameter is a "
@@ -1406,8 +1473,15 @@ static void check_for(Checker *k, NodeId s)
             continue;
         }
         bool mut = (v->flags & NF_MUT) != 0;
+        bool by_ref = (v->flags & NF_FOR_REF) != 0;
         uint8_t kind = LK_VALUE;
-        if (mut) {
+        if (by_ref) {
+            if (range || is_index || k->for_owned) {
+                kerr(k, vars[i], "not-iterable", "`for (&x in e)` requires a borrowed sequence");
+            } else if (!err) {
+                vt = type_borrow(c, vt, false);
+            }
+        } else if (mut) {
             if (range || is_index) {
                 kerr(k, vars[i], "mut-of-immutable", "only the elements of a sequence can be `mut`");
                 mut = false;
@@ -1593,7 +1667,7 @@ static bool check_scoped_return_expr(Checker *k, NodeId e)
                 inner = ast_node(k->ast, inner)->a;
             if (ast_node(k->ast, inner)->kind == N_UNARY && ast_node(k->ast, inner)->op == UOP_DEREF)
                 inner = ast_node(k->ast, inner)->a;
-            inner = unwrap_borrow_base(k, inner);
+            inner = unwrap_borrow_base(k, inner, NULL);
             Res r = k->t->res[inner];
             if (r.kind == RES_LOCAL && scoped_param_source(k, r.id))
                 return true;
@@ -1653,7 +1727,7 @@ static bool check_scoped_return_expr(Checker *k, NodeId e)
                 recv = ast_node(k->ast, recv)->a;
             if (ast_node(k->ast, recv)->kind == N_UNARY && ast_node(k->ast, recv)->op == UOP_DEREF)
                 recv = ast_node(k->ast, recv)->a;
-            recv = unwrap_borrow_base(k, recv);
+            recv = unwrap_borrow_base(k, recv, NULL);
             Res r = k->t->res[recv];
             if (!(r.kind == RES_LOCAL && scoped_param_source(k, r.id))) {
                 kerr(k, ast_node(k->ast, cn)->a, "lexical-reference-signature",
@@ -1887,6 +1961,133 @@ static void check_parallel(Checker *k, NodeId s)
     }
 }
 
+static bool end_unreachable(Checker *k, NodeId s);
+
+IntegerInterval known_bounds(Checker *k, uint32_t local, IntegerInterval declared)
+{
+    for (uint32_t i = k->integer_facts.len; i > 0; i--) {
+        IntegerFact f = k->integer_facts.items[i - 1];
+        if (!f.is_length && f.local == local && f.bounds.base == declared.base)
+            return f.bounds;
+    }
+    return declared;
+}
+
+IntegerInterval known_length(Checker *k, uint32_t local, IntegerInterval declared)
+{
+    for (uint32_t i = k->integer_facts.len; i > 0; i--) {
+        IntegerFact f = k->integer_facts.items[i - 1];
+        if (f.is_length && f.local == local)
+            return f.bounds;
+    }
+    return declared;
+}
+
+void assume_condition(Checker *k, NodeId id, bool truth, uint32_t depth)
+{
+    Compiler *c = k->c;
+    if (!c->prog->has_refinements || !id || depth > 32)
+        return;
+    id = ast_unparen(k->ast, id);
+    const Node *e = ast_node(k->ast, id);
+    if (e->kind == N_UNARY && e->op == UOP_NOT) {
+        assume_condition(k, e->a, !truth, depth + 1);
+        return;
+    }
+    if (e->kind != N_BINARY)
+        return;
+    if ((truth && e->op == BOP_AND) || (!truth && e->op == BOP_OR)) {
+        assume_condition(k, e->a, truth, depth + 1);
+        assume_condition(k, e->b, truth, depth + 1);
+        return;
+    }
+    NodeId left = ast_unparen(k->ast, e->a);
+    NodeId right = e->b;
+    uint16_t op = e->op;
+    __int128 tmp;
+    if (flow_literal(c, k->ast, left, &tmp) && !flow_literal(c, k->ast, right, &tmp)) {
+        left = ast_unparen(k->ast, e->b);
+        right = e->a;
+        op = swap_comparison(op);
+    }
+    __int128 n = 0;
+    if (!flow_literal(c, k->ast, right, &n))
+        return;
+    if (!truth)
+        op = negate_comparison(op);
+    Sym len_recv = contract_method_len(c, k->ast, left, "len");
+    bool is_byte_len = false;
+    if (!len_recv) {
+        len_recv = contract_method_len(c, k->ast, left, "byte_len");
+        is_byte_len = len_recv != 0;
+    }
+    if (len_recv) {
+        uint32_t li = 0;
+        if (!lookup_local(k, len_recv, &li))
+            return;
+        LocalInfo loc = k->body->locals.items[li];
+        if (loc.mutable_ || loc.kind == LK_MUT_PARAM || loc.is_out_param)
+            return;
+        bool ok_slice = !is_byte_len && type_kind(c, loc.type) == TY_SLICE && !(type_get(c, loc.type)->flags & TYF_MUT);
+        bool ok_str = is_byte_len && type_underlying(c, loc.type) == TY_STR;
+        if (!ok_slice && !ok_str)
+            return;
+        IntegerInterval declared = ii_domain(c, TY_USIZE);
+        if (ok_slice && type_get(c, loc.type)->n > 0)
+            declared.lo = (__int128)type_get(c, loc.type)->n;
+        if (ok_str && type_refinement(c, loc.type).base == TY_STR) {
+            declared = type_refinement(c, loc.type);
+            declared.base = TY_USIZE;
+        }
+        IntegerInterval prev = known_length(k, li, declared);
+        IntegerInterval b = prev;
+        if (!ii_constrain(prev, op, n, &b)) {
+            if (op == BOP_NE && n == b.lo) b.lo += 1;
+            else if (op == BOP_NE && n == b.hi) b.hi -= 1;
+            else return;
+        }
+        b = ii_intersect(prev, b);
+        if (b.lo <= b.hi)
+            vec_push(&c->arena, &k->integer_facts,
+                     ((IntegerFact){ .local = li, .depth = k->scope_ids.len, .bounds = b, .is_length = true }));
+        return;
+    }
+    const Node *subj = ast_node(k->ast, left);
+    bool modulo = (subj->kind == N_BINARY && subj->op == BOP_REM);
+    if (modulo)
+        left = ast_unparen(k->ast, subj->a);
+    const Node *nm = ast_node(k->ast, left);
+    if (nm->kind != N_NAME)
+        return;
+    uint32_t li = 0;
+    if (!lookup_local(k, nm->a, &li))
+        return;
+    LocalInfo loc = k->body->locals.items[li];
+    if (loc.mutable_ || loc.kind == LK_MUT_PARAM || loc.is_out_param)
+        return;
+    IntegerInterval declared = type_is_transparent_refinement(c, loc.type)
+        ? type_refinement(c, loc.type)
+        : ii_domain(c, loc.type);
+    if (declared.base == TY_NONE || declared.base == TY_STR)
+        return;
+    IntegerInterval prev = known_bounds(k, li, declared);
+    IntegerInterval b = prev;
+    if (modulo) {
+        if (op != BOP_EQ || n != 0) return;
+        int64_t mask = 0;
+        if (!alignment_mask(c, k->ast, subj->b, &mask)) return;
+        b.mask = mask;
+    } else if (!ii_constrain(prev, op, n, &b)) {
+        if (op == BOP_NE && n == b.lo) b.lo += 1;
+        else if (op == BOP_NE && n == b.hi) b.hi -= 1;
+        else return;
+    }
+    b = ii_intersect(prev, b);
+    if (b.lo <= b.hi)
+        vec_push(&c->arena, &k->integer_facts,
+                 ((IntegerFact){ .local = li, .depth = k->scope_ids.len, .bounds = b, .is_length = false }));
+}
+
 void check_stmt(Checker *k, NodeId s)
 {
     Compiler *c = k->c;
@@ -1919,21 +2120,32 @@ void check_stmt(Checker *k, NodeId s)
         k->unsafe_depth--;
         break;
     case N_IF_STMT: {
-        for (uint32_t i = 0; i < ast_list_len(k->ast, n->a); i++) {
+        uint32_t n_arms = ast_list_len(k->ast, n->a);
+        for (uint32_t i = 0; i < n_arms; i++) {
             NodeId arm = ast_list(k->ast, n->a)[i];
             const Node *an = ast_node(k->ast, arm);
             if (an->flags & NF_LET) {
                 NodeId else_kw = i < ast_list_len(k->ast, n->c) ? ast_list(k->ast, n->c)[i] : 0;
-                struct ArmBinds *ab = if_let_open(k, arm, else_kw, !lexical_context(k));
+                struct ArmBinds *ab = if_let_open(k, arm, else_kw, !lexical_context(k, true));
                 check_block(k, an->b, true);
                 if_let_close(k, ab);
                 continue;
             }
             check_condition(k, an->a);
+            uint32_t fmark = k->integer_facts.len;
+            assume_condition(k, an->a, true, 0);
             check_block(k, an->b, true);
+            k->integer_facts.len = fmark;
+            if (n_arms == 1 && !n->b && end_unreachable(k, an->b))
+                assume_condition(k, an->a, false, 0);
         }
-        if (n->b)
+        if (n->b) {
+            uint32_t fmark = k->integer_facts.len;
+            if (n_arms == 1 && !(ast_node(k->ast, ast_list(k->ast, n->a)[0])->flags & NF_LET))
+                assume_condition(k, ast_node(k->ast, ast_list(k->ast, n->a)[0])->a, false, 0);
             check_block(k, n->b, true);
+            k->integer_facts.len = fmark;
+        }
         break;
     }
     case N_WHILE: {
@@ -1989,6 +2201,156 @@ void check_stmt(Checker *k, NodeId s)
         }
         check_parallel(k, s);
         break;
+    case N_ASM: {
+        if (k->fn && decl_is_kernel(c, k->fn)) {
+            kerr(k, s, "asm-in-kernel", "inline assembly is not allowed in a `kernel fn`");
+            break;
+        } else if (k->pure)
+            kerr(k, s, "impure-operation", "inline assembly is not allowed in a `pure` or `hermetic` function");
+        else if (k->unsafe_depth == 0)
+            kerr(k, s, "unsafe-required", "inline assembly requires `unsafe`");
+        if (n->c)
+            kerr(k, s, "asm-constraint", "unknown inline assembly modifier `%s`", sym(k, n->c));
+        const Node *tn = ast_node(k->ast, n->a);
+        const char *tmpl_s = "";
+        size_t tmpl_l = 0;
+        if (tn->kind == N_STRING_LIT && tn->op == SK_PLAIN) {
+            check_expr(k, n->a, TY_STR);
+            tmpl_s = sym_text(&c->names, tn->a);
+            tmpl_l = sym_len(&c->names, tn->a);
+            if (tmpl_l >= 2 && tmpl_s[0] == '"') { tmpl_s++; tmpl_l -= 2; }
+        } else {
+            check_expr(k, n->a, TY_STR);
+            kerr(k, n->a, "asm-constraint", "inline assembly template must be a string literal");
+        }
+        uint32_t nops = ast_list_len(k->ast, n->b);
+        const uint32_t *olist = ast_list(k->ast, n->b);
+        Sym op_names[64];
+        uint32_t n_names = 0;
+        for (uint32_t i = 0; i < nops; i++) {
+            NodeId oid = olist[i];
+            const Node *on = ast_node(k->ast, oid);
+            const uint32_t *orec = &k->ast->extra.items[on->c];
+            Sym bname = orec[0], reg_sym = orec[1];
+            uint32_t cls_flags = orec[2];
+            uint8_t dir = on->op;
+            if (dir > 5) {
+                kerr(k, oid, "asm-constraint", "unknown inline assembly operand direction");
+                if (on->a) check_expr(k, on->a, TY_NONE);
+                if (on->b && on->b != on->a) check_expr(k, on->b, TY_NONE);
+                continue;
+            }
+            if (bname && n_names < 64)
+                op_names[n_names++] = bname;
+            if (dir == 5) { /* clobber */
+                const Node *cn = ast_node(k->ast, on->a);
+                check_expr(k, on->a, TY_STR);
+                if (cn->kind != N_STRING_LIT) {
+                    kerr(k, on->a, "asm-clobber", "clobber must be a register or `memory`/`cc` string literal");
+                } else {
+                    const char *cs = sym_text(&c->names, cn->a);
+                    size_t cl = sym_len(&c->names, cn->a);
+                    if (cl >= 2 && cs[0] == '"') { cs++; cl -= 2; }
+                    bool ok_cl = (cl == 2 && !strncmp(cs, "cc", 2))
+                        || (cl == 6 && !strncmp(cs, "memory", 6))
+                        || (cl >= 2 && cl <= 4 && (cs[0] == 'x' || cs[0] == 'w' || cs[0] == 'r' || cs[0] == 'e' || cs[0] == 'v' || cs[0] == 'd' || cs[0] == 's' || cs[0] == 'q'));
+                    if (!ok_cl)
+                        kerr(k, on->a, "asm-clobber", "invalid clobber `%.*s`", (int)cl, cs);
+                }
+                continue;
+            }
+            if (dir == 4) { /* const */
+                uint32_t cfrom = k->consts.len;
+                TypeId ct = find_type(k, check_expr(k, on->a, TY_NONE));
+                bool is_c = (k->t->flags[on->a] & (NFL_CONST | NFL_UNTYPED)) != 0 && !(k->t->flags[on->a] & NFL_BAD);
+                bool is_int = type_is_integer(type_underlying(c, ct))
+                    || (is_var(k, ct) && var_class(k, ct) == VC_INT);
+                if (is_var(k, ct) && var_class(k, ct) == VC_INT) {
+                    unify(k, ct, TY_I64);
+                    ct = TY_I64;
+                }
+                eval_consts_from(k, cfrom);
+                if (ct != TY_ERROR && (!is_c || !is_int))
+                    kerr(k, on->a, "asm-operand-type", "`const` asm operand must be an integer constant");
+                continue;
+            }
+            if (cls_flags == 2)
+                kerr(k, oid, "asm-constraint", "unknown inline assembly register class");
+            bool is_freg = cls_flags == 1;
+            if (reg_sym) {
+                const char *rs = sym_text(&c->names, reg_sym);
+                size_t rl = sym_len(&c->names, reg_sym);
+                if (rl >= 2 && rs[0] == '"') { rs++; rl -= 2; }
+                if (rl >= 2 && (rs[0] == 'd' || rs[0] == 's' || rs[0] == 'v' || rs[0] == 'q' || (rl >= 4 && !strncmp(rs, "xmm", 3))))
+                    is_freg = true;
+            }
+            if (dir == 1 || dir == 2 || dir == 3) {
+                if (!(on->flags & NF_MUT))
+                    kerr(k, oid, "asm-constraint", "asm output operand requires `mut`");
+            }
+            TypeId in_t = TY_NONE, out_t = TY_NONE;
+            if (on->a)
+                in_t = find_type(k, check_expr(k, on->a, TY_NONE));
+            if (on->b) {
+                out_t = (on->b == on->a) ? in_t : find_type(k, check_expr(k, on->b, TY_NONE));
+                if ((on->flags & NF_MUT) && out_t != TY_ERROR && place_status(k, on->b, NULL) != PS_MUTABLE)
+                    kerr(k, on->b, "assign-to-immutable", "cannot write asm output to an immutable place");
+                if (out_t != TY_ERROR && type_kind(c, out_t) == TY_DISTINCT
+                    && decl_get(c, type_decl(c, out_t))->is_refinement)
+                    kerr(k, oid, "invalid-refinement", "cannot write inline assembly output directly into refined type `%s`", tname(k, out_t));
+            }
+            TypeId chk_t = out_t != TY_NONE ? out_t : in_t;
+            if (chk_t != TY_NONE && chk_t != TY_ERROR) {
+                TypeId u = type_underlying(c, chk_t);
+                bool ok_t = is_freg ? (u == TY_F32 || u == TY_F64)
+                    : ((type_is_integer(u) && u != TY_I128 && u != TY_U128) || u == TY_BOOL || u == TY_CHAR || type_kind(c, u) == TY_PTR);
+                if (!ok_t)
+                    kerr(k, oid, "asm-operand-type", "invalid type `%s` for asm `%s` operand",
+                         tname(k, chk_t), is_freg ? "freg" : "reg");
+            }
+        }
+        /* Validate `{name}` references in template string. */
+        for (size_t pi = 0; pi < tmpl_l; pi++) {
+            if (tmpl_s[pi] == '{') {
+                if (pi + 1 < tmpl_l && tmpl_s[pi + 1] == '{') { pi++; continue; }
+                size_t st_i = pi + 1;
+                size_t en_i = st_i;
+                while (en_i < tmpl_l && tmpl_s[en_i] != '}' && tmpl_s[en_i] != '{')
+                    en_i++;
+                if (en_i >= tmpl_l || tmpl_s[en_i] != '}') {
+                    kerr(k, n->a, "asm-operand-reference", "unclosed `{` in inline assembly template");
+                    break;
+                }
+                size_t nlen = en_i - st_i;
+                bool found = false;
+                for (uint32_t ni = 0; ni < n_names; ni++) {
+                    const char *ns = sym_text(&c->names, op_names[ni]);
+                    if (strlen(ns) == nlen && !strncmp(ns, tmpl_s + st_i, nlen)) { found = true; break; }
+                }
+                if (!found)
+                    kerr(k, n->a, "asm-operand-reference", "unknown asm operand `{%.*s}`", (int)nlen, tmpl_s + st_i);
+                pi = en_i;
+            } else if (tmpl_s[pi] == '}') {
+                if (pi + 1 < tmpl_l && tmpl_s[pi + 1] == '}') { pi++; continue; }
+                kerr(k, n->a, "asm-operand-reference", "unmatched `}` in inline assembly template");
+                break;
+            }
+        }
+        break;
+    }
+    case N_STATIC_ASSERT: {
+        uint32_t cfrom = k->consts.len;
+        check_expect(k, n->a, TY_BOOL);
+        if (n->b)
+            check_expect(k, n->b, TY_STR);
+        eval_consts_from(k, cfrom);
+        if ((k->t->flags[n->a] & NFL_CONST) && !(k->t->flags[n->a] & NFL_BAD)) {
+            ConstValue cv = coerced_const(k, n->a);
+            if (cv.kind == CV_BOOL && !cv.mag)
+                kerr(k, s, "static-assert-failed", "static_assert condition evaluated to false");
+        }
+        break;
+    }
     case N_ASSERT: {
         /* Checked at run time in debug builds (14.2). */
         ContractSave sv;
@@ -2107,7 +2469,7 @@ static bool end_unreachable(Checker *k, NodeId s)
     }
     /* Statements after which the end is reachable, and expressions whose
      * parts are not always evaluated. */
-    case N_FOR: case N_SELECT: case N_SCOPE: case N_PARALLEL: case N_DEFER: case N_ERRDEFER: case N_ASSERT:
+    case N_FOR: case N_SELECT: case N_SCOPE: case N_PARALLEL: case N_DEFER: case N_ERRDEFER: case N_ASSERT: case N_STATIC_ASSERT: case N_ASM:
     case N_FN_LIT: case N_BLOCK_ARG: case N_CHAIN:
         return false;
     case N_COALESCE: case N_CATCH: case N_MATCH_EXPR:
@@ -2286,7 +2648,7 @@ static CheckedBody *check_body_(Compiler *c, DeclId fn, const TypeId *args, Type
     scope_open(&k);
     for (uint32_t i = 0; i < dp->count; i++) {
         Param *p = decl_param(c, fn, i);
-        bool mut = p->mode == PM_MUT;
+        bool mut = p->mode == PM_MUT || p->mode == PM_OUT;
         TypeId pt = args ? type_subst(c, p->type, fn, args, nt) : p->type;
         /* A `mut` parameter of a `pure fn` is reported once, at
          * resolution (program.c); `move` parameters, and a hermetic
@@ -2296,6 +2658,7 @@ static CheckedBody *check_body_(Compiler *c, DeclId fn, const TypeId *args, Type
         uint32_t l = add_local(&k, p->name, pt, p->node, mut ? LK_MUT_PARAM : LK_VALUE,
                                mut || p->mode == PM_MOVE);
         b->locals.items[l].is_param = true;
+        b->locals.items[l].is_out_param = p->mode == PM_OUT;
         b->locals.items[l].lexical_ref = type_kind(c, pt) == TY_BORROW;
         b->locals.items[l].param_index = i;
         k.t->res[p->node] = (Res){ RES_LOCAL, l, 0 };

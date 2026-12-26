@@ -42,7 +42,7 @@ typedef struct IncrOptions {
     const char *path;           /* the program path as given */
     const char *output;         /* build: -o */
     const char *runtime;        /* build: the runtime directory, or NULL */
-    bool build, json, native_backend;
+    bool build, json;
     uint8_t sanitize;           /* 0, 1 --sanitize, 2 --sanitize=thread */
     uint8_t opt;                /* --opt=<level>: 1 to 3, or OPT_DEBUG */
     uint8_t lto;                /* LTO build mode */

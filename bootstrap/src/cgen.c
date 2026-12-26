@@ -2109,7 +2109,7 @@ uint8_t fnv_mode(Cgen *g, TypeId ft, uint32_t i)
 {
     Compiler *c = g->c;
     ParamMode m = type_fn_param_mode(c, ft, i);
-    if (m == PM_MUT)
+    if (m == PM_MUT || m == PM_OUT)
         return SIG_MUT;
     if (m != PM_BORROW || type_kind(c, repr(g, type_fn_param(c, ft, i))) == TY_VOID)
         return 0;
@@ -3364,6 +3364,29 @@ static void emit_assign(Cgen *g, const KirStmt *st)
         return;
     }
     case KR_LANES: {
+        if (rv->op == KL_VOLATILE_LOAD) {
+            const KirOperand *ptr = op_at(g, rv->first_op, 0);
+            emit(g, "    ");
+            emit_place(g, &st->place);
+            emit(g, " = *(volatile ");
+            emit_ctype(g, rv->type);
+            emit(g, " *)(");
+            emit_operand(g, ptr);
+            emit(g, ");\n");
+            return;
+        }
+        if (rv->op == KL_VOLATILE_STORE) {
+            const KirOperand *ptr = op_at(g, rv->first_op, 0);
+            const KirOperand *val = op_at(g, rv->first_op, 1);
+            emit(g, "    *(volatile ");
+            emit_ctype(g, val->type);
+            emit(g, " *)(");
+            emit_operand(g, ptr);
+            emit(g, ") = ");
+            emit_operand(g, val);
+            emit(g, ";\n");
+            return;
+        }
         if (rv->op == KL_LOAD) {
             const KirOperand *sl = op_at(g, rv->first_op, 0);
             const KirOperand *idx = op_at(g, rv->first_op, 1);
@@ -3731,7 +3754,8 @@ static bool lane_stmt(Cgen *g, const KirStmt *st)
         return false;
     if (rv->kind != KR_BINARY && rv->kind != KR_UNARY && rv->kind != KR_CAST && rv->kind != KR_LANES)
         return false;
-    if (rv->kind == KR_LANES && (rv->op == KL_LOAD || rv->op == KL_STORE))
+    if (rv->kind == KR_LANES && (rv->op == KL_LOAD || rv->op == KL_STORE
+                                 || rv->op == KL_VOLATILE_LOAD || rv->op == KL_VOLATILE_STORE))
         return false;
     TypeId pt = repr(g, st->place.type);
     if (pt == TY_VOID || pt == TY_NEVER)
@@ -3976,6 +4000,142 @@ static void emit_stmt_inner(Cgen *g, const KirStmt *st)
         emit_loc(g, st->span);
         emit(g, ");\n");
         break;
+    case KS_ASM: {
+        const KirAsm *ka = &g->b->asms.items[st->aux];
+        Compiler *c = g->c;
+        /* Emit C inline assembly block using temporary register-pinned or general vars. */
+        emit(g, "    {\n");
+        for (uint32_t i = 0; i < ka->nops; i++) {
+            const KirAsmOp *ko = &ka->ops[i];
+            if (ko->kind == ASM_CLOBBER || ko->kind == ASM_CONST)
+                continue;
+            const char *rs = ko->reg ? sym_text(&c->names, ko->reg) : NULL;
+            size_t rl = ko->reg ? sym_len(&c->names, ko->reg) : 0;
+            if (rs && rl >= 2 && rs[0] == '"') { rs++; rl -= 2; }
+            emit(g, "        ");
+            if (rs && rl > 0) emit(g, "register ");
+            emit_ctype(g, ko->type);
+            emit(g, " _asm_%u", i);
+            if (rs && rl > 0) emit(g, " __asm__(\"%.*s\")", (int)rl, rs);
+            if (ko->kind == ASM_IN || ko->kind == ASM_INOUT) {
+                emit(g, " = ");
+                emit_operand(g, &ko->in_val);
+            }
+            emit(g, ";\n");
+        }
+        const char *ts = sym_text(&c->names, ka->tmpl);
+        size_t tl = sym_len(&c->names, ka->tmpl);
+        if (tl >= 2 && ts[0] == '"') { ts++; tl -= 2; }
+        emit(g, "        __asm__ volatile (");
+#if defined(__x86_64__) || defined(_M_X64)
+        emit(g, "\".intel_syntax noprefix\\n\" ");
+#endif
+        emit(g, "\"");
+        for (size_t pi = 0; pi < tl; pi++) {
+            if (ts[pi] == '{') {
+                if (pi + 1 < tl && ts[pi + 1] == '{') { emit(g, "{"); pi++; continue; }
+                size_t st_i = pi + 1, en_i = st_i;
+                while (en_i < tl && ts[en_i] != '}') en_i++;
+                size_t nlen = en_i - st_i;
+                for (uint32_t i = 0; i < ka->nops; i++) {
+                    const KirAsmOp *ko = &ka->ops[i];
+                    if (!ko->name) continue;
+                    const char *ns = sym_text(&c->names, ko->name);
+                    if (strlen(ns) == nlen && !strncmp(ns, ts + st_i, nlen)) {
+                        if (ko->kind == ASM_CONST) {
+                            emit(g, "%lld", (long long)ko->const_val);
+                        } else if (ko->reg) {
+                            const char *rs = sym_text(&c->names, ko->reg);
+                            size_t rl = sym_len(&c->names, ko->reg);
+                            if (rl >= 2 && rs[0] == '"') { rs++; rl -= 2; }
+                            emit(g, "%.*s", (int)rl, rs);
+                        } else {
+                            uint64_t sz = 8, al = 8;
+                            type_layout(c, ko->type, &sz, &al);
+#if defined(__aarch64__) || defined(_M_ARM64)
+                            if (ko->is_freg)
+                                emit(g, sz <= 4 ? "%%s[op%u]" : "%%d[op%u]", i);
+                            else
+                                emit(g, sz <= 4 ? "%%w[op%u]" : "%%x[op%u]", i);
+#else
+                            emit(g, "%%[op%u]", i);
+#endif
+                        }
+                        break;
+                    }
+                }
+                pi = en_i;
+            } else if (ts[pi] == '}' && pi + 1 < tl && ts[pi + 1] == '}') {
+                emit(g, "}"); pi++;
+            } else if (ts[pi] == '%') {
+                emit(g, "%%%%");
+            } else {
+                fputc(ts[pi], g->out);
+            }
+        }
+        emit(g, "\"");
+#if defined(__x86_64__) || defined(_M_X64)
+        emit(g, " \"\\n.att_syntax prefix\\n\"");
+#endif
+        /* Outputs */
+        emit(g, " : ");
+        bool first = true;
+        for (uint32_t i = 0; i < ka->nops; i++) {
+            const KirAsmOp *ko = &ka->ops[i];
+            if (ko->kind != ASM_OUT && ko->kind != ASM_LATEOUT && ko->kind != ASM_INOUT) continue;
+            if (!first) emit(g, ", ");
+            first = false;
+            const char *cls = ko->is_freg ?
+#if defined(__aarch64__) || defined(_M_ARM64)
+                "w"
+#else
+                "x"
+#endif
+                : "r";
+            const char *pfx = ko->kind == ASM_INOUT ? "+" : ko->kind == ASM_OUT ? "=&" : "=";
+            emit(g, "[op%u] \"%s%s\" (_asm_%u)", i, pfx, cls, i);
+        }
+        /* Inputs */
+        emit(g, " : ");
+        first = true;
+        for (uint32_t i = 0; i < ka->nops; i++) {
+            const KirAsmOp *ko = &ka->ops[i];
+            if (ko->kind != ASM_IN) continue;
+            if (!first) emit(g, ", ");
+            first = false;
+            const char *cls = ko->is_freg ?
+#if defined(__aarch64__) || defined(_M_ARM64)
+                "w"
+#else
+                "x"
+#endif
+                : "r";
+            emit(g, "[op%u] \"%s\" (_asm_%u)", i, cls, i);
+        }
+        /* Clobbers */
+        emit(g, " : ");
+        first = true;
+        for (uint32_t i = 0; i < ka->nops; i++) {
+            const KirAsmOp *ko = &ka->ops[i];
+            if (ko->kind != ASM_CLOBBER) continue;
+            const char *cs = sym_text(&c->names, ko->reg);
+            size_t cl = sym_len(&c->names, ko->reg);
+            if (cl >= 2 && cs[0] == '"') { cs++; cl -= 2; }
+            if (!first) emit(g, ", ");
+            first = false;
+            emit(g, "\"%.*s\"", (int)cl, cs);
+        }
+        emit(g, ");\n");
+        for (uint32_t i = 0; i < ka->nops; i++) {
+            const KirAsmOp *ko = &ka->ops[i];
+            if (ko->kind != ASM_OUT && ko->kind != ASM_LATEOUT && ko->kind != ASM_INOUT) continue;
+            emit(g, "        ");
+            emit_place(g, &ko->out_place);
+            emit(g, " = _asm_%u;\n", i);
+        }
+        emit(g, "    }\n");
+        break;
+    }
     case KS_BARRIER:
         break;
     case KS_ASSIGN:
@@ -4769,7 +4929,7 @@ bool fn_sig(Cgen *g, InstId inst, FnSig *s)
         for (uint32_t i = 0; i < s->n; i++) {
             const Param *p = decl_param(c, in->fn, i);
             TypeId pt = nt ? type_subst(c, p->type, in->fn, in->targs, nt) : p->type;
-            bool mut = p->mode == PM_MUT;
+            bool mut = p->mode == PM_MUT || p->mode == PM_OUT;
             bool by_ref = !mut && lower_param_by_ref(c, in->fn, i);
             s->p[i] = mut || by_ref ? type_borrow(c, pt, mut) : pt;
             s->mode[i] = mut ? SIG_MUT : by_ref ? SIG_BYREF : param_byptr(g, in->fn, i, pt) ? SIG_BYPTR : 0;
@@ -9475,7 +9635,9 @@ static void cg_write_tu_header(Tu *tu, const NamedEnt *ord, bool split, FILE *ou
      * flags, which grows a function's code faster than linearly in its
      * nesting (DESIGN.md 6); clang ignores the pragma. */
     fputs("/* Generated by bhopc. */\n"
-          "#if defined(__GNUC__) && !defined(__clang__)\n"
+          "#if defined(__clang__)\n"
+          "#define BHOP_UNOPT __attribute__((optnone))\n"
+          "#elif defined(__GNUC__)\n"
           "#pragma GCC optimize (\"no-thread-jumps\")\n"
           "#define BHOP_UNOPT __attribute__((optimize(\"O0\")))\n"
           "#else\n"
