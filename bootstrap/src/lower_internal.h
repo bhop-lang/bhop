@@ -248,6 +248,8 @@ KirOperand whole_slice(Lower *L, KirPlace p, TypeId st, NodeId at);
 
 /* Call, builtin call, and spawn lowering defined in lower_call.c */
 KirOperand lower_call(Lower *L, NodeId e);
+void lower_refinement_guard(Lower *L, KirOperand val, DeclId d, Span sp, BlockId reject_bb);
+void lower_block(Lower *L, NodeId b);
 KirOperand method_call(Lower *L, Res r, const KirOperand *args, uint32_t na, NodeId at);
 KirOperand lower_spawn(Lower *L, NodeId e);
 KirPlace param_index_place(Lower *L, NodeId e);

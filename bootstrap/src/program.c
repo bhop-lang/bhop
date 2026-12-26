@@ -3814,10 +3814,6 @@ static TypeId resolve_refinement_decl(Compiler *c, DeclId d, TypeId t, NodeId pr
     Decl *dp = decl_get(c, d);
     const Ast *ast = file_ast(c, dp->file);
     c->prog->has_refinements = true;
-    if (dp->ntparams) {
-        diag_at(c, ast, pred, "invalid-refinement", "generic type cannot carry a refinement predicate");
-        return TY_ERROR;
-    }
     if (t == TY_ERROR)
         return TY_ERROR;
     if (!is_distinct && type_kind(c, t) == TY_SLICE) {
@@ -3841,6 +3837,10 @@ static TypeId resolve_refinement_decl(Compiler *c, DeclId d, TypeId t, NodeId pr
         dp->refinement = bounds;
         dp->is_refinement = true;
         return type_slice_min(c, type_elem(c, t), (type_get(c, t)->flags & TYF_MUT) != 0, (uint64_t)bounds.lo);
+    }
+    if (dp->ntparams) {
+        diag_at(c, ast, pred, "invalid-refinement", "generic type cannot carry a refinement predicate");
+        return TY_ERROR;
     }
     TypeId u = type_underlying(c, t);
     IntegerInterval dom = ii_domain(c, u);
@@ -3923,6 +3923,16 @@ static DeclId alias_target_decl(Compiler *c, uint32_t file, NodeId ty_node)
             }
         }
     }
+    return 0;
+}
+
+DeclId refinement_type_decl(Compiler *c, uint32_t file, NodeId ty_node)
+{
+    if (!ty_node)
+        return 0;
+    DeclId d = alias_target_decl(c, file, ty_node);
+    if (d && decl_get(c, d)->is_refinement)
+        return d;
     return 0;
 }
 
@@ -4228,6 +4238,74 @@ static void resolve_fn(Compiler *c, DeclId d)
     uint32_t first = c->prog->params.len;
     for (uint32_t i = 0; i < np; i++)
         vec_push(&c->arena, &c->prog->params, params[i]);
+    /* Validate slice parameter `where` length contracts for unsatisfiable intersections. */
+    {
+        IntegerInterval *pbounds = np ? arena_alloc(&c->arena, np * sizeof *pbounds) : NULL;
+        uint32_t *proot = np ? arena_alloc(&c->arena, np * sizeof *proot) : NULL;
+        for (uint32_t i = 0; i < np; i++) {
+            pbounds[i] = ii_domain(c, TY_USIZE);
+            proot[i] = i;
+            if (type_kind(c, params[i].type) == TY_SLICE && type_get(c, params[i].type)->n > 0)
+                pbounds[i].lo = (__int128)type_get(c, params[i].type)->n;
+            if (!params[i].node) continue;
+            const Node *pn = ast_node(ast, params[i].node);
+            if (pn->kind != N_PARAM || !pn->c) continue;
+            c->prog->has_refinements = true;
+            if (type_kind(c, params[i].type) != TY_SLICE) continue;
+            /* Collect bounds & equalities across conjunctions. */
+            NodeId stack[32];
+            uint32_t sp = 0;
+            stack[sp++] = pn->c;
+            IntegerInterval cur = pbounds[i];
+            uint32_t eqs[16], neqs = 0;
+            bool bad_pred = false;
+            while (sp > 0) {
+                NodeId cid = ast_unparen(ast, stack[--sp]);
+                const Node *ce = ast_node(ast, cid);
+                if (ce->kind == N_BINARY && ce->op == BOP_AND) {
+                    if (sp + 2 <= 32) { stack[sp++] = ce->a; stack[sp++] = ce->b; }
+                    continue;
+                }
+                IntegerInterval b;
+                if (predicate_bounds(c, ast, cid, ii_domain(c, TY_USIZE), 0, 1, &b)) {
+                    cur = ii_intersect(cur, b);
+                    continue;
+                }
+                if (ce->kind == N_BINARY && ce->op == BOP_EQ) {
+                    Sym ls = contract_method_len(c, ast, ce->a, "len");
+                    Sym rs = contract_method_len(c, ast, ce->b, "len");
+                    Sym self_sym = intern(&c->names, "self", 4);
+                    if (ls && rs && (ls == self_sym || rs == self_sym)) {
+                        Sym other = (ls == self_sym) ? rs : ls;
+                        bool found = false;
+                        for (uint32_t j = 0; j < i; j++) {
+                            if (params[j].name == other && type_kind(c, params[j].type) == TY_SLICE) {
+                                uint32_t rj = proot[j];
+                                if (neqs < 16) eqs[neqs++] = rj;
+                                cur = ii_intersect(cur, pbounds[rj]);
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (found) continue;
+                    }
+                }
+                bad_pred = true;
+            }
+            if (bad_pred || cur.lo > cur.hi) {
+                diag_at(c, ast, pn->c, "invalid-refinement", "invalid or unsatisfiable slice length contract");
+            } else {
+                uint32_t root = i;
+                for (uint32_t k = 0; k < neqs; k++)
+                    if (eqs[k] < root) root = eqs[k];
+                pbounds[root] = cur;
+                proot[i] = root;
+                for (uint32_t j = 0; j < i; j++)
+                    for (uint32_t k = 0; k < neqs; k++)
+                        if (proot[j] == eqs[k]) proot[j] = root;
+            }
+        }
+    }
     if (decl_get(c, d)->attrs & DA_EXPORT)
         check_export_signature(c, d, ast, r, ret);
     if (decl_get(c, d)->attrs & DA_EXTERN)
@@ -4396,6 +4474,8 @@ static void resolve_decl(Compiler *c, DeclId d)
         if (n->b) {
             TypeId t = resolve_in_file(c, dp->file, n->b);
             decl_get(c, d)->type = t;
+            if ((decl_get(c, d)->attrs & DA_EXTERN) && t != TY_ERROR)
+                vec_push(&c->arena, &c->prog->pending_c_types, ((PendingErrType){ dp->file, n->b, t, true }));
             if (ast_node(ast, n->a)->kind == N_BIND_TUPLE && t != TY_ERROR
                 && !check_tuple_binding(c, ast, n->a, t, 0))
                 decl_get(c, d)->type = TY_ERROR;

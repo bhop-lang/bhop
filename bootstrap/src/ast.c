@@ -165,11 +165,13 @@ void ast_children(const Ast *ast, NodeId id, Visit fn, void *ctx)
     case N_STRUCT_DECL: case N_ENUM_DECL: case N_INTERFACE_DECL: case N_TYPE_DECL: {
         TypeRecord r = ast_type_record(ast, id);
         list(ast, r.generics, fn, ctx);
-        list(ast, r.conformance, fn, ctx);
-        if (n->kind == N_TYPE_DECL)
+        if (n->kind == N_TYPE_DECL) {
             node(n->b, fn, ctx);
-        else
+            node(r.conformance, fn, ctx);
+        } else {
+            list(ast, r.conformance, fn, ctx);
             list(ast, n->b, fn, ctx);
+        }
         break;
     }
     case N_FIELD:

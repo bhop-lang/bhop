@@ -318,6 +318,7 @@ TypeId check_ptr_builtin(Checker *k, NodeId e, Builtin b, TypeId targ)
         t = zonk(k, t, 0);      /* an inferred array length, as in `[N]u8` */
         uint64_t fs, fa, ts, ta;
         if (type_class(c, t) != TC_PLAIN || type_class(c, targ) != TC_PLAIN
+            || (type_kind(c, targ) == TY_DISTINCT && decl_get(c, type_decl(c, targ))->is_refinement)
             || !type_layout(c, t, &fs, &fa) || !type_layout(c, targ, &ts, &ta)) {
             kerr(k, e, "type-mismatch", "`bitcast` converts between plain types, not `%s` and `%s`",
                  tname(k, t), tname(k, targ));
@@ -1001,7 +1002,7 @@ TypeId check_builtin_call(Checker *k, NodeId e, Builtin b, TypeId expected)
         bool ok_scalar = (type_is_integer(eu) && eu != TY_I128 && eu != TY_U128)
                          || eu == TY_BOOL || eu == TY_CHAR || eu == TY_F32 || eu == TY_F64
                          || type_kind(c, eu) == TY_PTR;
-        if (!ok_scalar) {
+        if (!ok_scalar || (!is_store && type_kind(c, et) == TY_DISTINCT && decl_get(c, type_decl(c, et))->is_refinement)) {
             kerr(k, args[0], "type-mismatch", "`%s` only supports scalar types up to 64 bits, found `%s`", vname, tname(k, et));
             if (is_store) check_expr(k, args[1], TY_NONE);
             return bad(k, e);

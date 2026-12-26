@@ -173,6 +173,13 @@ typedef struct LexicalLoan {
     Sym field;                 /* first projected field on local, or 0 for whole local */
 } LexicalLoan;
 
+typedef struct IntegerFact {
+    uint32_t local;
+    uint32_t depth;
+    IntegerInterval bounds;
+    bool is_length;
+} IntegerFact;
+
 typedef struct LoopCtx {
     Sym label;
     NodeId node;
@@ -292,6 +299,7 @@ typedef struct Checker {
     Vec(uint32_t) scope_ids;
     Vec(uint8_t) scope_has_defer;
     Vec(LexicalLoan) lexical_loans; /* in lexical creation order */
+    Vec(IntegerFact) integer_facts; /* flow-sensitive refinement facts */
     Sym lexical_field;              /* field being projected on base local, or 0 */
     uint32_t collection_loops; /* enclosing for bodies that may lend a collection */
     NodeId lexical_use;      /* sole expression allowed to name the handle */
@@ -712,6 +720,9 @@ void check_enqueue_use(Compiler *c, DeclId fn, const TypeId *args, uint32_t n, u
 TypeId check_lexical_loan(Checker *k, NodeId e);
 void scope_open(Checker *k);
 void scope_close(Checker *k);
+void assume_condition(Checker *k, NodeId id, bool truth, uint32_t depth);
+IntegerInterval known_bounds(Checker *k, uint32_t local, IntegerInterval declared);
+IntegerInterval known_length(Checker *k, uint32_t local, IntegerInterval declared);
 uint32_t add_local(Checker *k, Sym name, TypeId type, NodeId node, uint8_t kind, bool mutable_);
 void declare(Checker *k, Sym name, uint32_t local, NodeId at);
 bool lookup_local(Checker *k, Sym name, uint32_t *local);

@@ -971,7 +971,11 @@ static bool c_compat_rec(const Compiler *c, TypeId t)
     switch (ty->kind) {
     case TY_BOOL: case TY_I8: case TY_I16: case TY_I32: case TY_I64: case TY_ISIZE:
     case TY_U8: case TY_U16: case TY_U32: case TY_U64: case TY_USIZE: case TY_F32: case TY_F64:
-    case TY_PTR: case TY_CSTR: case TY_EXTFN:
+    case TY_CSTR: case TY_EXTFN:
+        return true;
+    case TY_PTR:
+        if (type_kind(c, ty->a) == TY_DISTINCT && c->prog->decls.items[ty->a ? type_decl(c, ty->a) : 0].is_refinement)
+            return false;
         return true;
     case TY_OPTIONAL: {
         TypeKind k = type_kind(c, ty->a);

@@ -1455,6 +1455,78 @@ KirOperand lower_call(Lower *L, NodeId e)
             rv.op = (r.id == BI_BITCAST || r.id == BI_VEC_FROM_ARRAY) ? KC_BITS : 0;
             return to_temp(L, rv, e);
         }
+        case BI_REFINE_CHECK: {
+            DeclId rd = (DeclId)r.aux;
+            Decl *dp = decl_get(c, rd);
+            Span sp = span(L, e);
+            TypeId opt_ty = ntype(L, e);
+            KirOperand val = stable(L, value(L, args[0]), args[0]);
+            LocalId dst = temp(L, opt_ty, e);
+            BlockId fail_bb = lower_new_block(L);
+            BlockId join_bb = lower_new_block(L);
+            lower_refinement_guard(L, val, rd, sp, fail_bb);
+            KirOperand wrapped = val;
+            if (wrapped.type != dp->type) {
+                if (type_kind(c, dp->type) == TY_SLICE) {
+                    wrapped.type = dp->type;
+                } else {
+                    wrapped = to_temp(L, rv_ops(L, KR_CAST, dp->type, &wrapped, 1), e);
+                }
+            }
+            KirRvalue some_rv = rv_ops(L, KR_OPT_SOME, opt_ty, &wrapped, 1);
+            assign(L, kir_place_local(L->b, dst), some_rv, sp);
+            terminate(L, (KirTerm){ .kind = KT_GOTO, .target = join_bb, .span = sp });
+            L->bb = fail_bb;
+            KirRvalue none_rv = rv_use(L, kir_const(c, L->b, opt_ty, (ConstValue){ .kind = CV_AGGREGATE }));
+            assign(L, kir_place_local(L->b, dst), none_rv, sp);
+            terminate(L, (KirTerm){ .kind = KT_GOTO, .target = join_bb, .span = sp });
+            L->bb = join_bb;
+            return kir_copy(kir_place_local(L->b, dst));
+        }
+        case BI_REFINE_EDIT:
+        case BI_REFINE_TRY_EDIT: {
+            bool recoverable = (r.id == BI_REFINE_TRY_EDIT);
+            DeclId rd = (DeclId)r.aux;
+            Decl *dp = decl_get(c, rd);
+            Span sp = span(L, e);
+            NodeId inner = node(L, args[0])->a;
+            KirPlace target = place_of(L, inner);
+            uint32_t draft_ci = L->cb->node_res[e].id;
+            TypeId draft_ty = type_underlying(c, dp->type);
+            LocalId draft_l = kir_local(c, L->b, draft_ty, L->cb->locals.items[draft_ci].name, sp, true);
+            L->lmap[draft_ci] = draft_l;
+            KirOperand init_v = kir_copy(target);
+            if (init_v.type != draft_ty)
+                init_v = to_temp(L, rv_ops(L, KR_CAST, draft_ty, &init_v, 1), e);
+            assign(L, kir_place_local(L->b, draft_l), rv_use(L, init_v), sp);
+            const Node *blk = node(L, n->c);
+            lower_block(L, blk->b);
+            KirOperand draft_val = kir_copy(kir_place_local(L->b, draft_l));
+            if (recoverable) {
+                LocalId ok_l = temp(L, TY_BOOL, e);
+                BlockId fail_bb = lower_new_block(L);
+                BlockId join_bb = lower_new_block(L);
+                lower_refinement_guard(L, draft_val, rd, sp, fail_bb);
+                KirOperand commit_v = draft_val;
+                if (commit_v.type != dp->type)
+                    commit_v = to_temp(L, rv_ops(L, KR_CAST, dp->type, &commit_v, 1), e);
+                assign(L, target, rv_use(L, commit_v), sp);
+                assign(L, kir_place_local(L->b, ok_l), rv_use(L, bool_const(L, true)), sp);
+                terminate(L, (KirTerm){ .kind = KT_GOTO, .target = join_bb, .span = sp });
+                L->bb = fail_bb;
+                assign(L, kir_place_local(L->b, ok_l), rv_use(L, bool_const(L, false)), sp);
+                terminate(L, (KirTerm){ .kind = KT_GOTO, .target = join_bb, .span = sp });
+                L->bb = join_bb;
+                return kir_copy(kir_place_local(L->b, ok_l));
+            } else {
+                lower_refinement_guard(L, draft_val, rd, sp, 0);
+                KirOperand commit_v = draft_val;
+                if (commit_v.type != dp->type)
+                    commit_v = to_temp(L, rv_ops(L, KR_CAST, dp->type, &commit_v, 1), e);
+                assign(L, target, rv_use(L, commit_v), sp);
+                return kir_const(c, L->b, TY_VOID, (ConstValue){ 0 });
+            }
+        }
         case BI_DISPATCH: {
             Span sp = span(L, e);
             NodeId enc_inner = node(L, args[0])->kind == N_MUT_ARG ? node(L, args[0])->a : args[0];

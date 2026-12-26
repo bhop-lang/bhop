@@ -592,6 +592,9 @@ typedef enum Builtin {
                                                    `ptr_cast[U](p)`, `bitcast[T](x)` */
     BI_VOLATILE_LOAD, BI_VOLATILE_STORE,        /* `volatile_load(p)`, `volatile_store(p, v)` */
     BI_DISPATCH,                                /* `dispatch(mut enc, kern, groups, wg, ...)` */
+    BI_REFINE_CHECK,                            /* `T.check(v)` -> `?T` */
+    BI_REFINE_EDIT,                             /* `edit(mut x) do (mut d) { ... }` */
+    BI_REFINE_TRY_EDIT,                         /* `try_edit(mut x) do (mut d) { ... }` */
     BI_SHARED_INTO_RAW,                         /* shared objects given to C (13.6): */
     BI_SHARED_FROM_RAW, BI_SHARED_PEEK_RAW,     /* `shared_into_raw[T](s)`, ...,
                                                    `shared_from_raw[T](p)` */
@@ -678,6 +681,7 @@ typedef struct NameRef {
  * then the module's declarations, then the universe (primitive types and
  * builtins). Locals are the checker's business and come first. */
 NameRef lookup_file_name(Compiler *c, uint32_t file, Sym name);
+DeclId refinement_type_decl(Compiler *c, uint32_t file, NodeId ty_node);
 /* The predeclared name `name` (a member of `builtin`, 4.1), whatever the
  * module declares: NK_TYPE, NK_BUILTIN, or NK_NONE (id 0) if none. */
 NameRef lookup_universe(Compiler *c, Sym name);

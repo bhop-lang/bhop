@@ -1043,8 +1043,20 @@ static bool has_zero_value_rec(Compiler *c, TypeId t, int depth)
     if (type_is_numeric(t) || t == TY_BOOL || t == TY_CHAR || t == TY_VOID)
         return true;                    /* `void`: its one value (3.2) */
     switch (type_kind(c, t)) {
-    case TY_OPTIONAL: case TY_UNION: case TY_BUF:
+    case TY_OPTIONAL: case TY_BUF:
         return true;
+    case TY_UNION: {
+        DeclId d = type_decl(c, t);
+        Decl *dp = decl_get(c, d);
+        if (dp->recursive)
+            return true;
+        for (uint32_t i = 0; i < dp->count; i++) {
+            TypeId ft = decl_field(c, d, i)->type;
+            if (ft && !has_zero_value(c, ft, depth + 1))
+                return false;
+        }
+        return true;
+    }
     case TY_ARRAY:
         /* `[0]T` is empty, whatever T (4.1). */
         return type_get(c, t)->n == 0 || has_zero_value(c, type_elem(c, t), depth + 1);
@@ -1180,6 +1192,9 @@ bool exact_to_cv(Checker *k, Exact v, TypeId t, ConstValue *out)
     }
     if (type_is_integer(u)) {
         if (!exact_is_integer(v) || v.is_float || !int_fits(u, v.num))
+            return false;
+        IntegerInterval iv = type_refinement(c, t);
+        if (iv.base != TY_NONE && !ii_contains_exact(iv, v))
             return false;
         *out = big_cv(v.num);
         return true;
@@ -1856,6 +1871,17 @@ static void eval_node(Checker *k, NodeId n)
     }
     case N_BINARY:
         ok = eval_binary(k, n, nd, &r);
+        if (ok) {
+            TypeId ft = final_type(k, n);
+            IntegerInterval iv = type_refinement(c, ft);
+            if (iv.base != TY_NONE && r.kind == CV_INT) {
+                __int128 val = r.neg ? -((__int128)r.mag) : (__int128)r.mag;
+                if (!ii_contains(iv, val)) {
+                    kerr(k, n, "constant-does-not-fit", "constant does not satisfy refinement of `%s`", type_name(c, ft));
+                    ok = false;
+                }
+            }
+        }
         break;
     case N_CAST: {
         ConstValue a;
@@ -2105,7 +2131,7 @@ void require_const_value(Checker *k, NodeId e, uint32_t errs)
         kerr(k, s.found, "constant-index-out-of-bounds",
              "the index is past the end of the constant `%s`",
              type_name(k->c, final_type(k, ast_node(k->ast, s.found)->a)));
-    else
+    else if (k->c->error_count == 0)
         not_implemented(k->c, k->ast, e, "a constant expression whose evaluation traps");
 }
 

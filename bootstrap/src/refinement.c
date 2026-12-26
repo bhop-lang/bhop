@@ -221,6 +221,8 @@ Sym contract_method_len(Compiler *c, const Ast *ast, NodeId id, const char *meth
     if (mem->kind != N_MEMBER || strcmp(sym_text(&c->names, mem->b), method_name) != 0)
         return 0;
     const Node *recv = ast_node(ast, ast_unparen(ast, mem->a));
+    if (recv->kind == N_SELF_VALUE)
+        return intern(&c->names, "self", 4);
     if (recv->kind == N_NAME) {
         const char *s = sym_text(&c->names, recv->a);
         if (!strcmp(s, "_")) return 0;
@@ -231,7 +233,7 @@ Sym contract_method_len(Compiler *c, const Ast *ast, NodeId id, const char *meth
 
 static bool is_self_node(Compiler *c, const Node *n)
 {
-    return n->kind == N_NAME && !strcmp(sym_text(&c->names, n->a), "self");
+    return n->kind == N_SELF_VALUE || (n->kind == N_NAME && !strcmp(sym_text(&c->names, n->a), "self"));
 }
 
 bool predicate_bounds(Compiler *c, const Ast *ast, NodeId id, IntegerInterval domain,
@@ -392,11 +394,12 @@ bool type_is_transparent_refinement(Compiler *c, TypeId ty)
 
 TypeId type_refinement_base(Compiler *c, TypeId ty)
 {
-    if (!ty || type_kind(c, ty) != TY_DISTINCT)
-        return ty;
-    Decl *dp = decl_get(c, type_get(c, ty)->a);
-    if (dp->transparent_refinement)
-        return dp->base;
+    while (ty && type_kind(c, ty) == TY_DISTINCT) {
+        Decl *dp = decl_get(c, type_get(c, ty)->a);
+        if (!dp->transparent_refinement)
+            break;
+        ty = dp->base;
+    }
     return ty;
 }
 

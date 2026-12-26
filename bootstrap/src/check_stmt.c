@@ -28,6 +28,8 @@ void scope_close(Checker *k)
     uint32_t mark = k->scope_marks.items[--k->scope_marks.len];
     while (k->lexical_loans.len && k->lexical_loans.items[k->lexical_loans.len - 1].depth == k->scope_ids.len)
         k->lexical_loans.len--;
+    while (k->integer_facts.len && k->integer_facts.items[k->integer_facts.len - 1].depth == k->scope_ids.len)
+        k->integer_facts.len--;
     k->scope_has_defer.len--;
     k->scope_ids.len--;
     while (k->entries.len > mark) {
@@ -621,6 +623,7 @@ static void check_assign(Checker *k, NodeId s)
         if (!lookup_local(k, tn->a, &l)) {
             /* A `void` value may be discarded too (3.2). */
             check_expr(k, n->b, TY_NONE);
+            note_value_use(k, n->b, MU_BORROW);
             return;
         }
     }
@@ -1958,6 +1961,133 @@ static void check_parallel(Checker *k, NodeId s)
     }
 }
 
+static bool end_unreachable(Checker *k, NodeId s);
+
+IntegerInterval known_bounds(Checker *k, uint32_t local, IntegerInterval declared)
+{
+    for (uint32_t i = k->integer_facts.len; i > 0; i--) {
+        IntegerFact f = k->integer_facts.items[i - 1];
+        if (!f.is_length && f.local == local && f.bounds.base == declared.base)
+            return f.bounds;
+    }
+    return declared;
+}
+
+IntegerInterval known_length(Checker *k, uint32_t local, IntegerInterval declared)
+{
+    for (uint32_t i = k->integer_facts.len; i > 0; i--) {
+        IntegerFact f = k->integer_facts.items[i - 1];
+        if (f.is_length && f.local == local)
+            return f.bounds;
+    }
+    return declared;
+}
+
+void assume_condition(Checker *k, NodeId id, bool truth, uint32_t depth)
+{
+    Compiler *c = k->c;
+    if (!c->prog->has_refinements || !id || depth > 32)
+        return;
+    id = ast_unparen(k->ast, id);
+    const Node *e = ast_node(k->ast, id);
+    if (e->kind == N_UNARY && e->op == UOP_NOT) {
+        assume_condition(k, e->a, !truth, depth + 1);
+        return;
+    }
+    if (e->kind != N_BINARY)
+        return;
+    if ((truth && e->op == BOP_AND) || (!truth && e->op == BOP_OR)) {
+        assume_condition(k, e->a, truth, depth + 1);
+        assume_condition(k, e->b, truth, depth + 1);
+        return;
+    }
+    NodeId left = ast_unparen(k->ast, e->a);
+    NodeId right = e->b;
+    uint16_t op = e->op;
+    __int128 tmp;
+    if (flow_literal(c, k->ast, left, &tmp) && !flow_literal(c, k->ast, right, &tmp)) {
+        left = ast_unparen(k->ast, e->b);
+        right = e->a;
+        op = swap_comparison(op);
+    }
+    __int128 n = 0;
+    if (!flow_literal(c, k->ast, right, &n))
+        return;
+    if (!truth)
+        op = negate_comparison(op);
+    Sym len_recv = contract_method_len(c, k->ast, left, "len");
+    bool is_byte_len = false;
+    if (!len_recv) {
+        len_recv = contract_method_len(c, k->ast, left, "byte_len");
+        is_byte_len = len_recv != 0;
+    }
+    if (len_recv) {
+        uint32_t li = 0;
+        if (!lookup_local(k, len_recv, &li))
+            return;
+        LocalInfo loc = k->body->locals.items[li];
+        if (loc.mutable_ || loc.kind == LK_MUT_PARAM || loc.is_out_param)
+            return;
+        bool ok_slice = !is_byte_len && type_kind(c, loc.type) == TY_SLICE && !(type_get(c, loc.type)->flags & TYF_MUT);
+        bool ok_str = is_byte_len && type_underlying(c, loc.type) == TY_STR;
+        if (!ok_slice && !ok_str)
+            return;
+        IntegerInterval declared = ii_domain(c, TY_USIZE);
+        if (ok_slice && type_get(c, loc.type)->n > 0)
+            declared.lo = (__int128)type_get(c, loc.type)->n;
+        if (ok_str && type_refinement(c, loc.type).base == TY_STR) {
+            declared = type_refinement(c, loc.type);
+            declared.base = TY_USIZE;
+        }
+        IntegerInterval prev = known_length(k, li, declared);
+        IntegerInterval b = prev;
+        if (!ii_constrain(prev, op, n, &b)) {
+            if (op == BOP_NE && n == b.lo) b.lo += 1;
+            else if (op == BOP_NE && n == b.hi) b.hi -= 1;
+            else return;
+        }
+        b = ii_intersect(prev, b);
+        if (b.lo <= b.hi)
+            vec_push(&c->arena, &k->integer_facts,
+                     ((IntegerFact){ .local = li, .depth = k->scope_ids.len, .bounds = b, .is_length = true }));
+        return;
+    }
+    const Node *subj = ast_node(k->ast, left);
+    bool modulo = (subj->kind == N_BINARY && subj->op == BOP_REM);
+    if (modulo)
+        left = ast_unparen(k->ast, subj->a);
+    const Node *nm = ast_node(k->ast, left);
+    if (nm->kind != N_NAME)
+        return;
+    uint32_t li = 0;
+    if (!lookup_local(k, nm->a, &li))
+        return;
+    LocalInfo loc = k->body->locals.items[li];
+    if (loc.mutable_ || loc.kind == LK_MUT_PARAM || loc.is_out_param)
+        return;
+    IntegerInterval declared = type_is_transparent_refinement(c, loc.type)
+        ? type_refinement(c, loc.type)
+        : ii_domain(c, loc.type);
+    if (declared.base == TY_NONE || declared.base == TY_STR)
+        return;
+    IntegerInterval prev = known_bounds(k, li, declared);
+    IntegerInterval b = prev;
+    if (modulo) {
+        if (op != BOP_EQ || n != 0) return;
+        int64_t mask = 0;
+        if (!alignment_mask(c, k->ast, subj->b, &mask)) return;
+        b.mask = mask;
+    } else if (!ii_constrain(prev, op, n, &b)) {
+        if (op == BOP_NE && n == b.lo) b.lo += 1;
+        else if (op == BOP_NE && n == b.hi) b.hi -= 1;
+        else return;
+    }
+    b = ii_intersect(prev, b);
+    if (b.lo <= b.hi)
+        vec_push(&c->arena, &k->integer_facts,
+                 ((IntegerFact){ .local = li, .depth = k->scope_ids.len, .bounds = b, .is_length = false }));
+}
+
 void check_stmt(Checker *k, NodeId s)
 {
     Compiler *c = k->c;
@@ -1990,7 +2120,8 @@ void check_stmt(Checker *k, NodeId s)
         k->unsafe_depth--;
         break;
     case N_IF_STMT: {
-        for (uint32_t i = 0; i < ast_list_len(k->ast, n->a); i++) {
+        uint32_t n_arms = ast_list_len(k->ast, n->a);
+        for (uint32_t i = 0; i < n_arms; i++) {
             NodeId arm = ast_list(k->ast, n->a)[i];
             const Node *an = ast_node(k->ast, arm);
             if (an->flags & NF_LET) {
@@ -2001,10 +2132,20 @@ void check_stmt(Checker *k, NodeId s)
                 continue;
             }
             check_condition(k, an->a);
+            uint32_t fmark = k->integer_facts.len;
+            assume_condition(k, an->a, true, 0);
             check_block(k, an->b, true);
+            k->integer_facts.len = fmark;
+            if (n_arms == 1 && !n->b && end_unreachable(k, an->b))
+                assume_condition(k, an->a, false, 0);
         }
-        if (n->b)
+        if (n->b) {
+            uint32_t fmark = k->integer_facts.len;
+            if (n_arms == 1 && !(ast_node(k->ast, ast_list(k->ast, n->a)[0])->flags & NF_LET))
+                assume_condition(k, ast_node(k->ast, ast_list(k->ast, n->a)[0])->a, false, 0);
             check_block(k, n->b, true);
+            k->integer_facts.len = fmark;
+        }
         break;
     }
     case N_WHILE: {
@@ -2154,6 +2295,9 @@ void check_stmt(Checker *k, NodeId s)
                 out_t = (on->b == on->a) ? in_t : find_type(k, check_expr(k, on->b, TY_NONE));
                 if ((on->flags & NF_MUT) && out_t != TY_ERROR && place_status(k, on->b, NULL) != PS_MUTABLE)
                     kerr(k, on->b, "assign-to-immutable", "cannot write asm output to an immutable place");
+                if (out_t != TY_ERROR && type_kind(c, out_t) == TY_DISTINCT
+                    && decl_get(c, type_decl(c, out_t))->is_refinement)
+                    kerr(k, oid, "invalid-refinement", "cannot write inline assembly output directly into refined type `%s`", tname(k, out_t));
             }
             TypeId chk_t = out_t != TY_NONE ? out_t : in_t;
             if (chk_t != TY_NONE && chk_t != TY_ERROR) {
