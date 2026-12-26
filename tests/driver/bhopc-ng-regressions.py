@@ -765,7 +765,7 @@ def test_gles_kernels(compiler):
         (d / "bad").mkdir()
         (d / "bad" / "bhop.manifest").write_text("kernel gles wide\n")
         for body, reason in (
-            ("dst[i] = (dst[i] as f64 * 2.0) as u32;", "a type other than"),
+            ("dst[i] = (dst[i] as f64 * 2.0) as u32;", "cannot use f64: only f32"),
             ("dst[i] = subgroup.size();", "workgroup and subgroup operations"),
         ):
             (d / "bad" / "main.bhop").write_text(
