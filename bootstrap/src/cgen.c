@@ -3364,6 +3364,29 @@ static void emit_assign(Cgen *g, const KirStmt *st)
         return;
     }
     case KR_LANES: {
+        if (rv->op == KL_VOLATILE_LOAD) {
+            const KirOperand *ptr = op_at(g, rv->first_op, 0);
+            emit(g, "    ");
+            emit_place(g, &st->place);
+            emit(g, " = *(volatile ");
+            emit_ctype(g, rv->type);
+            emit(g, " *)(");
+            emit_operand(g, ptr);
+            emit(g, ");\n");
+            return;
+        }
+        if (rv->op == KL_VOLATILE_STORE) {
+            const KirOperand *ptr = op_at(g, rv->first_op, 0);
+            const KirOperand *val = op_at(g, rv->first_op, 1);
+            emit(g, "    *(volatile ");
+            emit_ctype(g, val->type);
+            emit(g, " *)(");
+            emit_operand(g, ptr);
+            emit(g, ") = ");
+            emit_operand(g, val);
+            emit(g, ";\n");
+            return;
+        }
         if (rv->op == KL_LOAD) {
             const KirOperand *sl = op_at(g, rv->first_op, 0);
             const KirOperand *idx = op_at(g, rv->first_op, 1);
@@ -3731,7 +3754,8 @@ static bool lane_stmt(Cgen *g, const KirStmt *st)
         return false;
     if (rv->kind != KR_BINARY && rv->kind != KR_UNARY && rv->kind != KR_CAST && rv->kind != KR_LANES)
         return false;
-    if (rv->kind == KR_LANES && (rv->op == KL_LOAD || rv->op == KL_STORE))
+    if (rv->kind == KR_LANES && (rv->op == KL_LOAD || rv->op == KL_STORE
+                                 || rv->op == KL_VOLATILE_LOAD || rv->op == KL_VOLATILE_STORE))
         return false;
     TypeId pt = repr(g, st->place.type);
     if (pt == TY_VOID || pt == TY_NEVER)

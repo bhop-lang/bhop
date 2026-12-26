@@ -6503,6 +6503,8 @@ static void lower_stmt_kind(Lower *L, NodeId s)
     case N_FAIL:
         lower_fail(L, s);
         break;
+    case N_STATIC_ASSERT:
+        break;
     case N_ASSERT:
         fail_unless(L, value(L, n->a), "assert-failed", "assertion failed", sp);
         break;

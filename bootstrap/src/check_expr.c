@@ -477,7 +477,7 @@ void check_var_access(Checker *k, NodeId use, DeclId d)
     if ((decl_get(k->c, d)->kind == DK_VAR || decl_get(k->c, d)->kind == DK_TASK_LOCAL) && k->pure)
         kerr(k, use, "impure-operation", "pure and hermetic code cannot access the module-level var `%s`",
              sym(k, decl_get(k->c, d)->name));
-    if (decl_get(k->c, d)->kind == DK_VAR && k->unsafe_depth == 0 && k->fn)
+    if ((decl_get(k->c, d)->kind == DK_VAR || (decl_get(k->c, d)->attrs & DA_EXTERN)) && k->unsafe_depth == 0 && k->fn)
         kerr(k, use, "unsafe-required", "access to the module-level var `%s` requires `unsafe`",
              sym(k, decl_get(k->c, d)->name));
 }
@@ -3145,6 +3145,12 @@ static TypeId binary_node(Checker *k, NodeId e, TypeId lt, TypeId expected)
         TypeId hint = shorthand_type(k, expected);
         if (type_is_integer(hint))
             unify(k, result, hint);
+    }
+    if (shift && lv && var_class(k, lt) == VC_INT) {
+        TypeId hint = shorthand_type(k, expected);
+        if (type_is_integer(hint))
+            unify(k, result, hint);
+        return result;
     }
     /* This is a value, rather than an untyped constant expression (2.7,
      * 8.2). Finish its numeric type here, before an enclosing operator or
@@ -5836,7 +5842,8 @@ static TypeId check_index_call(Checker *k, NodeId e, TypeId expected)
             return check_value_method(k, e, cn->a, callee, expected);
         break;
     case P_BUILTIN:
-        if (p.id == BI_TAKE || p.id == BI_REPLACE || p.id == BI_SWAP || p.id == BI_SHARE || p.id == BI_UNSHARE) {
+        if (p.id == BI_TAKE || p.id == BI_REPLACE || p.id == BI_SWAP || p.id == BI_SHARE || p.id == BI_UNSHARE
+            || p.id == BI_VOLATILE_LOAD || p.id == BI_VOLATILE_STORE) {
             /* They take their type from their first argument (5.10). */
             kerr(k, callee, "type-argument-count", "this builtin takes its type from its first argument, and no "
                  "type argument is written for it (5.10)");

@@ -2041,6 +2041,19 @@ void check_stmt(Checker *k, NodeId s)
         }
         check_parallel(k, s);
         break;
+    case N_STATIC_ASSERT: {
+        uint32_t cfrom = k->consts.len;
+        check_expect(k, n->a, TY_BOOL);
+        if (n->b)
+            check_expect(k, n->b, TY_STR);
+        eval_consts_from(k, cfrom);
+        if ((k->t->flags[n->a] & NFL_CONST) && !(k->t->flags[n->a] & NFL_BAD)) {
+            ConstValue cv = coerced_const(k, n->a);
+            if (cv.kind == CV_BOOL && !cv.mag)
+                kerr(k, s, "static-assert-failed", "static_assert condition evaluated to false");
+        }
+        break;
+    }
     case N_ASSERT: {
         /* Checked at run time in debug builds (14.2). */
         ContractSave sv;
@@ -2159,7 +2172,7 @@ static bool end_unreachable(Checker *k, NodeId s)
     }
     /* Statements after which the end is reachable, and expressions whose
      * parts are not always evaluated. */
-    case N_FOR: case N_SELECT: case N_SCOPE: case N_PARALLEL: case N_DEFER: case N_ERRDEFER: case N_ASSERT:
+    case N_FOR: case N_SELECT: case N_SCOPE: case N_PARALLEL: case N_DEFER: case N_ERRDEFER: case N_ASSERT: case N_STATIC_ASSERT:
     case N_FN_LIT: case N_BLOCK_ARG: case N_CHAIN:
         return false;
     case N_COALESCE: case N_CATCH: case N_MATCH_EXPR:

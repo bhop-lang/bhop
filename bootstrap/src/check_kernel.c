@@ -1011,7 +1011,7 @@ static void kw_stmt(KW *w, NodeId s)
         operation(w, s);
         ast_children(w->ast, s, child_cb, w);
         break;
-    case N_ASSERT:
+    case N_ASSERT: case N_STATIC_ASSERT:
         kw_expr(w, n->a);
         break;
     default:

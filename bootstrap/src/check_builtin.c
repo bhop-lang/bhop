@@ -818,6 +818,93 @@ TypeId check_builtin_call(Checker *k, NodeId e, Builtin b, TypeId expected)
         const_done(k, e, cv_int(false, b == BI_SIZEOF ? size : align));
         return TY_USIZE;
     }
+    case BI_OFFSETOF: {
+        if (na != 2) {
+            kerr(k, e, "argument-count", "`offsetof` takes a type and a field name");
+            return bad(k, e);
+        }
+        TypeId t = resolve_local_type(k, args[0]);
+        const Node *fn = ast_node(k->ast, args[1]);
+        if (t == TY_ERROR)
+            return bad(k, e);
+        if (fn->kind != N_NAME || fn->flags) {
+            kerr(k, args[1], "type-mismatch", "`offsetof` second argument must be a field name");
+            return bad(k, e);
+        }
+        TypeId u = type_underlying(c, t);
+        TypeKind uk = type_kind(c, u);
+        if (uk != TY_STRUCT && uk != TY_UNION) {
+            kerr(k, args[0], "type-mismatch", "`offsetof` requires a struct or union type");
+            return bad(k, e);
+        }
+        if (type_is_open(c, u)) {
+            set_type(k, e, TY_USIZE);
+            k->t->flags[e] |= NFL_CONST | NFL_BAD | NFL_TYPED;
+            return TY_USIZE;
+        }
+        DeclId d = type_decl(c, u);
+        const Decl *dp = decl_get(c, d);
+        uint32_t fi = UINT32_MAX;
+        for (uint32_t i = 0; i < dp->count; i++) {
+            if (decl_field(c, d, i)->name == fn->a) { fi = i; break; }
+        }
+        if (fi == UINT32_MAX) {
+            kerr(k, args[1], "unknown-member", "`%s` has no field `%s`", tname(k, t), sym(k, fn->a));
+            return bad(k, e);
+        }
+        uint64_t off = 0;
+        if (uk == TY_STRUCT && !type_struct_field_offset(c, u, fi, &off, NULL)) {
+            kerr(k, e, "type-mismatch", "`%s` has no layout", tname(k, t));
+            return bad(k, e);
+        }
+        set_type(k, e, TY_USIZE);
+        const_done(k, e, cv_int(false, off));
+        return TY_USIZE;
+    }
+    case BI_VOLATILE_LOAD: case BI_VOLATILE_STORE: {
+        bool is_store = b == BI_VOLATILE_STORE;
+        const char *vname = is_store ? "volatile_store" : "volatile_load";
+        uint32_t want_n = is_store ? 2 : 1;
+        k->t->res[n->a] = (Res){ RES_BUILTIN, b, 0 };
+        if (na != want_n) {
+            for (uint32_t i = 0; i < na; i++)
+                check_expr(k, args[i], TY_NONE);
+            kerr(k, e, "argument-count", "`%s` takes %u argument%s", vname, want_n, want_n == 1 ? "" : "s");
+            return bad(k, e);
+        }
+        if (k->unsafe_depth == 0)
+            kerr(k, e, "unsafe-required", "`%s` requires `unsafe`", vname);
+        TypeId pt = find_type(k, check_expr(k, args[0], TY_NONE));
+        if (pt == TY_ERROR) {
+            if (is_store) check_expr(k, args[1], TY_NONE);
+            return bad(k, e);
+        }
+        if (type_kind(c, pt) != TY_PTR) {
+            kerr(k, args[0], "type-mismatch", "`%s` requires a raw pointer, found `%s`", vname, tname(k, pt));
+            if (is_store) check_expr(k, args[1], TY_NONE);
+            return bad(k, e);
+        }
+        if (is_store && (type_get(c, pt)->flags & TYF_CONST)) {
+            kerr(k, args[0], "type-mismatch", "`volatile_store` requires a mutable raw pointer `*T`");
+            check_expr(k, args[1], TY_NONE);
+            return bad(k, e);
+        }
+        TypeId et = type_elem(c, pt);
+        TypeId eu = type_underlying(c, et);
+        bool ok_scalar = (type_is_integer(eu) && eu != TY_I128 && eu != TY_U128)
+                         || eu == TY_BOOL || eu == TY_CHAR || eu == TY_F32 || eu == TY_F64
+                         || type_kind(c, eu) == TY_PTR;
+        if (!ok_scalar) {
+            kerr(k, args[0], "type-mismatch", "`%s` only supports scalar types up to 64 bits, found `%s`", vname, tname(k, et));
+            if (is_store) check_expr(k, args[1], TY_NONE);
+            return bad(k, e);
+        }
+        if (is_store) {
+            check_expect(k, args[1], et);
+            return set_type(k, e, TY_VOID);
+        }
+        return set_type(k, e, et);
+    }
     case BI_ARRAY_FROM_OPTIONAL: {
         if (na != 1) {
             for (uint32_t i = 0; i < na; i++)

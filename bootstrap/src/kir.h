@@ -294,6 +294,8 @@ typedef enum KirLaneOp {
     KL_BITMASK,                 /* ops: mask -> u64: bit i is lane i */
     KL_LOAD,                    /* ops: slice, index -> vec[T, N] (bounds checked) */
     KL_STORE,                   /* ops: mut slice, index, vec[T, N] -> void (bounds checked) */
+    KL_VOLATILE_LOAD,           /* ops: ptr -> T (volatile scalar load) */
+    KL_VOLATILE_STORE,          /* ops: ptr, val -> void (volatile scalar store) */
     KL_ZIP_LO,                  /* ops: vec[T, N], vec[T, N] -> interleave low halves */
     KL_ZIP_HI,                  /* ops: vec[T, N], vec[T, N] -> interleave high halves */
     KL_SQRT,                    /* ops: vec[T, N] -> lane-wise sqrt */

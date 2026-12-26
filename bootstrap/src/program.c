@@ -1420,7 +1420,7 @@ static void collect_item(Compiler *c, Module *m, uint32_t file, NodeId item, boo
     };
     NodeId align_expr;
     uint16_t attrs = check_attributes(c, ast, item, targets[kind], &align_expr);
-    if (kind == DK_FN && (n->flags & NF_EXTERN))
+    if ((kind == DK_FN || kind == DK_VAR || kind == DK_CONST) && (n->flags & NF_EXTERN))
         attrs |= DA_EXTERN;
 
     if (is_method) {
@@ -1729,7 +1729,7 @@ static void universe_init(Compiler *c)
         { "f64", NK_TYPE, TY_F64 }, { "str", NK_TYPE, TY_STR }, { "cstr", NK_TYPE, TY_CSTR },
         { "Error", NK_TYPE, TY_ANYERROR }, { "Formatter", NK_TYPE, TY_FORMATTER },
         { "kprint", NK_BUILTIN, BI_KPRINT }, { "sizeof", NK_BUILTIN, BI_SIZEOF },
-        { "alignof", NK_BUILTIN, BI_ALIGNOF }, { "panic", NK_BUILTIN, BI_PANIC },
+        { "alignof", NK_BUILTIN, BI_ALIGNOF }, { "offsetof", NK_BUILTIN, BI_OFFSETOF }, { "panic", NK_BUILTIN, BI_PANIC },
         { "all", NK_BUILTIN, BI_ALL }, { "any", NK_BUILTIN, BI_ANY },
         { "bitmask", NK_BUILTIN, BI_BITMASK }, { "blend", NK_BUILTIN, BI_BLEND },
         { "vec", NK_BUILTIN, BI_VEC }, { "mat", NK_BUILTIN, BI_MAT }, { "tile", NK_BUILTIN, BI_TILE },
@@ -1740,6 +1740,7 @@ static void universe_init(Compiler *c)
         { "ptr_of", NK_BUILTIN, BI_PTR_OF }, { "ptr_to_int", NK_BUILTIN, BI_PTR_TO_INT },
         { "int_to_ptr", NK_BUILTIN, BI_INT_TO_PTR }, { "ptr_cast", NK_BUILTIN, BI_PTR_CAST },
         { "bitcast", NK_BUILTIN, BI_BITCAST },
+        { "volatile_load", NK_BUILTIN, BI_VOLATILE_LOAD }, { "volatile_store", NK_BUILTIN, BI_VOLATILE_STORE },
         { "shared_into_raw", NK_BUILTIN, BI_SHARED_INTO_RAW }, { "shared_from_raw", NK_BUILTIN, BI_SHARED_FROM_RAW },
         { "shared_peek_raw", NK_BUILTIN, BI_SHARED_PEEK_RAW },
         { "from_utf8_unchecked", NK_BUILTIN, BI_FROM_UTF8_UNCHECKED },

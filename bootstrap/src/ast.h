@@ -128,6 +128,7 @@ typedef uint32_t ListId;
     /* ---- Statements (A.4); RETURN..CONTINUE are also jump expressions ---- */          \
     X(BLOCK)            /* a: list statement, b: node final expression (value blocks) */ \
     X(UNSAFE_STMT)      /* a: node BLOCK */                                              \
+    X(STATIC_ASSERT)    /* a: node cond, b: node optional msg */                         \
     X(EXPR_STMT)        /* a: node */                                                    \
     X(ASSIGN)           /* op AssignOp; a: node target, b: node value */                 \
     X(IF_STMT)          /* a: list IF_ARM (the `if` and each `else if`, in order),       \

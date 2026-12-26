@@ -1426,6 +1426,20 @@ KirOperand lower_call(Lower *L, NodeId e)
             rv.op = (r.id == BI_BITCAST || r.id == BI_VEC_FROM_ARRAY) ? KC_BITS : 0;
             return to_temp(L, rv, e);
         }
+        case BI_VOLATILE_LOAD: {
+            KirOperand p = value(L, args[0]);
+            KirRvalue rv = rv_ops(L, KR_LANES, rt, &p, 1);
+            rv.op = KL_VOLATILE_LOAD;
+            return to_temp(L, rv, e);
+        }
+        case BI_VOLATILE_STORE: {
+            KirOperand p = stable(L, value(L, args[0]), args[0]);
+            KirOperand v = value(L, args[1]);
+            KirOperand ops[2] = { p, v };
+            KirRvalue rv = rv_ops(L, KR_LANES, TY_VOID, ops, 2);
+            rv.op = KL_VOLATILE_STORE;
+            return to_temp(L, rv, e);
+        }
         case BI_VEC_LOAD: {
             /* `vec[T, N].load(s, at)` (3.3): overflow-safe bounds check for
              * `at + N <= s.len()`, then a single unaligned load. */

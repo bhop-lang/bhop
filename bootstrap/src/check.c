@@ -2445,7 +2445,9 @@ static bool eval_decl(Compiler *c, DeclId d)
                 sym_text(&c->names, dp->name), type_name(c, type));
         bad = true;
     }
-    if (!bad && !init && !has_zero_value(c, type, 0)) {
+    if (!bad && (dp->attrs & DA_EXTERN)) {
+        value = zero_value(c, type);
+    } else if (!bad && !init && !has_zero_value(c, type, 0)) {
         diag_at(c, ast, dp->node, "no-zero-value",
                 "`%s` needs an initializer: `%s` has no zero value (4.6)",
                 sym_text(&c->names, dp->name), type_name(c, type));
@@ -3306,6 +3308,31 @@ CheckResult *check_program(Compiler *c)
             break;
         default:
             break;
+        }
+    }
+    for (uint32_t f = 0; f < p->files.len; f++) {
+        const Ast *ast = file_ast(c, f);
+        if (!ast || !ast->root)
+            continue;
+        ListId items = ast_node(ast, ast->root)->b;
+        uint32_t ni = ast_list_len(ast, items);
+        for (uint32_t i = 0; i < ni; i++) {
+            NodeId decl = ast_node(ast, ast_list(ast, items)[i])->b;
+            const Node *dn = ast_node(ast, decl);
+            if (dn->kind != N_STATIC_ASSERT)
+                continue;
+            Checker k;
+            checker_init(&k, c, f, 0);
+            uint32_t cfrom = k.consts.len;
+            check_expect(&k, dn->a, TY_BOOL);
+            if (dn->b)
+                check_expect(&k, dn->b, TY_STR);
+            eval_consts_from(&k, cfrom);
+            if ((k.t->flags[dn->a] & NFL_CONST) && !(k.t->flags[dn->a] & NFL_BAD)) {
+                ConstValue cv = coerced_const(&k, dn->a);
+                if (cv.kind == CV_BOOL && !cv.mag)
+                    kerr(&k, decl, "static-assert-failed", "static_assert condition evaluated to false");
+            }
         }
     }
     /* The build cache: which declarations this run checks, and which it

@@ -1923,6 +1923,16 @@ static NodeId parse_stmt(Parser *P, NodeId *final)
         break;
     }
     case T_IDENT:
+        if (at_word(P, "static_assert") && peek2(P) == T_LPAREN) {
+            P->pos++;
+            expect(P, T_LPAREN);
+            NodeId cond = parse_expr(P);
+            NodeId msg = accept(P, T_COMMA) ? parse_expr(P) : 0;
+            expect(P, T_RPAREN);
+            expect(P, T_SEMI);
+            s = mk(P, N_STATIC_ASSERT, 0, 0, cond, msg, 0, from);
+            break;
+        }
         if (peek2(P) == T_COLON) {
             /* Only loops are labeled. */
             Sym label = ident(P);
@@ -2282,6 +2292,10 @@ static NodeId parse_declaration(Parser *P)
     case T_UNSAFE: case T_KERNEL: case T_PURE: case T_HERMETIC: case T_FN:
         return parse_function(P, from);
     case T_EXTERN:
+        if (peek2(P) == T_VAR || peek2(P) == T_CONST) {
+            P->pos++;
+            return parse_binding(P, NF_EXTERN, from);
+        }
         return parse_extern_function(P, from);
     case T_STRUCT:
         return parse_struct(P, from);
@@ -2345,6 +2359,15 @@ static NodeId parse_declaration(Parser *P)
             if (!at(P, T_LET) && !at(P, T_CONST))
                 fail(P, "`let`");
             return parse_binding(P, NF_ONCE, from);
+        }
+        if (at_word(P, "static_assert") && peek2(P) == T_LPAREN) {
+            P->pos++;
+            expect(P, T_LPAREN);
+            NodeId cond = parse_expr(P);
+            NodeId msg = accept(P, T_COMMA) ? parse_expr(P) : 0;
+            expect(P, T_RPAREN);
+            expect(P, T_SEMI);
+            return mk(P, N_STATIC_ASSERT, 0, 0, cond, msg, 0, from);
         }
         fail(P, "a declaration");
     default:
