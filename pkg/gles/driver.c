@@ -244,13 +244,25 @@ void bhop_gles_close(Device *d) { drop(d); }
 
 const char *bhop_gles_log(Device *d) { return d->log; }
 
-int bhop_gles_prepare(Device *d, const char *name, size_t len, const uint32_t shape[3], Kernel **out)
+static const BhopKernelEntry *find(const char *name, size_t len)
 {
     size_t n = 0;
     const BhopKernelEntry *table = bhop_kernel_table ? bhop_kernel_table(&n) : NULL, *e = NULL;
     for (size_t i = 0; i < n; i++)
         if (!strcmp(table[i].target, "gles") && strlen(table[i].name) == len && !memcmp(table[i].name, name, len)) e = &table[i];
-    if (!e) return MISSING;
+    return e;
+}
+
+const char *bhop_gles_shader(const char *name, size_t len)
+{
+    const BhopKernelEntry *e = find(name, len);
+    return e && !e->num_buffers ? e->source : NULL;
+}
+
+int bhop_gles_prepare(Device *d, const char *name, size_t len, const uint32_t shape[3], Kernel **out)
+{
+    const BhopKernelEntry *e = find(name, len);
+    if (!e || !e->num_buffers) return MISSING; /* a shader that draws has none */
     if (e->num_buffers + 1 > (uint32_t)d->blocks) return LIMIT;
     const char *line = memchr(e->source, '\n', e->source_len);
     if (!line) return COMPILE;
