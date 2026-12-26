@@ -212,6 +212,15 @@ void kir_body_compact(KirBody *b, Arena *to)
     COMPACT(to, b->operands);
     COMPACT(to, b->consts);
     COMPACT(to, b->parts);
+    COMPACT(to, b->asms);
+    for (uint32_t i = 0; i < b->asms.len; i++) {
+        KirAsm *ka = &b->asms.items[i];
+        if (ka->nops && ka->ops) {
+            KirAsmOp *p = arena_alloc(to, (size_t)ka->nops * sizeof *p);
+            memcpy(p, ka->ops, (size_t)ka->nops * sizeof *p);
+            ka->ops = p;
+        }
+    }
 }
 
 /* ---- Move forwarding ----------------------------------------------------

@@ -1929,6 +1929,104 @@ static NodeId parse_stmt(Parser *P, NodeId *final)
         break;
     }
     case T_IDENT:
+        if (at_word(P, "asm") && (peek2(P) == T_LPAREN || peek2(P) == T_IDENT)) {
+            P->pos++;
+            uint32_t aflags = 0;
+            Sym bad_mod = 0;
+            if (at(P, T_IDENT)) {
+                if (at_word(P, "volatile")) {
+                    aflags |= NF_MUT;
+                    P->pos++;
+                } else {
+                    bad_mod = ident(P);
+                }
+            }
+            expect(P, T_LPAREN);
+            NodeId tmpl = parse_expr(P);
+            uint32_t am = mark(P);
+            while (accept(P, T_COMMA)) {
+                if (at(P, T_RPAREN))
+                    break;
+                Span ofrom = here(P);
+                Sym bname = 0;
+                if (at(P, T_IDENT) && peek2(P) == T_EQ) {
+                    bname = ident(P);
+                    P->pos++;
+                }
+                uint8_t dir = 255;
+                Sym reg_sym = 0;
+                uint32_t cls_flags = 0; /* 1=freg, 2=bad_class */
+                NodeId in_e = 0, out_e = 0;
+                uint32_t oflags = 0;
+                if (accept(P, T_CONST)) {
+                    dir = 4; /* ASM_CONST */
+                    in_e = parse_expr(P);
+                } else {
+                    Sym kw = 0;
+                    if (at(P, T_IN)) { P->pos++; dir = 0; }
+                    else if (at(P, T_IDENT)) {
+                        kw = ident(P);
+                        const char *ks = sym_text(&P->c->names, kw);
+                        if (!strcmp(ks, "out")) dir = 1;
+                        else if (!strcmp(ks, "lateout")) dir = 2;
+                        else if (!strcmp(ks, "inout")) dir = 3;
+                        else if (!strcmp(ks, "clobber")) dir = 5;
+                    } else {
+                        fail(P, "an asm operand");
+                    }
+                    expect(P, T_LPAREN);
+                    if (dir == 5) {
+                        in_e = parse_expr(P);
+                    } else if (at(P, T_STRING)) {
+                        NodeId sn = parse_primary(P);
+                        reg_sym = ast_node(P->ast, sn)->a;
+                    } else if (at(P, T_IDENT)) {
+                        Sym cs = ident(P);
+                        const char *cst = sym_text(&P->c->names, cs);
+                        if (!strcmp(cst, "reg")) cls_flags = 0;
+                        else if (!strcmp(cst, "freg")) cls_flags = 1;
+                        else cls_flags = 2;
+                    } else {
+                        cls_flags = 2;
+                        if (!at(P, T_RPAREN)) P->pos++;
+                    }
+                    expect(P, T_RPAREN);
+                    if (dir != 5) {
+                        if (dir == 1 || dir == 2) {
+                            if (accept(P, T_MUT)) oflags |= NF_MUT;
+                            out_e = parse_expr(P);
+                        } else if (dir == 3) {
+                            if (accept(P, T_MUT)) {
+                                oflags |= NF_MUT;
+                                out_e = parse_expr(P);
+                                in_e = out_e;
+                            } else {
+                                in_e = parse_expr(P);
+                                if (accept(P, T_FAT_ARROW)) {
+                                    if (accept(P, T_MUT)) oflags |= NF_MUT;
+                                    out_e = parse_expr(P);
+                                }
+                            }
+                        } else {
+                            in_e = parse_expr(P);
+                        }
+                    }
+                }
+                if (!bname) {
+                    NodeId src_e = out_e ? out_e : in_e;
+                    if (src_e && ast_node(P->ast, src_e)->kind == N_NAME)
+                        bname = ast_node(P->ast, src_e)->a;
+                }
+                uint32_t orec[3] = { bname, reg_sym, cls_flags };
+                uint32_t or_id = ast_add_record(P->ast, orec, 3);
+                push(P, mk(P, N_ASM_OP, dir, oflags, in_e, out_e, or_id, ofrom));
+            }
+            ListId ops = finish(P, am);
+            expect(P, T_RPAREN);
+            expect(P, T_SEMI);
+            s = mk(P, N_ASM, 0, aflags, tmpl, ops, bad_mod, from);
+            break;
+        }
         if (at_word(P, "static_assert") && peek2(P) == T_LPAREN) {
             P->pos++;
             expect(P, T_LPAREN);

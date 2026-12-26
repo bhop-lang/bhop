@@ -2041,6 +2041,140 @@ void check_stmt(Checker *k, NodeId s)
         }
         check_parallel(k, s);
         break;
+    case N_ASM: {
+        if (k->fn && decl_is_kernel(c, k->fn)) {
+            kerr(k, s, "asm-in-kernel", "inline assembly is not allowed in a `kernel fn`");
+            break;
+        } else if (k->pure)
+            kerr(k, s, "impure-operation", "inline assembly is not allowed in a `pure` or `hermetic` function");
+        else if (k->unsafe_depth == 0)
+            kerr(k, s, "unsafe-required", "inline assembly requires `unsafe`");
+        if (n->c)
+            kerr(k, s, "asm-constraint", "unknown inline assembly modifier `%s`", sym(k, n->c));
+        const Node *tn = ast_node(k->ast, n->a);
+        const char *tmpl_s = "";
+        size_t tmpl_l = 0;
+        if (tn->kind == N_STRING_LIT && tn->op == SK_PLAIN) {
+            check_expr(k, n->a, TY_STR);
+            tmpl_s = sym_text(&c->names, tn->a);
+            tmpl_l = sym_len(&c->names, tn->a);
+            if (tmpl_l >= 2 && tmpl_s[0] == '"') { tmpl_s++; tmpl_l -= 2; }
+        } else {
+            check_expr(k, n->a, TY_STR);
+            kerr(k, n->a, "asm-constraint", "inline assembly template must be a string literal");
+        }
+        uint32_t nops = ast_list_len(k->ast, n->b);
+        const uint32_t *olist = ast_list(k->ast, n->b);
+        Sym op_names[64];
+        uint32_t n_names = 0;
+        for (uint32_t i = 0; i < nops; i++) {
+            NodeId oid = olist[i];
+            const Node *on = ast_node(k->ast, oid);
+            const uint32_t *orec = &k->ast->extra.items[on->c];
+            Sym bname = orec[0], reg_sym = orec[1];
+            uint32_t cls_flags = orec[2];
+            uint8_t dir = on->op;
+            if (dir > 5) {
+                kerr(k, oid, "asm-constraint", "unknown inline assembly operand direction");
+                if (on->a) check_expr(k, on->a, TY_NONE);
+                if (on->b && on->b != on->a) check_expr(k, on->b, TY_NONE);
+                continue;
+            }
+            if (bname && n_names < 64)
+                op_names[n_names++] = bname;
+            if (dir == 5) { /* clobber */
+                const Node *cn = ast_node(k->ast, on->a);
+                check_expr(k, on->a, TY_STR);
+                if (cn->kind != N_STRING_LIT) {
+                    kerr(k, on->a, "asm-clobber", "clobber must be a register or `memory`/`cc` string literal");
+                } else {
+                    const char *cs = sym_text(&c->names, cn->a);
+                    size_t cl = sym_len(&c->names, cn->a);
+                    if (cl >= 2 && cs[0] == '"') { cs++; cl -= 2; }
+                    bool ok_cl = (cl == 2 && !strncmp(cs, "cc", 2))
+                        || (cl == 6 && !strncmp(cs, "memory", 6))
+                        || (cl >= 2 && cl <= 4 && (cs[0] == 'x' || cs[0] == 'w' || cs[0] == 'r' || cs[0] == 'e' || cs[0] == 'v' || cs[0] == 'd' || cs[0] == 's' || cs[0] == 'q'));
+                    if (!ok_cl)
+                        kerr(k, on->a, "asm-clobber", "invalid clobber `%.*s`", (int)cl, cs);
+                }
+                continue;
+            }
+            if (dir == 4) { /* const */
+                uint32_t cfrom = k->consts.len;
+                TypeId ct = find_type(k, check_expr(k, on->a, TY_NONE));
+                bool is_c = (k->t->flags[on->a] & (NFL_CONST | NFL_UNTYPED)) != 0 && !(k->t->flags[on->a] & NFL_BAD);
+                bool is_int = type_is_integer(type_underlying(c, ct))
+                    || (is_var(k, ct) && var_class(k, ct) == VC_INT);
+                if (is_var(k, ct) && var_class(k, ct) == VC_INT) {
+                    unify(k, ct, TY_I64);
+                    ct = TY_I64;
+                }
+                eval_consts_from(k, cfrom);
+                if (ct != TY_ERROR && (!is_c || !is_int))
+                    kerr(k, on->a, "asm-operand-type", "`const` asm operand must be an integer constant");
+                continue;
+            }
+            if (cls_flags == 2)
+                kerr(k, oid, "asm-constraint", "unknown inline assembly register class");
+            bool is_freg = cls_flags == 1;
+            if (reg_sym) {
+                const char *rs = sym_text(&c->names, reg_sym);
+                size_t rl = sym_len(&c->names, reg_sym);
+                if (rl >= 2 && rs[0] == '"') { rs++; rl -= 2; }
+                if (rl >= 2 && (rs[0] == 'd' || rs[0] == 's' || rs[0] == 'v' || rs[0] == 'q' || (rl >= 4 && !strncmp(rs, "xmm", 3))))
+                    is_freg = true;
+            }
+            if (dir == 1 || dir == 2 || dir == 3) {
+                if (!(on->flags & NF_MUT))
+                    kerr(k, oid, "asm-constraint", "asm output operand requires `mut`");
+            }
+            TypeId in_t = TY_NONE, out_t = TY_NONE;
+            if (on->a)
+                in_t = find_type(k, check_expr(k, on->a, TY_NONE));
+            if (on->b) {
+                out_t = (on->b == on->a) ? in_t : find_type(k, check_expr(k, on->b, TY_NONE));
+                if ((on->flags & NF_MUT) && out_t != TY_ERROR && place_status(k, on->b, NULL) != PS_MUTABLE)
+                    kerr(k, on->b, "assign-to-immutable", "cannot write asm output to an immutable place");
+            }
+            TypeId chk_t = out_t != TY_NONE ? out_t : in_t;
+            if (chk_t != TY_NONE && chk_t != TY_ERROR) {
+                TypeId u = type_underlying(c, chk_t);
+                bool ok_t = is_freg ? (u == TY_F32 || u == TY_F64)
+                    : ((type_is_integer(u) && u != TY_I128 && u != TY_U128) || u == TY_BOOL || u == TY_CHAR || type_kind(c, u) == TY_PTR);
+                if (!ok_t)
+                    kerr(k, oid, "asm-operand-type", "invalid type `%s` for asm `%s` operand",
+                         tname(k, chk_t), is_freg ? "freg" : "reg");
+            }
+        }
+        /* Validate `{name}` references in template string. */
+        for (size_t pi = 0; pi < tmpl_l; pi++) {
+            if (tmpl_s[pi] == '{') {
+                if (pi + 1 < tmpl_l && tmpl_s[pi + 1] == '{') { pi++; continue; }
+                size_t st_i = pi + 1;
+                size_t en_i = st_i;
+                while (en_i < tmpl_l && tmpl_s[en_i] != '}' && tmpl_s[en_i] != '{')
+                    en_i++;
+                if (en_i >= tmpl_l || tmpl_s[en_i] != '}') {
+                    kerr(k, n->a, "asm-operand-reference", "unclosed `{` in inline assembly template");
+                    break;
+                }
+                size_t nlen = en_i - st_i;
+                bool found = false;
+                for (uint32_t ni = 0; ni < n_names; ni++) {
+                    const char *ns = sym_text(&c->names, op_names[ni]);
+                    if (strlen(ns) == nlen && !strncmp(ns, tmpl_s + st_i, nlen)) { found = true; break; }
+                }
+                if (!found)
+                    kerr(k, n->a, "asm-operand-reference", "unknown asm operand `{%.*s}`", (int)nlen, tmpl_s + st_i);
+                pi = en_i;
+            } else if (tmpl_s[pi] == '}') {
+                if (pi + 1 < tmpl_l && tmpl_s[pi + 1] == '}') { pi++; continue; }
+                kerr(k, n->a, "asm-operand-reference", "unmatched `}` in inline assembly template");
+                break;
+            }
+        }
+        break;
+    }
     case N_STATIC_ASSERT: {
         uint32_t cfrom = k->consts.len;
         check_expect(k, n->a, TY_BOOL);
@@ -2172,7 +2306,7 @@ static bool end_unreachable(Checker *k, NodeId s)
     }
     /* Statements after which the end is reachable, and expressions whose
      * parts are not always evaluated. */
-    case N_FOR: case N_SELECT: case N_SCOPE: case N_PARALLEL: case N_DEFER: case N_ERRDEFER: case N_ASSERT: case N_STATIC_ASSERT:
+    case N_FOR: case N_SELECT: case N_SCOPE: case N_PARALLEL: case N_DEFER: case N_ERRDEFER: case N_ASSERT: case N_STATIC_ASSERT: case N_ASM:
     case N_FN_LIT: case N_BLOCK_ARG: case N_CHAIN:
         return false;
     case N_COALESCE: case N_CATCH: case N_MATCH_EXPR:

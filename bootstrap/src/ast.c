@@ -113,7 +113,7 @@ void ast_children(const Ast *ast, NodeId id, Visit fn, void *ctx)
     case N_TYPE_SHARED: case N_TYPE_DYN: case N_PAREN:
     case N_UNSAFE_EXPR: case N_UNARY: case N_TRY: case N_UNWRAP: case N_CHAIN: case N_MUT_ARG:
     case N_UNSAFE_STMT:
-    case N_EXPR_STMT: case N_RETURN: case N_FAIL: case N_DEFER: case N_ASSERT: case N_STATIC_ASSERT:
+    case N_EXPR_STMT: case N_RETURN: case N_FAIL: case N_DEFER: case N_ASSERT: case N_STATIC_ASSERT: case N_ASM: case N_ASM_OP:
     case N_PAT_LIT: case N_MEMBER: case N_TUPLE_INDEX:
         node(n->a, fn, ctx);
         break;

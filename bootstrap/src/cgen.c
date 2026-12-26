@@ -4000,6 +4000,142 @@ static void emit_stmt_inner(Cgen *g, const KirStmt *st)
         emit_loc(g, st->span);
         emit(g, ");\n");
         break;
+    case KS_ASM: {
+        const KirAsm *ka = &g->b->asms.items[st->aux];
+        Compiler *c = g->c;
+        /* Emit C inline assembly block using temporary register-pinned or general vars. */
+        emit(g, "    {\n");
+        for (uint32_t i = 0; i < ka->nops; i++) {
+            const KirAsmOp *ko = &ka->ops[i];
+            if (ko->kind == ASM_CLOBBER || ko->kind == ASM_CONST)
+                continue;
+            const char *rs = ko->reg ? sym_text(&c->names, ko->reg) : NULL;
+            size_t rl = ko->reg ? sym_len(&c->names, ko->reg) : 0;
+            if (rs && rl >= 2 && rs[0] == '"') { rs++; rl -= 2; }
+            emit(g, "        ");
+            if (rs && rl > 0) emit(g, "register ");
+            emit_ctype(g, ko->type);
+            emit(g, " _asm_%u", i);
+            if (rs && rl > 0) emit(g, " __asm__(\"%.*s\")", (int)rl, rs);
+            if (ko->kind == ASM_IN || ko->kind == ASM_INOUT) {
+                emit(g, " = ");
+                emit_operand(g, &ko->in_val);
+            }
+            emit(g, ";\n");
+        }
+        const char *ts = sym_text(&c->names, ka->tmpl);
+        size_t tl = sym_len(&c->names, ka->tmpl);
+        if (tl >= 2 && ts[0] == '"') { ts++; tl -= 2; }
+        emit(g, "        __asm__ volatile (");
+#if defined(__x86_64__) || defined(_M_X64)
+        emit(g, "\".intel_syntax noprefix\\n\" ");
+#endif
+        emit(g, "\"");
+        for (size_t pi = 0; pi < tl; pi++) {
+            if (ts[pi] == '{') {
+                if (pi + 1 < tl && ts[pi + 1] == '{') { emit(g, "{"); pi++; continue; }
+                size_t st_i = pi + 1, en_i = st_i;
+                while (en_i < tl && ts[en_i] != '}') en_i++;
+                size_t nlen = en_i - st_i;
+                for (uint32_t i = 0; i < ka->nops; i++) {
+                    const KirAsmOp *ko = &ka->ops[i];
+                    if (!ko->name) continue;
+                    const char *ns = sym_text(&c->names, ko->name);
+                    if (strlen(ns) == nlen && !strncmp(ns, ts + st_i, nlen)) {
+                        if (ko->kind == ASM_CONST) {
+                            emit(g, "%lld", (long long)ko->const_val);
+                        } else if (ko->reg) {
+                            const char *rs = sym_text(&c->names, ko->reg);
+                            size_t rl = sym_len(&c->names, ko->reg);
+                            if (rl >= 2 && rs[0] == '"') { rs++; rl -= 2; }
+                            emit(g, "%.*s", (int)rl, rs);
+                        } else {
+                            uint64_t sz = 8, al = 8;
+                            type_layout(c, ko->type, &sz, &al);
+#if defined(__aarch64__) || defined(_M_ARM64)
+                            if (ko->is_freg)
+                                emit(g, sz <= 4 ? "%%s[op%u]" : "%%d[op%u]", i);
+                            else
+                                emit(g, sz <= 4 ? "%%w[op%u]" : "%%x[op%u]", i);
+#else
+                            emit(g, "%%[op%u]", i);
+#endif
+                        }
+                        break;
+                    }
+                }
+                pi = en_i;
+            } else if (ts[pi] == '}' && pi + 1 < tl && ts[pi + 1] == '}') {
+                emit(g, "}"); pi++;
+            } else if (ts[pi] == '%') {
+                emit(g, "%%%%");
+            } else {
+                fputc(ts[pi], g->out);
+            }
+        }
+        emit(g, "\"");
+#if defined(__x86_64__) || defined(_M_X64)
+        emit(g, " \"\\n.att_syntax prefix\\n\"");
+#endif
+        /* Outputs */
+        emit(g, " : ");
+        bool first = true;
+        for (uint32_t i = 0; i < ka->nops; i++) {
+            const KirAsmOp *ko = &ka->ops[i];
+            if (ko->kind != ASM_OUT && ko->kind != ASM_LATEOUT && ko->kind != ASM_INOUT) continue;
+            if (!first) emit(g, ", ");
+            first = false;
+            const char *cls = ko->is_freg ?
+#if defined(__aarch64__) || defined(_M_ARM64)
+                "w"
+#else
+                "x"
+#endif
+                : "r";
+            const char *pfx = ko->kind == ASM_INOUT ? "+" : ko->kind == ASM_OUT ? "=&" : "=";
+            emit(g, "[op%u] \"%s%s\" (_asm_%u)", i, pfx, cls, i);
+        }
+        /* Inputs */
+        emit(g, " : ");
+        first = true;
+        for (uint32_t i = 0; i < ka->nops; i++) {
+            const KirAsmOp *ko = &ka->ops[i];
+            if (ko->kind != ASM_IN) continue;
+            if (!first) emit(g, ", ");
+            first = false;
+            const char *cls = ko->is_freg ?
+#if defined(__aarch64__) || defined(_M_ARM64)
+                "w"
+#else
+                "x"
+#endif
+                : "r";
+            emit(g, "[op%u] \"%s\" (_asm_%u)", i, cls, i);
+        }
+        /* Clobbers */
+        emit(g, " : ");
+        first = true;
+        for (uint32_t i = 0; i < ka->nops; i++) {
+            const KirAsmOp *ko = &ka->ops[i];
+            if (ko->kind != ASM_CLOBBER) continue;
+            const char *cs = sym_text(&c->names, ko->reg);
+            size_t cl = sym_len(&c->names, ko->reg);
+            if (cl >= 2 && cs[0] == '"') { cs++; cl -= 2; }
+            if (!first) emit(g, ", ");
+            first = false;
+            emit(g, "\"%.*s\"", (int)cl, cs);
+        }
+        emit(g, ");\n");
+        for (uint32_t i = 0; i < ka->nops; i++) {
+            const KirAsmOp *ko = &ka->ops[i];
+            if (ko->kind != ASM_OUT && ko->kind != ASM_LATEOUT && ko->kind != ASM_INOUT) continue;
+            emit(g, "        ");
+            emit_place(g, &ko->out_place);
+            emit(g, " = _asm_%u;\n", i);
+        }
+        emit(g, "    }\n");
+        break;
+    }
     case KS_BARRIER:
         break;
     case KS_ASSIGN:

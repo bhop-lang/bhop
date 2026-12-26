@@ -1039,7 +1039,7 @@ static bool is_stmt_kind(uint16_t k)
     switch (k) {
     case N_BLOCK: case N_UNSAFE_STMT: case N_EXPR_STMT: case N_ASSIGN: case N_IF_STMT: case N_WHILE:
     case N_FOR: case N_MATCH_STMT: case N_SELECT: case N_SCOPE: case N_RETURN: case N_FAIL: case N_BREAK:
-    case N_CONTINUE: case N_DEFER: case N_ERRDEFER: case N_ASSERT: case N_STATIC_ASSERT: case N_BINDING:
+    case N_CONTINUE: case N_DEFER: case N_ERRDEFER: case N_ASSERT: case N_STATIC_ASSERT: case N_ASM: case N_BINDING:
         return true;
     default:
         return false;
@@ -1074,7 +1074,7 @@ static void st(MC *m, NodeId s)
     case N_ERRDEFER:
         any(m, n->b, U_READ);
         break;
-    case N_EXPR_STMT: case N_ASSERT: case N_STATIC_ASSERT:
+    case N_EXPR_STMT: case N_ASSERT: case N_STATIC_ASSERT: case N_ASM:
         ex(m, n->a, U_READ);
         break;
     case N_RETURN: case N_FAIL:

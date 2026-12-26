@@ -129,6 +129,8 @@ typedef uint32_t ListId;
     X(BLOCK)            /* a: list statement, b: node final expression (value blocks) */ \
     X(UNSAFE_STMT)      /* a: node BLOCK */                                              \
     X(STATIC_ASSERT)    /* a: node cond, b: node optional msg */                         \
+    X(ASM)              /* flags: NF_MUT=volatile; a: template node, b: list ASM_OP, c: bad mod sym */ \
+    X(ASM_OP)           /* op: dir; flags: NF_MUT=dst_mut; a: in/clobber, b: out, c: rec */ \
     X(EXPR_STMT)        /* a: node */                                                    \
     X(ASSIGN)           /* op AssignOp; a: node target, b: node value */                 \
     X(IF_STMT)          /* a: list IF_ARM (the `if` and each `else if`, in order),       \

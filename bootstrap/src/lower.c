@@ -6556,6 +6556,43 @@ static void lower_stmt_kind(Lower *L, NodeId s)
     case N_FAIL:
         lower_fail(L, s);
         break;
+    case N_ASM: {
+        uint32_t nops = ast_list_len(L->ast, n->b);
+        const uint32_t *olist = ast_list(L->ast, n->b);
+        KirAsm ka = { 0 };
+        ka.tmpl = node(L, n->a)->a;
+        ka.is_volatile = (n->flags & NF_MUT) != 0;
+        ka.ops = arena_alloc(KIR_AR(c), (nops + 1) * sizeof *ka.ops);
+        ka.nops = nops;
+        for (uint32_t i = 0; i < nops; i++) {
+            const Node *on = node(L, olist[i]);
+            const uint32_t *orec = &L->ast->extra.items[on->c];
+            KirAsmOp *ko = &ka.ops[i];
+            ko->kind = on->op;
+            ko->name = orec[0];
+            ko->reg = orec[1];
+            ko->is_freg = orec[2] == 1;
+            if (ko->kind == ASM_CLOBBER) {
+                ko->reg = node(L, on->a)->a;
+            } else if (ko->kind == ASM_CONST) {
+                ConstValue cv = L->cb->node_const[on->a];
+                ko->const_val = cv.neg ? -(int64_t)cv.mag : (int64_t)cv.mag;
+            } else {
+                if (on->a) {
+                    ko->in_val = stable(L, value(L, on->a), on->a);
+                    ko->type = ko->in_val.type;
+                }
+                if (on->b) {
+                    ko->out_place = place_of(L, on->b);
+                    ko->type = ko->out_place.type;
+                }
+            }
+        }
+        uint32_t idx = L->b->asms.len;
+        vec_push(KIR_AR(c), &L->b->asms, ka);
+        kir_push(c, L->b, L->bb, (KirStmt){ .kind = KS_ASM, .aux = idx, .span = sp });
+        break;
+    }
     case N_STATIC_ASSERT:
         break;
     case N_ASSERT:
