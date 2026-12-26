@@ -766,9 +766,6 @@ typedef struct {
 KirTraceContainer kir_trace_container(Compiler *c, TypeId t);
 bool kir_trace_needed(KirTraceQuery *query, uint32_t drop_id);
 
-/* Runs KIR-level optimizations (static drop elaboration, etc.) in place. */
-void kir_opt_program(Compiler *c, KirProgram *kp);
-
 /* Verifies workgroup uniformity (12.5) on kernel KIR bodies using CFG
  * post-dominators and inter-procedural dataflow summaries. */
 void kir_check_uniformity(Compiler *c, KirProgram *kp);
