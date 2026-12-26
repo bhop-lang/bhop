@@ -996,10 +996,9 @@ coalescing, and the remaining positional dynamic reduction paths.
 
 ### Conformance after the second review
 
-`make refinement-conformance` runs the experimental fixtures through the
-normal conformance runner at optimization levels 1 and 3. These are separate
-from the normative suite: the bootstrap compiler does not implement this
-syntax. `guard-domain` compares all 4,096 triples in `[0,16)^3` against a
+`make refinement-conformance` runs `tests/conformance/03-types/refinements`
+through the conformance runner at optimization levels 1 and 3 (and they also
+run as part of `make conformance`). `guard-domain` compares all 4,096 triples in `[0,16)^3` against a
 closed-form result. This source test does not guarantee a particular CFG.
 `byte-domain` checks every signed and unsigned byte value; `dot-boundaries`
 checks unscaled results for every length from 0 through 129. Static and
