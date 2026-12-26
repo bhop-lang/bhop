@@ -83,12 +83,17 @@ kernel fn sky(at: f32x4, given: Corner, zenith: f32x3, clouds: [rank 2]f32x4) f3
 program that draws compiles and links it; no device is needed. Both are still
 functions that can be called, and so tested, on the CPU.
 
-- The first parameter is `gl_VertexID` or `gl_FragCoord`.
+- The first parameter is `gl_VertexID` or `gl_FragCoord`. A vertex shader may
+  take a `u32x2` instead of a `u32`: the vertex's number and its instance's. Points
+  are one pixel wide.
 - One parameter may be a struct. A vertex shader reads its fields as attributes,
   the first at location 0; a fragment shader gets what the vertex shader
   returned, by the fields' names, interpolated if they are of `f32`. The place,
   its first field, is `gl_FragCoord` there.
 - The other parameters are uniforms: `zenith` is `u_zenith`.
+- `min`, `max` and `pow` are the GPU's own here, so what they make of a NaN is up to it,
+  and a number that does not fit the type it is converted to gives any other instead
+  of trapping. Kernels that compute give the CPU's bits, and trap.
 - All of these are `f32`, `u32`, `i32`, or two to four of them, as a `vec` or an
   array. Both are GLSL's vectors.
 - The colour goes to location 0. What traps on the CPU gives zeros. A fragment
@@ -100,8 +105,12 @@ functions that can be called, and so tested, on the CPU.
   `[rank 2]f32` is a depth texture that compares, for `sample_compare`. On the CPU
   a view has one level, is filtered linearly, and repeats.
 - `gles.change_x(v)` and `change_y(v)` are `dFdx` and `dFdy`; 0 on the CPU.
-- A uniform may also be an array of numbers or vectors; a `mat` cannot be used
-  yet. There is one colour output.
+  `gles.front_facing()` is `gl_FrontFacing`; true on the CPU.
+- A uniform may also be a `mat` of `f32`, or an array of numbers, vectors or
+  matrices.
+- For more than one output a fragment shader returns a struct that begins with
+  the colour, or an optional of one: field `far` is `o_far`, at the location of
+  its number among the fields.
 
 ## Within a program that draws
 

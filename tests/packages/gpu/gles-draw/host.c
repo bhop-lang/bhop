@@ -7,7 +7,7 @@
 enum { FRAGMENT = 0x8B30, VERTEX = 0x8B31, COMPILED = 0x8B81, LINKED = 0x8B82, TEXTURE = 0x0DE1, RGBA8 = 0x8058, RGBA = 0x1908,
        BYTES = 0x1401, FRAMEBUFFER = 0x8D40, COLOUR = 0x8CE0, WHOLE = 0x8CD5, TRIANGLES = 4 };
 
-int draw(const char *vertex, const char *fragment, int wide, int high, uint8_t *pixels, const uint8_t *texels, const float *depths, const float *corners)
+int draw(const char *vertex, const char *fragment, int wide, int high, uint8_t *pixels, const uint8_t *texels, const float *depths, const float *corners, int instances, int second)
 {
     void *egl = dlopen("libEGL.so.1", RTLD_NOW), *gl = dlopen("libGLESv2.so.2", RTLD_NOW);
     if (!egl || !gl) return 77;
@@ -57,6 +57,10 @@ int draw(const char *vertex, const char *fragment, int wide, int high, uint8_t *
     FIND(gl, void, ClearColor, (float, float, float, float), "glClearColor");
     FIND(gl, void, Clear, (unsigned), "glClear");
     FIND(gl, void, DrawArrays, (unsigned, int, int), "glDrawArrays");
+    FIND(gl, void, DrawInstances, (unsigned, int, int, int), "glDrawArraysInstanced");
+    FIND(gl, void, DrawBuffers, (int, const unsigned *), "glDrawBuffers");
+    FIND(gl, void, ReadBuffer, (unsigned), "glReadBuffer");
+    FIND(gl, void, UniformMatrix, (int, int, unsigned char, const float *), "glUniformMatrix4fv");
     FIND(gl, void, ReadPixels, (int, int, int, int, unsigned, unsigned, void *), "glReadPixels");
 #undef FIND
     static void *context;
@@ -91,6 +95,8 @@ int draw(const char *vertex, const char *fragment, int wide, int high, uint8_t *
     Uniform1i(Uniform(program, "u_kinds"), 3);
     Uniform2f(Uniform(program, "u_middle"), 30.25f, 20.5f);
     Uniform1f(Uniform(program, "u_wide"), 5.0f);
+    const float view[16] = { 2.0f / 64, 0, 0, 0, 0, 2.0f / 48, 0, 0, 0, 0, 0, 0, -1, -1, 0, 1 };
+    UniformMatrix(Uniform(program, "u_view"), 1, 0, view);
     float tints[20];
     for (int i = 0; i < 5; i++) { tints[i * 4] = 0.2f * (float)i; tints[i * 4 + 1] = 1; tints[i * 4 + 2] = 0.5f; tints[i * 4 + 3] = 1 - 0.1f * (float)i; }
     Uniform4fv(Uniform(program, "u_tints[0]"), 5, tints);
@@ -118,6 +124,16 @@ int draw(const char *vertex, const char *fragment, int wide, int high, uint8_t *
     GenFramebuffers(1, &frame);
     BindFramebuffer(FRAMEBUFFER, frame);
     FramebufferTexture(FRAMEBUFFER, COLOUR, TEXTURE, picture, 0);
+    if (instances) {
+        static const unsigned both[2] = { COLOUR, COLOUR + 1 };
+        unsigned other;
+        GenTextures(1, &other);
+        BindTexture(TEXTURE, other);
+        TexStorage(TEXTURE, 1, 0x8229, wide, high); /* R8 */
+        FramebufferTexture(FRAMEBUFFER, COLOUR + 1, TEXTURE, other, 0);
+        DrawBuffers(2, both);
+        if (second) ReadBuffer(COLOUR + 1);
+    }
     if (CheckFramebuffer(FRAMEBUFFER) != WHOLE) return 77;
     GenVertexArrays(1, &array);
     BindVertexArray(array);
@@ -130,7 +146,7 @@ int draw(const char *vertex, const char *fragment, int wide, int high, uint8_t *
     Viewport(0, 0, wide, high);
     ClearColor(0, 0, 0, 0);
     Clear(0x4000);
-    DrawArrays(TRIANGLES, 0, 3);
+    if (instances) DrawInstances(5, 0, 4, instances); else DrawArrays(TRIANGLES, 0, 3);
     ReadPixels(0, 0, wide, high, RGBA, BYTES, pixels);
     return 0;
 }
