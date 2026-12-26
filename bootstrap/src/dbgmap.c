@@ -1,4 +1,5 @@
 /* .bhop columns in the line table (dbgmap.h; bootstrap/DESIGN.md 6.1). */
+#define _POSIX_C_SOURCE 200809L
 #include "dbgmap.h"
 
 #include <ctype.h>
@@ -9,6 +10,15 @@
  * ends iteration. Allocation and read errors also clear the caller's ok. */
 static size_t read_line(FILE *in, char **buf, size_t *cap, bool *ok)
 {
+#ifndef _WIN32
+    ssize_t n = getline(buf, cap, in);
+    if (n < 0) {
+        if (ferror(in))
+            *ok = false;
+        return 0;
+    }
+    return (size_t)n;
+#else
     size_t n = 0;
     int ch;
     while ((ch = getc(in)) != EOF) {
@@ -37,6 +47,7 @@ static size_t read_line(FILE *in, char **buf, size_t *cap, bool *ok)
     if (n)
         (*buf)[n] = 0;
     return n;
+#endif
 }
 
 /* ---- The map ---------------------------------------------------------------- */

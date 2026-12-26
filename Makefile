@@ -63,7 +63,7 @@ compiler: bootstrap
 else
 compiler: bootstrap
 	mkdir -p build/runtime
-	$(HOST_BUILD)/bhopc$(EXE) build --backend=c --opt=2 -o build/bhopc-s1$(EXE) pkg/compiler/cmd/bhopc-ng
+	$(HOST_BUILD)/bhopc$(EXE) build --backend=c --opt=2 --no-debug -o build/bhopc-s1$(EXE) pkg/compiler/cmd/bhopc-ng
 	./build/bhopc-s1$(EXE) build --freestanding --allow-simd --opt=3 --emit-obj build/runtime/bhop_rt_native.o lib/runtime
 	rm -f build/runtime/libbhop_rt.a
 	ar rcs build/runtime/libbhop_rt.a build/runtime/bhop_rt_native.o $(HOST_BUILD)/runtime/bundle_stub.o $(HOST_BUILD)/runtime/version_stub.o
