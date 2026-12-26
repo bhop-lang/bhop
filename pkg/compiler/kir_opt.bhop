@@ -2961,6 +2961,209 @@ fn kir_fold_const_branches_body(body: mut KirBody) bool {
     return changed;
 }
 
+// Check if `next_bb` returns `dst` immediately (possibly via `_0 = Copy/Move(dst)` and empty `Goto`s),
+// or returns void when `is_void` is true.
+fn kir_is_tail_return(body: KirBody, dst: KirPlace, next_bb: u32, is_void: bool) bool {
+    if (!is_void && (dst.base_kind != .Local || dst.nproj != 0)) { return false; }
+    var cur = next_bb as usize;
+    var val = if (dst.base_kind == .Local && dst.nproj == 0) dst.base else SYM_NONE;
+    for (_ in 0..(4 as usize)) {
+        if (cur >= body.blocks.len()) { return false; }
+        for (st in body.blocks[cur].stmts) {
+            if let (.Assign(a) = st.kind) {
+                if (a.dst.base_kind == .Local && a.dst.nproj == 0) {
+                    if let (.Use(u) = a.rvalue) {
+                        if (is_void && a.dst.base == 0 && !(u.op is .Copy) && !(u.op is .Move)) { continue; }
+                        var src_id: u32 = SYM_NONE;
+                        match (u.op) {
+                            .Copy(c) => { if (c.place.base_kind == .Local && c.place.nproj == 0) { src_id = c.place.base; } },
+                            .Move(m) => { if (m.place.base_kind == .Local && m.place.nproj == 0) { src_id = m.place.base; } },
+                            _ => {},
+                        }
+                        if (src_id == val) { val = a.dst.base; continue; }
+                    }
+                }
+            }
+            return false;
+        }
+        match (body.blocks[cur].term) {
+            .Return => return is_void || val == 0,
+            .Goto(g) => { cur = g.target as usize; },
+            _ => return false,
+        }
+    }
+    return false;
+}
+
+// Lower direct self-tail-calls into jumps back to a post-guard loop header (parallel reassignment
+// of only the parameters that actually change) when the body has no stack-escaped locals or Drop
+// statements. Turns tail-recursive helpers into zero-overhead loops without re-checking entry
+// refinement guards or spilling invariant slice params, enabling downstream LIR range proofs and
+// SIMD auto-vectorization on pure tail-recursive functions!
+fn kir_eliminate_self_tail_calls(body: mut KirBody, self_fi: usize, types: TypeStore) {
+    let nb = body.blocks.len();
+    let nparams = body.num_params as usize;
+    if (nb < 2 || nparams == 0 || nparams > 16 || body.locals.len() <= nparams) { return; }
+    let is_void = body.ret_ty == TY_VOID;
+    // Verify at least one eligible self-tail-call exists, and reject if any local could escape
+    // our stack frame (Ref, Slice of non-param local, array-to-slice Cast, Drop, Spawn, MakeDyn, Closure).
+    var has_self_tail = false;
+    for (bi in 0..nb) {
+        for (st in body.blocks[bi].stmts) {
+            match (st.kind) {
+                .Drop(_), .Assembly(_) => return,
+                .Assign(a) => {
+                    match (a.rvalue) {
+                        .Ref(r) => { if (r.place.base_kind == .Local) { return; } },
+                        .Slice(sl) => {
+                            if (sl.place.base_kind == .Local &&
+                                ((sl.place.base as usize) == 0 || (sl.place.base as usize) > nparams)) {
+                                return;
+                            }
+                        },
+                        .Cast(c) => {
+                            let su = types.underlying(c.src) as usize;
+                            if (su < types.items.len() && types.items[su].kind == .Array) { return; }
+                        },
+                        .Spawn(_), .MakeDyn(_) => return,
+                        .FnValue(fv) => { if (fv.env != null) { return; } },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+        }
+        if let (.Call(cl) = body.blocks[bi].term) {
+            if (cl.callee_extern == null && (cl.callee_fn as usize) == self_fi &&
+                (cl.args_len as usize) == nparams &&
+                kir_is_tail_return(body, cl.dst, cl.next_bb, is_void)) {
+                has_self_tail = true;
+            }
+        }
+    }
+    if (!has_self_tail) { return; }
+    // Reject if any parameter is passed by pointer or move.
+    for (pi in 0..nparams) {
+        let loc = body.locals[1 + pi];
+        if (!loc.is_param || loc.by_pointer || loc.is_move_param) { return; }
+    }
+    // Find which parameters are invariant across all self-tail-calls (passed unchanged as `param`).
+    var param_changes = List[bool].with_capacity(nparams);
+    for (_ in 0..nparams) { param_changes.push(false); }
+    for (bi in 0..nb) {
+        if let (.Call(cl) = body.blocks[bi].term) {
+            if (cl.callee_extern == null && (cl.callee_fn as usize) == self_fi &&
+                (cl.args_len as usize) == nparams &&
+                kir_is_tail_return(body, cl.dst, cl.next_bb, is_void)) {
+                for (pi in 0..nparams) {
+                    let arg = body.call_args[(cl.args_start as usize) + pi];
+                    let plid = (1 + pi) as u32;
+                    var same = false;
+                    match (arg) {
+                        .Copy(c) => { if (c.place.base_kind == .Local && c.place.nproj == 0 && c.place.base == plid) { same = true; } },
+                        .Move(m) => { if (m.place.base_kind == .Local && m.place.nproj == 0 && m.place.base == plid) { same = true; } },
+                        _ => {},
+                    }
+                    if (!same) { param_changes[pi] = true; }
+                }
+            }
+        }
+    }
+    // Advance `hdr_bb` past leading entry refinement guards that only inspect invariant parameters
+    // (e.g. `src.len() == dst.len()`). If no guard is skipped, split block 0 so block 0 remains
+    // a predecessor-free entry block (required by `kir_to_lir` and SSA/dominator passes).
+    var hdr_bb: u32 = 0;
+    var cur_entry: usize = 0;
+    for (_ in 0..(8 as usize)) {
+        if (cur_entry >= body.blocks.len()) { break; }
+        var only_inv_guard = true;
+        for (st in body.blocks[cur_entry].stmts) {
+            if (!(st.kind is .Assign)) { only_inv_guard = false; break; }
+            for (pi in 0..nparams) {
+                if (param_changes[pi] && kir_stmt_mentions_local(body, st, (1 + pi) as u32)) {
+                    only_inv_guard = false;
+                    break;
+                }
+            }
+            if (!only_inv_guard) { break; }
+        }
+        if (!only_inv_guard) { break; }
+        if let (.Branch(br) = body.blocks[cur_entry].term) {
+            var cond_uses_changing = false;
+            for (pi in 0..nparams) {
+                if (param_changes[pi] && kir_op_mentions_local(body, br.cond, (1 + pi) as u32)) {
+                    cond_uses_changing = true;
+                    break;
+                }
+            }
+            if (cond_uses_changing) { break; }
+            let t_bb = br.true_bb as usize;
+            let f_bb = br.false_bb as usize;
+            let t_panic = t_bb < body.blocks.len() && body.blocks[t_bb].term is .Unreachable;
+            let f_panic = f_bb < body.blocks.len() && body.blocks[f_bb].term is .Unreachable;
+            if (t_panic && !f_panic && f_bb != cur_entry) {
+                cur_entry = f_bb;
+                hdr_bb = f_bb as u32;
+                continue;
+            }
+            if (f_panic && !t_panic && t_bb != cur_entry) {
+                cur_entry = t_bb;
+                hdr_bb = t_bb as u32;
+                continue;
+            }
+        }
+        break;
+    }
+    if (hdr_bb == 0) {
+        let new_hdr_id = body.blocks.len() as u32;
+        var new_hdr = KirBlock.new(new_hdr_id);
+        new_hdr.stmts = replace(mut body.blocks[0].stmts, List[KirStmt].new());
+        new_hdr.term = body.blocks[0].term;
+        body.blocks[0].term = .Goto{ target = new_hdr_id };
+        body.blocks.push(move new_hdr);
+        hdr_bb = new_hdr_id;
+    }
+    // Rewrite each eligible self-tail-call into parallel copy of changing params -> Goto(hdr_bb).
+    for (bi in 0..body.blocks.len()) {
+        if let (.Call(cl) = body.blocks[bi].term) {
+            if (cl.callee_extern == null && (cl.callee_fn as usize) == self_fi &&
+                (cl.args_len as usize) == nparams &&
+                kir_is_tail_return(body, cl.dst, cl.next_bb, is_void)) {
+                var tmp_ids = List[u32].with_capacity(nparams);
+                for (pi in 0..nparams) {
+                    if (!param_changes[pi]) { tmp_ids.push(SYM_NONE); continue; }
+                    let pty = body.locals[1 + pi].ty;
+                    let tid = body.locals.len() as u32;
+                    body.locals.push(KirLocal{
+                        id = tid, name = "", ty = pty,
+                        is_param = false, is_mut = true, by_pointer = false, is_move_param = false,
+                        is_user = false, is_workgroup = false, is_flag = false, span = cl.span,
+                    });
+                    tmp_ids.push(tid);
+                    let arg = body.call_args[(cl.args_start as usize) + pi];
+                    body.blocks[bi].stmts.push(KirStmt{
+                        span = cl.span,
+                        kind = .Assign{ dst = KirPlace.local(tid, pty), rvalue = .Use{ op = arg } },
+                    });
+                }
+                for (pi in 0..nparams) {
+                    if (!param_changes[pi]) { continue; }
+                    let pty = body.locals[1 + pi].ty;
+                    body.locals[1 + pi].is_mut = true;
+                    body.blocks[bi].stmts.push(KirStmt{
+                        span = cl.span,
+                        kind = .Assign{
+                            dst = KirPlace.local((1 + pi) as u32, pty),
+                            rvalue = .Use{ op = .Copy{ place = KirPlace.local(tmp_ids[pi], pty) } },
+                        },
+                    });
+                }
+                body.blocks[bi].term = .Goto{ target = hdr_bb };
+            }
+        }
+    }
+}
+
 /// Optimize a `KirModule` in place using bottom-up, register-pressure-aware KIR inlining
 /// modeled on `bootstrap/src/kir_opt.c`. When `always_only` is true, only `@inline(always)`
 /// functions (and `do`-blocks devirtualized through them) are inlined.
@@ -2974,6 +3177,7 @@ pub fn optimize_kir(kir: mut KirModule, types: TypeStore, syms: []Symbol, sym_fi
     // Simplify every body's CFG first so dead `break_bb` stubs in `do`-blocks are
     // pruned before `kir_block_always_continues` and `kir_summarize_callee` run.
     for (i in 0..nbodies) {
+        if (!always_only) { kir_eliminate_self_tail_calls(mut kir.bodies[i], i, types); }
         kir_simplify_cfg_body(mut kir.bodies[i]);
     }
     for (i in 0..nbodies) {
