@@ -581,6 +581,7 @@ typedef enum Builtin {
     BI_PTR_CAST, BI_BITCAST,                    /* `ptr_to_int(p)`, `int_to_ptr[T](n)`,
                                                    `ptr_cast[U](p)`, `bitcast[T](x)` */
     BI_VOLATILE_LOAD, BI_VOLATILE_STORE,        /* `volatile_load(p)`, `volatile_store(p, v)` */
+    BI_DISPATCH,                                /* `dispatch(mut enc, kern, groups, wg, ...)` */
     BI_SHARED_INTO_RAW,                         /* shared objects given to C (13.6): */
     BI_SHARED_FROM_RAW, BI_SHARED_PEEK_RAW,     /* `shared_into_raw[T](s)`, ...,
                                                    `shared_from_raw[T](p)` */

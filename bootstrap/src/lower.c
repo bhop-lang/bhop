@@ -5481,7 +5481,7 @@ static void bind_consumed(Lower *L, NodeId b, KirPlace v, int depth);
 /* A call of method r.id (RES_METHOD, with its instantiation in aux) on
  * the operands ops, the receiver first, already in the modes of the
  * method's parameters. */
-static KirOperand method_call(Lower *L, Res r, const KirOperand *args, uint32_t na, NodeId at)
+KirOperand method_call(Lower *L, Res r, const KirOperand *args, uint32_t na, NodeId at)
 {
     Compiler *c = L->c;
     TypeId sig = decl_get(c, r.id)->type;

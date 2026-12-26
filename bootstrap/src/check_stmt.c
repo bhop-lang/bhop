@@ -974,11 +974,11 @@ static void bind_for_tuple(Checker *k, NodeId b, TypeId t, int seq, bool view, i
 /* A method `name` of nominal type t taking np parameters, its receiver
  * included: its DeclId and signature, and for a method of a generic type,
  * the use of its instantiation recorded at node `res` (generic_finish). */
-static DeclId method_n(Checker *k, TypeId t, const char *name, uint32_t np, NodeId at, NodeId res, TypeId *sig);
+DeclId method_n(Checker *k, TypeId t, const char *name, uint32_t np, NodeId at, NodeId res, TypeId *sig);
 static DeclId method_in(Checker *k, uint32_t file, TypeId t, const char *name, uint32_t np, NodeId at, NodeId res,
                         TypeId *sig);
 
-static DeclId method_n(Checker *k, TypeId t, const char *name, uint32_t np, NodeId at, NodeId res, TypeId *sig)
+DeclId method_n(Checker *k, TypeId t, const char *name, uint32_t np, NodeId at, NodeId res, TypeId *sig)
 {
     return method_in(k, vis_file(k), t, name, np, at, res, sig);
 }

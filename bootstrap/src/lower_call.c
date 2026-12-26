@@ -1455,6 +1455,100 @@ KirOperand lower_call(Lower *L, NodeId e)
             rv.op = (r.id == BI_BITCAST || r.id == BI_VEC_FROM_ARRAY) ? KC_BITS : 0;
             return to_temp(L, rv, e);
         }
+        case BI_DISPATCH: {
+            Span sp = span(L, e);
+            NodeId enc_inner = node(L, args[0])->kind == N_MUT_ARG ? node(L, args[0])->a : args[0];
+            Res enc_r = L->cb->node_res[args[0]];
+            DeclId enc_m = enc_r.id;
+            TypeId enc_sig = decl_get(c, enc_m)->type;
+            if (enc_r.aux)
+                enc_sig = type_subst(c, enc_sig, enc_m, type_list(c, enc_r.aux), type_list_len(c, enc_r.aux));
+            TypeId bufs_sl = type_fn_param(c, enc_sig, 2);
+            TypeId bind_ty = type_elem(c, bufs_sl);
+            DeclId kd = L->cb->node_res[args[1]].id;
+            const Decl *kdp = decl_get(c, kd);
+            KirOperand groups = stable(L, value(L, args[2]), args[2]);
+            KirOperand wg = stable(L, value(L, args[3]), args[3]);
+            uint32_t num_bufs = 0;
+            uint64_t scalar_offs[64];
+            uint64_t scalar_sz = 0, max_align = 1;
+            uint32_t nscalars = 0;
+            for (uint32_t pi = 0; pi < kdp->count; pi++) {
+                TypeId pty = decl_param(c, kd, pi)->type;
+                if (type_kind(c, pty) == TY_SLICE) {
+                    num_bufs++;
+                } else {
+                    uint64_t sz = 0, al = 1;
+                    type_layout(c, pty, &sz, &al);
+                    if (al == 0) al = 1;
+                    if (al > max_align) max_align = al;
+                    uint64_t off = (scalar_sz + al - 1) & ~(al - 1);
+                    if (nscalars < 64) scalar_offs[nscalars++] = off;
+                    scalar_sz = off + sz;
+                }
+            }
+            if (scalar_sz > 0)
+                scalar_sz = (scalar_sz + max_align - 1) & ~(max_align - 1);
+            TypeId buf_arr_ty = type_array(c, bind_ty, num_bufs ? num_bufs : 1);
+            LocalId buf_arr = temp(L, buf_arr_ty, e);
+            assign(L, kir_place_local(L->b, buf_arr), rv_use(L, kir_const(c, L->b, buf_arr_ty, zero_value(c, buf_arr_ty))), sp);
+            TypeId arg_arr_ty = type_array(c, TY_U8, scalar_sz ? scalar_sz : 1);
+            LocalId arg_arr = temp(L, arg_arr_ty, e);
+            assign(L, kir_place_local(L->b, arg_arr), rv_use(L, kir_const(c, L->b, arg_arr_ty, zero_value(c, arg_arr_ty))), sp);
+            uint32_t bi = 0, si = 0;
+            for (uint32_t pi = 0; pi < kdp->count; pi++) {
+                TypeId pty = decl_param(c, kd, pi)->type;
+                NodeId an = args[4 + pi];
+                NodeId inner = node(L, an)->kind == N_MUT_ARG ? node(L, an)->a : an;
+                if (type_kind(c, pty) == TY_SLICE) {
+                    KirOperand bval;
+                    if (type_underlying(c, ntype(L, inner)) == type_underlying(c, bind_ty)) {
+                        bval = value(L, inner);
+                    } else {
+                        TypeId bt = ntype(L, inner);
+                        DeclId bd = type_decl(c, bt);
+                        const Decl *bdp = decl_get(c, bd);
+                        DeclId bg = bdp->generic ? bdp->generic : bd;
+                        uint32_t bm = 0;
+                        u32map_get(&decl_get(c, bg)->methods, intern(&c->names, "bind", 4), &bm);
+                        uint32_t baux = bdp->generic ? type_tuple(c, bdp->targs, decl_get(c, bg)->ntparams) : 0;
+                        Res br = { RES_METHOD, bm, baux };
+                        KirOperand bself = lower_param_by_ref(c, bm, 0) ? lent_value(L, inner) : borrow_arg_(L, lent_value(L, inner), inner, true);
+                        bval = method_call(L, br, &bself, 1, an);
+                    }
+                    LocalId idx = temp(L, TY_USIZE, an);
+                    assign(L, kir_place_local(L->b, idx), rv_use(L, usize_const(L, bi++)), span(L, an));
+                    KirPlace slot = kir_place_project(c, L->b, kir_place_local(L->b, buf_arr), (KirProj){ .kind = KP_INDEX, .a = idx }, bind_ty);
+                    assign(L, slot, rv_use(L, bval), span(L, an));
+                } else {
+                    KirOperand sval = stable(L, value(L, inner), inner);
+                    LocalId off_l = temp(L, TY_USIZE, an);
+                    assign(L, kir_place_local(L->b, off_l), rv_use(L, usize_const(L, scalar_offs[si++])), span(L, an));
+                    KirPlace bp = kir_place_project(c, L->b, kir_place_local(L->b, arg_arr), (KirProj){ .kind = KP_INDEX, .a = off_l }, TY_U8);
+                    KirRvalue pref = { .kind = KR_REF, .flags = KRF_MUT, .type = type_borrow(c, TY_U8, true), .place = bp };
+                    KirOperand pu8 = to_temp(L, pref, an);
+                    TypeId p_s = type_ptr(c, pty, false);
+                    KirOperand ps = to_temp(L, rv_ops(L, KR_CAST, p_s, &pu8, 1), an);
+                    KirPlace dp = kir_place_project(c, L->b, operand_place(L, ps, an), (KirProj){ .kind = KP_DEREF }, pty);
+                    assign(L, dp, rv_use(L, sval), span(L, an));
+                }
+            }
+            /* Slice buf_arr[0..num_bufs] and arg_arr[0..scalar_sz]. */
+            KirOperand b_ops[2] = { usize_const(L, 0), usize_const(L, num_bufs) };
+            KirRvalue bsl_rv = rv_ops(L, KR_SLICE, bufs_sl, b_ops, 2);
+            bsl_rv.place = kir_place_local(L->b, buf_arr);
+            KirOperand bsl = to_temp(L, bsl_rv, e);
+            KirOperand a_ops[2] = { usize_const(L, 0), usize_const(L, scalar_sz) };
+            KirRvalue asl_rv = rv_ops(L, KR_SLICE, type_slice(c, TY_U8, false), a_ops, 2);
+            asl_rv.place = kir_place_local(L->b, arg_arr);
+            KirOperand asl = to_temp(L, asl_rv, e);
+            ConstValue kname_cv = { .kind = CV_STR, .str = kdp->name };
+            KirOperand kname = kir_const(c, L->b, TY_STR, kname_cv);
+            KirPlace enc_p = place_of(L, enc_inner);
+            KirRvalue enc_ref = { .kind = KR_REF, .flags = KRF_MUT, .type = type_borrow(c, enc_p.type, true), .place = enc_p };
+            KirOperand call_ops[6] = { to_temp(L, enc_ref, args[0]), kname, bsl, asl, groups, wg };
+            return method_call(L, enc_r, call_ops, 6, e);
+        }
         case BI_VOLATILE_LOAD: {
             KirOperand p = value(L, args[0]);
             KirRvalue rv = rv_ops(L, KR_LANES, rt, &p, 1);

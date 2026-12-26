@@ -867,6 +867,7 @@ TypeId bad_call(Checker *k, NodeId e);
 void check_arg(Checker *k, NodeId a, TypeId pt, ParamMode mode, bool strict, TypeId declared);
 TypeId check_call_to(Checker *k, NodeId e, const CallTo *ct);
 void const_done(Checker *k, NodeId e, ConstValue v);
+DeclId method_n(Checker *k, TypeId t, const char *name, uint32_t np, NodeId at, NodeId res, TypeId *sig);
 void defer(Checker *k, uint8_t kind, NodeId node, NodeId operand);
 bool is_spread(Checker *k, NodeId a);
 bool mut_arg_coerce(Checker *k, NodeId e, TypeId got, TypeId want);

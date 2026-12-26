@@ -861,6 +861,113 @@ TypeId check_builtin_call(Checker *k, NodeId e, Builtin b, TypeId expected)
         const_done(k, e, cv_int(false, off));
         return TY_USIZE;
     }
+    case BI_DISPATCH: {
+        k->t->res[n->a] = (Res){ RES_BUILTIN, BI_DISPATCH, 0 };
+        if (na < 4) {
+            for (uint32_t i = 0; i < na; i++)
+                check_expr(k, ast_node(k->ast, args[i])->kind == N_MUT_ARG ? ast_node(k->ast, args[i])->a : args[i], TY_NONE);
+            kerr(k, e, "type-mismatch", "`dispatch` requires encoder, kernel, groups, and workgroup arguments");
+            return bad(k, e);
+        }
+        /* 1. Encoder argument (mut enc) with `encode_dispatch` method. */
+        const Node *en = ast_node(k->ast, args[0]);
+        bool enc_mut = en->kind == N_MUT_ARG && !(en->flags & NF_OUT);
+        NodeId enc_inner = enc_mut ? en->a : args[0];
+        if (!enc_mut)
+            kerr(k, args[0], "missing-mut-marker", "`dispatch` encoder must be passed with `mut`");
+        TypeId enc_t = find_type(k, check_expr(k, enc_inner, TY_NONE));
+        TypeId enc_sig = 0;
+        DeclId enc_m = 0;
+        TypeId bind_ty = TY_ERROR;
+        if (enc_t != TY_ERROR) {
+            enc_m = method_n(k, enc_t, "encode_dispatch", 6, args[0], args[0], &enc_sig);
+            if (!enc_m) {
+                kerr(k, args[0], "unknown-member", "`%s` has no method `encode_dispatch`", tname(k, enc_t));
+            } else {
+                TypeId bufs_sl = type_fn_param(c, enc_sig, 2);
+                if (type_kind(c, bufs_sl) == TY_SLICE)
+                    bind_ty = type_elem(c, bufs_sl);
+            }
+        }
+        /* 2. Target kernel function. */
+        TypeId kt = find_type(k, check_expr(k, args[1], TY_NONE));
+        Res kr = k->t->res[args[1]];
+        DeclId kd = (kr.kind == RES_DECL && decl_get(c, kr.id)->kind == DK_FN) ? kr.id : 0;
+        const Decl *kdp = kd ? decl_get(c, kd) : NULL;
+        bool is_kern = kdp && (ast_node(file_ast(c, kdp->file), kdp->node)->flags & NF_KERNEL) != 0;
+        if (kt != TY_ERROR && !is_kern)
+            kerr(k, args[1], "type-mismatch", "`dispatch` target must be a `kernel fn`");
+        /* 3. Groups and workgroup (`[3]u32`). */
+        TypeId u32x3 = type_array(c, TY_U32, 3);
+        check_expect(k, args[2], u32x3);
+        check_expect(k, args[3], u32x3);
+        if (!is_kern) {
+            for (uint32_t i = 4; i < na; i++)
+                check_expr(k, ast_node(k->ast, args[i])->kind == N_MUT_ARG ? ast_node(k->ast, args[i])->a : args[i], TY_NONE);
+            return set_type(k, e, TY_VOID);
+        }
+        uint32_t kargs = na - 4;
+        if (kargs != kdp->count) {
+            kerr(k, e, "type-mismatch", "`dispatch` expected %u kernel argument%s, got %u",
+                 kdp->count, kdp->count == 1 ? "" : "s", kargs);
+            for (uint32_t i = 4; i < na; i++)
+                check_expr(k, ast_node(k->ast, args[i])->kind == N_MUT_ARG ? ast_node(k->ast, args[i])->a : args[i], TY_NONE);
+            return set_type(k, e, TY_VOID);
+        }
+        uint32_t mut_locals[64];
+        uint32_t n_mut_locals = 0;
+        for (uint32_t pi = 0; pi < kdp->count; pi++) {
+            const Param *kp_p = decl_param(c, kd, pi);
+            NodeId an = args[4 + pi];
+            const Node *anode = ast_node(k->ast, an);
+            bool has_mut = anode->kind == N_MUT_ARG && !(anode->flags & NF_OUT);
+            NodeId inner = has_mut ? anode->a : an;
+            TypeId pty = kp_p->type;
+            if (type_kind(c, pty) == TY_SLICE) {
+                bool want_mut = (type_get(c, pty)->flags & TYF_MUT) != 0;
+                if (want_mut && !has_mut)
+                    kerr(k, an, "missing-mut-marker", "mutable kernel buffer parameter requires `mut`");
+                else if (!want_mut && has_mut)
+                    kerr(k, an, "unexpected-mut-marker", "read-only kernel buffer parameter does not take `mut`");
+                TypeId at = find_type(k, check_expr(k, inner, TY_NONE));
+                if (at != TY_ERROR) {
+                    if (want_mut && has_mut) {
+                        if (place_status(k, inner, NULL) != PS_MUTABLE)
+                            kerr(k, an, immutable_slug(k, inner, "mut-of-immutable"), "mutable kernel buffer requires a mutable place");
+                        Res ar = k->t->res[inner];
+                        if (ar.kind == RES_LOCAL) {
+                            for (uint32_t mi = 0; mi < n_mut_locals; mi++) {
+                                if (mut_locals[mi] == ar.id) {
+                                    kerr(k, an, "overlapping-arguments", "mutable kernel buffer passed more than once");
+                                    break;
+                                }
+                            }
+                            if (n_mut_locals < 64) mut_locals[n_mut_locals++] = ar.id;
+                        }
+                    }
+                    TypeId expected_elem = type_elem(c, pty);
+                    bool elem_ok = (bind_ty != TY_ERROR && type_underlying(c, at) == type_underlying(c, bind_ty));
+                    if (!elem_ok && type_kind(c, at) == TY_STRUCT) {
+                        const Decl *adp = decl_get(c, type_decl(c, at));
+                        if (adp->generic && decl_get(c, adp->generic)->ntparams >= 1 && adp->targs[0] == expected_elem)
+                            elem_ok = true;
+                        TypeId bsig = 0;
+                        Res saved_r = k->t->res[an];
+                        if (!method_n(k, at, "bind", 1, an, an, &bsig))
+                            kerr(k, an, "unknown-member", "`%s` has no method `bind`", tname(k, at));
+                        k->t->res[an] = saved_r;
+                    }
+                    if (!elem_ok)
+                        kerr(k, an, "type-mismatch", "buffer element type does not match `%s`", tname(k, pty));
+                }
+            } else {
+                if (has_mut)
+                    kerr(k, an, "unexpected-mut-marker", "scalar kernel parameter does not take `mut`");
+                check_expect(k, inner, pty);
+            }
+        }
+        return set_type(k, e, TY_VOID);
+    }
     case BI_VOLATILE_LOAD: case BI_VOLATILE_STORE: {
         bool is_store = b == BI_VOLATILE_STORE;
         const char *vname = is_store ? "volatile_store" : "volatile_load";
