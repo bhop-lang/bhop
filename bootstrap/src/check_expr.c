@@ -4235,6 +4235,32 @@ static void check_arg0(Checker *k, NodeId a, TypeId pt, ParamMode mode, bool str
     const Node *an = ast_node(k->ast, a);
     if (mode != PM_MOVE)
         note_value_use(k, an->kind == N_MUT_ARG ? an->a : a, MU_BORROW);
+    bool want_out = mode == PM_OUT;
+    bool is_out_arg = an->kind == N_MUT_ARG && (an->flags & NF_OUT) != 0;
+    if (want_out || is_out_arg) {
+        NodeId inner = an->kind == N_MUT_ARG ? an->a : a;
+        if (want_out && !is_out_arg) {
+            kerr(k, a, "missing-out-marker", "an `out` parameter needs `out` at the call site");
+            check_expect(k, inner, pt);
+            set_type(k, a, pt);
+            return;
+        }
+        if (!want_out && is_out_arg) {
+            kerr(k, a, "unexpected-out-marker", "this parameter is not `out`");
+            check_expect(k, inner, pt);
+            set_type(k, a, pt);
+            return;
+        }
+        if (k->contract)
+            kerr(k, a, "contract-side-effect", "the expression of an `assert` has no side effects: no `out` arguments");
+        TypeId g = find_type(k, check_expr(k, inner, pt));
+        if (g != TY_ERROR && g != TY_NEVER && !unify(k, g, find_type(k, pt)))
+            kerr(k, inner, "type-mismatch", "expected `%s`, found `%s`", tname(k, pt), tname(k, g));
+        if (g != TY_ERROR && place_status(k, inner, NULL) != PS_MUTABLE)
+            kerr(k, a, immutable_slug(k, inner, "mut-of-immutable"), "`out` argument requires a mutable place");
+        set_type(k, a, pt);
+        return;
+    }
     bool want_mut = mode == PM_MUT || type_grants_mut(c, pt);
     /* A decorator forwards a parameter of a mutable-view type with the
      * marker its parameter takes (4.8). */

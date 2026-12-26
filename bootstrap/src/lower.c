@@ -3860,6 +3860,8 @@ KirOperand lower_try_as(Lower *L, NodeId e, NodeId arg)
  * runs only at exits that may return an error. */
 static bool cleanup_runs(const DeferEntry *d, DeferMode mode)
 {
+    if (d->out_param_drop)
+        return mode != DM_NORMAL;
     return d->drop || d->dead || d->back || !d->err || mode != DM_NORMAL;
 }
 
@@ -3869,6 +3871,38 @@ static bool cleanup_runs(const DeferEntry *d, DeferMode mode)
 static void run_one(Lower *L, const DeferEntry *d, DeferMode mode, NodeId at)
 {
     Compiler *c = L->c;
+    if (d->out_param_drop) {
+        if (mode == DM_NORMAL)
+            return;
+        BlockId after = 0;
+        if (mode == DM_DYNAMIC) {
+            KirOperand r0 = kir_copy(ret_place(L));
+            KirOperand is_err = to_temp(L, rv_ops(L, KR_ERR_IS_ERR, TY_BOOL, &r0, 1), at);
+            BlockId run = lower_new_block(L);
+            after = lower_new_block(L);
+            branch(L, is_err, run, after, span(L, at));
+            L->bb = run;
+        }
+        LocalId fl = L->b->locals.items[d->drop].flag;
+        if (fl) {
+            BlockId do_drop = lower_new_block(L);
+            BlockId done = lower_new_block(L);
+            branch(L, kir_copy(kir_place_local(L->b, fl)), do_drop, done, span(L, at));
+            L->bb = do_drop;
+            TypeId et = type_elem(c, L->b->locals.items[d->drop].type);
+            KirPlace dp = kir_place_project(c, L->b, kir_place_local(L->b, d->drop),
+                                            (KirProj){ .kind = KP_DEREF }, et);
+            drop_place(L, dp, 0, span(L, at));
+            assign(L, kir_place_local(L->b, fl), rv_use(L, bool_const(L, false)), span(L, at));
+            go(L, done, span(L, at));
+            L->bb = done;
+        }
+        if (after) {
+            go(L, after, span(L, at));
+            L->bb = after;
+        }
+        return;
+    }
     if (d->drop) {
         /* Destruction runs at every exit (7.4), by the drop flag. */
         drop_local(L, d->drop, span(L, at));
@@ -4027,7 +4061,7 @@ static BlockId return_block(Lower *L, bool error, NodeId at)
                                                                                 .mag = BLK_RETURN })), span(L, at));
         assign(L, kir_place_local(L->b, 0), rv_use(L, bool_const(L, false)), span(L, at));
     }
-    terminate(L, (KirTerm){ .kind = KT_RETURN, .span = span(L, at) });
+    terminate(L, (KirTerm){ .kind = KT_RETURN, .is_err_ret = error, .span = span(L, at) });
     /* Temporaries of the clauses are never destroyed: the function has
      * returned. */
     L->defers.len = mark;
@@ -6121,6 +6155,25 @@ static void lower_assign(Lower *L, NodeId s)
         return;
     }
     if (n->op == AOP_ASSIGN) {
+        bool is_out_deref = p.base_kind == KB_LOCAL && p.nproj == 1
+            && L->b->projs.items[p.first_proj].kind == KP_DEREF
+            && L->b->locals.items[p.base].is_out_param;
+        if (is_out_deref) {
+            LocalId fl = L->b->locals.items[p.base].flag;
+            if (needs_drop(L, p.type) && fl) {
+                BlockId do_drop = lower_new_block(L);
+                BlockId after = lower_new_block(L);
+                branch(L, lcopy(L, fl), do_drop, after, sp);
+                L->bb = do_drop;
+                drop_place(L, p, 0, sp);
+                go(L, after, sp);
+                L->bb = after;
+            }
+            assign(L, p, rv_use(L, v), sp);
+            if (fl)
+                assign(L, kir_place_local(L->b, fl), rv_use(L, bool_const(L, true)), sp);
+            return;
+        }
         /* Destroying the old value of a place reached through a
          * reference runs drop glue, which may reach the place's object
          * (7.6): the old value moves out and the new one in before it is
@@ -6630,12 +6683,20 @@ static KirBody *lower_body_ex(Compiler *c, KirProgram *kp, const CheckResult *r,
         bool mut = li->kind == LK_MUT_PARAM;
         bool by_ref = !mut && lower_param_by_ref(c, cb->fn, li->param_index);
         TypeId t = mut || by_ref ? type_borrow(c, li->type, mut) : li->type;
-        LocalId l = kir_local(c, L.b, t, li->name, ast_span(ast, li->node), false);
+        LocalId l = kir_local(c, L.b, t, li->name, ast_span(ast, li->node), li->is_out_param);
         L.b->locals.items[l].is_param = true;
+        L.b->locals.items[l].is_out_param = li->is_out_param;
         L.b->locals.items[l].by_pointer = mut || by_ref;
         L.b->locals.items[l].by_ref = by_ref;
         L.lmap[i] = l;
         L.b->nparams++;
+        if (li->is_out_param && tracked(&L, li->type)) {
+            LocalId fl = kir_local(c, L.b, TY_BOOL, 0, ast_span(ast, li->node), false);
+            L.b->locals.items[fl].is_flag = true;
+            L.b->locals.items[l].flag = fl;
+            assign(&L, kir_place_local(L.b, fl), rv_use(&L, bool_const(&L, false)), ast_span(ast, li->node));
+            vec_push(KIR_AR(c), &L.defers, ((DeferEntry){ .err = true, .out_param_drop = true, .drop = l }));
+        }
     }
     if (d->kind == DK_ONCE_LET) {
         /* The initializer of a `once let` (4.6): its value is the result. */

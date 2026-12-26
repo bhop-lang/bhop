@@ -23,6 +23,7 @@ typedef struct DeferEntry {
     NodeId stmt;                /* the deferred statement */
     NodeId node;                /* the DEFER or ERRDEFER node (its binding) */
     bool err;                   /* errdefer */
+    bool out_param_drop;        /* drop initialized `out` param on error exit */
     LocalId drop;               /* nonzero: destroys this owner, by its flag */
     LocalId dead;               /* nonzero: this user local's scope ends (KS_STORAGE_DEAD) */
     LocalId back;               /* nonzero: copies this temporary back to back_place (7.4) */
@@ -118,6 +119,8 @@ typedef struct Lower {
      * (`join_op`), which moves on its arm's path instead; and the `scope`
      * blocks being lowered, innermost last. */
     NodeId spawn;
+    LocalId out_flags[16];      /* caller drop flags to set true after successful call */
+    uint32_t n_out_flags;
     bool spawn_quiet;           /* its arguments had errors: the handle is not lent */
     NodeId keep_recv;
     Vec(TaskScope) task_scopes;

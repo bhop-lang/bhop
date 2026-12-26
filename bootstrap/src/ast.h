@@ -216,6 +216,7 @@ enum {
     NF_HERMETIC = 1u << 31,     /* FN_DECL, TYPE_FN: `hermetic` (14.1) */
     NF_EMBEDDED = NF_VALUE,    /* STRING_LIT: a holds decoded resource bytes */
     NF_FOR_REF = NF_DISTINCT,  /* FOR_VAR: `&x` scoped reference binding (6.5) */
+    NF_OUT = NF_RAW,           /* PARAM / MUT_ARG: `out` placement parameter/arg (7.2) */
     NF_DECORATED = NF_OUTER,    /* FN_LIT made by a decorator in form 1
                                    (decorate.c): the function's written
                                    body, whose stores into the function's

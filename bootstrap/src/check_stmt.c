@@ -2351,7 +2351,7 @@ static CheckedBody *check_body_(Compiler *c, DeclId fn, const TypeId *args, Type
     scope_open(&k);
     for (uint32_t i = 0; i < dp->count; i++) {
         Param *p = decl_param(c, fn, i);
-        bool mut = p->mode == PM_MUT;
+        bool mut = p->mode == PM_MUT || p->mode == PM_OUT;
         TypeId pt = args ? type_subst(c, p->type, fn, args, nt) : p->type;
         /* A `mut` parameter of a `pure fn` is reported once, at
          * resolution (program.c); `move` parameters, and a hermetic
@@ -2361,6 +2361,7 @@ static CheckedBody *check_body_(Compiler *c, DeclId fn, const TypeId *args, Type
         uint32_t l = add_local(&k, p->name, pt, p->node, mut ? LK_MUT_PARAM : LK_VALUE,
                                mut || p->mode == PM_MOVE);
         b->locals.items[l].is_param = true;
+        b->locals.items[l].is_out_param = p->mode == PM_OUT;
         b->locals.items[l].lexical_ref = type_kind(c, pt) == TY_BORROW;
         b->locals.items[l].param_index = i;
         k.t->res[p->node] = (Res){ RES_LOCAL, l, 0 };

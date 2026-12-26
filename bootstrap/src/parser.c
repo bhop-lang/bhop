@@ -297,6 +297,12 @@ static NodeId parse_argument(Parser *P)
         NodeId e = parse_expr(P);
         return mk(P, N_MUT_ARG, 0, 0, e, 0, 0, from);
     }
+    if (at_word(P, "out") && starts_operand(peek2(P))) {
+        Span from = here(P);
+        P->pos++;
+        NodeId e = parse_expr(P);
+        return mk(P, N_MUT_ARG, 0, NF_OUT, e, 0, 0, from);
+    }
     if (at(P, T_DOTDOT)) {
         /* A spread: `..` and a range bound, nothing more (A.8 rule 13),
          * so `f(..a >= b)` is a syntax error, and so is a bare `..`
@@ -2020,6 +2026,10 @@ static NodeId parse_param(Parser *P)
         flags = NF_MUT;
     else if (accept(P, T_MOVE))
         flags = NF_MOVE;
+    else if (at_word(P, "out") && starts_type(peek2(P))) {
+        P->pos++;
+        flags = NF_OUT;
+    }
     NodeId type = parse_type(P);
     return mk(P, N_PARAM, 0, flags, name, type, 0, from);
 }

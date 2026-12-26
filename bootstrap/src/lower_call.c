@@ -31,6 +31,35 @@ static KirOperand lower_arg(Lower *L, NodeId a, const Param *p)
         dv.aux = vtable(L, pl.type, type_elem(c, p->type), a);
         return to_temp(L, dv, a);
     }
+    if (p->mode == PM_OUT) {
+        KirPlace pl = place_of(L, inner);
+        packed_ref(L, pl, p->type, a);
+        Span sp = span(L, a);
+        bool direct_loc = pl.base_kind == KB_LOCAL && pl.nproj == 0;
+        bool out_deref = pl.base_kind == KB_LOCAL && pl.nproj == 1
+            && L->b->projs.items[pl.first_proj].kind == KP_DEREF
+            && L->b->locals.items[pl.base].is_out_param;
+        if (needs_drop(L, p->type)) {
+            if ((direct_loc || out_deref) && L->b->locals.items[pl.base].flag) {
+                LocalId fl = L->b->locals.items[pl.base].flag;
+                BlockId do_drop = lower_new_block(L);
+                BlockId after = lower_new_block(L);
+                branch(L, kir_copy(kir_place_local(L->b, fl)), do_drop, after, sp);
+                L->bb = do_drop;
+                drop_place(L, pl, 0, sp);
+                assign(L, kir_place_local(L->b, fl), rv_use(L, bool_const(L, false)), sp);
+                go(L, after, sp);
+                L->bb = after;
+                if (L->n_out_flags < 16)
+                    L->out_flags[L->n_out_flags++] = fl;
+            } else if (!direct_loc && !out_deref) {
+                drop_place(L, pl, 0, sp);
+            }
+        }
+        KirRvalue rv = { .kind = KR_REF, .flags = KRF_MUT | KRF_OUT, .type = type_borrow(c, p->type, true) };
+        rv.place = pl;
+        return to_temp(L, rv, a);
+    }
     if (p->mode == PM_MUT) {
         KirPlace pl = place_of(L, inner);
         packed_ref(L, pl, p->type, a);
@@ -1904,6 +1933,7 @@ KirOperand lower_call(Lower *L, NodeId e)
     }
     KirOperand *ops = arena_alloc(KIR_AR(c), (na + 5) * sizeof *ops);
     uint32_t nops = 1;
+    uint32_t out_base = L->n_out_flags;
     InstId bound = 0;
     LocalId blk_env = 0;
     uint32_t *blk_esc = NULL, blk_nesc = 0;
@@ -2073,6 +2103,24 @@ KirOperand lower_call(Lower *L, NodeId e)
     }
     LocalId t = result_temp(L, rt, e);
     assign(L, kir_place_local(L->b, t), rv, s);
+    if (L->n_out_flags > out_base) {
+        if (type_kind(c, type_underlying(c, rt)) == TY_ERRUNION) {
+            KirOperand r0 = kir_copy(kir_place_local(L->b, t));
+            KirOperand is_err = to_temp(L, rv_ops(L, KR_ERR_IS_ERR, TY_BOOL, &r0, 1), e);
+            BlockId ok_bb = lower_new_block(L);
+            BlockId done_bb = lower_new_block(L);
+            branch(L, is_err, done_bb, ok_bb, s);
+            L->bb = ok_bb;
+            for (uint32_t oi = out_base; oi < L->n_out_flags; oi++)
+                assign(L, kir_place_local(L->b, L->out_flags[oi]), rv_use(L, bool_const(L, true)), s);
+            go(L, done_bb, s);
+            L->bb = done_bb;
+        } else {
+            for (uint32_t oi = out_base; oi < L->n_out_flags; oi++)
+                assign(L, kir_place_local(L->b, L->out_flags[oi]), rv_use(L, bool_const(L, true)), s);
+        }
+    }
+    L->n_out_flags = out_base;
     mem_call_done(L, mem_from);
     if (rt == TY_NEVER) {
         terminate(L, (KirTerm){ .kind = KT_UNREACHABLE, .span = s });

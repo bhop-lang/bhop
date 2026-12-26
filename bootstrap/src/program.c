@@ -3422,7 +3422,7 @@ static TypeId resolve_node(Compiler *c, const ResolveEnv *env, const Ast *ast, N
         for (uint32_t i = 0; i < len; i++) {
             const Node *fp = ast_node(ast, ast_list(ast, n->a)[i]);
             params[i] = resolve(c, env, ast, fp->b, depth + 1);
-            modes[i] = fp->flags & NF_MUT ? PM_MUT : fp->flags & NF_MOVE ? PM_MOVE : PM_BORROW;
+            modes[i] = fp->flags & NF_MUT ? PM_MUT : fp->flags & NF_MOVE ? PM_MOVE : fp->flags & NF_OUT ? PM_OUT : PM_BORROW;
             err |= params[i] == TY_ERROR;
             /* A function type's parameters take modes, not reference
              * types, as declared parameters do (4.2). */
@@ -3518,7 +3518,7 @@ static TypeId resolve_node(Compiler *c, const ResolveEnv *env, const Ast *ast, N
         for (uint32_t i = 0; i < len; i++) {
             const Node *fp = ast_node(ast, ast_list(ast, n->a)[i]);
             params[i] = resolve(c, env, ast, fp->b, depth + 1);
-            modes[i] = fp->flags & NF_MUT ? PM_MUT : fp->flags & NF_MOVE ? PM_MOVE : PM_BORROW;
+            modes[i] = fp->flags & NF_MUT ? PM_MUT : fp->flags & NF_MOVE ? PM_MOVE : fp->flags & NF_OUT ? PM_OUT : PM_BORROW;
             err |= params[i] == TY_ERROR;
         }
         if (err)
@@ -3941,7 +3941,7 @@ static void resolve_fn(Compiler *c, DeclId d)
         Param prm = { 0 };
         prm.node = pn;
         prm.name = pnode->a;
-        prm.mode = pnode->flags & NF_MUT ? PM_MUT : pnode->flags & NF_MOVE ? PM_MOVE : PM_BORROW;
+        prm.mode = pnode->flags & NF_MUT ? PM_MUT : pnode->flags & NF_MOVE ? PM_MOVE : pnode->flags & NF_OUT ? PM_OUT : PM_BORROW;
         if (pnode->flags & NF_SELF) {
             prm.is_self = true;
             prm.type = owner ? owner_self_type(c, d, owner) : TY_ERROR;

@@ -65,6 +65,7 @@ typedef struct KirLocal {
      * store into it (not through a reference it holds) is not a store
      * into the caller's place (7.5). */
     bool move_param;
+    bool is_out_param;
     LocalId flag;               /* its drop flag, or 0 */
 } KirLocal;
 
@@ -371,6 +372,7 @@ enum {
                                    borrowed parameter, which borrows what the
                                    place it was read through borrows, also its
                                    marks (7.6), until the call returns */
+    KRF_OUT = 1u << 13,         /* KR_REF: `out` placement argument */
     KRF_SPAWN = 1u << 13,       /* KR_CALL: made by a new task (11.2): the last two
                                    operands are the `stack` option and the scope's
                                    handle (a `&mut Scope`, or a copy into a
@@ -504,6 +506,7 @@ typedef struct KirTerm {
      * such a block is reachable. KT_UNREACHABLE: the end of a `catch`
      * handler block, reported as `catch-handler-completes` when reachable. */
     bool implicit;
+    bool is_err_ret;
     BlockId target, other;
     uint32_t first_op, nops;
     Vec(KirCase) cases;

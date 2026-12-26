@@ -124,7 +124,7 @@ enum {
 };
 
 /* How a parameter is passed (4.2). */
-typedef enum ParamMode { PM_BORROW, PM_MUT, PM_MOVE } ParamMode;
+typedef enum ParamMode { PM_BORROW, PM_MUT, PM_MOVE, PM_OUT } ParamMode;
 
 typedef struct Type {
     uint8_t kind;

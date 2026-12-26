@@ -2114,7 +2114,7 @@ static void name_into(Compiler *c, CharBuf *b, TypeId t, int depth, unsigned mod
             if (i)
                 put(c, b, ", ");
             ParamMode m = type_fn_param_mode(c, t, i);
-            put(c, b, m == PM_MUT ? "mut " : m == PM_MOVE ? "move " : "");
+            put(c, b, m == PM_MUT ? "mut " : m == PM_MOVE ? "move " : m == PM_OUT ? "out " : "");
             name_into(c, b, type_fn_param(c, t, i), depth + 1, mode);
         }
         put(c, b, ")");

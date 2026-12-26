@@ -151,6 +151,7 @@ typedef struct LocalInfo {
     bool is_workgroup;      /* `@workgroup var` inside a `kernel fn` (12.5) */
     bool lexical_ref;       /* explicit local handle, not a parameter borrow */
     bool is_param;
+    bool is_out_param;      /* `out` placement parameter (7.2) */
     bool of_borrowed;       /* a pattern binding of a place that cannot be
                                moved from: a borrowed parameter, an object
                                reached through a reference, or such a

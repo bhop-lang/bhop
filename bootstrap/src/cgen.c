@@ -2109,7 +2109,7 @@ uint8_t fnv_mode(Cgen *g, TypeId ft, uint32_t i)
 {
     Compiler *c = g->c;
     ParamMode m = type_fn_param_mode(c, ft, i);
-    if (m == PM_MUT)
+    if (m == PM_MUT || m == PM_OUT)
         return SIG_MUT;
     if (m != PM_BORROW || type_kind(c, repr(g, type_fn_param(c, ft, i))) == TY_VOID)
         return 0;
@@ -4793,7 +4793,7 @@ bool fn_sig(Cgen *g, InstId inst, FnSig *s)
         for (uint32_t i = 0; i < s->n; i++) {
             const Param *p = decl_param(c, in->fn, i);
             TypeId pt = nt ? type_subst(c, p->type, in->fn, in->targs, nt) : p->type;
-            bool mut = p->mode == PM_MUT;
+            bool mut = p->mode == PM_MUT || p->mode == PM_OUT;
             bool by_ref = !mut && lower_param_by_ref(c, in->fn, i);
             s->p[i] = mut || by_ref ? type_borrow(c, pt, mut) : pt;
             s->mode[i] = mut ? SIG_MUT : by_ref ? SIG_BYREF : param_byptr(g, in->fn, i, pt) ? SIG_BYPTR : 0;
