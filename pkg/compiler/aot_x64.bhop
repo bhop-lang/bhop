@@ -1,0 +1,810 @@
+// x86-64 AOT object and function emission.
+
+struct X64FnEmit {
+    bytes: List[u8];
+    relocs: List[Reloc];
+    extra_syms: List[AOTSymbol];
+    asm_errors: List[AsmError];
+    sym: AOTSymbol;
+    placement: ?str = null;
+    retained: bool = false;
+    dw_lines: List[DwarfLineEntry];
+    dw_fn_sym: ?DwarfFnSym;
+    dw_vars: List[DwarfVar];
+    stats: ?FnCodegenStats = null;
+}
+
+fn emit_x86_64_bucket(ctx: NativeEmissionContext, sources: []SourceFile, fns: []LirFunc, target: TargetSpec, indices: move List[usize]) List[X64FnEmit] {
+    var out_v = List[X64FnEmit].with_capacity(indices.len());
+    for (fi in indices) {
+        out_v.push(emit_x86_64_single_fn(ctx, sources, fns[fi], target));
+    }
+    return move out_v;
+}
+
+pub fn emit_x86_64_aot(m: LirModule, target: TargetSpec) AOTObject {
+    return emit_x86_64_aot_with_jobs(m, target, 0);
+}
+
+pub fn emit_x86_64_aot_with_jobs(m: LirModule, target: TargetSpec, jobs: usize) AOTObject {
+    let ctx = native_emission_context(m);
+    let fn_order = plan_native_order(m);
+    let nf = fn_order.len();
+    let nw = effective_worker_count(jobs, nf, 16);
+
+    var emitted = List[X64FnEmit].with_capacity(nf);
+    if (nw <= 1) {
+        for (fi in fn_order) {
+            emitted.push(emit_x86_64_single_fn(ctx, m.debug_sources[..], m.fns[fi], target));
+        }
+    } else {
+        var buckets = List[List[usize]].with_capacity(nw);
+        for (_ in 0..nw) { buckets.push(List[usize].with_capacity(nf / nw + 1)); }
+        var idx = nf;
+        while (idx > 0) {
+            idx -= 1;
+            buckets[idx % nw].push(fn_order[idx]);
+        }
+        var done = List[List[X64FnEmit]].with_capacity(nw);
+        scope {
+            var handles = List[Task[List[X64FnEmit]]].with_capacity(nw);
+            for (b in move buckets) {
+                handles.push(spawn (stack = 4 * 1024 * 1024) emit_x86_64_bucket(ctx, m.debug_sources[..], m.fns[..], target, move b));
+            }
+            for (h in move handles) {
+                done.push(h.join());
+            }
+        }
+        for (i in 0..nf) {
+            emitted.push(done[i % nw].pop()!);
+        }
+    }
+
+    var total_bytes: usize = 0;
+    for (e in emitted) { if (e.placement == null) { total_bytes += e.bytes.len() + 16; } }
+    var sections = code_sections(List[u8].with_capacity(total_bytes));
+    var syms = List[AOTSymbol].with_capacity(nf);
+    var relocs = List[Reloc].new();
+    var asm_errors = List[AsmError].new();
+    var fn_stats = List[FnCodegenStats].with_capacity(nf);
+    var dw_lines = List[DwarfLineEntry].new();
+    var dw_fn_syms = List[DwarfFnSym].new();
+    var dw_vars = List[DwarfVar].new();
+
+    for (e in move emitted) {
+        let sec_idx = find_or_add_code_section(mut sections, e.placement);
+        if (e.retained) { sections[sec_idx as usize].retain = true; }
+        // 16-byte function entry alignment (mirrors `bootstrap/src/x86_64_emit.c:3619`).
+        while ((sections[sec_idx as usize].bytes.len() & 15) != 0) {
+            sections[sec_idx as usize].bytes.push(0x90);
+        }
+        let fn_start = sections[sec_idx as usize].bytes.len();
+        for (b in e.bytes) { sections[sec_idx as usize].bytes.push(b); }
+        for (r in e.relocs) {
+            var nr = r;
+            nr.section = sec_idx;
+            nr.offset += fn_start;
+            relocs.push(nr);
+        }
+        var sym = e.sym;
+        sym.section = sec_idx;
+        sym.offset = fn_start;
+        syms.push(sym);
+        for (es in e.extra_syms) {
+            var nes = es;
+            nes.section = sec_idx;
+            nes.offset += fn_start;
+            syms.push(nes);
+        }
+        for (ae in e.asm_errors) { asm_errors.push(ae); }
+        if let (st = e.stats) { fn_stats.push(st); }
+        if (m.debug_info && sec_idx == 0) {
+            for (dl in e.dw_lines) {
+                dw_lines.push(DwarfLineEntry{
+                    pc_off = dl.pc_off + (fn_start as u32),
+                    file_id = dl.file_id,
+                    line = dl.line,
+                    col = dl.col,
+                });
+            }
+            if let (dfs = e.dw_fn_sym) {
+                let dw_sym_idx = dw_fn_syms.len() as u32;
+                dw_fn_syms.push(dfs);
+                for (dv in e.dw_vars) {
+                    var ndv = dv;
+                    ndv.sym_idx = dw_sym_idx;
+                    dw_vars.push(ndv);
+                }
+            }
+        }
+    }
+
+    let x_text_len = sections[0].bytes.len() as u32;
+    var obj = AOTObject{
+        target = target,
+        sections = move sections,
+        symbols = move syms,
+        relocs = move relocs,
+        asm_errors = move asm_errors,
+        fn_stats = move fn_stats,
+    };
+    if (m.debug_info) {
+        var dw_files = List[str].with_capacity(m.debug_sources.len());
+        for (sf in m.debug_sources) { dw_files.push(sf.path); }
+        var dw_types = List[DwarfCompType].with_capacity(m.debug_types.len());
+        for (dt in m.debug_types) { dw_types.push(dt); }
+        var dw_fields = List[DwarfField].with_capacity(m.debug_fields.len());
+        for (df in m.debug_fields) { dw_fields.push(df); }
+        let dw_data = DwarfData{
+            files = move dw_files,
+            lines = move dw_lines,
+            types = move dw_types,
+            fields = move dw_fields,
+            vars = move dw_vars,
+            fn_syms = move dw_fn_syms,
+            text_len = x_text_len,
+        };
+        emit_dwarf_sections(mut obj, target, dw_data);
+    }
+    obj.emit_statics(m.statics[..]);
+    obj.resolve_symbols();
+    return move obj;
+}
+
+fn emit_x86_64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: LirFunc, target: TargetSpec) X64FnEmit {
+    var asmb = X64Asm.new();
+    asmb.no_simd = target.no_simd;
+    var dw_lines = List[DwarfLineEntry].new();
+    var dw_vars = List[DwarfVar].new();
+    var dw_last_file: u32 = 0;
+    var dw_last_line: u32 = 0;
+    let fn_start: usize = 0;
+    var source_offset: ?usize = null;
+
+    if (f.is_naked) {
+        let empty_ra = RegAllocResult{
+            freg = List[u8].new(), preg = List[u8].new(), spill_slot = List[u32].new(),
+            remat_const = List[?i64].new(), remat_slot = List[?LirSlotRemat].new(), remat_slot_off = List[?i64].new(),
+            num_spill_slots = 0, used_callee_saved = List[u8].new(), resident_vregs = List[u32].new(),
+        };
+        for (blk in f.blocks) {
+            for (inst in blk.insts) {
+                if (inst.op == .Assembly) {
+                    asmb.emit_inline_asm(target, f, inst.imm as usize, inst.source_span, empty_ra);
+                }
+            }
+        }
+        let nsym = AOTSymbol{
+            name = native_symbol(f),
+            section = 0,
+            offset = 0,
+            size = asmb.byte_pos(),
+            is_global = !f.internal,
+            defined = true,
+        };
+        return X64FnEmit{
+            bytes = move asmb.bytes,
+            relocs = move asmb.relocs,
+            extra_syms = move asmb.extra_syms,
+            asm_errors = move asmb.asm_errors,
+            sym = nsym,
+            placement = f.placement,
+            retained = f.retained,
+            dw_lines = move dw_lines,
+            dw_fn_sym = null,
+            dw_vars = move dw_vars,
+        };
+    }
+
+        var x64_caller = List[u8].new();
+        x64_caller.push(X_R10);
+        var x64_has_3load = false;
+        if (f.param_c_abi.len() == 0 && !f.sret_x8 && f.asm_sites.len() == 0) {
+            var uses_rdi_rsi = false;
+            for (blk in f.blocks) {
+                for (inst in blk.insts) {
+                    if ((inst.op == .Memcpy || inst.op == .Memzero) && inst.imm > 64) { uses_rdi_rsi = true; }
+                    if (inst.c_abi_start != VREG_NONE) { uses_rdi_rsi = true; }
+                    if (inst.op == .CallExternal && (inst.imm as usize) < f.extern_names.len()) {
+                        let cn = f.extern_names[inst.imm as usize];
+                        if (cn == "__bhop_simd_i32x4_min_3load_loop") { x64_has_3load = true; }
+                        if (cn == "bhop_buf_copy") { uses_rdi_rsi = true; }
+                    }
+                }
+            }
+            x64_caller.push(X_R8);
+            x64_caller.push(X_R9);
+            if (!uses_rdi_rsi) {
+                x64_caller.push(X_RDI);
+                x64_caller.push(X_RSI);
+            }
+        } else {
+            for (blk in f.blocks) {
+                for (inst in blk.insts) {
+                    if (inst.op == .CallExternal && (inst.imm as usize) < f.extern_names.len() &&
+                        f.extern_names[inst.imm as usize] == "__bhop_simd_i32x4_min_3load_loop") {
+                        x64_has_3load = true;
+                    }
+                }
+            }
+        }
+
+        var ra = allocate_regs(
+            f,
+            [_]u8{ X_RBX, X_R12, X_R13, X_R14, X_R15 }[..],
+            x64_caller[..],
+            false,
+        );
+        var x64_slot_qreg_hi = List[u8].new();
+        let x64_xmm_pool = [_]u8{ 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+        let x64_empty_pool = [_]u8{};
+        let x64_slot_qreg = a64_allocate_q_slots(f, ra, false, if (target.no_simd || x64_has_3load) x64_empty_pool[..] else x64_xmm_pool[..], false, mut x64_slot_qreg_hi);
+
+        let raw_bytes = (ra.num_spill_slots as i32) * 8;
+        let x64_sc = color_stack_slots(m, f, x64_slot_qreg);
+        let x64_slot_base = (((raw_bytes + 15) / 16) * 16) + (x64_sc.region_size as i32);
+        var x64_slot_disps = List[i32].with_capacity(f.slots.len());
+        for (si in 0..f.slots.len()) {
+            if (!x64_sc.used[si]) {
+                x64_slot_disps.push(0);
+            } else {
+                x64_slot_disps.push(-x64_slot_base + (x64_sc.rel_off[si] as i32));
+            }
+        }
+        let x64_slot_cursor = if (x64_sc.region_size > 0) x64_slot_base else raw_bytes;
+        for (vi in 0..ra.remat_slot.len()) {
+            if let (sr = ra.remat_slot[vi]) {
+                ra.remat_slot_off[vi] = (x64_slot_disps[sr.slot as usize] as i64) + sr.imm;
+            }
+        }
+        let save_cursor = ((x64_slot_cursor + 7) / 8) * 8;
+        let cs_bytes = (ra.used_callee_saved.len() as i32) * 8;
+        let total_locals = save_cursor + cs_bytes + (f.scratch_bytes as i32);
+        let frame_sz = ((total_locals + 15) / 16) * 16;
+
+        // Prologue: push rbp; mov rbp, rsp; sub rsp, frame_sz
+        dw_last_file = 0;
+        dw_last_line = 0;
+        asmb.push_reg(X_RBP);
+        asmb.mov_rr(X_RBP, X_RSP);
+        if (frame_sz > 0) {
+            asmb.alu_ri32(5, X_RSP, frame_sz);
+        }
+        for (csi, csr in ra.used_callee_saved) {
+            let disp = -(save_cursor + ((csi as i32) + 1) * 8);
+            asmb.store_mem(X_RBP, disp, csr);
+        }
+
+        if (f.param_c_abi.len() > 0 || f.ret_c_abi == CABI_SYSV_MEM) {
+            var vreg_base: u32 = 1;
+            var gp: usize = 0;
+            var fp: usize = 0;
+            var stk: i32 = 16;
+            if (f.ret_c_abi == CABI_SYSV_MEM) {
+                asmb.x64_store_vreg(x64_arg_reg(0), 1, ra);
+                vreg_base = 2;
+                gp = 1;
+            }
+            var ci: usize = 0;
+            while (ci < f.param_c_abi.len()) {
+                let abi = f.param_c_abi[ci];
+                let dst_vr = vreg_base + (ci as u32);
+                if (abi == CABI_GPR_PAD) {
+                    ci += 1;
+                    continue;
+                } else if (abi == CABI_GPR) {
+                    if (gp < 6) {
+                        asmb.x64_store_vreg(x64_arg_reg(gp), dst_vr, ra);
+                        gp += 1;
+                    } else {
+                        asmb.load_mem(X_RAX, X_RBP, stk);
+                        asmb.x64_store_vreg(X_RAX, dst_vr, ra);
+                        stk += 8;
+                    }
+                } else if (abi == CABI_F32 || abi == CABI_F64) {
+                    if (fp < 8) {
+                        asmb.movq_r64_xmm(X_RAX, fp as u8);
+                        asmb.x64_store_vreg(X_RAX, dst_vr, ra);
+                        fp += 1;
+                    } else {
+                        asmb.load_mem(X_RAX, X_RBP, stk);
+                        asmb.x64_store_vreg(X_RAX, dst_vr, ra);
+                        stk += 8;
+                    }
+                } else if (abi >= CABI_SYSV_PAIR_II && abi <= CABI_SYSV_PAIR_SI) {
+                    let dst_vr1 = vreg_base + ((ci + 1) as u32);
+                    let c0_sse = abi == CABI_SYSV_PAIR_SS || abi == CABI_SYSV_PAIR_SI;
+                    let c1_sse = abi == CABI_SYSV_PAIR_SS || abi == CABI_SYSV_PAIR_IS;
+                    let need_gp: usize = (if (c0_sse) 0 as usize else 1 as usize) + (if (c1_sse) 0 as usize else 1 as usize);
+                    let need_fp: usize = (if (c0_sse) 1 as usize else 0 as usize) + (if (c1_sse) 1 as usize else 0 as usize);
+                    if (gp + need_gp <= 6 && fp + need_fp <= 8) {
+                        if (c0_sse) {
+                            asmb.movq_r64_xmm(X_RAX, fp as u8);
+                            asmb.x64_store_vreg(X_RAX, dst_vr, ra);
+                            fp += 1;
+                        } else {
+                            asmb.x64_store_vreg(x64_arg_reg(gp), dst_vr, ra);
+                            gp += 1;
+                        }
+                        if (c1_sse) {
+                            asmb.movq_r64_xmm(X_RAX, fp as u8);
+                            asmb.x64_store_vreg(X_RAX, dst_vr1, ra);
+                            fp += 1;
+                        } else {
+                            asmb.x64_store_vreg(x64_arg_reg(gp), dst_vr1, ra);
+                            gp += 1;
+                        }
+                    } else {
+                        asmb.load_mem(X_RAX, X_RBP, stk);
+                        asmb.x64_store_vreg(X_RAX, dst_vr, ra);
+                        asmb.load_mem(X_RAX, X_RBP, stk + 8);
+                        asmb.x64_store_vreg(X_RAX, dst_vr1, ra);
+                        stk += 16;
+                    }
+                    ci += 2;
+                    continue;
+                } else if (abi == CABI_SYSV_MEM) {
+                    let sz: i32 = if (ci < f.param_c_sizes.len()) f.param_c_sizes[ci] as i32 else 8;
+                    let raw_al: i32 = if (ci < f.param_c_aligns.len()) f.param_c_aligns[ci] as i32 else 8;
+                    let al: i32 = if (raw_al > 8) raw_al else 8;
+                    stk = 16 + (((stk - 16 + al - 1) / al) * al);
+                    asmb.lea_rbp(X_RAX, stk);
+                    asmb.x64_store_vreg(X_RAX, dst_vr, ra);
+                    stk += ((sz + 7) / 8) * 8;
+                }
+                ci += 1;
+            }
+        } else {
+        // Parallel-move incoming SysV args into vregs 1..num_params so leaf R8/R9 can hold params safely.
+        let xnreg: usize = if ((f.num_params as usize) < 6) f.num_params as usize else 6;
+        var xp_src = [6]u8{};
+        var xp_dst = [6]u8{};
+        var xp_done = [6]bool{};
+        for (k in 0..xnreg) {
+            let vr = (k as u32) + 1;
+            let sr = x64_arg_reg(k);
+            xp_src[k] = sr;
+            let pr = if ((vr as usize) < ra.preg.len()) ra.preg[vr as usize] else REG_SPILLED;
+            var is_arg_reg = false;
+            for (j in 0..xnreg) { if (pr == x64_arg_reg(j)) { is_arg_reg = true; break; } }
+            if (pr == REG_SPILLED || !is_arg_reg) {
+                asmb.x64_store_vreg(sr, vr, ra);
+                xp_done[k] = true;
+            } else if (pr == sr) {
+                xp_done[k] = true;
+            } else {
+                xp_dst[k] = pr;
+                xp_done[k] = false;
+            }
+        }
+        while (true) {
+            var remaining = false;
+            var progressed = false;
+            for (k in 0..xnreg) {
+                if (xp_done[k]) { continue; }
+                remaining = true;
+                var clobbers = false;
+                for (j in 0..xnreg) {
+                    if (!xp_done[j] && j != k && xp_src[j] == xp_dst[k]) { clobbers = true; break; }
+                }
+                if (!clobbers) {
+                    asmb.mov_rr(xp_dst[k], xp_src[k]);
+                    xp_done[k] = true;
+                    progressed = true;
+                }
+            }
+            if (!remaining) { break; }
+            if (!progressed) {
+                for (k in 0..xnreg) {
+                    if (!xp_done[k]) {
+                        asmb.mov_rr(X_R11, xp_src[k]);
+                        xp_src[k] = X_R11;
+                        break;
+                    }
+                }
+            }
+        }
+        var pi: usize = xnreg;
+        while (pi < f.num_params as usize) {
+            asmb.load_mem(X_RAX, X_RBP, 16 + (pi as i32 - 6) * 8);
+            asmb.x64_store_vreg(X_RAX, (pi + 1) as u32, ra);
+            pi += 1;
+        }
+        }
+
+        let nv = f.num_vregs as usize;
+        var b_lbls = List[Label].with_capacity(f.blocks.len());
+        var x64_ret_blk_cnt: usize = 0;
+        var x64_str_eq_cnt: usize = 0;
+        var x64_str_eq_span: ?Span = null;
+        for (bi in 0..f.blocks.len()) {
+            b_lbls.push(asmb.new_label());
+            if (f.blocks[bi].term is .Ret || f.blocks[bi].term is .RetPair) {
+                x64_ret_blk_cnt += 1;
+            }
+            for (inst in f.blocks[bi].insts) {
+                if (inst.op == .CallExternal && inst.extra_b == 2 && inst.c_abi_start == VREG_NONE &&
+                    (inst.imm as usize) < f.extern_names.len() && f.extern_names[inst.imm as usize] == "__bhop_str_eq") {
+                    x64_str_eq_cnt += 1;
+                    if (x64_str_eq_span == null) { x64_str_eq_span = inst.source_span; }
+                }
+            }
+        }
+        let x64_share_epilogue = x64_ret_blk_cnt > 1 && ra.used_callee_saved.len() > 0;
+        let x64_epilogue_lbl = asmb.new_label();
+        let x64_share_str_eq = x64_str_eq_cnt > 2;
+        let x64_str_eq_lbl = asmb.new_label();
+        var lit_lbls = List[Label].with_capacity(f.literals.len());
+        var lit_used = List[bool].with_capacity(f.literals.len());
+        for (_ in 0..f.literals.len()) {
+            lit_lbls.push(asmb.new_label());
+            lit_used.push(false);
+        }
+        let x64_src_lbl = asmb.new_label();
+        var x64_src_used = false;
+
+        let overflow = asmb.new_label();
+        var uses_overflow = false;
+        var overflow_span: ?Span = null;
+        var traps = List[Arm64TrapStub].new();
+
+        var x64_vuses = List[u32].new();
+        lir_use_counts(f, mut x64_vuses);
+
+        // Identify loop headers (targets of backward CFG edges) for 16-byte x86-64 alignment.
+        var is_loop_hdr = List[bool].with_capacity(f.blocks.len());
+        for (_ in 0..f.blocks.len()) { is_loop_hdr.push(false); }
+        for (bi in 0..f.blocks.len()) {
+            let e = successors(f.blocks[bi].term);
+            for (k in 0..e.count) {
+                if (e.targets[k] <= bi && e.targets[k] < f.blocks.len()) {
+                    is_loop_hdr[e.targets[k]] = true;
+                }
+            }
+        }
+        // Sink cold `.Unreachable` (panic/trap) blocks to the end of the function.
+        var emit_order = List[usize].with_capacity(f.blocks.len());
+        for (bi in 0..f.blocks.len()) {
+            if (bi == 0 || !(f.blocks[bi].term is .Unreachable)) { emit_order.push(bi); }
+        }
+        for (bi in 1..f.blocks.len()) {
+            if (f.blocks[bi].term is .Unreachable) { emit_order.push(bi); }
+        }
+        for (oi in 0..emit_order.len()) {
+            let bi = emit_order[oi];
+            let next_bi: i64 = if (oi + 1 < emit_order.len()) emit_order[oi + 1] as i64 else -1;
+            if (is_loop_hdr[bi]) {
+                while ((asmb.byte_pos() & 15) != 0) { asmb.b(0x90); }
+            }
+            asmb.bind(b_lbls[bi]);
+
+            // Per-block x86-64 SIB Load/Store fusion: [base + idx * (1<<shift)]
+            let nbi = f.blocks[bi].insts.len();
+            var x_skip = List[bool].with_capacity(nbi);
+            var x_fbase = List[u32].with_capacity(nbi);
+            var x_fidx = List[u32].with_capacity(nbi);
+            for (_ in 0..nbi) { x_skip.push(false); x_fbase.push(VREG_NONE); x_fidx.push(VREG_NONE); }
+            if (f.asm_sites.len() == 0 && nbi >= 2) {
+                for (ii in 1..nbi) {
+                    let li = f.blocks[bi].insts[ii];
+                    if ((li.op != .Load && li.op != .Store) || li.imm != 0 || (li.a as usize) >= nv) { continue; }
+                    if (li.op == .Store && li.a == li.b) { continue; }
+                    if (x64_vuses[li.a as usize] != 1) { continue; }
+                    let shift = li.width as u32;
+                    let scale: i64 = (1 as i64) << (shift as i64);
+                    var add_ii: i64 = -1;
+                    var j = ii;
+                    while (j > 0) {
+                        j -= 1;
+                        if (lir_op_has_dst(f.blocks[bi].insts[j].op) && f.blocks[bi].insts[j].dst == li.a) {
+                            add_ii = j as i64; break;
+                        }
+                    }
+                    if (add_ii < 0) { continue; }
+                    let ai = f.blocks[bi].insts[add_ii as usize];
+                    if (ai.op != .Add || (ai.imm != 0 && ai.imm != 64 && ai.imm != 320)) { continue; }
+                    if ((ai.a as usize) >= nv || (ai.b as usize) >= nv) { continue; }
+                    var ok_base: u32 = VREG_NONE;
+                    var ok_idx: u32 = VREG_NONE;
+                    var sc_ii: i64 = -1;
+                    if (shift > 0) {
+                        for (side in 0..(2 as usize)) {
+                            let cand_sc = if (side == 0) ai.b else ai.a;
+                            let cand_base = if (side == 0) ai.a else ai.b;
+                            if (x64_vuses[cand_sc as usize] != 1) { continue; }
+                            var k = add_ii as usize;
+                            var found_sc: i64 = -1;
+                            while (k > 0) {
+                                k -= 1;
+                                if (lir_op_has_dst(f.blocks[bi].insts[k].op) && f.blocks[bi].insts[k].dst == cand_sc) {
+                                    found_sc = k as i64; break;
+                                }
+                            }
+                            if (found_sc < 0) { continue; }
+                            let si = f.blocks[bi].insts[found_sc as usize];
+                            var c_idx: u32 = VREG_NONE;
+                            if (si.op == .Mul && (si.imm == 0 || si.imm == 64 || si.imm == 320) && (si.a as usize) < nv && (si.b as usize) < nv) {
+                                if ((si.b as usize) < ra.remat_const.len() && ra.remat_const[si.b as usize] != null && ra.remat_const[si.b as usize]! == scale) { c_idx = si.a; }
+                                else if ((si.a as usize) < ra.remat_const.len() && ra.remat_const[si.a as usize] != null && ra.remat_const[si.a as usize]! == scale) { c_idx = si.b; }
+                            } else if (si.op == .ShiftLeft && (si.imm == 0 || si.imm == 64 || si.imm == 320) && (si.a as usize) < nv && (si.b as usize) < nv) {
+                                if ((si.b as usize) < ra.remat_const.len() && ra.remat_const[si.b as usize] != null && ra.remat_const[si.b as usize]! == (shift as i64)) { c_idx = si.a; }
+                            } else if (si.op == .ShlImm && (si.a as usize) < nv && si.imm == (shift as i64)) {
+                                c_idx = si.a;
+                            }
+                            if (c_idx != VREG_NONE) { ok_base = cand_base; ok_idx = c_idx; sc_ii = found_sc; break; }
+                        }
+                    } else {
+                        ok_base = ai.a;
+                        ok_idx = ai.b;
+                    }
+                    if (ok_base == VREG_NONE || ok_idx == VREG_NONE) { continue; }
+                    let start_chk: usize = if (sc_ii >= 0) (sc_ii as usize) + 1 else (add_ii as usize) + 1;
+                    let pb = if ((ok_base as usize) < ra.preg.len()) ra.preg[ok_base as usize] else REG_SPILLED;
+                    let pi_r = if ((ok_idx as usize) < ra.preg.len()) ra.preg[ok_idx as usize] else REG_SPILLED;
+                    let sb = if ((ok_base as usize) < ra.spill_slot.len()) ra.spill_slot[ok_base as usize] else VREG_NONE;
+                    let si_s = if ((ok_idx as usize) < ra.spill_slot.len()) ra.spill_slot[ok_idx as usize] else VREG_NONE;
+                    var clobbered = false;
+                    for (m in start_chk..ii) {
+                        let mi = f.blocks[bi].insts[m];
+                        if (lir_op_is_call(mi.op) || mi.op == .Assembly) { clobbered = true; break; }
+                        if (lir_op_has_dst(mi.op) && (mi.dst as usize) < nv) {
+                            let md = mi.dst;
+                            if (md == ok_base || md == ok_idx) { clobbered = true; break; }
+                            let mp = if ((md as usize) < ra.preg.len()) ra.preg[md as usize] else REG_SPILLED;
+                            let ms = if ((md as usize) < ra.spill_slot.len()) ra.spill_slot[md as usize] else VREG_NONE;
+                            if (pb != REG_SPILLED && mp == pb) { clobbered = true; break; }
+                            if (pi_r != REG_SPILLED && mp == pi_r) { clobbered = true; break; }
+                            if (pb == REG_SPILLED && sb != VREG_NONE && ms == sb) { clobbered = true; break; }
+                            if (pi_r == REG_SPILLED && si_s != VREG_NONE && ms == si_s) { clobbered = true; break; }
+                        }
+                    }
+                    if (clobbered) { continue; }
+                    x_skip[add_ii as usize] = true;
+                    if (sc_ii >= 0) { x_skip[sc_ii as usize] = true; }
+                    x_fbase[ii] = ok_base;
+                    x_fidx[ii] = ok_idx;
+                }
+            }
+
+            for (ii, inst in f.blocks[bi].insts) {
+                if (x_skip[ii]) { continue; }
+                if (m.debug_info) {
+                    record_source_span(sources, inst.source_span, asmb.byte_pos() as u32, mut dw_lines, mut dw_last_file, mut dw_last_line);
+                }
+                let op = inst.op;
+                let arithmetic = scalar_arithmetic_mode(inst);
+                if (op == .CallDirect || op == .CallExternal) {
+                    x64_emit_call_direct_or_external(
+                        mut asmb, m, f, target, ra, x64_slot_qreg[..], save_cursor,
+                        x64_share_str_eq, x64_str_eq_lbl, x64_share_epilogue, x64_epilogue_lbl,
+                        b_lbls[..], bi, ii, nbi, inst, mut x_skip,
+                    );
+                } else {
+                    x64_emit_non_call_op(
+                        mut asmb, m, f, target, ra, x64_slot_qreg[..],
+                        lit_lbls[..], mut lit_used, x64_src_lbl, mut x64_src_used,
+                        x64_slot_disps[..], overflow, mut uses_overflow, mut overflow_span,
+                        mut traps, bi, ii, inst, arithmetic,
+                        x_fbase[..], x_fidx[..], mut x_skip,
+                    );
+                }
+            }
+
+            match (f.blocks[bi].term) {
+                .Unreachable => {},
+                .Br(br) => {
+                    if ((br.target as i64) != next_bi) {
+                        asmb.jmp(b_lbls[br.target as usize]);
+                    }
+                },
+                .BrCond(bc) => {
+                    let cb: ?i64 = if ((bc.b as usize) < ra.remat_const.len()) ra.remat_const[bc.b as usize] else null;
+                    let ra_r = asmb.x64_vreg_in(X_RAX, bc.a, ra);
+                    if (cb != null && cb! == 0 && (bc.cond == .Eq || bc.cond == .Ne)) {
+                        asmb.test_rr(ra_r, ra_r);
+                    } else if (cb != null && cb! >= -2147483648 && cb! <= 2147483647) {
+                        asmb.alu_ri32(7, ra_r, cb! as i32);
+                    } else {
+                        let rb_r = asmb.x64_vreg_in(X_RCX, bc.b, ra);
+                        asmb.cmp_rr(ra_r, rb_r);
+                    }
+                    if ((bc.true_bb as i64) == next_bi) {
+                        asmb.jcc(x64_cc_from_lir(bc.cond.invert()), b_lbls[bc.false_bb as usize]);
+                    } else {
+                        asmb.jcc(x64_cc_from_lir(bc.cond), b_lbls[bc.true_bb as usize]);
+                        if ((bc.false_bb as i64) != next_bi) {
+                            asmb.jmp(b_lbls[bc.false_bb as usize]);
+                        }
+                    }
+                },
+                .BrZero(bz) => {
+                    let ca: ?i64 = if ((bz.a as usize) < ra.remat_const.len()) ra.remat_const[bz.a as usize] else null;
+                    if (ca != null) {
+                        let target_bb = if (ca! == 0) bz.zero_bb else bz.nonzero_bb;
+                        if ((target_bb as i64) != next_bi) {
+                            asmb.jmp(b_lbls[target_bb as usize]);
+                        }
+                    } else {
+                        let ra_r = asmb.x64_vreg_in(X_RAX, bz.a, ra);
+                        asmb.test_rr(ra_r, ra_r);
+                        if ((bz.zero_bb as i64) == next_bi) {
+                            asmb.jcc(XCC_NE, b_lbls[bz.nonzero_bb as usize]);
+                        } else {
+                            asmb.jcc(XCC_E, b_lbls[bz.zero_bb as usize]);
+                            if ((bz.nonzero_bb as i64) != next_bi) {
+                                asmb.jmp(b_lbls[bz.nonzero_bb as usize]);
+                            }
+                        }
+                    }
+                },
+                .Ret(rt) => {
+                    if (f.ret_c_abi == CABI_SYSV_MEM) {
+                        asmb.x64_load_vreg(X_RAX, 1, ra);
+                    } else if (rt.val != VREG_NONE) {
+                        if (f.ret_c_abi == CABI_F32 || f.ret_c_abi == CABI_F64) {
+                            asmb.x64_load_vreg(X_RAX, rt.val, ra);
+                            asmb.movq_xmm_r64(0, X_RAX);
+                        } else if (f.ret_c_abi >= CABI_SYSV_PAIR_II && f.ret_c_abi <= CABI_SYSV_PAIR_SI) {
+                            asmb.x64_load_vreg(X_RCX, rt.val, ra);
+                            if (f.ret_c_abi == CABI_SYSV_PAIR_II) {
+                                asmb.load_mem(X_RAX, X_RCX, 0);
+                                asmb.load_mem(X_RDX, X_RCX, 8);
+                            } else if (f.ret_c_abi == CABI_SYSV_PAIR_SS) {
+                                asmb.load_mem(X_RAX, X_RCX, 0);
+                                asmb.movq_xmm_r64(0, X_RAX);
+                                asmb.load_mem(X_RAX, X_RCX, 8);
+                                asmb.movq_xmm_r64(1, X_RAX);
+                            } else if (f.ret_c_abi == CABI_SYSV_PAIR_IS) {
+                                asmb.load_mem(X_RAX, X_RCX, 0);
+                                asmb.load_mem(X_RDX, X_RCX, 8);
+                                asmb.movq_xmm_r64(0, X_RDX);
+                            } else {
+                                asmb.load_mem(X_RDX, X_RCX, 0);
+                                asmb.movq_xmm_r64(0, X_RDX);
+                                asmb.load_mem(X_RAX, X_RCX, 8);
+                            }
+                        } else {
+                            asmb.x64_load_vreg(X_RAX, rt.val, ra);
+                        }
+                    }
+                    if (x64_share_epilogue) {
+                        if (next_bi != -1) { asmb.jmp(x64_epilogue_lbl); }
+                    } else {
+                        for (csi, csr in ra.used_callee_saved) {
+                            let disp = -(save_cursor + ((csi as i32) + 1) * 8);
+                            asmb.load_mem(csr, X_RBP, disp);
+                        }
+                        asmb.mov_rr(X_RSP, X_RBP);
+                        asmb.pop_reg(X_RBP);
+                        asmb.ret();
+                    }
+                },
+                .RetPair(rp) => {
+                    let p1 = if (rp.val1 != VREG_NONE && (rp.val1 as usize) < ra.preg.len()) ra.preg[rp.val1 as usize] else REG_SPILLED;
+                    if (rp.val0 != VREG_NONE && p1 == X_RAX) {
+                        asmb.x64_load_vreg(X_RCX, rp.val0, ra);
+                        asmb.x64_load_vreg(X_RDX, rp.val1, ra);
+                        asmb.mov_rr(X_RAX, X_RCX);
+                    } else {
+                        if (rp.val0 != VREG_NONE) { asmb.x64_load_vreg(X_RAX, rp.val0, ra); }
+                        if (rp.val1 != VREG_NONE) { asmb.x64_load_vreg(X_RDX, rp.val1, ra); }
+                    }
+                    if (x64_share_epilogue) {
+                        if (next_bi != -1) { asmb.jmp(x64_epilogue_lbl); }
+                    } else {
+                        for (csi, csr in ra.used_callee_saved) {
+                            let disp = -(save_cursor + ((csi as i32) + 1) * 8);
+                            asmb.load_mem(csr, X_RBP, disp);
+                        }
+                        asmb.mov_rr(X_RSP, X_RBP);
+                        asmb.pop_reg(X_RBP);
+                        asmb.ret();
+                    }
+                },
+            }
+        }
+
+        if (x64_share_epilogue) {
+            asmb.bind(x64_epilogue_lbl);
+            for (csi, csr in ra.used_callee_saved) {
+                let disp = -(save_cursor + ((csi as i32) + 1) * 8);
+                asmb.load_mem(csr, X_RBP, disp);
+            }
+            asmb.mov_rr(X_RSP, X_RBP);
+            asmb.pop_reg(X_RBP);
+            asmb.ret();
+        }
+        if (x64_share_str_eq) {
+            asmb.bind(x64_str_eq_lbl);
+            x64_emit_str_eq_body(mut asmb, x64_str_eq_span, true);
+        }
+
+        if (uses_overflow) {
+            asmb.bind(overflow);
+            asmb.call_sym("bhop_aot_integer_overflow");
+            record_reference(mut asmb.relocs, .Runtime, overflow_span);
+        }
+        var ovf_k_off: ?usize = null;
+        var ovf_m_off: ?usize = null;
+        var div_k_off: ?usize = null;
+        var div_m_off: ?usize = null;
+        var shf_k_off: ?usize = null;
+        var shf_m_off: ?usize = null;
+        for (stub in traps) {
+            asmb.bind(stub.lbl);
+            if (stub.kind == 0) {
+                asmb.literal_address("integer-overflow".bytes(), mut ovf_k_off);
+                asmb.mov_rr(X_RDI, X_RCX);
+                asmb.literal_address("arithmetic overflow".bytes(), mut ovf_m_off);
+                asmb.mov_rr(X_RSI, X_RCX);
+            } else if (stub.kind == 1) {
+                asmb.literal_address("division-by-zero".bytes(), mut div_k_off);
+                asmb.mov_rr(X_RDI, X_RCX);
+                asmb.literal_address("division by zero".bytes(), mut div_m_off);
+                asmb.mov_rr(X_RSI, X_RCX);
+            } else {
+                asmb.literal_address("shift-out-of-range".bytes(), mut shf_k_off);
+                asmb.mov_rr(X_RDI, X_RCX);
+                asmb.literal_address("shift amount out of range".bytes(), mut shf_m_off);
+                asmb.mov_rr(X_RSI, X_RCX);
+            }
+            asmb.literal_address(f.source_path.bytes(), mut source_offset);
+            asmb.mov_rr(X_RDX, X_RCX);
+            asmb.mov_imm64(X_RCX, stub.line as u64);
+            asmb.mov_imm64(X_R8, stub.col as u64);
+            asmb.call_sym("bhop_panic");
+            record_reference(mut asmb.relocs, .Runtime, stub.span);
+        }
+        if (x64_src_used) {
+            asmb.bind(x64_src_lbl);
+            for (byte in f.source_path.bytes()) { asmb.b(byte); }
+            asmb.b(0);
+        }
+        for (li in 0..lit_lbls.len()) {
+            if (!lit_used[li]) { continue; }
+            asmb.bind(lit_lbls[li]);
+            for (byte in f.literals[li]) { asmb.b(byte); }
+            asmb.b(0);
+        }
+        asmb.resolve_labels();
+        let fn_end = asmb.byte_pos();
+        let sym = AOTSymbol{
+            name = native_symbol(f),
+            offset = fn_start,
+            size = fn_end - fn_start,
+            is_global = !f.internal,
+        };
+        var dw_fn_sym: ?DwarfFnSym = null;
+        if (m.debug_info) {
+            dw_fn_sym = DwarfFnSym{ name = native_symbol(f), size = (fn_end - fn_start) as u32 };
+            for (dv in f.debug_vars) {
+                if (dv.slot != SYM_NONE && (dv.slot as usize) < x64_slot_disps.len() && x64_sc.used[dv.slot as usize]) {
+                    dw_vars.push(DwarfVar{
+                        sym_idx = 0,
+                        name = dv.name,
+                        dbg_type = dv.dbg_type,
+                        is_param = dv.is_param,
+                        by_ptr = dv.by_ptr,
+                        loc_kind = 0,
+                        loc_val = x64_slot_disps[dv.slot as usize],
+                    });
+                }
+            }
+        }
+        let x64_code_bytes = asmb.bytes.len() as u32;
+        let x64_stack_bytes: u32 = (frame_sz as u32) + 8;
+        let x64_stats = make_fn_codegen_stats(f, ra, x64_code_bytes, x64_stack_bytes, false);
+        return X64FnEmit{
+            bytes = move asmb.bytes,
+            relocs = move asmb.relocs,
+            extra_syms = move asmb.extra_syms,
+            asm_errors = move asmb.asm_errors,
+            sym = sym,
+            placement = f.placement,
+            retained = f.retained,
+            dw_lines = move dw_lines,
+            dw_fn_sym = dw_fn_sym,
+            dw_vars = move dw_vars,
+            stats = x64_stats,
+        };
+}
