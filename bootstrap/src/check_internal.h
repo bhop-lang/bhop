@@ -170,6 +170,7 @@ typedef struct LexicalLoan {
     uint32_t local;            /* owning local, or the suspended parent's handle */
     uint32_t depth;            /* scope depth at creation */
     bool is_mut;               /* true: exclusive (&mut), false: shared read (&) */
+    Sym field;                 /* first projected field on local, or 0 for whole local */
 } LexicalLoan;
 
 typedef struct LoopCtx {
@@ -291,6 +292,7 @@ typedef struct Checker {
     Vec(uint32_t) scope_ids;
     Vec(uint8_t) scope_has_defer;
     Vec(LexicalLoan) lexical_loans; /* in lexical creation order */
+    Sym lexical_field;              /* field being projected on base local, or 0 */
     uint32_t collection_loops; /* enclosing for bodies that may lend a collection */
     NodeId lexical_use;      /* sole expression allowed to name the handle */
     NodeId lexical_receiver;    /* direct method receiver or forwarded scoped arg */

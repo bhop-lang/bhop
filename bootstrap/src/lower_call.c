@@ -1949,6 +1949,37 @@ KirOperand lower_call(Lower *L, NodeId e)
         uint32_t recv = node(L, n->a)->a;
         return lower_std_builtin(L, e, BI_STR_BYTES, &recv);
     }
+    if (r.kind == RES_BUILTIN_METHOD && r.id == BM_VEC_STORE) {
+        /* `v.store(mut s, at)` (3.3): overflow-safe bounds check for
+         * `at + N <= s.len()`, then a single unaligned store. */
+        NodeId recv = node(L, n->a)->a;
+        const uint32_t *args = ast_list(L->ast, n->b);
+        KirOperand v = stable(L, value(L, recv), recv);
+        TypeId vt = v.type;
+        TypeId vu = type_underlying(c, vt);
+        TypeId lane = type_elem(c, vu);
+        uint64_t nlanes = type_get(c, vu)->n;
+        Param sp = { .type = type_slice(c, lane, true), .mode = PM_BORROW };
+        KirOperand s_op = stable(L, lower_arg(L, args[0], &sp), args[0]);
+        KirOperand at = stable(L, value(L, args[1]), args[1]);
+        KirOperand slen = to_temp(L, rv_ops(L, KR_LEN, TY_USIZE, &s_op, 1), e);
+        KirOperand b1[2] = { at, slen };
+        KirStmt ck1 = { .kind = KS_CHECK_BOUNDS, .span = span(L, e) };
+        ck1.first_op = kir_operands(c, L->b, b1, 2);
+        ck1.nops = 2;
+        kir_push(c, L->b, L->bb, ck1);
+        KirOperand rem = arith(L, BOP_SUB_WRAP, TY_USIZE, slen, at, e);
+        KirOperand b2[2] = { usize_const(L, nlanes - 1), rem };
+        KirStmt ck2 = { .kind = KS_CHECK_BOUNDS, .span = span(L, e) };
+        ck2.first_op = kir_operands(c, L->b, b2, 2);
+        ck2.nops = 2;
+        kir_push(c, L->b, L->bb, ck2);
+        KirOperand ops[3] = { s_op, at, v };
+        KirRvalue rv = rv_ops(L, KR_LANES, vt, ops, 3);
+        rv.op = KL_STORE;
+        (void)to_temp(L, rv, e);
+        return kir_const(c, L->b, TY_VOID, (ConstValue){ 0 });
+    }
     if (r.kind == RES_BUILTIN_METHOD && r.id == BM_TO_ARRAY) {
         /* `s.to_array[N]()` (5.7): one KB_TO_ARRAY of the slice, which a
          * List gives. */

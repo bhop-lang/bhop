@@ -202,6 +202,7 @@ const uint32_t *type_list(const Compiler *c, TypeId t);
 
 TypeId type_array(Compiler *c, TypeId elem, uint64_t len);
 TypeId type_slice(Compiler *c, TypeId elem, bool mut);
+TypeId type_slice_min(Compiler *c, TypeId elem, bool mut, uint64_t min_len);
 /* An N-dimensional view of rank at least 2 (3.6). */
 TypeId type_view(Compiler *c, TypeId elem, uint64_t rank, bool mut);
 TypeId type_borrow(Compiler *c, TypeId target, bool mut);

@@ -185,9 +185,14 @@ TypeId type_array(Compiler *c, TypeId elem, uint64_t len)
     return type_intern(c, (Type){ .kind = TY_ARRAY, .a = elem, .n = len }, NULL, 0);
 }
 
+TypeId type_slice_min(Compiler *c, TypeId elem, bool mut, uint64_t min_len)
+{
+    return type_intern(c, (Type){ .kind = TY_SLICE, .flags = mut ? TYF_MUT : 0, .a = elem, .n = min_len }, NULL, 0);
+}
+
 TypeId type_slice(Compiler *c, TypeId elem, bool mut)
 {
-    return type_intern(c, (Type){ .kind = TY_SLICE, .flags = mut ? TYF_MUT : 0, .a = elem }, NULL, 0);
+    return type_slice_min(c, elem, mut, 0);
 }
 
 TypeId type_view(Compiler *c, TypeId elem, uint64_t rank, bool mut)

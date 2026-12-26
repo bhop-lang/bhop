@@ -1912,6 +1912,8 @@ static bool lexical_access(Checker *k, NodeId e, uint32_t id, bool writing)
             continue;
         if (!loan.is_mut && !writing)
             continue;
+        if (loan.field && k->lexical_field && loan.field != k->lexical_field)
+            continue;
         if (local->lexical_ref)
             kerr(k, e, "lexical-borrow-conflict",
                  "`%s` is suspended by a reborrow until the reborrow's block ends",
@@ -4035,7 +4037,11 @@ static TypeId check_member(Checker *k, NodeId e, TypeId expected)
     if (base.kind == P_LOCAL && k->body->locals.items[base.id].is_param
         && type_is_lexical_struct(c, k->body->locals.items[base.id].type))
         k->lexical_receiver = x;
+    Sym saved_field = k->lexical_field;
+    if (base.kind == P_LOCAL)
+        k->lexical_field = ast_node(k->ast, spine.items[spine.len - 1])->b;
     TypeId t = check_expr(k, x, TY_NONE);
+    k->lexical_field = saved_field;
     k->lexical_receiver = saved_receiver;
     while (spine.len) {
         NodeId m = spine.items[--spine.len];
@@ -5580,6 +5586,38 @@ static TypeId check_method_on(Checker *k, NodeId e, NodeId callee, TypeId raw, T
             TypeId r = check_ptr_method(k, e, callee, bt, targs_at);
             if (!r)
                 r = check_to_array(k, e, callee, bt, targs_at, expected);
+            if (!r && type_kind(c, type_underlying(c, bt)) == TY_VECTOR
+                && strcmp(sym(k, cn->b), "store") == 0) {
+                uint32_t na = ast_list_len(k->ast, n->b);
+                const uint32_t *args = ast_list(k->ast, n->b);
+                TypeId u = type_underlying(c, bt);
+                TypeId lane = type_elem(c, u);
+                if (na != 2) {
+                    kerr(k, e, "type-mismatch", "`store` takes 2 arguments");
+                    return bad_call(k, e);
+                }
+                if (ast_node(k->ast, args[0])->kind != N_MUT_ARG) {
+                    kerr(k, args[0], "missing-mut-marker", "`store` requires `mut` on its slice argument");
+                    check_expr(k, args[0], TY_NONE);
+                } else {
+                    NodeId inner = ast_node(k->ast, args[0])->a;
+                    bool saved_mut = k->in_mut_arg;
+                    k->in_mut_arg = true;
+                    TypeId st = find_type(k, check_expr(k, inner, type_slice(c, lane, true)));
+                    k->in_mut_arg = saved_mut;
+                    if (st != TY_ERROR && type_kind(c, st) == TY_SLICE
+                        && !(type_get(c, st)->flags & TYF_MUT)
+                        && ast_node(k->ast, inner)->kind == N_INDEX) {
+                        st = type_slice(c, type_elem(c, st), true);
+                        set_type(k, inner, st);
+                    }
+                    if (st != TY_ERROR && !coerce_to(k, inner, st, type_slice(c, lane, true)))
+                        report_mismatch(k, inner, st, type_slice(c, lane, true), "type-mismatch");
+                }
+                check_expect(k, args[1], TY_USIZE);
+                k->t->res[callee] = (Res){ RES_BUILTIN_METHOD, BM_VEC_STORE, 0 };
+                return set_type(k, e, TY_VOID);
+            }
             if (r)
                 return r;
         }

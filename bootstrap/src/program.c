@@ -887,7 +887,7 @@ static const struct { const char *name; uint32_t targets; } attr_table[] = {
     { "export", ATB(AT_FN) },
     { "exposed", ATB(AT_STRUCT) | ATB(AT_ENUM) },
     { "packed", ATB(AT_STRUCT) },
-    { "align", ATB(AT_STRUCT) | ATB(AT_FIELD) | ATB(AT_PAYLOAD_FIELD) },
+    { "align", ATB(AT_STRUCT) | ATB(AT_FIELD) | ATB(AT_PAYLOAD_FIELD) | ATB(AT_BINDING) },
     { "inline", ATB(AT_FN) },
     { "noinline", ATB(AT_FN) },
     { "optimize", ATB(AT_FN) },
@@ -3809,6 +3809,123 @@ static TypeId resolve_in_file(Compiler *c, uint32_t file, NodeId node)
  * A cycle of aliases has no type: `recursive-struct` on every alias of the
  * cycle (3.3), which are the aliases on the resolution stack from the one
  * met again to the top. */
+static TypeId resolve_refinement_decl(Compiler *c, DeclId d, TypeId t, NodeId pred, bool is_distinct)
+{
+    Decl *dp = decl_get(c, d);
+    const Ast *ast = file_ast(c, dp->file);
+    c->prog->has_refinements = true;
+    if (dp->ntparams) {
+        diag_at(c, ast, pred, "invalid-refinement", "generic type cannot carry a refinement predicate");
+        return TY_ERROR;
+    }
+    if (t == TY_ERROR)
+        return TY_ERROR;
+    if (!is_distinct && type_kind(c, t) == TY_SLICE) {
+        IntegerInterval bounds;
+        IntegerInterval dom = ii_domain(c, TY_USIZE);
+        if (!predicate_bounds(c, ast, pred, dom, 0, 1, &bounds) || bounds.lo > bounds.hi || bounds.lo < 0) {
+            diag_at(c, ast, pred, "invalid-refinement", "invalid slice length refinement predicate");
+            return TY_ERROR;
+        }
+        /* Intersect with any existing minimum length on base slice. */
+        if (type_get(c, t)->n > 0) {
+            IntegerInterval base_iv = dom;
+            base_iv.lo = (__int128)type_get(c, t)->n;
+            bounds = ii_intersect(bounds, base_iv);
+            if (bounds.lo > bounds.hi) {
+                diag_at(c, ast, pred, "invalid-refinement", "unsatisfiable slice length refinement predicate");
+                return TY_ERROR;
+            }
+        }
+        dp = decl_get(c, d);
+        dp->refinement = bounds;
+        dp->is_refinement = true;
+        return type_slice_min(c, type_elem(c, t), (type_get(c, t)->flags & TYF_MUT) != 0, (uint64_t)bounds.lo);
+    }
+    TypeId u = type_underlying(c, t);
+    IntegerInterval dom = ii_domain(c, u);
+    if (dom.base != TY_NONE) {
+        IntegerInterval bounds;
+        if (!predicate_bounds(c, ast, pred, dom, 0, 0, &bounds)) {
+            diag_at(c, ast, pred, "invalid-refinement", "invalid integer refinement predicate");
+            return TY_ERROR;
+        }
+        IntegerInterval parent = type_refinement(c, t);
+        if (parent.base != TY_NONE && parent.base == dom.base)
+            bounds = ii_intersect(parent, bounds);
+        if (bounds.lo > bounds.hi) {
+            diag_at(c, ast, pred, "invalid-refinement", "unsatisfiable integer refinement predicate");
+            return TY_ERROR;
+        }
+        dp = decl_get(c, d);
+        dp->kind = DK_DISTINCT;
+        dp->base = t;
+        dp->refinement = bounds;
+        dp->is_refinement = true;
+        dp->transparent_refinement = !is_distinct;
+        if (!dp->type)
+            dp->type = type_nominal(c, TY_DISTINCT, d);
+        return dp->type;
+    }
+    if (u == TY_STR) {
+        IntegerInterval bounds;
+        if (!predicate_bounds(c, ast, pred, ii_domain(c, TY_USIZE), 0, 2, &bounds) || bounds.lo > bounds.hi) {
+            diag_at(c, ast, pred, "invalid-refinement", "invalid `str` refinement predicate");
+            return TY_ERROR;
+        }
+        bounds.base = TY_STR;
+        dp = decl_get(c, d);
+        dp->kind = DK_DISTINCT;
+        dp->base = t;
+        dp->refinement = bounds;
+        dp->is_refinement = true;
+        dp->transparent_refinement = !is_distinct;
+        if (!dp->type)
+            dp->type = type_nominal(c, TY_DISTINCT, d);
+        return dp->type;
+    }
+    if (type_kind(c, u) == TY_STRUCT) {
+        RecordRules rules = { 0 };
+        if (!parse_record_rule(c, ast, pred, 0, &rules)) {
+            diag_at(c, ast, pred, "invalid-refinement", "invalid record refinement predicate");
+            return TY_ERROR;
+        }
+        dp = decl_get(c, d);
+        dp->kind = DK_DISTINCT;
+        dp->base = t;
+        dp->record_rules = rules;
+        dp->is_refinement = true;
+        dp->transparent_refinement = false;
+        if (!dp->type)
+            dp->type = type_nominal(c, TY_DISTINCT, d);
+        return dp->type;
+    }
+    diag_at(c, ast, pred, "invalid-refinement", "refinement predicates are only supported on integers, `str`, slices, and structs");
+    return TY_ERROR;
+}
+
+static DeclId alias_target_decl(Compiler *c, uint32_t file, NodeId ty_node)
+{
+    const Ast *ast = file_ast(c, file);
+    const Node *n = ast_node(ast, ast_unparen(ast, ty_node));
+    if (n->kind == N_NAME) {
+        NameRef r = lookup_file_name(c, file, n->a);
+        if (r.kind == NK_DECL)
+            return r.id;
+    } else if (n->kind == N_MEMBER) {
+        const Node *base = ast_node(ast, ast_unparen(ast, n->a));
+        if (base->kind == N_NAME) {
+            NameRef r = lookup_file_name(c, file, base->a);
+            if (r.kind == NK_MODULE) {
+                uint32_t d = 0;
+                if (u32map_get(&module_get(c, r.id)->names, n->b, &d))
+                    return d;
+            }
+        }
+    }
+    return 0;
+}
+
 static TypeId resolve_alias(Compiler *c, DeclId d)
 {
     Program *p = c->prog;
@@ -3837,7 +3954,9 @@ static TypeId resolve_alias(Compiler *c, DeclId d)
     }
     dp->state = DS_RESOLVING;
     p->alias_stack[p->alias_depth++] = d;
-    ListId gl = ast_type_record(ast, dp->node).generics;
+    TypeRecord tr = ast_type_record(ast, dp->node);
+    ListId gl = tr.generics;
+    NodeId pred = tr.conformance;
     if (ast_list_len(ast, gl) && !dp->tparams)
         resolve_tparams(c, d, 0, gl);
     ResolveEnv env = { .file = decl_get(c, d)->file, .generic = decl_get(c, d)->ntparams ? d : 0 };
@@ -3845,6 +3964,17 @@ static TypeId resolve_alias(Compiler *c, DeclId d)
     p->alias_depth--;
     dp = decl_get(c, d);
     if (dp->state == DS_RESOLVING) {
+        if (pred) {
+            t = resolve_refinement_decl(c, d, t, pred, false);
+        } else if (type_kind(c, t) == TY_SLICE) {
+            DeclId td = alias_target_decl(c, dp->file, ast_node(ast, dp->node)->b);
+            if (td && decl_get(c, td)->kind == DK_ALIAS && decl_get(c, td)->refinement.base == TY_USIZE) {
+                dp = decl_get(c, d);
+                dp->refinement = decl_get(c, td)->refinement;
+                dp->is_refinement = true;
+            }
+        }
+        dp = decl_get(c, d);
         dp->type = t;
         dp->state = DS_RESOLVED;
     }
@@ -4240,7 +4370,8 @@ static void resolve_decl(Compiler *c, DeclId d)
     case DK_DISTINCT: {
         /* A generic one is instantiated as a generic struct is
          * (instantiate_type), its base substituted (3.3). */
-        resolve_tparams(c, d, 0, ast_type_record(ast, dp->node).generics);
+        TypeRecord tr = ast_type_record(ast, dp->node);
+        resolve_tparams(c, d, 0, tr.generics);
         ResolveEnv env = { .file = dp->file, .generic = decl_get(c, d)->ntparams ? d : 0 };
         /* `distinct c_void`: opaque in the same way (13.2). */
         TypeId base = resolve_node(c, &env, ast, n->b, 0) == TY_CVOID ? TY_CVOID : resolve_type(c, &env, n->b);
@@ -4248,6 +4379,8 @@ static void resolve_decl(Compiler *c, DeclId d)
         if (po_check(c, ast, n->b, base, false, "the target of `distinct`"))
             base = TY_ERROR;
         decl_get(c, d)->base = base;
+        if (tr.conformance && base != TY_ERROR)
+            resolve_refinement_decl(c, d, base, tr.conformance, true);
         break;
     }
     case DK_CONST: case DK_LET: case DK_VAR: case DK_ONCE_LET: case DK_TASK_LOCAL:
@@ -4555,6 +4688,80 @@ static void add_generated(Compiler *c, ModuleId mid, const char *text, const cha
 }
 
 
+static void finish_record_rules(Compiler *c)
+{
+    Program *p = c->prog;
+    for (DeclId d = 1; d < p->decls.len; d++) {
+        Decl *dp = decl_get(c, d);
+        if (dp->record_rules.len == 0)
+            continue;
+        TypeId u = type_underlying(c, dp->base);
+        if (type_kind(c, u) != TY_STRUCT)
+            continue;
+        DeclId owner_id = type_decl(c, u);
+        Decl *owner = decl_get(c, owner_id);
+        bool valid = !(owner->attrs & DA_PACKED) && owner->ntparams == 0
+            && owner->drop == 0 && dp->drop == 0;
+        bool zero = true;
+        for (uint32_t j = 0; j < owner->count; j++) {
+            const Field *f = decl_field(c, owner_id, j);
+            if (type_class(c, f->type) == TC_OWNED)
+                valid = false;
+        }
+        RecordRules rules = dp->record_rules;
+        for (uint32_t k = 0; k < rules.len; k++) {
+            RecordRule *r = &p->record_rules.items[rules.start + k];
+            for (uint32_t j = 0; j < owner->count; j++) {
+                const Field *f = decl_field(c, owner_id, j);
+                if (f->name == r->left) {
+                    if ((!f->pub && owner->module != dp->module) || f->default_value)
+                        valid = false;
+                    r->lhs = j;
+                    r->field_ty = f->type;
+                }
+                if (r->right && f->name == r->right) {
+                    if ((!f->pub && owner->module != dp->module) || f->default_value)
+                        valid = false;
+                    r->rhs = j;
+                }
+            }
+            TypeId base_fty = r->field_ty ? type_underlying(c, r->field_ty) : TY_NONE;
+            IntegerInterval dom = ii_domain(c, base_fty);
+            if (!valid || r->lhs == UINT32_MAX || dom.base == TY_NONE) {
+                valid = false;
+                break;
+            }
+            if (r->len_kind == 1) {
+                if (r->rhs == UINT32_MAX || base_fty != TY_USIZE) { valid = false; break; }
+                TypeId st_ty = decl_field(c, owner_id, r->rhs)->type;
+                if (type_kind(c, st_ty) != TY_ARRAY || (type_get(c, st_ty)->flags & TYF_PLEN)) {
+                    valid = false; break;
+                }
+                r->constant = (__int128)type_get(c, st_ty)->n;
+                r->rhs = UINT32_MAX;
+            } else if (r->len_kind == 2) {
+                if (r->rhs == UINT32_MAX || base_fty != TY_USIZE) { valid = false; break; }
+                TypeId rty = decl_field(c, owner_id, r->rhs)->type;
+                if (type_underlying(c, rty) != TY_STR) { valid = false; break; }
+                r->constant = 0;
+            } else if (!r->right) {
+                valid = ii_contains(dom, r->constant);
+            } else {
+                valid = r->rhs != UINT32_MAX && decl_field(c, owner_id, r->rhs)->type == r->field_ty;
+            }
+            zero = zero && rule_accepts_zero(r->op, r->constant);
+            if (!valid)
+                break;
+        }
+        if (valid) {
+            decl_get(c, d)->record_rules.zero = zero;
+        } else {
+            diag_at(c, file_ast(c, dp->file), dp->node, "invalid-refinement",
+                    "expected same-type integer fields, `str.byte_len()`, array `.len()`, or a fitting literal on a non-owned struct");
+        }
+    }
+}
+
 void program_resolve_decl(Compiler *c, DeclId d)
 {
     if (decl_get(c, d)->state == DS_NEW)
@@ -4818,6 +5025,7 @@ void program_resolve(Compiler *c)
     mark_cycles(c, 0, true);
     check_include_cycles(c);
     p->cycles_checked = true;
+    finish_record_rules(c);
     check_same_name_functions(c);
     check_specializations(c);
     check_pending_sizes(c);

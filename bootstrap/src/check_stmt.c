@@ -332,7 +332,26 @@ TypeId check_lexical_loan(Checker *k, NodeId e)
             return TY_ERROR;
         }
     }
-    vec_push(&c->arena, &k->lexical_loans, ((LexicalLoan){ .local = id, .depth = k->scope_ids.len, .is_mut = is_mut }));
+    Sym loan_field = 0;
+    {
+        NodeId cur = init->a;
+        while (cur) {
+            const Node *cn = ast_node(k->ast, cur);
+            if (cn->kind == N_PAREN) { cur = cn->a; continue; }
+            if (cn->kind == N_MEMBER) {
+                loan_field = cn->b;
+                cur = cn->a;
+                continue;
+            }
+            if (cn->kind == N_INDEX || cn->kind == N_TUPLE_INDEX || (cn->kind == N_UNARY && cn->op == UOP_DEREF)) {
+                loan_field = 0;
+                cur = cn->a;
+                continue;
+            }
+            break;
+        }
+    }
+    vec_push(&c->arena, &k->lexical_loans, ((LexicalLoan){ .local = id, .depth = k->scope_ids.len, .is_mut = is_mut, .field = loan_field }));
     if (slice_borrow && type_kind(c, t) == TY_SLICE) {
         TypeId st = is_mut ? type_slice(c, type_elem(c, t), true) : t;
         k->t->type[init->a] = st;

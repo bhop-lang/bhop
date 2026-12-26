@@ -111,6 +111,8 @@ bool tracked(Lower *L, TypeId t)
 {
     if (!t || t == TY_ERROR)
         return false;
+    if (type_kind(L->c, t) == TY_BORROW && !(type_get(L->c, t)->flags & TYF_MUT))
+        return false;
     TypeClass k = type_class(L->c, t);
     /* (A type of another module that hides its kind is owned here, 3.1.) */
     return k == TC_OWNED || type_needs_drop(L->c, t) || (k == TC_SECOND_CLASS && type_grants_mut(L->c, t))

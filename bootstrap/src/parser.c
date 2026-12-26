@@ -2129,7 +2129,14 @@ static NodeId parse_param(Parser *P)
         flags = NF_OUT;
     }
     NodeId type = parse_type(P);
-    return mk(P, N_PARAM, 0, flags, name, type, 0, from);
+    NodeId pred = 0;
+    if (at_word(P, "where")) {
+        P->pos++;
+        expect(P, T_LPAREN);
+        pred = parse_expr(P);
+        expect(P, T_RPAREN);
+    }
+    return mk(P, N_PARAM, 0, flags, name, type, pred, from);
 }
 
 /* return_type (A.2): a type other than a block type. */
@@ -2448,8 +2455,15 @@ static NodeId parse_declaration(Parser *P)
         expect(P, T_EQ);
         uint32_t flags = accept(P, T_DISTINCT) ? NF_DISTINCT : 0;
         NodeId type = parse_type(P);
+        NodeId pred = 0;
+        if (at_word(P, "where")) {
+            P->pos++;
+            expect(P, T_LPAREN);
+            pred = parse_expr(P);
+            expect(P, T_RPAREN);
+        }
         expect(P, T_SEMI);
-        return mk(P, N_TYPE_DECL, 0, flags, name, type, type_record(P, generics, 0), from);
+        return mk(P, N_TYPE_DECL, 0, flags, name, type, type_record(P, generics, pred), from);
     }
     case T_LET: case T_CONST: case T_VAR:
         return parse_binding(P, 0, from);

@@ -16,6 +16,7 @@
 #include "ast.h"
 #include "hash.h"
 #include "types.h"
+#include "refinement.h"
 
 /* The purity a function declaration or function type node's flags declare
  * (14.1). */
@@ -225,6 +226,11 @@ typedef struct Decl {
     /* STRUCT/ENUM: its valid `drop` method (7.4), set by
      * check_drop_methods; an instantiation reads its generic's. */
     DeclId drop;
+    /* Refinement types (`where (...)`). */
+    IntegerInterval refinement;
+    RecordRules record_rules;
+    bool is_refinement;
+    bool transparent_refinement;
 } Decl;
 
 /* ---- The program -------------------------------------------------------- */
@@ -468,6 +474,10 @@ typedef struct Program {
      * their byte conversions, `to_le_bytes` and the others (spec 3.2;
      * bytes_owners: TypeId -> alias, filled on first use). */
     U32Map bytes_owners;
+    /* Refinement type storage (refinement.h). */
+    Vec(RecordRule) record_rules;
+    Vec(ScalarPair) scalar_pairs;
+    bool has_refinements;
     bool bytes_owners_done;
     /* std/encoding's model interfaces and error types (8.8), and the
      * aliases that own built-in encode/decode methods. Generated source

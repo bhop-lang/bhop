@@ -620,7 +620,7 @@ TypeId simd_member(Checker *k, NodeId e, TypeId bt)
     }
     set_type(k, e, t);
     if (is_const(k, n->a) && !(k->t->flags[n->a] & NFL_BAD)
-        && !(k->fn && type_kind(c, bt) == TY_VECTOR))
+        && !(k->fn && type_kind(c, bt) == TY_VECTOR && type_is_float(t)))
         mark_const(k, e);
     return t;
 }

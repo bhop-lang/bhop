@@ -1087,8 +1087,18 @@ static bool has_zero_value_rec(Compiler *c, TypeId t, int depth)
         Decl *dp = decl_get(c, type_decl(c, t));
         if (dp->recursive)
             return true;
+        if (dp->refinement.base != TY_NONE) {
+            if (dp->refinement.base == TY_STR)
+                return ii_contains(dp->refinement, 0);
+            if (!ii_contains(dp->refinement, 0))
+                return false;
+        }
+        if (dp->record_rules.len > 0 && !dp->record_rules.zero)
+            return false;
         return has_zero_value(c, dp->base, depth + 1);
     }
+    case TY_SLICE:
+        return type_get(c, t)->n == 0;
     case TY_STR:
         return true;                    /* `""` (4.1) */
     default:
