@@ -903,7 +903,32 @@ static const struct { const char *name; uint32_t targets; } attr_table[] = {
     { "proof", ATB(AT_FN) },
     { "track_caller", ATB(AT_FN) },
     { "workgroup_size", ATB(AT_FN) },
+    { "target_feature", ATB(AT_FN) },
+    { "device", ATB(AT_FN) },
 };
+
+static int cpu_feature_bit(const char *name)
+{
+    if (!strcmp(name, "Sse42")) return 0;
+    if (!strcmp(name, "Avx")) return 1;
+    if (!strcmp(name, "Avx2")) return 2;
+    if (!strcmp(name, "Fma")) return 3;
+    if (!strcmp(name, "Bmi1")) return 4;
+    if (!strcmp(name, "Bmi2")) return 5;
+    if (!strcmp(name, "Aes")) return 6;
+    if (!strcmp(name, "X86Sha")) return 7;
+    if (!strcmp(name, "Avx512f")) return 8;
+    if (!strcmp(name, "Neon")) return 16;
+    if (!strcmp(name, "ArmAes")) return 17;
+    if (!strcmp(name, "ArmSha256")) return 18;
+    if (!strcmp(name, "ArmSha512")) return 19;
+    if (!strcmp(name, "ArmSha3")) return 20;
+    if (!strcmp(name, "ArmCrc32")) return 21;
+    if (!strcmp(name, "ArmDotProd")) return 22;
+    if (!strcmp(name, "ArmI8mm")) return 23;
+    if (!strcmp(name, "ArmSve")) return 24;
+    return -1;
+}
 
 /* The index of a single-name attribute in attr_table, or -1. */
 static int attr_index(Compiler *c, const Ast *ast, NodeId attr)
@@ -966,8 +991,8 @@ static void note_export(Compiler *c, const Ast *ast, DeclId d)
  * `@deprecated` and `@align` except the value of `@align`'s, which
  * program_resolve evaluates (its argument is returned in *align_expr).
  * Returns the DA_* flags. */
-static uint16_t check_attributes(Compiler *c, const Ast *ast, NodeId item, AttrTarget target,
-                                 NodeId *align_expr)
+static uint16_t check_attributes_ex(Compiler *c, const Ast *ast, NodeId item, AttrTarget target,
+                                    NodeId *align_expr, uint64_t *target_features_out)
 {
     const Node *it = ast_node(ast, item);
     uint32_t na = ast_list_len(ast, it->a);
@@ -976,6 +1001,8 @@ static uint16_t check_attributes(Compiler *c, const Ast *ast, NodeId item, AttrT
     uint32_t seen = 0;
     if (align_expr)
         *align_expr = 0;
+    if (target_features_out)
+        *target_features_out = 0;
     for (uint32_t i = 0; i < na; i++) {
         NodeId an = attrs[i];
         const Node *a = ast_node(ast, an);
@@ -1031,6 +1058,8 @@ static uint16_t check_attributes(Compiler *c, const Ast *ast, NodeId item, AttrT
             if (nargs > 1 || (nargs == 1 && (ast_node(ast, args[0])->kind != N_NAME
                     || strcmp(sym_text(&c->names, ast_node(ast, args[0])->a), "always") != 0)))
                 diag_at(c, ast, an, "invalid-attribute-argument", "`@inline` accepts no arguments or `(always)`");
+            else if (nargs == 1)
+                flags |= DA_INLINE_ALWAYS;
             flags |= DA_INLINE;
         } else if (!strcmp(name, "optimize") || !strcmp(name, "expect_codegen")) {
             /* Stage 0 validates the syntax; native codegen policy is stage 1+. */
@@ -1090,10 +1119,61 @@ static uint16_t check_attributes(Compiler *c, const Ast *ast, NodeId item, AttrT
             }
         } else if (strcmp(name, "extensible") == 0) {
             flags |= DA_EXTENSIBLE;
-
+        } else if (strcmp(name, "target_feature") == 0) {
+            if (nargs == 0) {
+                diag_at(c, ast, an, "invalid-attribute-argument",
+                        "`@target_feature` requires at least one CpuFeature variant");
+            } else {
+                uint64_t mask = 0;
+                for (uint32_t j = 0; j < nargs; j++) {
+                    const Node *arg = ast_node(ast, args[j]);
+                    if (arg->kind != N_DOT_NAME) {
+                        diag_at(c, ast, args[j], "invalid-attribute-argument",
+                                "`@target_feature` arguments must be CpuFeature variants (e.g. `.Avx2`)");
+                        continue;
+                    }
+                    int bit = cpu_feature_bit(sym_text(&c->names, arg->a));
+                    if (bit < 0)
+                        diag_at(c, ast, args[j], "invalid-attribute-argument",
+                                "unknown CPU feature in `@target_feature`");
+                    else
+                        mask |= (uint64_t)1 << (uint64_t)bit;
+                }
+                if (target_features_out)
+                    *target_features_out |= mask;
+            }
+        } else if (strcmp(name, "device") == 0) {
+            const Node *fn = ast_node(ast, it->b);
+            FnRecord fr = ast_fn_record(ast, it->b);
+            bool ok_k = (fn->flags & NF_KERNEL) != 0 && (fn->flags & NF_KERNEL_POLY) == 0
+                        && ast_list_len(ast, fr.generics) == 0 && ast_list_len(ast, fr.receiver_generics) == 0;
+            if (!ok_k) {
+                diag_at(c, ast, an, "misplaced-attribute",
+                        "`@device` applies only to non-generic `kernel fn` declarations");
+                continue;
+            }
+            for (uint32_t j = 0; j < nargs; j++) {
+                const Node *arg = ast_node(ast, args[j]);
+                const char *tn = arg->kind == N_NAME ? sym_text(&c->names, arg->a) : "";
+                if (strcmp(tn, "metal") != 0 && strcmp(tn, "ptx") != 0
+                    && strcmp(tn, "d3d12") != 0 && strcmp(tn, "ane") != 0) {
+                    diag_at(c, ast, args[j], "invalid-attribute-argument",
+                            "unknown device target in `@device` (expected `metal`, `ptx`, `d3d12`, or `ane`)");
+                }
+            }
         }
     }
+    if ((flags & DA_INLINE_ALWAYS) && (flags & (DA_NOINLINE | DA_TRACK_CALLER))) {
+        diag_at(c, ast, item, "invalid-attribute-argument",
+                "`@inline(always)` cannot be combined with `@noinline` or `@track_caller`");
+    }
     return flags;
+}
+
+static uint16_t check_attributes(Compiler *c, const Ast *ast, NodeId item, AttrTarget target,
+                                 NodeId *align_expr)
+{
+    return check_attributes_ex(c, ast, item, target, align_expr, NULL);
 }
 
 /* The value of an `@align` argument: a usize constant that is a power of
@@ -1419,7 +1499,8 @@ static void collect_item(Compiler *c, Module *m, uint32_t file, NodeId item, boo
         [DK_ONCE_LET] = AT_BINDING, [DK_TASK_LOCAL] = AT_BINDING,
     };
     NodeId align_expr;
-    uint16_t attrs = check_attributes(c, ast, item, targets[kind], &align_expr);
+    uint64_t target_features = 0;
+    uint16_t attrs = check_attributes_ex(c, ast, item, targets[kind], &align_expr, &target_features);
     if ((kind == DK_FN || kind == DK_VAR || kind == DK_CONST) && (n->flags & NF_EXTERN))
         attrs |= DA_EXTERN;
 
@@ -1474,6 +1555,7 @@ static void collect_item(Compiler *c, Module *m, uint32_t file, NodeId item, boo
         DeclId d = new_decl(c, DK_FN, name, m->id, file, item, node);
         decl_get(c, d)->owner = owner;
         decl_get(c, d)->attrs = attrs;
+        decl_get(c, d)->target_features = target_features;
         if (attrs & DA_EXPORT)
             note_export(c, ast, d);
         bind_function(c, &decl_get(c, owner)->methods, name, d, prev);
@@ -1504,6 +1586,7 @@ static void collect_item(Compiler *c, Module *m, uint32_t file, NodeId item, boo
     Decl *dp = decl_get(c, d);
     dp->attrs = attrs;
     dp->align_expr = align_expr;
+    dp->target_features = target_features;
     switch (kind) {
     case DK_STRUCT: case DK_UNION: {
         uint32_t first, count;

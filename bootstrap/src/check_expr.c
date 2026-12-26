@@ -4645,6 +4645,20 @@ static void call_effects(Checker *k, NodeId e, DeclId d)
         kerr(k, e, "unsafe-required", "calling the C function `%s` requires `unsafe`", sym(k, dp->name));
     else if ((fflags & NF_UNSAFE) && k->unsafe_depth == 0)
         kerr(k, e, "unsafe-required", "calling the unsafe function `%s` requires `unsafe`", sym(k, dp->name));
+    else if (dp->target_features != 0 && k->unsafe_depth == 0) {
+        uint64_t caller_tf = k->fn ? decl_get(c, k->fn)->target_features : 0;
+        if ((dp->target_features & ~caller_tf) != 0)
+            kerr(k, e, "unsafe-required", "calling `@target_feature` function `%s` requires `unsafe` or matching `@target_feature`",
+                 sym(k, dp->name));
+    }
+    if (dp->attrs & DA_INLINE_ALWAYS) {
+        if (k->fn == d) {
+            dp->inline_always_recursive = true;
+            kerr(k, e, "inline-always-unsatisfied", "recursive `@inline(always)` function `%s` cannot be inlined", sym(k, dp->name));
+        } else if (dp->inline_always_recursive) {
+            kerr(k, e, "inline-always-unsatisfied", "recursive `@inline(always)` function `%s` cannot be inlined", sym(k, dp->name));
+        }
+    }
 }
 
 /* A call e of function d (0 for a function an interface provides to a

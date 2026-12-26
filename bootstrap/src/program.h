@@ -97,6 +97,7 @@ enum {
     DA_TRACK_CALLER = 1u << 11,     /* `@track_caller` function: each direct call
                                        records its site, where `builtin.caller_panic`
                                        reports a panic (std.md "reported at the call") */
+    DA_INLINE_ALWAYS = 1u << 12,    /* `@inline(always)` function */
 };
 
 typedef struct Field {
@@ -198,6 +199,8 @@ typedef struct Decl {
     NodeId align_expr;              /* the argument of a valid-looking `@align` */
     uint32_t wg_max_threads;        /* kernel FN: `@workgroup_size(n [, m])`: n, or 0 */
     uint32_t wg_min_blocks;         /* kernel FN: `@workgroup_size(n, m)`: m, or 0 */
+    uint64_t target_features;       /* FN: `@target_feature(...)` bitmask */
+    bool inline_always_recursive;   /* FN: `@inline(always)` calls itself recursively */
     /* A name of a module-level tuple `let` (4.6): `whole` is the hidden,
      * unnamed LET of the whole tuple, and this name is its element at
      * path[0], then path[1], ... Otherwise whole is 0. */
