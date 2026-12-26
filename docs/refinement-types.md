@@ -431,6 +431,28 @@ ARM64 `--opt=3` probe with a single `[3]i32` caller, the three loads in
 `sum` needed no length checks. A slice-parameter probe retained one entry
 comparison against 3. Integer addition overflow checks remained in both.
 
+## Scalar parameter pairs
+
+```text
+fn span(lo: usize, mid: usize where (lo <= self), hi: usize where (self >= mid)) usize {
+    return hi - lo;
+}
+```
+
+An ordinary function can compare `self` with one earlier immutable parameter
+of the same built-in integer type (up to 64 bits). Either operand order is
+accepted for `<`, `<=`, `>`, `>=`, `==` and `!=`. Both parameters must be
+passed by value in default mode. No implicit widening, offsets, conjunctions
+or forward references. A chain uses one predicate per dependent parameter.
+
+The checker resolves the earlier local and normalizes operand order. The
+callee checks the typed comparison before the body, including on indirect
+calls. Failure traps with `invalid-argument`; function types and ABI are
+unchanged. No caller assertion is trusted. On ARM64 at `--opt=3`, the
+`scalar-pairs.bhop` fixture retains both entry comparisons and uses a plain
+`sub` for `hi - lo`: unsigned transitivity proves no underflow. Signed
+ordering alone cannot rule out subtraction overflow, e.g. `i64.MAX - i64.MIN`.
+
 ## Index contracts on parameters
 
 ```text
