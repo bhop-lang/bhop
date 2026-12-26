@@ -139,6 +139,7 @@ typedef struct Options {
     uint8_t emit_lib;       /* EMIT_EXE, EMIT_STATIC_LIB, EMIT_SHARED_LIB */
     const char *emit_header;/* --emit-header <path.h>: generate C header for @export fns */
     bool no_dead_strip;     /* --no-dead-strip / `dead-strip off` */
+    bool no_debug;          /* --no-debug: omit DWARF debug info and asm rewrite */
     bool dead_strip_explicit;
     const char **keep_syms; /* --keep-symbol <sym> / `keep-symbol <sym>` */
     uint32_t nkeep_syms;
@@ -243,6 +244,9 @@ static Options parse_args(int argc, char **argv)
         else if (strcmp(a, "--no-dead-strip") == 0 && o.build) {
             o.no_dead_strip = true;
             o.dead_strip_explicit = true;
+        }
+        else if (strcmp(a, "--no-debug") == 0 && o.build) {
+            o.no_debug = true;
         } else if (strcmp(a, "--keep-symbol") == 0 && o.build && i + 1 < argc)
             o.keep_syms[o.nkeep_syms++] = argv[++i];
         else if (strncmp(a, "--keep-symbol=", 14) == 0 && o.build && a[14])
@@ -572,7 +576,7 @@ static void cc_command(Compiler *c, const Options *o, const char *const *maps,
      * are kept in every build, leaf functions too, so that a sampling
      * profiler walks the stack without unwind tables (DESIGN.md 6.1). */
     static char *const levels[] = { "-O0", "-O1", "-O2", "-O3" };
-    char *fixed[] = { "-std=c11", levels[o->opt], "-g", "-w", "-fno-strict-aliasing", "-fexceptions",
+    char *fixed[] = { "-std=c11", levels[o->opt], "-w", "-fno-strict-aliasing", "-fexceptions",
                       "-fno-omit-frame-pointer", "-mno-omit-leaf-frame-pointer",
                       "-ffp-contract=off", "-fno-delete-null-pointer-checks",
                       "-fno-stack-protector", "-Wno-free-nonheap-object",
@@ -581,6 +585,8 @@ static void cc_command(Compiler *c, const Options *o, const char *const *maps,
                       "-Wno-stringop-overread", "-Wno-array-bounds" };
     for (size_t i = 0; i < sizeof fixed / sizeof fixed[0]; i++)
         vec_push(&c->arena, args, fixed[i]);
+    if (!o->no_debug)
+        vec_push(&c->arena, args, "-g");
     if (o->target && o->target->cc_cpu_flag && target_is_host(o->target))
         vec_push(&c->arena, args, (char *)o->target->cc_cpu_flag);
 #ifdef BHOP_LINUX_STACK_TARGET
@@ -595,9 +601,11 @@ static void cc_command(Compiler *c, const Options *o, const char *const *maps,
      * section. Accelerator tables hash the original generated names, so
      * let dsymutil build its indexes after those names are rewritten. */
     if (cc_known == CC_CLANG) {
-        vec_push(&c->arena, args, "-gdwarf-5");
-        vec_push(&c->arena, args, "-mllvm");
-        vec_push(&c->arena, args, "-accel-tables=Disable");
+        if (!o->no_debug) {
+            vec_push(&c->arena, args, "-gdwarf-5");
+            vec_push(&c->arena, args, "-mllvm");
+            vec_push(&c->arena, args, "-accel-tables=Disable");
+        }
 #if defined(__aarch64__)
         /* A compiler prologue can allocate a large frame before the
          * software check in its C body runs. Probe those frames too. */
@@ -1037,6 +1045,10 @@ static int compile_asm(Compiler *c, const char *log, char *const *base, uint32_t
     if (run_command(args.items, log) != 0)
         return -1;
     FILE *si = platform_open_read(spath), *so = platform_open_write(rpath);
+    if (si)
+        setvbuf(si, NULL, _IOFBF, 262144);
+    if (so)
+        setvbuf(so, NULL, _IOFBF, 262144);
 #ifdef __APPLE__
     const bool macho = true;
 #else
@@ -1126,6 +1138,8 @@ static const char *link_lto_debug_flags(Compiler *c, const Options *o, const cha
  * before our temporary objects are removed; incr.c caches its contents. */
 static int finish_debug(const Options *o, const char *dir, const char *log)
 {
+    if (o->no_debug)
+        return 0;
 #ifdef __APPLE__
     size_t n = strlen(o->output) + 6;
     char *path = malloc(n);
@@ -1284,7 +1298,7 @@ static int compile_marked(Compiler *c, const Options *o, const char *dir, const 
     }
     /* On COFF, let Clang apply asm labels to both definitions and linker
      * directives. The assembly debug-map pass handles ELF and Mach-O. */
-    if (!o->lto && target_host()->obj_fmt != TARGET_OBJ_COFF && (kind == CC_GCC || kind == CC_CLANG)) {
+    if (!o->no_debug && !o->lto && target_host()->obj_fmt != TARGET_OBJ_COFF && (kind == CC_GCC || kind == CC_CLANG)) {
         DbgMap m;
         int r = 1;
         if (write_c(marked, text, len, cpath, DM_IDS, &m)) {
@@ -1305,7 +1319,7 @@ static int compile_marked(Compiler *c, const Options *o, const char *dir, const 
     CStrs args = { 0 };
     push_all(c, &args, (const char *const *)base, nbase);
     /* The C's columns are not .bhop ones (test-contract 1): none. */
-    if (kind == CC_GCC || kind == CC_CLANG)
+    if (!o->no_debug && (kind == CC_GCC || kind == CC_CLANG))
         vec_push(&c->arena, &args, "-gno-column-info");
     vec_push(&c->arena, &args, "-c");
     vec_push(&c->arena, &args, cpath);
