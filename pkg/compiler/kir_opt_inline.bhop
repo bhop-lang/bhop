@@ -1,0 +1,832 @@
+fn kir_summarize_callee(callee: KirBody, syms: []Symbol, sym_fields: []SymField, sym_variants: []SymVariant, types: TypeStore) InlineSummary {
+    let bad = InlineSummary{
+        eligible = false, is_inline = false, is_noinline = false, has_panic_or_bounds = false,
+        has_arith = false, has_loop = false, has_indirect_call = false, nblks = 0, nstmts = 0, ncalls = 0, xblk = 0, net_xblk = 0, stack_bytes = 0, ret_sz = 0,
+    };
+    if (callee.blocks.len() == 0 || callee.locals.len() == 0 || callee.name.starts_with("__bhop_tramp_")) { return bad; }
+    if (callee.param_locals.len() != 0 && callee.param_locals.len() != (callee.num_params as usize)) { return bad; }
+    if (callee.main_err_fmt_thunk != null) { return bad; }
+    var is_inline = false;
+    var is_inline_always = false;
+    var is_noinline = false;
+    let is_synthetic_closure = callee.name.starts_with("__bhop_do_") ||
+        callee.name.starts_with("__bhop_for_") ||
+        callee.name.starts_with("__bhop_lam_");
+    if (!is_synthetic_closure && (callee.sym_id as usize) < syms.len()) {
+        let s = syms[callee.sym_id as usize];
+        if (s.is_track_caller || s.is_noinline || (s.kind == .Global && s.is_once)) { return bad; }
+        is_inline = s.is_inline;
+        is_inline_always = s.is_inline_always;
+        is_noinline = s.is_noinline;
+    }
+    // Record whether any parameter is an owned `move` param (needs drop or retain);
+    // call sites may still inline such callees when every owned move arg is already `.Move`
+    // of a whole owned local (not an un-retained `_idx_copy`).
+    var has_owned_move_param = false;
+    for (pi in 0..(callee.num_params as usize)) {
+        let lid = pi + 1;
+        if (lid >= callee.locals.len()) { return bad; }
+        let loc = callee.locals[lid];
+        if (loc.is_move_param &&
+            (kir_type_needs_drop(types, syms, sym_fields, sym_variants, loc.ty, 0) ||
+             kir_type_needs_retain(types, syms, sym_fields, sym_variants, loc.ty, 0))) {
+            has_owned_move_param = true;
+        }
+    }
+    // Skip callees with workgroup locals.
+    for (loc in callee.locals) {
+        if (loc.is_workgroup) { return bad; }
+    }
+    var nblks: u32 = 0;
+    var nstmts: u32 = 0;
+    var ncalls: u32 = 0;
+    var has_return = false;
+    var has_indirect = false;
+    var has_pb = false;
+    var has_arith = false;
+    var has_loop = false;
+    let loop_blks = kir_find_loop_blocks(callee);
+    for (lb in loop_blks) { if (lb) { has_loop = true; break; } }
+    for (bi, blk in callee.blocks) {
+        if (!(blk.term is .Unreachable)) {
+            nblks += 1;
+            nstmts += blk.stmts.len() as u32;
+        }
+        for (st in blk.stmts) {
+            match (st.kind) {
+                .Assign(a) => {
+                    match (a.rvalue) {
+                        .OnceBegin => { return bad; },
+                        .GpuOp(_) => { return bad; },
+                        .Spawn(_) => { return bad; },
+                        .FormatStr(_) => { return bad; },
+                        .BuiltinCall(bc) => {
+                            if (bc.name == "abs") { has_arith = true; }
+                            if (bc.name == "builtin_buf_realloc" || bc.name == "builtin_buf_resize" || bc.name == "builtin_buf_alloc" ||
+                                bc.name == "buf_realloc" || bc.name == "buf_resize" || bc.name == "buf_alloc") {
+                                // Allocating/resizing cold paths (e.g. `List.grow`) are dominated by
+                                // allocator overhead; inlining them bloats hot wrappers like `List.push`
+                                // and prevents those wrappers from inlining into callers.
+                                return bad;
+                            }
+                            if (bc.name == "builtin_buf_free" || bc.name == "builtin_buf_move" || bc.name == "builtin_buf_copy" ||
+                                bc.name == "buf_free" || bc.name == "buf_move" || bc.name == "buf_copy" ||
+                                bc.name == "str_from_bytes" || bc.name == "str_clone") {
+                                ncalls += 1;
+                            }
+                        },
+                        .Binary(bn) => {
+                            if (bn.op == .Plus || bn.op == .Minus || bn.op == .Star || bn.op == .Slash || bn.op == .Percent) {
+                                has_arith = true;
+                            }
+                        },
+                        .Unary(u) => {
+                            if (u.op == .Minus) { has_arith = true; }
+                        },
+                        _ => {},
+                    }
+                },
+                .CheckBounds(_) => { has_pb = true; },
+                .Panic(_) => { has_pb = true; },
+                .OrderedStore(_) => {},
+                .Fence(_) => {},
+                .InitPtr(_) => {},
+                .ScopeDrop(_) => {},
+                .OutInit(_) => {},
+                .Drop(_) => {},
+                _ => { return bad; },
+            }
+        }
+        match (blk.term) {
+            .Return => { has_return = true; },
+            .Call(c) => {
+                if (c.callee_extern == null && c.callee_fn == callee.fn_idx) { return bad; }
+                ncalls += 1;
+            },
+            .CallIndirect(_) => {
+                ncalls += 1;
+                has_indirect = true;
+            },
+            .CallDyn(_) => { return bad; },
+            _ => {},
+        }
+    }
+    if (!has_return) { return bad; }
+    var stack_bytes: u64 = 0;
+    var l = (callee.num_params as usize) + 1;
+    while (l < callee.locals.len()) {
+        let lty = callee.locals[l].ty;
+        if (!callee.locals[l].by_pointer && !kir_type_is_scalar_reg(types, syms, lty)) {
+            let lay = kir_type_layout_v(types, syms, sym_fields, sym_variants, lty);
+            stack_bytes += lay.size;
+        }
+        l += 1;
+    }
+    let ret_sz = kir_type_layout_v(types, syms, sym_fields, sym_variants, callee.locals[0].ty).size;
+    let xblk = kir_xblk_scalars(callee, types, syms, sym_fields, sym_variants);
+    let net_xblk = if (xblk > callee.num_params) xblk - callee.num_params else 0;
+    return InlineSummary{
+        eligible = true,
+        is_inline = is_inline,
+        is_inline_always = is_inline_always,
+        is_noinline = is_noinline,
+        has_panic_or_bounds = has_pb,
+        has_arith = has_arith,
+        has_loop = has_loop,
+        has_indirect_call = has_indirect,
+        has_owned_move_param = has_owned_move_param,
+        nblks = nblks,
+        nstmts = nstmts,
+        ncalls = ncalls,
+        xblk = xblk,
+        net_xblk = net_xblk,
+        stack_bytes = stack_bytes,
+        ret_sz = ret_sz,
+    };
+}
+
+// Unified structural cost-benefit inlining decision derived from target GPR budget,
+// caller stack-frame addressing limit, CFG/call structure, loop nesting,
+// single-call-site zero-duplication, and sret overhead.
+fn callee_inline_eligible(sum: InlineSummary, caller_xblk: u32, caller_stack_bytes: u64, caller_blks: u32, call_cnt: u32, in_loop: bool, gpr_budget: u32) bool {
+    if (!sum.eligible || sum.is_noinline) { return false; }
+    if (sum.is_inline_always) { return true; }
+    // Keep caller stack frames within single-instruction immediate addressing (half of a 4 KiB page)
+    // unless explicitly marked `@inline`. Pure-scalar callees (`stack_bytes == 0`) don't grow the frame.
+    if (!sum.is_inline && (sum.stack_bytes > 2048 || (sum.stack_bytes > 0 && caller_stack_bytes + sum.stack_bytes > 2048))) { return false; }
+    var body_cost: u32 = sum.nstmts + sum.nblks * 2 + sum.ncalls * 8;
+    if (sum.has_loop && sum.ncalls > 0 && !sum.is_inline) { body_cost *= 2; }
+
+    var base_benefit: u32 = 48;
+    if (sum.ncalls == 0) { base_benefit += 24; }
+    if (sum.ret_sz > 16) { base_benefit += 48; }
+    if (sum.net_xblk == 0 && sum.ncalls == 0) { base_benefit += 24; }
+
+    var call_benefit = base_benefit;
+    if (sum.is_inline) { call_benefit *= 3; }
+    // Single-call-site inlining eliminates a call boundary with zero code duplication,
+    // except when merging multi-call callees into an already-large non-loop dispatcher
+    // (which bloats the frame, L1 I-cache, and entry-block init cost for all other arms).
+    if (call_cnt == 1 && (in_loop || sum.ncalls == 0 || caller_blks < 64)) { call_benefit *= 3; }
+    if (in_loop) { call_benefit *= 2; }
+
+    // Leaf callees with zero net cross-block scalars, or truly tiny helpers strictly cheaper
+    // than a call boundary whose own live pressure fits in half the target GPRs
+    // (e.g. `skip_space`, `bytes_eq`, `List.push`), do not bloat caller register pressure
+    // or L1 I-cache across disjoint match arms.
+    let small_low_pressure = (sum.ncalls == 0 && (sum.net_xblk == 0 || (sum.nblks == 1 && !sum.has_loop))) ||
+        (body_cost <= 48 && sum.net_xblk <= (gpr_budget / 2));
+    // Larger callees (including `@inline`) must fit within the target's physical GPR budget
+    // so they don't blow out large loop dispatchers like `Decoder.read_model` (mirrors bootstrap/src/kir_opt.c:1779).
+    if (!small_low_pressure && caller_xblk + sum.net_xblk > gpr_budget) { return false; }
+    if (sum.is_inline) { return true; }
+
+    return body_cost <= call_benefit;
+}
+
+// Prefer a call in an enclosing loop over expanding a non-loop helper
+// inside its callee. Parameter bindings can become cross-block temporaries,
+// so charge the helper's gross pressure, not just its net pressure.
+fn inline_loses_loop_edge(wrapper: InlineSummary, helper: InlineSummary, loop_live: u32, budget: u32) bool {
+    if (helper.is_inline_always || wrapper.is_inline_always || helper.ncalls == 0 || loop_live > budget) { return false; }
+    let pressure = loop_live + wrapper.net_xblk;
+    return pressure <= budget && pressure + helper.xblk > budget;
+}
+
+// Bottom-up (post-order) call-graph traversal so callees inline their own leaf helpers before callers inspect them.
+fn kir_postorder_bodies(kir: KirModule) List[usize] {
+    let nb = kir.bodies.len();
+    var vis = List[bool].with_capacity(nb);
+    var order = List[usize].with_capacity(nb);
+    for (_ in 0..nb) { vis.push(false); }
+    var stk_fn = List[usize].new();
+    var stk_bi = List[usize].new();
+    for (root in 0..nb) {
+        if (vis[root]) { continue; }
+        vis[root] = true;
+        stk_fn.push(root);
+        stk_bi.push(0);
+        while (stk_fn.len() > 0) {
+            let top = stk_fn.len() - 1;
+            let fi = stk_fn[top];
+            var bi = stk_bi[top];
+            var pushed = false;
+            while (bi < kir.bodies[fi].blocks.len()) {
+                let term = kir.bodies[fi].blocks[bi].term;
+                bi += 1;
+                if let (.Call(cl) = term) {
+                    if (cl.callee_extern == null && (cl.callee_fn as usize) < nb && !vis[cl.callee_fn as usize]) {
+                        stk_bi[top] = bi;
+                        vis[cl.callee_fn as usize] = true;
+                        stk_fn.push(cl.callee_fn as usize);
+                        stk_bi.push(0);
+                        pushed = true;
+                        break;
+                    }
+                }
+            }
+            if (!pushed) {
+                _ = stk_fn.pop();
+                _ = stk_bi.pop();
+                order.push(fi);
+            }
+        }
+    }
+    return move order;
+}
+
+// Compute which functions participate in any direct or mutual recursion cycle in the
+// call graph (including FnValue references that may be devirtualized). Uses Kosaraju's
+// SCC algorithm so inlining is guaranteed to operate on a finite DAG without arbitrary caps.
+fn kir_call_graph_cyclic(kir: KirModule, fn_name_to_idx: Map[str, u32]) List[bool] {
+    let nb = kir.bodies.len();
+    var in_cycle = List[bool].with_capacity(nb);
+    var adj = List[List[usize]].with_capacity(nb);
+    var rev = List[List[usize]].with_capacity(nb);
+    for (_ in 0..nb) {
+        in_cycle.push(false);
+        adj.push(List[usize].new());
+        rev.push(List[usize].new());
+    }
+    for (fi in 0..nb) {
+        for (blk in kir.bodies[fi].blocks) {
+            if let (.Call(cl) = blk.term) {
+                if (cl.callee_extern == null && (cl.callee_fn as usize) < nb) {
+                    let ci = cl.callee_fn as usize;
+                    if (ci == fi) {
+                        in_cycle[fi] = true;
+                    } else {
+                        adj[fi].push(ci);
+                        rev[ci].push(fi);
+                    }
+                }
+            }
+            for (st in blk.stmts) {
+                if let (.Assign(a) = st.kind) {
+                    if let (.FnValue(fv) = a.rvalue) {
+                        fn_name_to_idx.with(fv.fn_name) do (c_idx) {
+                            let ci = c_idx as usize;
+                            if (ci < nb) {
+                                if (ci == fi) {
+                                    in_cycle[fi] = true;
+                                } else {
+                                    adj[fi].push(ci);
+                                    rev[ci].push(fi);
+                                }
+                            }
+                        };
+                    }
+                }
+            }
+        }
+    }
+    // Pass 1: iterative DFS post-order on forward graph.
+    var vis = List[bool].with_capacity(nb);
+    var finish = List[usize].with_capacity(nb);
+    for (_ in 0..nb) { vis.push(false); }
+    var stk_n = List[usize].new();
+    var stk_i = List[usize].new();
+    for (root in 0..nb) {
+        if (vis[root]) { continue; }
+        vis[root] = true;
+        stk_n.push(root);
+        stk_i.push(0);
+        while (stk_n.len() > 0) {
+            let top = stk_n.len() - 1;
+            let u = stk_n[top];
+            var ei = stk_i[top];
+            var pushed = false;
+            while (ei < adj[u].len()) {
+                let v = adj[u][ei];
+                ei += 1;
+                if (!vis[v]) {
+                    stk_i[top] = ei;
+                    vis[v] = true;
+                    stk_n.push(v);
+                    stk_i.push(0);
+                    pushed = true;
+                    break;
+                }
+            }
+            if (!pushed) {
+                _ = stk_n.pop();
+                _ = stk_i.pop();
+                finish.push(u);
+            }
+        }
+    }
+    // Pass 2: DFS on reverse graph in reverse finish order to identify SCCs.
+    for (i in 0..nb) { vis[i] = false; }
+    var comp = List[usize].new();
+    var q = List[usize].new();
+    var fi_idx = finish.len();
+    while (fi_idx > 0) {
+        fi_idx -= 1;
+        let root = finish[fi_idx];
+        if (vis[root]) { continue; }
+        vis[root] = true;
+        comp.clear();
+        q.clear();
+        q.push(root);
+        var qi: usize = 0;
+        while (qi < q.len()) {
+            let u = q[qi];
+            qi += 1;
+            comp.push(u);
+            for (v in rev[u]) {
+                if (!vis[v]) {
+                    vis[v] = true;
+                    q.push(v);
+                }
+            }
+        }
+        if (comp.len() > 1) {
+            for (u in comp) { in_cycle[u] = true; }
+        }
+    }
+    return move in_cycle;
+}
+
+fn clone_kir_place(dst: mut KirBody, src: KirBody, p: KirPlace, lmap: []u32, strip_deref: []i8) KirPlace {
+    let was_local = p.base_kind == .Local && (p.base as usize) < lmap.len();
+    let base = if (was_local) lmap[p.base as usize] else p.base;
+    let dmode: i8 = if (was_local && (p.base as usize) < strip_deref.len()) strip_deref[p.base as usize] else 0;
+    let do_strip = dmode == 1 && p.nproj > 0 && src.projs[p.first_proj as usize].kind == .Deref;
+    let do_add = dmode == 2;
+    let start_i: usize = if (do_strip) 1 else 0;
+    let new_nproj: u32 = if (do_strip) p.nproj - 1 else if (do_add) p.nproj + 1 else p.nproj;
+    if (new_nproj == 0) {
+        return KirPlace{ base_kind = p.base_kind, base = base, first_proj = 0, nproj = 0, ty = p.ty };
+    }
+    let first = dst.projs.len() as u32;
+    if (do_add) {
+        dst.projs.push(KirProj{ kind = .Deref, a = 0, b = 0 });
+    }
+    for (i in start_i..(p.nproj as usize)) {
+        var pr = src.projs[(p.first_proj as usize) + i];
+        if (pr.kind == .Index && (pr.a as usize) < lmap.len()) {
+            pr.a = lmap[pr.a as usize];
+        }
+        dst.projs.push(pr);
+    }
+    return KirPlace{ base_kind = p.base_kind, base = base, first_proj = first, nproj = new_nproj, ty = p.ty };
+}
+
+fn clone_kir_op(dst: mut KirBody, src: KirBody, op: KirOperand, lmap: []u32, strip_deref: []i8) KirOperand {
+    return match (op) {
+        .Copy(c) => .Copy{ place = clone_kir_place(mut dst, src, c.place, lmap, strip_deref) },
+        .Move(m) => .Move{ place = clone_kir_place(mut dst, src, m.place, lmap, strip_deref) },
+        .ConstInt(c) => .ConstInt{ val = c.val, ty = c.ty },
+        .ConstBool(b) => .ConstBool{ val = b.val },
+    };
+}
+
+fn clone_kir_args(dst: mut KirBody, src: KirBody, start: u32, len: u32, lmap: []u32, strip_deref: []i8) u32 {
+    let out_v = dst.call_args.len() as u32;
+    for (i in 0..(len as usize)) {
+        let op = clone_kir_op(mut dst, src, src.call_args[(start as usize) + i], lmap, strip_deref);
+        dst.call_args.push(op);
+    }
+    return out_v;
+}
+
+fn clone_kir_enum_tags(dst: mut KirBody, src: KirBody, tags: ?AstRange) ?AstRange {
+    if (tags == null) { return null; }
+    let tr = tags!;
+    let out_v = dst.enum_tags.len() as u32;
+    for (i in 0..(tr.len as usize)) {
+        dst.enum_tags.push(src.enum_tags[(tr.start as usize) + i]);
+    }
+    return AstRange{ start = out_v, len = tr.len };
+}
+
+fn clone_kir_rvalue(dst: mut KirBody, src: KirBody, rv: KirRvalue, lmap: []u32, strip_deref: []i8) KirRvalue {
+    return match (rv) {
+        .StaticAddr(s) => .StaticAddr{ sym = s.sym, task = s.task },
+        .OnceBegin => .OnceBegin,
+        .Update(u) => {
+            let act: AtomicUpdate = match (u.action) {
+                .Exchange(o) => .Exchange(o),
+                .FetchAdd(o) => .FetchAdd(o),
+                .CompareExchange(c) => .CompareExchange{
+                    expected = clone_kir_op(mut dst, src, c.expected, lmap, strip_deref),
+                    orders = c.orders,
+                },
+            };
+            return .Update{
+                address = clone_kir_op(mut dst, src, u.address, lmap, strip_deref),
+                value = clone_kir_op(mut dst, src, u.value, lmap, strip_deref),
+                width = u.width,
+                action = act,
+            };
+        },
+        .OrderedLoad(o) => .OrderedLoad{
+            address = clone_kir_op(mut dst, src, o.address, lmap, strip_deref),
+            mode = o.mode,
+            width = o.width,
+        },
+        .Use(u) => .Use{ op = clone_kir_op(mut dst, src, u.op, lmap, strip_deref) },
+        .Binary(b) => .Binary{
+            op = b.op,
+            lhs = clone_kir_op(mut dst, src, b.lhs, lmap, strip_deref),
+            rhs = clone_kir_op(mut dst, src, b.rhs, lmap, strip_deref),
+            ty = b.ty,
+        },
+        .Unary(u) => .Unary{
+            op = u.op,
+            val = clone_kir_op(mut dst, src, u.val, lmap, strip_deref),
+            ty = u.ty,
+        },
+        .Cast(c) => .Cast{
+            val = clone_kir_op(mut dst, src, c.val, lmap, strip_deref),
+            src = c.src,
+            dst = c.dst,
+            tags = clone_kir_enum_tags(mut dst, src, c.tags),
+        },
+        .Aggregate(ag) => .Aggregate{
+            ty = ag.ty,
+            fields_start = clone_kir_args(mut dst, src, ag.fields_start, ag.fields_len, lmap, strip_deref),
+            fields_len = ag.fields_len,
+        },
+        .Ref(r) => .Ref{
+            place = clone_kir_place(mut dst, src, r.place, lmap, strip_deref),
+            is_mut = r.is_mut,
+        },
+        .StrLit(s) => .StrLit{ raw = s.raw },
+        .CStrLit(s) => .CStrLit{ raw = s.raw },
+        .BStrLit(s) => .BStrLit{ raw = s.raw },
+        .ZeroValue => .ZeroValue,
+        .Len(l) => .Len{ op = clone_kir_op(mut dst, src, l.op, lmap, strip_deref) },
+        .Slice(s) => .Slice{
+            place = clone_kir_place(mut dst, src, s.place, lmap, strip_deref),
+            lo = if (s.lo != null) clone_kir_op(mut dst, src, s.lo!, lmap, strip_deref) else null,
+            hi = if (s.hi != null) clone_kir_op(mut dst, src, s.hi!, lmap, strip_deref) else null,
+            inclusive = s.inclusive,
+        },
+        .OptSome(o) => .OptSome{ val = clone_kir_op(mut dst, src, o.val, lmap, strip_deref), ty = o.ty },
+        .OptNull(o) => .OptNull{ ty = o.ty },
+        .OptIsSome(o) => .OptIsSome{ val = clone_kir_op(mut dst, src, o.val, lmap, strip_deref) },
+        .ErrOk(e) => .ErrOk{
+            val = if (e.val != null) clone_kir_op(mut dst, src, e.val!, lmap, strip_deref) else null,
+            ty = e.ty,
+        },
+        .ErrFail(e) => .ErrFail{
+            err = clone_kir_op(mut dst, src, e.err, lmap, strip_deref),
+            ty = e.ty,
+            prev_trace_src = if (e.prev_trace_src != null) clone_kir_place(mut dst, src, e.prev_trace_src!, lmap, strip_deref) else null,
+        },
+        .ErrIsErr(e) => .ErrIsErr{ val = clone_kir_op(mut dst, src, e.val, lmap, strip_deref) },
+        .Discriminant(d) => .Discriminant{ place = clone_kir_place(mut dst, src, d.place, lmap, strip_deref) },
+        .EnumVariant(ev) => .EnumVariant{
+            ty = ev.ty,
+            variant_idx = ev.variant_idx,
+            tag = ev.tag,
+            fields_start = clone_kir_args(mut dst, src, ev.fields_start, ev.fields_len, lmap, strip_deref),
+            fields_len = ev.fields_len,
+        },
+        .BuiltinCall(bc) => .BuiltinCall{
+            name = bc.name,
+            ty = bc.ty,
+            args_start = clone_kir_args(mut dst, src, bc.args_start, bc.args_len, lmap, strip_deref),
+            args_len = bc.args_len,
+        },
+        .GpuOp(go) => .GpuOp{
+            op = go.op,
+            ty = go.ty,
+            args_start = clone_kir_args(mut dst, src, go.args_start, go.args_len, lmap, strip_deref),
+            args_len = go.args_len,
+        },
+        .FnValue(fv) => .FnValue{
+            fn_name = fv.fn_name,
+            env = if (fv.env != null) clone_kir_op(mut dst, src, fv.env!, lmap, strip_deref) else null,
+            ty = fv.ty,
+        },
+        .FormatStr(fs) => .FormatStr{
+            fmt = clone_kir_op(mut dst, src, fs.fmt, lmap, strip_deref),
+            args_start = clone_kir_args(mut dst, src, fs.args_start, fs.args_len, lmap, strip_deref),
+            args_len = fs.args_len,
+            vt_start = fs.vt_start,
+        },
+        .MakeDyn(md) => .MakeDyn{
+            val = clone_kir_op(mut dst, src, md.val, lmap, strip_deref),
+            vt_name = md.vt_name,
+            ty = md.ty,
+            is_ptr_val = md.is_ptr_val,
+        },
+        .ConstWide(cw) => .ConstWide{ lo = cw.lo, hi = cw.hi, ty = cw.ty },
+        .Spawn(sp) => .Spawn{
+            callee_fn = sp.callee_fn,
+            args_start = clone_kir_args(mut dst, src, sp.args_start, sp.args_len, lmap, strip_deref),
+            args_len = sp.args_len,
+            res_ty = sp.res_ty,
+            task_scope = clone_kir_op(mut dst, src, sp.task_scope, lmap, strip_deref),
+            stack = clone_kir_op(mut dst, src, sp.stack, lmap, strip_deref),
+            pinned = sp.pinned,
+            ty = sp.ty,
+        },
+    };
+}
+
+fn kir_inline_one_call(
+    caller: mut KirBody,
+    bi: usize,
+    callee: KirBody,
+    callee_file_idx: u32,
+    cl_args_start: u32,
+    cl_args_len: u32,
+    cl_dst: KirPlace,
+    cl_next_bb: u32,
+    cl_span: Span,
+    types: TypeStore
+) {
+    let ncal_loc = callee.locals.len();
+    var lmap = List[u32].with_capacity(ncal_loc);
+    var strip_deref = List[i8].with_capacity(ncal_loc);
+    var mapped = List[bool].with_capacity(ncal_loc);
+    for (_ in 0..ncal_loc) { lmap.push(0); strip_deref.push(0); mapped.push(false); }
+    mapped[0] = true;
+
+    // Check if cl_dst is a plain local that does not alias any call argument.
+    var direct_ret = cl_dst.base_kind == .Local && cl_dst.nproj == 0 && cl_dst.ty == callee.ret_ty;
+    if (direct_ret) {
+        for (ai in 0..(cl_args_len as usize)) {
+            if (kir_op_mentions_local(caller, caller.call_args[(cl_args_start as usize) + ai], cl_dst.base)) {
+                direct_ret = false;
+                break;
+            }
+        }
+    }
+
+    if (direct_ret) {
+        lmap[0] = cl_dst.base;
+    } else {
+        let ret_id = caller.locals.len() as u32;
+        var rloc = callee.locals[0];
+        rloc.id = ret_id;
+        rloc.is_param = false;
+        rloc.is_user = false;
+        caller.locals.push(rloc);
+        lmap[0] = ret_id;
+    }
+
+    // Map parameters: alias read-only local arguments directly to avoid aggregate copies;
+    // for `by_pointer` (`mut self` / `mut`) parameters, substitute direct `Ref{ place = local }`
+    // targets (eliminating `addr_taken` stack spills!) or fall back to `InitPtr`.
+    var dead_ref_stmts = List[usize].new();
+    for (pi in 0..(cl_args_len as usize)) {
+        let cal_lid: u32 = if (pi < callee.param_locals.len()) callee.param_locals[pi] else (pi + 1) as u32;
+        mapped[cal_lid as usize] = true;
+        let arg_op = caller.call_args[(cl_args_start as usize) + pi];
+        let is_bp = callee.locals[cal_lid as usize].by_pointer;
+        var aliased = false;
+        if (is_bp) {
+            // Check if arg_op is `Copy/Move(tmp_ptr)` where `tmp_ptr` was just defined in
+            // `caller.blocks[bi]` as `tmp_ptr = Ref{ place = target_local }` (temp pointer).
+            var ptr_lid: u32 = KIR_LOCAL_NONE;
+            match (arg_op) {
+                .Copy(c) => { if (c.place.base_kind == .Local && c.place.nproj == 0) { ptr_lid = c.place.base; } },
+                .Move(m) => { if (m.place.base_kind == .Local && m.place.nproj == 0) { ptr_lid = m.place.base; } },
+                _ => {},
+            }
+            if (ptr_lid != KIR_LOCAL_NONE && (ptr_lid as usize) < caller.locals.len() && !caller.locals[ptr_lid as usize].is_user) {
+                var si = caller.blocks[bi].stmts.len();
+                while (si > 0) {
+                    si -= 1;
+                    if let (.Assign(a) = caller.blocks[bi].stmts[si].kind) {
+                        if (a.dst.base_kind == .Local && a.dst.nproj == 0 && a.dst.base == ptr_lid) {
+                            if let (.Ref(r) = a.rvalue) {
+                                if (r.place.base_kind == .Local && r.place.nproj == 0 &&
+                                    (r.place.base as usize) < caller.locals.len() &&
+                                    !caller.locals[r.place.base as usize].by_pointer &&
+                                    r.place.ty == callee.locals[cal_lid as usize].ty) {
+                                    // Verify `ptr_lid` is ONLY defined at `(bi, si)` and ONLY used as this call arg
+                                    // across the entire caller, and `cal_lid` is ONLY accessed via `.Deref` in callee.
+                                    var caller_bad = false;
+                                    let caller_uses = kir_body_scan_local(caller, ptr_lid, false, mut caller_bad);
+                                    var callee_bad = false;
+                                    _ = kir_body_scan_local(callee, cal_lid, true, mut callee_bad);
+                                    if (!caller_bad && caller_uses == 2 && !callee_bad) {
+                                        lmap[cal_lid as usize] = r.place.base;
+                                        strip_deref[cal_lid as usize] = 1;
+                                        dead_ref_stmts.push(si);
+                                        aliased = true;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if (!kir_callee_writes_local(callee, cal_lid)) {
+            var arg_p = KirPlace.local(0, TY_VOID);
+            var has_arg_p = false;
+            match (arg_op) {
+                .Copy(c) => { arg_p = c.place; has_arg_p = true; },
+                .Move(m) => { arg_p = m.place; has_arg_p = true; },
+                _ => {},
+            }
+            if (has_arg_p && arg_p.base_kind == .Local && arg_p.ty == callee.locals[cal_lid as usize].ty &&
+                (!direct_ret || arg_p.base != cl_dst.base)) {
+                var base_is_ro_slice = false;
+                if ((arg_p.base as usize) < caller.locals.len()) {
+                    let bu = types.underlying(caller.locals[arg_p.base as usize].ty);
+                    if ((bu as usize) < types.items.len() &&
+                        types.items[bu as usize].kind == .Slice &&
+                        (types.items[bu as usize].flags & TYF_MUT) == 0) {
+                        base_is_ro_slice = true;
+                    }
+                }
+                let caller_base_ro = (arg_p.base as usize) < caller.locals.len() && (
+                    base_is_ro_slice ||
+                    (!caller.locals[arg_p.base as usize].is_mut &&
+                     (caller.locals[arg_p.base as usize].by_pointer || !kir_callee_writes_local(caller, arg_p.base)))
+                );
+                if (arg_p.nproj == 0) {
+                    lmap[cal_lid as usize] = arg_p.base;
+                    aliased = true;
+                } else if ((kir_callee_ro_alias_safe(callee, cal_lid) || caller_base_ro) && (arg_p.base as usize) < caller.locals.len()) {
+                    // Zero-copy aliasing for read-only aggregate args passed from `*self` or `(*self).field`
+                    // into pure helpers (e.g. `Graph.contains`, `Slab.contains`), eliminating large stack memcpys.
+                    if (arg_p.nproj == 1 && caller.projs[arg_p.first_proj as usize].kind == .Deref && caller.locals[arg_p.base as usize].by_pointer) {
+                        lmap[cal_lid as usize] = arg_p.base;
+                        strip_deref[cal_lid as usize] = 2;
+                        aliased = true;
+                    } else {
+                        let ptr_tmp = caller.locals.len() as u32;
+                        var pl = callee.locals[cal_lid as usize];
+                        pl.id = ptr_tmp; pl.name = "_ro_ptr"; pl.ty = TY_USIZE;
+                        pl.is_mut = false; pl.is_param = false; pl.is_user = false; pl.by_pointer = false; pl.is_move_param = false;
+                        caller.locals.push(pl);
+                        caller.blocks[bi].stmts.push(KirStmt{
+                            span = cl_span,
+                            kind = .Assign{ dst = KirPlace.local(ptr_tmp, TY_USIZE), rvalue = .Ref{ place = arg_p, is_mut = false } },
+                        });
+                        let alias_id = caller.locals.len() as u32;
+                        var aloc = callee.locals[cal_lid as usize];
+                        aloc.id = alias_id;
+                        aloc.is_param = false;
+                        // Preserve `is_user = true` on borrowed alias so copies out of it retain refcounted fields (str/shared).
+                        aloc.is_user = true;
+                        aloc.by_pointer = true;
+                        caller.locals.push(aloc);
+                        caller.blocks[bi].stmts.push(KirStmt{
+                            span = cl_span,
+                            kind = .InitPtr{ local_id = alias_id, ptr = .Copy{ place = KirPlace.local(ptr_tmp, TY_USIZE) } },
+                        });
+                        lmap[cal_lid as usize] = alias_id;
+                        strip_deref[cal_lid as usize] = 2;
+                        aliased = true;
+                    }
+                }
+            }
+        }
+        if (!aliased) {
+            let new_id = caller.locals.len() as u32;
+            var ploc = callee.locals[cal_lid as usize];
+            ploc.id = new_id;
+            ploc.is_param = false;
+            // Preserve `is_user` on inlined params so copies out of borrowed params retain refcounted values.
+            ploc.is_user = callee.locals[cal_lid as usize].is_user;
+            caller.locals.push(ploc);
+            lmap[cal_lid as usize] = new_id;
+            if (is_bp) {
+                caller.blocks[bi].stmts.push(KirStmt{
+                    span = cl_span,
+                    kind = .InitPtr{ local_id = new_id, ptr = arg_op },
+                });
+            } else {
+                let dst_p = KirPlace.local(new_id, ploc.ty);
+                caller.blocks[bi].stmts.push(KirStmt{
+                    span = cl_span,
+                    kind = .Assign{ dst = dst_p, rvalue = .Use{ op = arg_op } },
+                });
+            }
+        }
+    }
+    if (dead_ref_stmts.len() > 0) {
+        var kept = List[KirStmt].with_capacity(caller.blocks[bi].stmts.len());
+        for (si, st in caller.blocks[bi].stmts) {
+            var is_dead = false;
+            for (di in dead_ref_stmts) { if (di == si) { is_dead = true; break; } }
+            if (!is_dead) { kept.push(st); }
+        }
+        caller.blocks[bi].stmts = move kept;
+    }
+
+    // Clone remaining callee locals (preserve `is_user` so retain/drop balance stays exact).
+    for (li in (1 as usize)..ncal_loc) {
+        if (mapped[li]) { continue; }
+        let new_id = caller.locals.len() as u32;
+        var loc = callee.locals[li];
+        loc.id = new_id;
+        loc.is_param = false;
+        caller.locals.push(loc);
+        lmap[li] = new_id;
+    }
+
+    // Append cloned callee blocks.
+    let bb_base = caller.blocks.len() as u32;
+    let ncal_bb = callee.blocks.len();
+    for (ci in 0..ncal_bb) {
+        caller.blocks.push(KirBlock.new(bb_base + (ci as u32)));
+    }
+
+    for (ci in 0..ncal_bb) {
+        let dst_bi = (bb_base as usize) + ci;
+        for (st in callee.blocks[ci].stmts) {
+            let new_kind: KirStmtKind = match (st.kind) {
+                .Assign(a) => .Assign{
+                    dst = clone_kir_place(mut caller, callee, a.dst, lmap[..], strip_deref[..]),
+                    rvalue = clone_kir_rvalue(mut caller, callee, a.rvalue, lmap[..], strip_deref[..]),
+                },
+                .OrderedStore(os) => .OrderedStore{
+                    address = clone_kir_op(mut caller, callee, os.address, lmap[..], strip_deref[..]),
+                    value = clone_kir_op(mut caller, callee, os.value, lmap[..], strip_deref[..]),
+                    mode = os.mode,
+                    width = os.width,
+                },
+                .Fence(f) => .Fence{ hardware = f.hardware, order = f.order },
+                .CheckBounds(cb) => .CheckBounds{
+                    index = clone_kir_op(mut caller, callee, cb.index, lmap[..], strip_deref[..]),
+                    len = clone_kir_op(mut caller, callee, cb.len, lmap[..], strip_deref[..]),
+                    mod_id = if (cb.mod_id != 0xFFFFFFFF) cb.mod_id else if (callee.mod_id != caller.mod_id) callee.mod_id else 0xFFFFFFFF,
+                    file_idx = if (cb.file_idx != 0xFFFFFFFF) cb.file_idx else if (callee.mod_id != caller.mod_id) callee_file_idx else 0xFFFFFFFF,
+                },
+                .Panic(p) => .Panic{
+                    kind = p.kind,
+                    msg = if (p.msg != null) clone_kir_op(mut caller, callee, p.msg!, lmap[..], strip_deref[..]) else null,
+                    mod_id = if (p.mod_id != 0xFFFFFFFF) p.mod_id else if (callee.mod_id != caller.mod_id) callee.mod_id else 0xFFFFFFFF,
+                    file_idx = if (p.file_idx != 0xFFFFFFFF) p.file_idx else if (callee.mod_id != caller.mod_id) callee_file_idx else 0xFFFFFFFF,
+                },
+                .InitPtr(ip) => .InitPtr{
+                    local_id = if ((ip.local_id as usize) < lmap.len()) lmap[ip.local_id as usize] else ip.local_id,
+                    ptr = clone_kir_op(mut caller, callee, ip.ptr, lmap[..], strip_deref[..]),
+                },
+                .Drop(d) => .Drop{
+                    place = clone_kir_place(mut caller, callee, d.place, lmap[..], strip_deref[..]),
+                    drop_fn = d.drop_fn,
+                },
+                _ => continue,
+            };
+            caller.blocks[dst_bi].stmts.push(KirStmt{ kind = new_kind, span = st.span });
+        }
+
+        var new_term: KirTerm = .Unreachable;
+        match (callee.blocks[ci].term) {
+            .Unreachable => { new_term = .Unreachable; },
+            .Goto(g) => { new_term = .Goto{ target = bb_base + g.target }; },
+            .Branch(b) => {
+                new_term = .Branch{
+                    cond = clone_kir_op(mut caller, callee, b.cond, lmap[..], strip_deref[..]),
+                    true_bb = bb_base + b.true_bb,
+                    false_bb = bb_base + b.false_bb,
+                };
+            },
+            .Call(c) => {
+                new_term = .Call{
+                    callee_fn = c.callee_fn,
+                    callee_extern = c.callee_extern,
+                    args_start = clone_kir_args(mut caller, callee, c.args_start, c.args_len, lmap[..], strip_deref[..]),
+                    args_len = c.args_len,
+                    dst = clone_kir_place(mut caller, callee, c.dst, lmap[..], strip_deref[..]),
+                    next_bb = bb_base + c.next_bb,
+                    span = c.span,
+                    vararg_start = c.vararg_start,
+                };
+            },
+            .CallIndirect(ci) => {
+                new_term = .CallIndirect{
+                    callee = clone_kir_op(mut caller, callee, ci.callee, lmap[..], strip_deref[..]),
+                    is_extern = ci.is_extern,
+                    is_block_fn = ci.is_block_fn,
+                    args_start = clone_kir_args(mut caller, callee, ci.args_start, ci.args_len, lmap[..], strip_deref[..]),
+                    args_len = ci.args_len,
+                    dst = clone_kir_place(mut caller, callee, ci.dst, lmap[..], strip_deref[..]),
+                    next_bb = bb_base + ci.next_bb,
+                    span = ci.span,
+                };
+            },
+            .Return => {
+                if (!direct_ret && callee.ret_ty != TY_VOID && callee.ret_ty != TY_NEVER) {
+                    caller.blocks[dst_bi].stmts.push(KirStmt{
+                        span = cl_span,
+                        kind = .Assign{
+                            dst = cl_dst,
+                            rvalue = .Use{ op = .Move{ place = KirPlace.local(lmap[0], callee.ret_ty) } },
+                        },
+                    });
+                }
+                new_term = .Goto{ target = cl_next_bb };
+            },
+            _ => { new_term = .Unreachable; },
+        }
+        caller.blocks[dst_bi].term = new_term;
+    }
+
+    // Replace the call terminator with a jump to the inlined entry block.
+    caller.blocks[bi].term = .Goto{ target = bb_base };
+}
+
+// Pass A: Full KIR CFG simplification — constant-bool branch folding, empty-Goto
+// threading, linear Goto chain merging, and BFS unreachable-block compaction.
