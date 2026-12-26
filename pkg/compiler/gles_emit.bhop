@@ -852,66 +852,208 @@ fn gles_block(m: mut GlesCtx, kir: KirModule, checked: CheckedProgram, prog: Pro
 fn gles_return(kir: KirModule, b: KirBody, out_v: mut List[u8]) {
     msl_puts(mut out_v, if (kir.types.underlying(b.ret_ty) == TY_VOID) "return;\n" else "return v0;\n");
 }
+// GLSL has no jumps, so blocks are written as `if` and `while (true)`, with `break` and `continue`.
+struct GlesFlow {
+    d: MslDomInfo;
+    order: List[u32]; // the reachable blocks, each before those it leads to but for loops
+    entries: List[u32]; // how many blocks lead to each, not counting the ends of loops
+    left: u32; // how many blocks may still be written: some are written more than once
+}
 
-// Loops and branches as they were written; false if the graph is not made of them.
-fn gles_structured(m: mut GlesCtx, kir: KirModule, checked: CheckedProgram, prog: Program, b: KirBody, bufs: []u32, d: MslDomInfo, first: u32, stop: u32, head: u32, leave: u32, depth: u32, out_v: mut List[u8]) bool {
-    if (depth > 32) { return false; }
-    var cur = first;
-    var steps: u32 = 0;
-    while (cur != stop) {
-        steps += 1;
-        if (steps > 1024) { return false; }
-        if (cur == head) { msl_puts(mut out_v, "continue;\n"); return true; }
-        if (cur == leave) { msl_puts(mut out_v, "break;\n"); return true; }
-        let loops = d.is_header[cur as usize];
-        var until = stop;
-        var inner = head;
-        var outer = leave;
-        if (loops) {
-            outer = d.loop_exit[cur as usize];
-            if (outer == MSL_NO_BB) { return false; }
-            until = outer;
-            inner = cur;
-            msl_puts(mut out_v, "while (true) {\n");
+// Where control may go from within a region: to `stop` by reaching its end, to `head` by `continue`, to `leave` by
+// `break`. `latch` is a short block that only leads on to `head`; it is written before each `continue`.
+struct GlesRegion { stop: u32; head: u32; leave: u32; latch: u32; }
+
+fn gles_flow(b: KirBody) GlesFlow {
+    let n = b.blocks.len();
+    let d = msl_compute_dom_info(b);
+    var vis = List[bool].with_capacity(n);
+    var entries = List[u32].with_capacity(n);
+    for (_ in 0..n) {
+        vis.push(false);
+        entries.push(0);
+    }
+    var post = List[u32].with_capacity(n);
+    msl_dfs_rpo(b, 0, mut vis, mut post);
+    var order = List[u32].with_capacity(n);
+    for (i in 0..post.len()) {
+        let u = post[post.len() - 1 - i];
+        order.push(u);
+        let (ns, s0, s1) = msl_term_succs(b.blocks[u as usize].term);
+        if (ns >= 1 && !msl_dominates(d, s0, u)) { entries[s0 as usize] += 1; }
+        if (ns >= 2 && !msl_dominates(d, s1, u)) { entries[s1 as usize] += 1; }
+    }
+    return GlesFlow{ d = move d, order = move order, entries = move entries, left = 4096 };
+}
+
+// The blocks that `from` lead to, themselves included; what lies behind a wall is not looked at.
+fn gles_reach(b: KirBody, from: []u32, walls: []u32) List[bool] {
+    var seen = List[bool].with_capacity(b.blocks.len());
+    for (_ in 0..b.blocks.len()) { seen.push(false); }
+    var stack = List[u32].new();
+    for (x in from) { stack.push(x); }
+    while (stack.len() > 0) {
+        let u = stack.pop()!;
+        if (seen[u as usize]) { continue; }
+        seen[u as usize] = true;
+        var wall = false;
+        for (w in walls) { wall = wall || w == u; }
+        if (wall) { continue; }
+        let (ns, s0, s1) = msl_term_succs(b.blocks[u as usize].term);
+        if (ns >= 1) { stack.push(s0); }
+        if (ns >= 2) { stack.push(s1); }
+    }
+    return move seen;
+}
+
+// Whether a way from `from` that does not come through `mid` still comes to a block behind it, which would then be
+// written twice.
+fn gles_twice(b: KirBody, by: []bool, mid: u32, walls: []u32) bool {
+    let after = gles_reach(b, [_]u32{ mid } [..], walls);
+    for (x in 0..after.len()) {
+        if (!after[x] || !by[x] || x as u32 == mid) { continue; }
+        var wall = false;
+        for (w in walls) { wall = wall || w == x as u32; }
+        if (!wall) { return true; }
+    }
+    return false;
+}
+
+// The block at which the ways from a branch come together: all of them that do not end by a jump or a return.
+fn gles_merge(f: GlesFlow, b: KirBody, cur: u32, at: GlesRegion) u32 {
+    let (_, s0, s1) = msl_term_succs(b.blocks[cur as usize].term);
+    var found = at.stop;
+    for (m in f.order) {
+        if (f.d.idom[m as usize] != cur || f.entries[m as usize] < 2) { continue; }
+        if (m == cur || m == at.stop || m == at.head || m == at.leave || m == at.latch) { continue; }
+        let by = gles_reach(b, [_]u32{ s0, s1 } [..], [_]u32{ m, at.stop, at.head, at.leave, at.latch } [..]);
+        if (at.stop != MSL_NO_BB && by[at.stop as usize]) { continue; }
+        if (!gles_twice(b, by[..], m, [_]u32{ at.stop, at.head, at.leave, at.latch } [..])) { return m; }
+        if (found == at.stop) { found = m; }
+    }
+    return found;
+}
+
+// The blocks of the loop that begins at `head`.
+fn gles_loop(f: GlesFlow, b: KirBody, head: u32) List[bool] {
+    var inside = List[bool].with_capacity(b.blocks.len());
+    for (_ in 0..b.blocks.len()) { inside.push(false); }
+    inside[head as usize] = true;
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (k in 0..f.order.len()) {
+            let u = f.order[f.order.len() - 1 - k];
+            if (inside[u as usize] || !msl_dominates(f.d, head, u)) { continue; }
+            let (ns, s0, s1) = msl_term_succs(b.blocks[u as usize].term);
+            if ((ns >= 1 && inside[s0 as usize]) || (ns >= 2 && inside[s1 as usize])) {
+                inside[u as usize] = true;
+                changed = true;
+            }
         }
+    }
+    return move inside;
+}
+
+// Where control goes on after a loop; MSL_NO_BB if it never does, null if to several places that no single `break`
+// reaches. What only some ways out come through is written within the loop.
+fn gles_exit(f: GlesFlow, b: KirBody, head: u32, inside: []bool, at: GlesRegion) ?u32 {
+    var out_of = List[u32].new();
+    var first = MSL_NO_BB;
+    for (u in f.order) {
+        if (!inside[u as usize]) { continue; }
+        let (ns, s0, s1) = msl_term_succs(b.blocks[u as usize].term);
+        for (k, s in [_]u32{ s0, s1 }) {
+            if (k as u32 >= ns || inside[s as usize]) { continue; }
+            out_of.push(s);
+            if (u == head) { first = s; }
+        }
+    }
+    if (out_of.len() == 0) { return MSL_NO_BB; }
+    let ends = [_]u32{ at.stop, at.head, at.leave, at.latch };
+    let all = gles_reach(b, out_of[..], ends[..]);
+    var found: ?u32 = null;
+    for (round in 0..2) {
+        for (e in f.order) {
+            if (!all[e as usize] || inside[e as usize] || (round == 0 && e != first)) { continue; }
+            let by = gles_reach(b, out_of[..], [_]u32{ e, at.stop, at.head, at.leave, at.latch } [..]);
+            var past = false;
+            for (w in ends) { past = past || (w != MSL_NO_BB && w != e && by[w as usize]); }
+            if (past) { continue; }
+            if (round == 0 || !gles_twice(b, by[..], e, ends[..])) { return e; }
+            if (found == null) { found = e; }
+        }
+    }
+    return found;
+}
+
+// The short block, if there is one, from which alone the loop begins again.
+fn gles_latch(f: GlesFlow, b: KirBody, head: u32, inside: []bool) u32 {
+    var latch = MSL_NO_BB;
+    for (u in f.order) {
+        if (!inside[u as usize]) { continue; }
+        let (ns, s0, s1) = msl_term_succs(b.blocks[u as usize].term);
+        if ((ns >= 1 && s0 == head) || (ns >= 2 && s1 == head)) {
+            if (latch != MSL_NO_BB) { return MSL_NO_BB; }
+            latch = u;
+        }
+    }
+    if (latch == MSL_NO_BB || latch == head || f.d.is_header[latch as usize] || b.blocks[latch as usize].stmts.len() > 6) { return MSL_NO_BB; }
+    return if (b.blocks[latch as usize].term is .Goto) latch else MSL_NO_BB;
+}
+
+// Writes the blocks from `first` on; false if the graph is not made of loops and branches. entered: `first` is the head of the loop that was just begun.
+fn gles_structured(m: mut GlesCtx, kir: KirModule, checked: CheckedProgram, prog: Program, b: KirBody, bufs: []u32, f: mut GlesFlow, first: u32, at: GlesRegion, entered: bool, out_v: mut List[u8]) bool {
+    var cur = first;
+    var begun = entered;
+    while (true) {
+        if (f.left == 0) { return false; }
+        f.left -= 1;
+        if (!begun) {
+            if (cur == at.stop) { return true; }
+            if (cur == at.head) { msl_puts(mut out_v, "continue;\n"); return true; }
+            if (cur == at.leave) { msl_puts(mut out_v, "break;\n"); return true; }
+            if (cur == at.latch) {
+                if (!gles_block(mut m, kir, checked, prog, b, bufs, cur as usize, mut out_v)) { return false; }
+                msl_puts(mut out_v, "continue;\n");
+                return true;
+            }
+            if (f.d.is_header[cur as usize]) {
+                let inside = gles_loop(f, b, cur);
+                let leave = gles_exit(f, b, cur, inside[..], at) ?? return false;
+                let within = GlesRegion{ stop = MSL_NO_BB, head = cur, leave = leave, latch = gles_latch(f, b, cur, inside[..]) };
+                msl_puts(mut out_v, "while (true) {\n");
+                if (!gles_structured(mut m, kir, checked, prog, b, bufs, mut f, cur, within, true, mut out_v)) { return false; }
+                msl_puts(mut out_v, "}\n");
+                if (leave == MSL_NO_BB) { return true; }
+                cur = leave;
+                continue;
+            }
+        }
+        begun = false;
         if (!gles_block(mut m, kir, checked, prog, b, bufs, cur as usize, mut out_v)) { return false; }
-        var next = MSL_NO_BB;
         match (b.blocks[cur as usize].term) {
-            .Goto(g) => { next = g.target; },
-            .Call(cl) => { next = cl.next_bb; },
+            .Goto(g) => { cur = g.target; },
+            .Call(cl) => { cur = cl.next_bb; },
             .Branch(br) => {
                 let cond = gles_operand(mut m, kir, checked, b, bufs, br.cond) ?? return false;
-                var merge = d.ipdom[cur as usize];
-                if (merge == MSL_NO_BB || (loops && merge == outer)) { merge = until; }
+                let merge = gles_merge(f, b, cur, at);
+                let arm = GlesRegion{ stop = merge, head = at.head, leave = at.leave, latch = at.latch };
                 msl_puts(mut out_v, fmt.str("if ({}) {{\n", cond));
-                if (br.true_bb != merge || (loops && merge == outer)) {
-                    if (br.true_bb == outer && loops) { msl_puts(mut out_v, "break;\n"); }
-                    else if (!gles_structured(mut m, kir, checked, prog, b, bufs, d, br.true_bb, merge, inner, outer, depth + 1, mut out_v)) { return false; }
-                }
+                if (!gles_structured(mut m, kir, checked, prog, b, bufs, mut f, br.true_bb, arm, false, mut out_v)) { return false; }
                 msl_puts(mut out_v, "} else {\n");
-                if (br.false_bb != merge || (loops && merge == outer)) {
-                    if (br.false_bb == outer && loops) { msl_puts(mut out_v, "break;\n"); }
-                    else if (!gles_structured(mut m, kir, checked, prog, b, bufs, d, br.false_bb, merge, inner, outer, depth + 1, mut out_v)) { return false; }
-                }
+                if (!gles_structured(mut m, kir, checked, prog, b, bufs, mut f, br.false_bb, arm, false, mut out_v)) { return false; }
                 msl_puts(mut out_v, "}\n");
-                next = merge;
+                if (merge == MSL_NO_BB) { return true; }
+                cur = merge;
             },
             .Return, .Unreachable => {
                 gles_return(kir, b, mut out_v);
-                if (loops) { msl_puts(mut out_v, "}\n"); }
                 return true;
             },
             _ => return false,
         }
-        if (loops) {
-            if (next != outer && !gles_structured(mut m, kir, checked, prog, b, bufs, d, next, outer, inner, outer, depth + 1, mut out_v)) { return false; }
-            msl_puts(mut out_v, "break;\n}\n");
-            next = outer;
-        }
-        if (next == MSL_NO_BB) { return stop == MSL_NO_BB; }
-        cur = next;
     }
-    return true;
 }
 
 fn gles_body(m: mut GlesCtx, kir: KirModule, checked: CheckedProgram, prog: Program, b: KirBody, bufs: []u32, out_v: mut List[u8]) bool {
@@ -926,14 +1068,14 @@ fn gles_body(m: mut GlesCtx, kir: KirModule, checked: CheckedProgram, prog: Prog
         msl_puts(mut out_v, fmt.str("{}{} v{};\n", if (u == TY_F32 || (kir.types.items[u as usize].kind == .Vector && kir.types.underlying(kir.types.items[u as usize].a) == TY_F32)) "EXACT " else "", t, i));
     }
     if (b.blocks.len() == 0) { return false; }
-    let dom = msl_compute_dom_info(b);
+    var flow = gles_flow(b);
     var tidy = List[u8].new();
-    if (gles_structured(mut m, kir, checked, prog, b, bufs, dom, 0, MSL_NO_BB, MSL_NO_BB, MSL_NO_BB, 0, mut tidy)) {
+    if (gles_structured(mut m, kir, checked, prog, b, bufs, mut flow, 0, GlesRegion{ stop = MSL_NO_BB, head = MSL_NO_BB, leave = MSL_NO_BB, latch = MSL_NO_BB }, false, mut tidy)) {
         msl_put_bytes(mut out_v, tidy[..]);
         return true;
     }
     if (m.reason.byte_len() > 0) { return false; }
-    // A loop with several ways out: from block to block.
+    // No such form was found: from block to block.
     msl_puts(mut out_v, "uint block = 0u;\nwhile (true) { switch (block) {\n");
     for (bi in 0..b.blocks.len()) {
         msl_puts(mut out_v, fmt.str("case {}u: {{\n", bi));

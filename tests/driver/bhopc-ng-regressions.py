@@ -780,6 +780,8 @@ def test_gles_kernels(compiler):
         exe = Path(td) / "gles"
         proc = build(fixture, exe)
         assert proc.returncode == 0, proc.stderr
+        # Loops are written as loops, not as a table of jumps, which GPUs run many times slower.
+        assert b"switch (block)" not in exe.read_bytes()
         proc = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
         if proc.returncode == 77 and os.environ.get("BHOP_REQUIRE_KERNEL_DEVICE") != "gles":
             print("gles kernels compiled, device unavailable")
