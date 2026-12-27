@@ -531,6 +531,237 @@ fn emit_x86_64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: Lir
                 if (!x64_bare) { break; }
             }
         }
+        // Early-exit shrink-wrapping: emit simple frame-free guard + early-return (`once.get.*`)
+        // before the prologue so the hot fast path executes with zero frame/callee-saved overhead.
+        var sw_active = false;
+        var sw_fast_bi: usize = 0;
+        var sw_slow_bi: usize = 0;
+        var sw_guard_vr: u32 = VREG_NONE;
+        var sw_guard_idx: usize = 0;
+        var sw_guard_cs: u8 = REG_SPILLED;
+        let sw_slow_lbl = asmb.new_label();
+        if (!x64_bare && !m.debug_info && (frame_sz > 0 || ra.used_callee_saved.len() > 0) &&
+            f.param_c_abi.len() == 0 && f.ret_c_abi == 0 && hoisted_n == 0 &&
+            f.blocks.len() >= 3 && f.asm_sites.len() == 0 && f.blocks[0].insts.len() <= 8) {
+            if let (.BrCond(bc0) = f.blocks[0].term) {
+                let tb0 = bc0.true_bb as usize;
+                let fb0 = bc0.false_bb as usize;
+                var cand_fast: usize = 0;
+                var cand_slow: usize = 0;
+                var fast_on_true = false;
+                if (tb0 != 0 && fb0 != 0 && tb0 != fb0 && tb0 < f.blocks.len() && fb0 < f.blocks.len()) {
+                    if (f.blocks[tb0].term is .Ret) {
+                        cand_fast = tb0; cand_slow = fb0; fast_on_true = true;
+                    } else if (f.blocks[fb0].term is .Ret) {
+                        cand_fast = fb0; cand_slow = tb0; fast_on_true = false;
+                    }
+                }
+                if (cand_fast != 0) {
+                    var ok = true;
+                    var fast_has_other_pred = false;
+                    for (bi in 0..f.blocks.len()) {
+                        if (!blk_reach[bi]) { continue; }
+                        let e = successors(f.blocks[bi].term);
+                        for (k in 0..e.count) {
+                            if (e.targets[k] == 0) { ok = false; break; }
+                            if (e.targets[k] == cand_fast && bi != 0) { fast_has_other_pred = true; }
+                        }
+                        if (!ok) { break; }
+                    }
+                    var cs_mask_u16: u16 = 0;
+                    for (csr in ra.used_callee_saved) { if (csr < 16) { cs_mask_u16 |= (1 as u16) << csr; } }
+                    var arg_mask_u16: u16 = 0;
+                    let n_arg_regs: usize = if ((f.num_params as usize) < 6) f.num_params as usize else 6;
+                    for (ai in 0..n_arg_regs) { arg_mask_u16 |= (1 as u16) << x64_arg_reg(ai); }
+                    var b0_defs = List[u32].new();
+                    if (ok) {
+                        for (ii0, inst0 in f.blocks[0].insts) {
+                            if (inst0.op == .ConstI64) {
+                                if (inst0.dst != VREG_NONE && (inst0.dst as usize) < ra.preg.len() && ra.preg[inst0.dst as usize] != REG_SPILLED) {
+                                    ok = false; break;
+                                }
+                            } else if (inst0.op == .Copy) {
+                                // Skip dead Copy (e.g. from OnceBegin after jump-threading).
+                                if (inst0.dst != VREG_NONE && (inst0.dst as usize) < ra.preg.len() &&
+                                    (ra.preg[inst0.dst as usize] != REG_SPILLED || ra.spill_slot[inst0.dst as usize] != VREG_NONE)) {
+                                    ok = false; break;
+                                }
+                            } else if (inst0.op == .StaticAddr) {
+                                if (inst0.dst == VREG_NONE || (inst0.dst as usize) >= ra.preg.len()) { ok = false; break; }
+                                let pr = ra.preg[inst0.dst as usize];
+                                if (pr == REG_SPILLED || ra.freg[inst0.dst as usize] != REG_SPILLED) { ok = false; break; }
+                                if ((cs_mask_u16 & ((1 as u16) << pr)) != 0 || (arg_mask_u16 & ((1 as u16) << pr)) != 0) {
+                                    if (sw_guard_vr != VREG_NONE) { ok = false; break; }
+                                    sw_guard_vr = inst0.dst;
+                                    sw_guard_idx = ii0;
+                                    sw_guard_cs = pr;
+                                } else {
+                                    b0_defs.push(inst0.dst);
+                                }
+                            } else if (inst0.op == .OrderedLoad || (inst0.op == .Load && inst0.imm == 0)) {
+                                if (inst0.dst == VREG_NONE || (inst0.dst as usize) >= ra.preg.len()) { ok = false; break; }
+                                let pr = ra.preg[inst0.dst as usize];
+                                if (pr == REG_SPILLED || ra.freg[inst0.dst as usize] != REG_SPILLED ||
+                                    (cs_mask_u16 & ((1 as u16) << pr)) != 0 || (arg_mask_u16 & ((1 as u16) << pr)) != 0) {
+                                    ok = false; break;
+                                }
+                                if (inst0.a != sw_guard_vr) {
+                                    if ((inst0.a as usize) >= ra.preg.len() || ra.preg[inst0.a as usize] == REG_SPILLED ||
+                                        (inst0.a <= f.num_params && inst0.a > 0)) { ok = false; break; }
+                                }
+                                b0_defs.push(inst0.dst);
+                            } else {
+                                ok = false; break;
+                            }
+                        }
+                    }
+                    if (ok) {
+                        for (tv in [_]u32{ bc0.a, bc0.b }) {
+                            if (tv == VREG_NONE || (tv as usize) >= ra.preg.len()) { ok = false; break; }
+                            if (tv <= f.num_params && tv > 0) { ok = false; break; }
+                            let is_c = (tv as usize) < const_val.len() && const_val[tv as usize] != null;
+                            if (!is_c && (ra.preg[tv as usize] == REG_SPILLED || ra.freg[tv as usize] != REG_SPILLED || tv == sw_guard_vr)) {
+                                ok = false; break;
+                            }
+                        }
+                    }
+                    if (ok && b0_defs.len() > 0) {
+                        var tmp_reads = List[u32].new();
+                        for (bi in 1..f.blocks.len()) {
+                            if (bi == cand_fast || !blk_reach[bi]) { continue; }
+                            for (ci in f.blocks[bi].insts) {
+                                ci.inputs(f.call_args[..], mut tmp_reads);
+                                for (rv in tmp_reads) {
+                                    for (dv in b0_defs) { if (rv == dv) { ok = false; break; } }
+                                    if (!ok) { break; }
+                                }
+                                if (!ok) { break; }
+                            }
+                            if (!ok) { break; }
+                            f.blocks[bi].term.inputs(mut tmp_reads);
+                            for (rv in tmp_reads) {
+                                for (dv in b0_defs) { if (rv == dv) { ok = false; break; } }
+                                if (!ok) { break; }
+                            }
+                            if (!ok) { break; }
+                        }
+                    }
+                    if (ok) {
+                        for (fi in f.blocks[cand_fast].insts) {
+                            let is_retain = fi.op == .CallExternal && fi.extra_b == 1 && fi.c_abi_start == VREG_NONE &&
+                                (fi.imm as usize) < f.extern_names.len() && f.extern_names[fi.imm as usize] == "bhop_ref_retain";
+                            if (fi.op != .ConstI64 && fi.op != .Copy && fi.op != .StaticAddr && fi.op != .Load && fi.op != .OrderedLoad && !is_retain) {
+                                ok = false; break;
+                            }
+                            if (fi.op == .Load && (fi.imm < -2147483648 || fi.imm > 2147483647)) { ok = false; break; }
+                            if (lir_op_has_dst(fi.op) && fi.dst != VREG_NONE) {
+                                if ((fi.dst as usize) >= ra.preg.len()) { ok = false; break; }
+                                let pr = ra.preg[fi.dst as usize];
+                                if (ra.freg[fi.dst as usize] != REG_SPILLED) { ok = false; break; }
+                                if (pr == REG_SPILLED && !(fi.op == .ConstI64 && ra.remat_const[fi.dst as usize] != null)) { ok = false; break; }
+                                if (pr != REG_SPILLED && (cs_mask_u16 & ((1 as u16) << pr)) != 0) { ok = false; break; }
+                            }
+                            var tmp_r = List[u32].new();
+                            fi.inputs(f.call_args[..], mut tmp_r);
+                            for (rv in tmp_r) {
+                                if (rv == VREG_NONE || (rv as usize) >= ra.preg.len() || rv == sw_guard_vr) { ok = false; break; }
+                                if (rv <= f.num_params && rv > 0) { ok = false; break; }
+                                if (ra.freg[rv as usize] != REG_SPILLED) { ok = false; break; }
+                                if (ra.preg[rv as usize] == REG_SPILLED && ra.remat_const[rv as usize] == null) { ok = false; break; }
+                            }
+                            if (!ok) { break; }
+                        }
+                        if (ok) {
+                            if let (.Ret(rt) = f.blocks[cand_fast].term) {
+                                if (rt.val != VREG_NONE) {
+                                    if ((rt.val as usize) >= ra.preg.len() || rt.val == sw_guard_vr ||
+                                        (rt.val <= f.num_params && rt.val > 0) || ra.freg[rt.val as usize] != REG_SPILLED ||
+                                        (ra.preg[rt.val as usize] == REG_SPILLED && ra.remat_const[rt.val as usize] == null)) {
+                                        ok = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (ok) {
+                        sw_active = true;
+                        sw_fast_bi = if (fast_has_other_pred) 0 else cand_fast;
+                        sw_slow_bi = cand_slow;
+                        for (ii0, inst0 in f.blocks[0].insts) {
+                            if (inst0.op == .StaticAddr) {
+                                let rd = if (inst0.dst == sw_guard_vr) X_R11 else ra.preg[inst0.dst as usize];
+                                let rex_r: u8 = if (rd >= 8) 4 else 0;
+                                let ref_kind = if (inst0.extra_a == 1) ReferenceKind.Foreign else ReferenceKind.Direct;
+                                asmb.b(0x48 | rex_r); asmb.b(0x8D); asmb.b(0x05 | ((rd & 7) << 3));
+                                asmb.relocs.push(Reloc{ offset = asmb.byte_pos(), kind = .X86Pc32, addend = -4,
+                                    symbol = f.extern_names[inst0.imm as usize], reference = ref_kind, span = inst0.source_span });
+                                asmb.i32_le(0);
+                            } else if (inst0.op == .OrderedLoad || (inst0.op == .Load && inst0.imm == 0)) {
+                                let base = if (inst0.a == sw_guard_vr) X_R11 else ra.preg[inst0.a as usize];
+                                let rd = ra.preg[inst0.dst as usize];
+                                asmb.x64_load_w(rd, base, 0, inst0.width);
+                            }
+                        }
+                        let ra_r = asmb.x64_vreg_in(X_RAX, bc0.a, ra);
+                        let cb: ?i64 = if ((bc0.b as usize) < const_val.len()) const_val[bc0.b as usize] else null;
+                        if (cb != null && cb! == 0 && (bc0.cond == .Eq || bc0.cond == .Ne)) {
+                            asmb.test_rr(ra_r, ra_r);
+                        } else if (cb != null && cb! >= -2147483648 && cb! <= 2147483647) {
+                            asmb.alu_ri32(7, ra_r, cb! as i32);
+                        } else {
+                            let rb_r = asmb.x64_vreg_in(X_R11, bc0.b, ra);
+                            asmb.cmp_rr(ra_r, rb_r);
+                        }
+                        let slow_cond = if (fast_on_true) bc0.cond.invert() else bc0.cond;
+                        asmb.jcc(x64_cc_from_lir(slow_cond), sw_slow_lbl);
+                        for (fi in f.blocks[cand_fast].insts) {
+                            if (fi.op == .ConstI64) {
+                                if (fi.dst != VREG_NONE && ra.preg[fi.dst as usize] != REG_SPILLED) {
+                                    asmb.mov_imm64(ra.preg[fi.dst as usize], i64_bits(fi.imm));
+                                }
+                            } else if (fi.op == .Copy) {
+                                let rd = ra.preg[fi.dst as usize];
+                                let rs = asmb.x64_vreg_in(X_RAX, fi.a, ra);
+                                if (rd != rs) { asmb.mov_rr(rd, rs); }
+                            } else if (fi.op == .StaticAddr) {
+                                let rd = ra.preg[fi.dst as usize];
+                                let rex_r: u8 = if (rd >= 8) 4 else 0;
+                                let ref_kind = if (fi.extra_a == 1) ReferenceKind.Foreign else ReferenceKind.Direct;
+                                asmb.b(0x48 | rex_r); asmb.b(0x8D); asmb.b(0x05 | ((rd & 7) << 3));
+                                asmb.relocs.push(Reloc{ offset = asmb.byte_pos(), kind = .X86Pc32, addend = -4,
+                                    symbol = f.extern_names[fi.imm as usize], reference = ref_kind, span = fi.source_span });
+                                asmb.i32_le(0);
+                            } else if (fi.op == .Load || fi.op == .OrderedLoad) {
+                                let rd = ra.preg[fi.dst as usize];
+                                let base = asmb.x64_vreg_in(X_RAX, fi.a, ra);
+                                asmb.x64_load_w(rd, base, if (fi.op == .Load) fi.imm as i32 else 0, fi.width);
+                                if (fi.op == .Load && fi.signed_load && !(fi.width is .Double)) {
+                                    let bits: u32 = (8 as u32) << (fi.width as u32);
+                                    asmb.x64_normalize_int(rd, bits, true);
+                                }
+                            } else if (fi.op == .CallExternal) {
+                                let pr = asmb.x64_vreg_in(X_RAX, f.call_args[fi.extra_a as usize], ra);
+                                let skip_lbl = asmb.new_label();
+                                asmb.test_rr(pr, pr);
+                                asmb.jcc(XCC_E, skip_lbl);
+                                if (pr >= 8) { asmb.b(0x41); }
+                                asmb.b(0xF6); asmb.x64_mem_disp(0, pr, -16); asmb.b(0x01);
+                                asmb.jcc(XCC_NE, skip_lbl);
+                                asmb.b(0xF0);
+                                asmb.b(x64_rex(true, 0, 0, pr));
+                                asmb.b(0xFF); asmb.x64_mem_disp(0, pr, -32);
+                                asmb.bind(skip_lbl);
+                            }
+                        }
+                        if let (.Ret(rt) = f.blocks[cand_fast].term) {
+                            if (rt.val != VREG_NONE) { asmb.x64_load_vreg(X_RAX, rt.val, ra); }
+                        }
+                        asmb.ret();
+                        asmb.bind(sw_slow_lbl);
+                    }
+                }
+            }
+        }
         if (!x64_bare) {
             asmb.push_reg(X_RBP);
             asmb.mov_rr(X_RBP, X_RSP);
@@ -691,6 +922,16 @@ fn emit_x86_64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: Lir
                 else { asmb.x64_splat_u8(xreg, sr); }
             }
         }
+        if (sw_active && sw_guard_vr != VREG_NONE) {
+            let gi = f.blocks[0].insts[sw_guard_idx];
+            let rd = sw_guard_cs;
+            let rex_r: u8 = if (rd >= 8) 4 else 0;
+            let ref_kind = if (gi.extra_a == 1) ReferenceKind.Foreign else ReferenceKind.Direct;
+            asmb.b(0x48 | rex_r); asmb.b(0x8D); asmb.b(0x05 | ((rd & 7) << 3));
+            asmb.relocs.push(Reloc{ offset = asmb.byte_pos(), kind = .X86Pc32, addend = -4,
+                symbol = f.extern_names[gi.imm as usize], reference = ref_kind, span = gi.source_span });
+            asmb.i32_le(0);
+        }
 
         var b_lbls = List[Label].with_capacity(f.blocks.len());
         var x64_ret_blk_cnt: usize = 0;
@@ -849,11 +1090,21 @@ fn emit_x86_64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: Lir
             is_cold_blk.push(cold);
         }
         var emit_order = List[usize].with_capacity(f.blocks.len());
-        for (bi in 0..f.blocks.len()) {
-            if (!is_cold_blk[bi]) { emit_order.push(bi); }
-        }
-        for (bi in 1..f.blocks.len()) {
-            if (is_cold_blk[bi]) { emit_order.push(bi); }
+        if (sw_active) {
+            emit_order.push(sw_slow_bi);
+            for (bi in 1..f.blocks.len()) {
+                if (bi != sw_fast_bi && bi != sw_slow_bi && !is_cold_blk[bi]) { emit_order.push(bi); }
+            }
+            for (bi in 1..f.blocks.len()) {
+                if (bi != sw_fast_bi && bi != sw_slow_bi && is_cold_blk[bi]) { emit_order.push(bi); }
+            }
+        } else {
+            for (bi in 0..f.blocks.len()) {
+                if (!is_cold_blk[bi]) { emit_order.push(bi); }
+            }
+            for (bi in 1..f.blocks.len()) {
+                if (is_cold_blk[bi]) { emit_order.push(bi); }
+            }
         }
         for (oi in 0..emit_order.len()) {
             let bi = emit_order[oi];
