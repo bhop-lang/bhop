@@ -7836,7 +7836,8 @@ static void debug_names(Cgen *g, const KirBody *b, const char *t, size_t len, co
     }
     ns_free(&sbase);
     for (LocalId l = 1; l < nl; l++)
-        if (nm[l])
+        /* `defined` is a valid local but cannot be a macro or #undef operand. */
+        if (nm[l] && strcmp(nm[l], "defined"))
             emit(g, "#pragma push_macro(\"%s\")\n#undef %s\n", nm[l], nm[l]);
     size_t from = 0;
     for (size_t i = 0; i < len;) {
@@ -7854,7 +7855,7 @@ static void debug_names(Cgen *g, const KirBody *b, const char *t, size_t len, co
     }
     fwrite(t + from, 1, len - from, g->out);
     for (LocalId l = 1; l < nl; l++)
-        if (nm[l])
+        if (nm[l] && strcmp(nm[l], "defined"))
             emit(g, "#pragma pop_macro(\"%s\")\n", nm[l]);
     for (LocalId l = 0; l <= nl; l++)
         free(nm[l]);

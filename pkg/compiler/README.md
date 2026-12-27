@@ -17,6 +17,53 @@
   - `--verify-kir`: verifies KIR structural and stage-boundary invariants at `kir-lower` (`Initial`), `kir-flow` (`FlowElaborated`), and `kir-opt` (`Optimized`). (Richer semantic pass contracts such as call-arity/mode and arithmetic-policy preservation are tracked in `#73`.)
   - `--verify-lir`: verifies LIR structural and analysis-preservation invariants around every LIR optimization pass.
 
+## Memory and sanitizer tests
+
+From the repository root, `make sanitize` rebuilds Stage 3 and checks both the
+compiler and standalone programs in `tests/sanitize`. With a current `make
+compiler` build, iterate without rebuilding:
+
+```sh
+python3 tools/sanitize.py --opt debug --opt 1 --opt 3
+python3 tools/sanitize.py --scope program tests/sanitize/issue-186.bhop
+python3 tools/sanitize.py --mode memcheck --scope compiler tests/sanitize/issue-185.bhop
+python3 tools/sanitize.py --mode c-asan --scope program
+python3 tools/sanitize.py --mode c-tsan --scope compiler
+```
+
+Pass the same options via `make sanitize SANITIZE_ARGS='...'`. Use a host Clang
+with sanitizer runtimes (`CC` selects the executable; on macOS use LLVM Clang
+if Apple Clang rejects `detect_leaks=1`). Memcheck requires Valgrind on Linux.
+
+| Mode | Compiler process | Program process |
+| --- | --- | --- |
+| `asan` (default) | Relink Stage 3 and native runtime with ASan/LSan | Emit a native object with normal Stage 3 and link with the native runtime and ASan/LSan |
+| `memcheck` | Run normal Stage 3 under Memcheck | Run its ordinary executable under Memcheck |
+| `c-asan` | Build `pkg/compiler` with Stage 0 `--backend=c --sanitize` | Same C backend and ASan/UBSan flags on the fixture, **not** native code |
+| `c-tsan` | Stage 0 `--backend=c --sanitize=thread` | Same C backend with TSan/UBSan; use threaded workloads |
+
+Native object emission bypasses Clang. Linking ASan checks intercepted allocator
+operations and leaks, **not** arbitrary native loads/stores, arithmetic or races.
+Use Memcheck for native invalid accesses and uninitialized reads; use the C
+modes for compiler-inserted checks in generated C and the C runtime. A clean C
+control does not establish native correctness. Building the instrumented C
+compiler is expensive; `--scope program` skips it.
+
+Each compiler check emits an object but never runs it. Each program check
+builds independently, so compiler leaks cannot mask program failures. `--opt`
+selects the fixture optimization level (default `debug`), not the compiler's own
+build policy. Supply single-file programs needing no arguments and expecting
+exit zero. Inspect `build/sanitize/<mode>/<index>-<case>-<opt>/*.log` for exact
+commands and diagnostics. Use `--out` for separate runs. Any failing check
+makes the runner exit nonzero; there is no leak allowlist.
+
+At `f240f1cede99`, the three native issue fixtures and Stage 3 itself leak.
+`bound.bhop` is the clean program control for #186; `scope.bhop` exercises
+spawn/join and the C task handle ABI. Linux x86-64 self-host CI gates both
+native controls and the C program checks; scheduled/manual runs also
+archive the non-blocking native survey. As each issue is fixed, add its fixture
+to the native program gate, then make the full survey blocking once clean.
+
 ## Compilation pipeline and phase contracts
 
 ```

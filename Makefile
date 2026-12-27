@@ -38,6 +38,7 @@ make compiler                Build verified Stage-3 self-hosted build/bhopc (def
 make bootstrap               Build the Stage-0 C11 seed compiler (bootstrap/build/bhopc)
 make bhopc-ng                Alias for make compiler
 make test                    Run driver and incremental-build tests
+make sanitize                Check Stage 3 and generated programs (SANITIZE_ARGS=...)
 make test-driver PATTERN=... Run matching driver cases
 make test-build PATTERN=...  Run matching incremental-build scenarios
 make refinement-conformance  Check refinement conformance tests at opt 1 and 3
@@ -80,6 +81,10 @@ compiler: bootstrap
 endif
 
 bhopc-ng: compiler
+
+.PHONY: sanitize
+sanitize: compiler
+	$(PYTHON) tools/sanitize.py $(SANITIZE_ARGS)
 
 test: test-host-bundle test-host-cache test-host-path test-host-process test-host-target test-driver test-build
 
