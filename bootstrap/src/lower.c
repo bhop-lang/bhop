@@ -465,6 +465,7 @@ static void finish_parts(Lower *L)
  * value that is moved, not copied, then leaves its owner: a whole local
  * or temporary. Moving out of anything else is `move-out-of-place`
  * (7.2): a field or element, a borrowed parameter, a pattern binding. */
+static KirPlace consumed_place_impl(Lower *L, NodeId e, KirOperand o, NodeId at, bool require_marker);
 static KirPlace consumed_place(Lower *L, NodeId e, KirOperand o, NodeId at);
 static KirOperand take_part(Lower *L, KirPlace part, NodeId at);
 static KirPlace opt_value(Lower *L, KirPlace v);
@@ -542,7 +543,7 @@ static KirOperand own_impl(Lower *L, NodeId e, KirOperand o, bool require_marker
         KirPlace whole = p;
         whole.nproj--;
         whole.type = type_optional(L->c, p.type);
-        KirPlace v = consumed_place(L, node(L, ux)->a, kir_copy(whole), ux);
+        KirPlace v = consumed_place_impl(L, node(L, ux)->a, kir_copy(whole), ux, require_marker);
         return own(L, ux, take_part(L, opt_value(L, v), ux));
     }
     NodeId nx = e;
@@ -4520,14 +4521,19 @@ static void lower_fail(Lower *L, NodeId s)
  * which uses it by value (7.2): a value that is moved moves into a
  * temporary that owns nothing, and each way the operator goes moves its
  * parts on or destroys them. */
-static KirPlace consumed_place(Lower *L, NodeId e, KirOperand o, NodeId at)
+static KirPlace consumed_place_impl(Lower *L, NodeId e, KirOperand o, NodeId at, bool require_marker)
 {
     if (!tracked(L, o.type))
         return operand_place(L, o, at);
-    o = own(L, e, o);
+    o = own_impl(L, e, o, require_marker);
     LocalId t = temp(L, o.type, at);
     assign(L, kir_place_local(L->b, t), rv_use(L, o), span(L, at));
     return kir_place_local(L->b, t);
+}
+
+static KirPlace consumed_place(Lower *L, NodeId e, KirOperand o, NodeId at)
+{
+    return consumed_place_impl(L, e, o, at, true);
 }
 
 /* A copy of the part `part` of a consumed operand, moved into a result
