@@ -26,7 +26,16 @@ pub struct LirSlotRemat {
 }
 
 /// Register allocation assignment for one `LirFunc`.
+// Where a scalar holds an XMM register, in positions that count two for an instruction, from block_first of its block.
+pub struct XmmSpan {
+    pub reg: u8;
+    pub first: usize;
+    pub last: usize;
+}
+
 pub struct RegAllocResult {
+    pub xmm_spans: List[XmmSpan];
+    pub block_first: List[usize];
     pub freg: List[u8]; // scalar FP registers, or REG_SPILLED for ordinary allocation
     pub preg: List[u8]; // preg[vreg] = physical reg number, or REG_SPILLED
     pub spill_slot: List[u32]; // spill_slot[vreg] = compacted 8-byte slot index, or VREG_NONE if unused
@@ -74,7 +83,7 @@ pub fn allocate_regs(
     caller_saved: []u8,
     unique_regs_only: bool
 ) RegAllocResult {
-    return allocate_regs_with_fp(f, callee_saved, caller_saved, unique_regs_only, false, false);
+    return allocate_regs_with_fp(f, callee_saved, caller_saved, unique_regs_only, false, false, [_]u8{}[..]);
 }
 
 // These calls consume all inputs before producing the result. No hidden
@@ -84,9 +93,53 @@ fn direct_gpr_call(inst: LirInst) bool {
         inst.fp_arg_mask == 0 && inst.fp_arg_f32_mask == 0 && !inst.fp_ret && !inst.fp_ret_f32 && inst.vararg_start == 255;
 }
 
+// The scalar floating-point values that XMM registers may hold on x86-64: those that floating-point instructions
+// produce or read, unless they are parameters or anything else defines them. dc counts the definitions.
+fn xmm_candidates(f: LirFunc, dc: []u8, max_p: usize) List[bool] {
+    let nv = f.num_vregs as usize;
+    var held = List[bool].with_capacity(nv);
+    var wanted = List[bool].with_capacity(nv);
+    for (v in 0..nv) { held.push(v >= max_p && dc[v] != 0); wanted.push(false); }
+    for (blk in f.blocks) {
+        for (inst in blk.insts) {
+            let is_sqrt = inst.op == .CallExternal && (inst.imm as usize) < f.extern_names.len() && f.extern_names[inst.imm as usize] == "sqrt";
+            let is_fp = inst.op == .FAdd || inst.op == .FSub || inst.op == .FMul || inst.op == .FDiv || inst.op.is_fp_unary() ||
+                inst.op == .FExt || inst.op == .FTrunc || is_sqrt;
+            let from_int = inst.op == .IToF || inst.op == .UToF;
+            if ((inst.dst as usize) < nv) {
+                let d = inst.dst as usize;
+                let is_load = inst.op == .Load && !inst.signed_load && (inst.width == .Word || inst.width == .Double);
+                // A lone constant is made anew where it is used.
+                let is_const = inst.op == .ConstI64 && dc[d] > 1;
+                if (is_fp || from_int) { wanted[d] = true; }
+                else if (!is_load && !is_const && inst.op != .Copy) { held[d] = false; }
+            }
+            if (is_sqrt) {
+                let a = f.call_args[inst.extra_a as usize] as usize;
+                if (a < nv) { wanted[a] = true; }
+            } else if (is_fp || inst.op == .FCmp || inst.op == .FToI || inst.op == .FToU) {
+                if ((inst.a as usize) < nv) { wanted[inst.a as usize] = true; }
+                if ((inst.b as usize) < nv && (inst.op.is_fp_binary() || inst.op == .FCmp)) { wanted[inst.b as usize] = true; }
+            }
+        }
+    }
+    // What is copied to or from such a value is one.
+    for (_ in 0..3) {
+        for (blk in f.blocks) {
+            for (inst in blk.insts) {
+                if (inst.op != .Copy || (inst.dst as usize) >= nv || (inst.a as usize) >= nv) { continue; }
+                if (wanted[inst.dst as usize]) { wanted[inst.a as usize] = true; }
+                else if (wanted[inst.a as usize]) { wanted[inst.dst as usize] = true; }
+            }
+        }
+    }
+    for (v in 0..nv) { held[v] = held[v] && wanted[v]; }
+    return move held;
+}
+
 fn allocate_regs_with_fp(
     f: LirFunc, callee_saved: []u8, caller_saved: []u8, unique_regs_only: bool,
-    arm64: bool, scalar_fp: bool
+    arm64: bool, scalar_fp: bool, xmm_pool: []u8
 ) RegAllocResult {
     let nv = f.num_vregs as usize;
     var freg = List[u8].with_capacity(nv);
@@ -153,6 +206,7 @@ fn allocate_regs_with_fp(
             }
         }
         return RegAllocResult{
+            xmm_spans = List[XmmSpan].new(), block_first = List[usize].new(),
             freg = move freg,
             preg = move preg,
             spill_slot = move sslot,
@@ -919,6 +973,7 @@ fn allocate_regs_with_fp(
                 }
             }
         }
+        if (xmm_pool.len() != 0) { fp_candidate = xmm_candidates(f, dc[..], max_p); }
         // Propagate single-def ConstI64 through single-def Copy (e.g., in
         // functions with inline asm where copy propagation is skipped) so
         // constant shifts and immediate operands still fold cleanly.
@@ -1177,10 +1232,22 @@ fn allocate_regs_with_fp(
     // AArch64: first try the caller-saved bank, then D8..D15 (preserved
     // across calls). Fall back to the regular GPR/spill path if full.
     var fp_end = [32]usize{};
+    var xmm_spans = List[XmmSpan].new();
     for (ii in 0..intervals.len()) {
         let cur = intervals[ii];
         let v = cur.vreg as usize;
-        if (fp_candidate[v]) {
+        if (xmm_pool.len() != 0 && fp_candidate[v] && !cur.crosses_call && remat_const[v] == null) {
+            // No XMM register survives a call.
+            for (r in xmm_pool) {
+                if (fp_end[r as usize] <= cur.start) {
+                    freg[v] = r;
+                    fp_end[r as usize] = cur.end + 1;
+                    xmm_spans.push(XmmSpan{ reg = r, first = cur.start, last = cur.end });
+                    break;
+                }
+            }
+            if (freg[v] != REG_SPILLED) { continue; }
+        } else if (arm64 && fp_candidate[v]) {
             let saved: usize = if (fp_arg_regs_free) 21 else 16;
             let first: usize = if (cur.crosses_call) saved else 0;
             for (i in first..(saved + 8)) {
@@ -1369,6 +1436,7 @@ fn allocate_regs_with_fp(
     }
 
     return RegAllocResult{
+        xmm_spans = move xmm_spans, block_first = move blk_start,
         freg = move freg,
         preg = move preg,
         spill_slot = move spill_slot,
