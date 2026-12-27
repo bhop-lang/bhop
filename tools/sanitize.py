@@ -34,7 +34,7 @@ def run(label, commands, log, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mode', choices=['asan', 'memcheck', 'c-asan', 'c-tsan'], default='asan')
+    parser.add_argument('--mode', choices=['leak', 'asan', 'memcheck', 'c-asan', 'c-tsan'], default='leak')
     parser.add_argument('--scope', choices=['compiler', 'program', 'both'], default='both')
     parser.add_argument('--compiler', default='build/bhopc', help='normal native compiler for program builds and Memcheck')
     parser.add_argument('--opt', action='append', choices=['debug', '1', '2', '3'], help='repeatable; default debug')
@@ -52,7 +52,9 @@ def main():
             parser.error('Memcheck requires valgrind on PATH')
     else:
         env['CC'] = cc
-        if args.mode != 'c-tsan':
+        if args.mode == 'leak':
+            env['LSAN_OPTIONS'] = env.get('LSAN_OPTIONS', '') + ':detect_leaks=1:exitcode=23'
+        elif args.mode != 'c-tsan':
             env['ASAN_OPTIONS'] = env.get('ASAN_OPTIONS', '') + ':detect_leaks=1:halt_on_error=1'
         else:
             env['TSAN_OPTIONS'] = env.get('TSAN_OPTIONS', '') + ':halt_on_error=1'
@@ -61,7 +63,8 @@ def main():
     prefix = MEMCHECK if args.mode == 'memcheck' else []
     c_backend = args.mode.startswith('c-')
     c_build = [SEED, 'build', '--backend=c', '--sanitize=thread' if args.mode == 'c-tsan' else '--sanitize']
-    link = [cc, '-fsanitize=address', '-g']
+    sanitizer = 'leak' if args.mode == 'leak' else 'address'
+    link = [cc, '-fsanitize=' + sanitizer, '-g']
     libs = ['-lm', '-pthread']
     checked = args.compiler
     if args.scope != 'program' and not prefix:
@@ -94,10 +97,11 @@ def main():
             obj = case / 'program.o'
             if c_backend:
                 commands = [[*c_build, level, '-o', exe, src]]
-            elif prefix:
-                commands = [[args.compiler, 'build', level, '-o', exe, src]]
+            elif args.mode in ('leak', 'memcheck'):
+                flag = '--sanitize=leak' if args.mode == 'leak' else '-g'
+                commands = [[args.compiler, 'build', level, flag, '-o', exe, src]]
             else:
-                commands = [[args.compiler, 'build', level, '--emit-obj', obj, src],
+                commands = [[args.compiler, 'build', level, '-g', '--emit-obj', obj, src],
                             [*link, '-o', exe, obj, 'build/runtime/libbhop_rt.a', *libs]]
             commands.append([*prefix, exe])
             failures += not run('program ' + label, commands, case / 'program.log', env)

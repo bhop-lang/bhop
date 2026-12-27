@@ -19,9 +19,28 @@
 
 ## Memory and sanitizer tests
 
-From the repository root, `make sanitize` rebuilds Stage 3 and checks both the
-compiler and standalone programs in `tests/sanitize`. With a current `make
-compiler` build, iterate without rebuilding:
+Use `--sanitize=leak` on `build`, `run` or `test` to link standalone
+LeakSanitizer through the host C compiler. It requires a hosted executable for
+this machine, not `--emit-obj`, cross compilation or a freestanding target.
+Set `CC` to a compiler with `-fsanitize=leak` support (on macOS, use upstream
+LLVM Clang rather than Apple Clang). `LSAN_OPTIONS` controls the external
+runtime. A leak normally causes a nonzero exit; `run` propagates that status.
+
+```sh
+CC=clang build/bhopc run --opt=3 --sanitize=leak tests/sanitize/bound.bhop
+CC=clang build/bhopc test --sanitize=leak pkg/compiler
+build/bhopc build -g --opt=3 -o build/probe tests/sanitize/bound.bhop
+valgrind --leak-check=full --error-exitcode=99 build/probe
+```
+
+`-g` emits DWARF without changing the optimization policy. `--sanitize=leak`
+implies `-g`. Debug builds keep native frame pointers and emit ELF call-frame
+records for external stack walkers. Inlined calls may not have separate frames.
+Use `make compiler STAGE_DEBUG=-g` for symbols in the compiler and runtime too.
+
+From the repository root, `make sanitize` rebuilds Stage 3 with those symbols
+and checks both the compiler and standalone programs in `tests/sanitize`.
+With a current compiler build, iterate without rebuilding:
 
 ```sh
 python3 tools/sanitize.py --opt debug --opt 1 --opt 3
@@ -37,7 +56,8 @@ if Apple Clang rejects `detect_leaks=1`). Memcheck requires Valgrind on Linux.
 
 | Mode | Compiler process | Program process |
 | --- | --- | --- |
-| `asan` (default) | Relink Stage 3 and native runtime with ASan/LSan | Emit a native object with normal Stage 3 and link with the native runtime and ASan/LSan |
+| `leak` (default) | Relink Stage 3 and native runtime with standalone LSan | Use the native driver's `--sanitize=leak` |
+| `asan` | Relink Stage 3 and native runtime with ASan/LSan | Emit a native object with normal Stage 3 and link with the native runtime and ASan/LSan |
 | `memcheck` | Run normal Stage 3 under Memcheck | Run its ordinary executable under Memcheck |
 | `c-asan` | Build `pkg/compiler` with Stage 0 `--backend=c --sanitize` | Same C backend and ASan/UBSan flags on the fixture, **not** native code |
 | `c-tsan` | Stage 0 `--backend=c --sanitize=thread` | Same C backend with TSan/UBSan; use threaded workloads |
