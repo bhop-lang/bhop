@@ -742,7 +742,7 @@ const HAS_WIDE_LITTLE_ENDIAN = true;
 Inside the condition only, `target` is a compiler-provided namespace, available
 before imports and unaffected by user bindings. Its facts match `std/target` (10.7):
 `OS` has cases `.Linux`, `.Macos`, `.Windows`, `.Freebsd`; `ARCH` has `.X86_64`,
-`.Aarch64`, `.Riscv64`; `ENDIAN` has `.Little`, `.Big`; and `POINTER_BITS` is `u32`.
+`.Aarch64`, `.Riscv64`, `.Wasm64`; `ENDIAN` has `.Little`, `.Big`; and `POINTER_BITS` is `u32`.
 Facts describe the compilation target, not the host running the compiler. Existing
 platform-suffixed file selection still applies before declarations are considered.
 
