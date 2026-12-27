@@ -259,3 +259,31 @@ C-ABI symbols are:
 - Standard freestanding memory routines when referenced: `memcpy`, `memmove`, `memset`, `memcmp`
 - Optional allocator hooks if custom heap integration is provided: `bhop_alloc`, `bhop_realloc`, `bhop_free`
 
+## WebAssembly
+
+`--target=wasm64-web` builds a complete 64-bit WebAssembly module. The compiler
+links it itself and needs no other tools:
+
+```sh
+bhopc build --target=wasm64-web --opt=3 app.bhop -o app.wasm
+```
+
+[`web/bhop.mjs`](../web/bhop.mjs) runs the module on a page; see
+[`web/README.md`](../web/README.md). `node web/run-node.mjs app.wasm` runs it
+from a terminal with the real files and streams.
+
+- **Entry points**: `main`, and every `@export("name")` function of the root
+  package, which JavaScript calls as `program.exports.name`. A package with an
+  `@export` needs no `main`. An `extern fn` that the runtime does not provide is
+  imported from JavaScript.
+- **Conditional compilation**: `target.ARCH` is `.Wasm64` and files ending in
+  `_wasm64.bhop` are selected. `target.OS` is `.Linux`, whose C interface the
+  JavaScript host implements.
+- **Tasks** take turns on one thread. A task gives way when it waits or sleeps.
+  This needs JavaScript Promise Integration. Without it a spawned task runs to
+  its end at once, and waiting for another task is an error.
+- **Call depth**: the main stack holds 64 MiB of data and a task's 1 MiB, unless
+  `spawn (stack = ...)` asks for more. The engine also limits calls, to about
+  1 MB of its own stack in Chrome.
+- **Not available**: processes, sockets, C sources in a package, and inline
+  assembly.
