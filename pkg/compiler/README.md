@@ -80,8 +80,16 @@ makes the runner exit nonzero; there is no leak allowlist.
 Linux x86-64 self-host CI gates all program fixtures, including #185–187,
 under native LSan, native Memcheck and C ASan. `bound.bhop` is the control
 for #186; `scope.bhop` exercises spawn/join and the C task handle ABI.
-Stage 3 itself still leaks. Scheduled/manual runs archive separate non-blocking
-compiler-process surveys until those leaks are fixed.
+Stage 3 LSan checks also gate the fixtures, benchmark packages and selected
+positive conformance cases, plus self-compilation. Run the latter two locally:
+
+```sh
+python3 tools/sanitize.py --scope compiler --workloads --opt debug --opt 3
+python3 tools/sanitize.py --scope compiler --opt 3 pkg/compiler/cmd/bhopc-ng
+```
+
+Compiler scope accepts package directories and never runs the generated code.
+The scheduled/manual compiler Memcheck survey remains non-blocking.
 
 ## Compilation pipeline and phase contracts
 

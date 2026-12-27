@@ -39,11 +39,24 @@ def main():
     parser.add_argument('--compiler', default='build/bhopc', help='normal native compiler for program builds and Memcheck')
     parser.add_argument('--opt', action='append', choices=['debug', '1', '2', '3'], help='repeatable; default debug')
     parser.add_argument('--out', type=Path, default=Path('build/sanitize'))
-    parser.add_argument('sources', nargs='*', type=Path, help='standalone zero-exit programs (default tests/sanitize/*.bhop)')
+    parser.add_argument('--workloads', action='store_true', help='compile benchmark packages and selected positive conformance cases (compiler scope only)')
+    parser.add_argument('sources', nargs='*', type=Path, help='source files or compiler-only package directories (default tests/sanitize/*.bhop)')
     args = parser.parse_args()
-    sources = args.sources or sorted(Path('tests/sanitize').glob('*.bhop'))
-    if not sources or not all(path.is_file() for path in sources):
-        parser.error('expected one or more existing source files')
+    if args.workloads:
+        if args.scope != 'compiler' or args.sources:
+            parser.error('--workloads requires --scope compiler and no explicit sources')
+        # Compile packages, not isolated main files: JSON needs its derived implementations.
+        sources = sorted(p.parent for p in Path('tools/bench').glob('*/main.bhop'))
+        sources.extend(Path('tests/conformance') / (case + '.bhop') for case in (
+            '02-lexical/byte-literal-escapes', '06-statements/for-packed-array-field-copy',
+            '07-ownership/lexical-slice-borrow', '08-generics/builtin-methods-conformance',
+            '09-errors/catch-diverging-move-flow', '11-concurrency/cancel-propagates-question',
+            'std/box-drops-once', 'std/str-split-list', 'std/json-string-prefix-boundary',
+        ))
+    else:
+        sources = args.sources or sorted(Path('tests/sanitize').glob('*.bhop'))
+    if not sources or not all(path.is_file() or (args.scope == 'compiler' and path.is_dir()) for path in sources):
+        parser.error('expected source files or, for compiler scope, package directories')
 
     env = os.environ.copy()
     cc = env.get('CC', 'clang')
