@@ -77,12 +77,11 @@ exit zero. Inspect `build/sanitize/<mode>/<index>-<case>-<opt>/*.log` for exact
 commands and diagnostics. Use `--out` for separate runs. Any failing check
 makes the runner exit nonzero; there is no leak allowlist.
 
-At `f240f1cede99`, the three native issue fixtures and Stage 3 itself leak.
-`bound.bhop` is the clean program control for #186; `scope.bhop` exercises
-spawn/join and the C task handle ABI. Linux x86-64 self-host CI gates both
-native controls and the C program checks; scheduled/manual runs also
-archive the non-blocking native survey. As each issue is fixed, add its fixture
-to the native program gate, then make the full survey blocking once clean.
+Linux x86-64 self-host CI gates all program fixtures, including #185–187,
+under native LSan, native Memcheck and C ASan. `bound.bhop` is the control
+for #186; `scope.bhop` exercises spawn/join and the C task handle ABI.
+Stage 3 itself still leaks. Scheduled/manual runs archive separate non-blocking
+compiler-process surveys until those leaks are fixed.
 
 ## Compilation pipeline and phase contracts
 
