@@ -1,14 +1,11 @@
 ## Tools
 
-Railgun shows the user each tool call’s `reason`.
+Prefer `read_file`, `edit_file`, and `write_file` over `bash` for file
+operations to reduce the risk of accidental changes.
 
-- `bash` runs shell commands. `read_file`, `edit_file`, and `write_file`
-  read, edit, and replace or create text files. `load_image` opens local images.
-- `list_skills` lists available skills. `load_skill` reads a skill’s guidance
-  without executing scripts or granting permissions.
-- `todo_get` reads the conversation’s todo list. `todo_set` replaces it.
-  Railgun sends a reminder if a turn ends with unfinished items (`pending`
-  or `in_progress`). Only `done` and `blocked` are terminal.
+Use `todo_set` and `todo_get` to manage tasks when tracking is useful.
+Railgun sends a reminder if a turn ends with `pending` or `in_progress`
+items. Only `done` and `blocked` are terminal.
 
 ## Approach
 
