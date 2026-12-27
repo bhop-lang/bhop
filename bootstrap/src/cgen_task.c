@@ -431,15 +431,16 @@ bool emit_task_runtime(Cgen *g, const KirStmt *st)
     }
     if (!strcmp(fn, "bhop_task_scope_begin")) {
         const KirOperand *t = op_at(g, st->first_op, 2), *d = op_at(g, st->first_op, 3);
-        emit(g, "    bhop_task_scope_begin(&(");
-        emit_operand(g, op_at(g, st->first_op, 0));
-        emit(g, ")->f_%s, ", field_name(g, c->prog->scope_decl, 0));
+        /* Scope.rt and uintptr_t can have distinct C types on Darwin. */
+        emit(g, "    { uintptr_t bhop_handle; bhop_task_scope_begin(&bhop_handle, ");
         emit_operand(g, op_at(g, st->first_op, 1));
         emit(g, ", (int64_t)(");
         emit_operand(g, t);
         emit(g, ")%s, (int64_t)(", type_kind(c, repr(g, t->type)) == TY_STRUCT ? ".f_ns" : "");
         emit_operand(g, d);
-        emit(g, ")%s);\n", type_kind(c, repr(g, d->type)) == TY_STRUCT ? ".f_ns" : "");
+        emit(g, ")%s); (", type_kind(c, repr(g, d->type)) == TY_STRUCT ? ".f_ns" : "");
+        emit_operand(g, op_at(g, st->first_op, 0));
+        emit(g, ")->f_%s = bhop_handle; }\n", field_name(g, c->prog->scope_decl, 0));
         return true;
     }
     if (!strcmp(fn, "bhop_task_scope_end")) {

@@ -62,6 +62,10 @@ int draw(const char *vertex, const char *fragment, int wide, int high, uint8_t *
     FIND(gl, void, ReadBuffer, (unsigned), "glReadBuffer");
     FIND(gl, void, UniformMatrix, (int, int, unsigned char, const float *), "glUniformMatrix4fv");
     FIND(gl, void, ReadPixels, (int, int, int, int, unsigned, unsigned, void *), "glReadPixels");
+    FIND(gl, void, TexStorageSamples, (unsigned, int, unsigned, int, int, unsigned char), "glTexStorage2DMultisample");
+    FIND(gl, void, SampleMask, (unsigned, unsigned), "glSampleMaski");
+    FIND(gl, void, Enable, (unsigned), "glEnable");
+    FIND(gl, void, Disable, (unsigned), "glDisable");
 #undef FIND
     static void *context;
     if (!context) {
@@ -116,6 +120,39 @@ int draw(const char *vertex, const char *fragment, int wide, int high, uint8_t *
         TexParameter(kinds[i], 0x8072, 0x2901);
         if (i == 3) { TexParameter(TEXTURE, 0x884C, 0x884E); TexParameter(TEXTURE, 0x884D, 0x0203); } /* compare, <= */
         Uniform1i(Uniform(program, names[i]), i);
+    }
+    if (Uniform(program, "u_many") >= 0) { /* each of four samples gets its own picture, through the sample mask */
+        const char *texts[2] = {
+            "#version 310 es\nvoid main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }\n",
+            "#version 310 es\nprecision highp float;\nuniform float u_k;\nlayout(location = 0) out vec4 o;\n"
+            "void main() { o = vec4(floor(gl_FragCoord.xy) / vec2(8.0, 4.0), u_k / 4.0, 1.0 - u_k / 8.0); }\n" };
+        unsigned fill = CreateProgram(), many, into, none;
+        for (int i = 0; i < 2; i++) {
+            unsigned shader = CreateShader(i ? FRAGMENT : VERTEX);
+            ShaderSource(shader, 1, &texts[i], NULL);
+            CompileShader(shader);
+            AttachShader(fill, shader);
+        }
+        LinkProgram(fill);
+        GetProgramiv(fill, LINKED, &fine);
+        if (!fine) return 3;
+        ActiveTexture(0x84C5);
+        GenTextures(1, &many);
+        BindTexture(0x9100, many); /* TEXTURE_2D_MULTISAMPLE */
+        TexStorageSamples(0x9100, 4, RGBA8, 8, 4, 1);
+        GenFramebuffers(1, &into);
+        BindFramebuffer(FRAMEBUFFER, into);
+        FramebufferTexture(FRAMEBUFFER, COLOUR, 0x9100, many, 0);
+        if (CheckFramebuffer(FRAMEBUFFER) != WHOLE) return 4;
+        GenVertexArrays(1, &none);
+        BindVertexArray(none);
+        Viewport(0, 0, 8, 4);
+        UseProgram(fill);
+        Enable(0x8E51); /* SAMPLE_MASK */
+        for (int k = 0; k < 4; k++) { SampleMask(0, 1u << k); Uniform1f(Uniform(fill, "u_k"), (float)k); DrawArrays(TRIANGLES, 0, 3); }
+        Disable(0x8E51);
+        UseProgram(program);
+        Uniform1i(Uniform(program, "u_many"), 5);
     }
     ActiveTexture(0x84C4);
     GenTextures(1, &picture);

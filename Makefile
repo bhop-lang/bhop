@@ -38,6 +38,7 @@ make compiler                Build verified Stage-3 self-hosted build/bhopc (def
 make bootstrap               Build the Stage-0 C11 seed compiler (bootstrap/build/bhopc)
 make bhopc-ng                Alias for make compiler
 make test                    Run driver and incremental-build tests
+make sanitize                Check Stage 3 and generated programs (SANITIZE_ARGS=...)
 make test-driver PATTERN=... Run matching driver cases
 make test-build PATTERN=...  Run matching incremental-build scenarios
 make refinement-conformance  Check refinement conformance tests at opt 1 and 3
@@ -64,15 +65,15 @@ else
 compiler: bootstrap
 	mkdir -p build/runtime
 	$(HOST_BUILD)/bhopc$(EXE) build --backend=c --opt=2 --no-debug -o build/bhopc-s1$(EXE) pkg/compiler/cmd/bhopc-ng
-	./build/bhopc-s1$(EXE) build --freestanding --allow-simd --opt=3 --emit-obj build/runtime/bhop_rt_native.o lib/runtime
+	./build/bhopc-s1$(EXE) build $(STAGE_DEBUG) --freestanding --allow-simd --opt=3 --emit-obj build/runtime/bhop_rt_native.o lib/runtime
 	rm -f build/runtime/libbhop_rt.a
 	ar rcs build/runtime/libbhop_rt.a build/runtime/bhop_rt_native.o $(HOST_BUILD)/runtime/bundle_stub.o $(HOST_BUILD)/runtime/version_stub.o
 	cd bootstrap && ./build/gen/embed_bundle$(EXE) --binary ../build/bundle.bin ../build/bundle.d ../build/runtime/libbhop_rt.a ../COPYRIGHT ../LICENSE ../CONTRIBUTORS ../LICENSE-MIT ../LICENSE-APACHE runtime/LICENSE-EXCEPTION runtime/LICENSE-UNICODE ../pkg/quant/LICENSE-GGML
 	cp bootstrap/tools/bundle_access.bhop.in build/bundle_access.bhop
 	./build/bhopc-s1$(EXE) build --lib --freestanding --opt=3 --emit-obj build/embedded_bundle.o build/bundle_access.bhop
-	./build/bhopc-s1$(EXE) build --opt=3 --emit-obj build/stage2.o pkg/compiler/cmd/bhopc-ng
+	./build/bhopc-s1$(EXE) build $(STAGE_DEBUG) --opt=3 --emit-obj build/stage2.o pkg/compiler/cmd/bhopc-ng
 	$(CC) -o build/bhopc-s2$(EXE) build/stage2.o build/embedded_bundle.o $(HOST_BUILD)/obj/version.o build/runtime/bhop_rt_native.o -lm -pthread
-	./build/bhopc-s2$(EXE) build --opt=3 --emit-obj build/stage3.o pkg/compiler/cmd/bhopc-ng
+	./build/bhopc-s2$(EXE) build $(STAGE_DEBUG) --opt=3 --emit-obj build/stage3.o pkg/compiler/cmd/bhopc-ng
 	cmp -s build/stage2.o build/stage3.o || (echo "ERROR: Stage 2 and Stage 3 object files differ!" >&2; exit 1)
 	$(CC) -o build/bhopc$(EXE) build/stage3.o build/embedded_bundle.o $(HOST_BUILD)/obj/version.o build/runtime/bhop_rt_native.o -lm -pthread
 	ln -sf bhopc$(EXE) build/bhopc-ng$(EXE)
@@ -80,6 +81,11 @@ compiler: bootstrap
 endif
 
 bhopc-ng: compiler
+
+.PHONY: sanitize
+sanitize: STAGE_DEBUG = -g
+sanitize: compiler
+	$(PYTHON) tools/sanitize.py $(SANITIZE_ARGS)
 
 test: test-host-bundle test-host-cache test-host-path test-host-process test-host-target test-driver test-build
 
