@@ -48,7 +48,7 @@ test('what only native targets have', () => {
   refused(/BunnyHopper code only/, build(MAIN, '-lm'));
   refused(/--no-simd/, build(MAIN, '--no-simd'));
   refused(/object files/, build(MAIN, '--emit-obj', 'x.o'));
-  refused(/device kernels/, build({ ...MAIN, 'bhop.manifest': 'kernel gles shade\n' }));
+  refused(/no device kernels but the shaders of gles/, build({ ...MAIN, 'bhop.manifest': 'kernel ptx shade\n' }));
   refused(/device kernels/, build(MAIN, '--kernel-target=ptx'));
   refused(/freestanding/, build(MAIN, '--freestanding', '--emit-obj', 'x.o'));
 });

@@ -22,8 +22,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 TARGET = "--target=wasm64-web"
 # Packages that make sense in a browser. pkg/compiler alone is 6 MB.
-PACKAGES = ("collections", "datetime", "digest", "fft", "json", "linalg", "math3d", "par", "re", "state", "yaml")
-EXAMPLES = (("hello", "Hello"), ("errors", "Errors and panics"), ("tasks", "Tasks"), ("life", "Game of Life"),
+PACKAGES = ("collections", "compute", "datetime", "digest", "fft", "gles", "json", "linalg", "math3d", "par", "re", "state",
+            "webgl", "yaml")
+EXAMPLES = (("hello", "Hello"), ("errors", "Errors and panics"), ("tasks", "Tasks"), ("life", "Game of Life"), ("meadow", "Meadow (WebGL)"),
             ("input", "Reading input"), ("json", "JSON and regex"))
 
 

@@ -54,7 +54,7 @@ const lineWriter = (sink) => {
 export class Program {
   #module; #options; #decoder = new TextDecoder(); #encoder = new TextEncoder();
   #parked = new Map(); #live = 0; #io = 0; #aborts = new Set(); #page; #yields = 0; #epoch = 0; #asking; #pending;
-  #fds = []; #dirs = new Map(); #env = new Map(); #roundingMode = 0; #stdin;
+  #fds = []; #dirs = new Map(); #env = new Map(); #roundingMode = 0; #stdin; #shaders;
 
   constructor(module, options) {
     this.#module = module;
@@ -72,7 +72,8 @@ export class Program {
     this.#fds[2] = { stream: 'out', sink: this.#options.stderrBytes ?? lineWriter(err) };
     this.#stdin = this.#options.stdin ?? '';
     const own = this.#imports();
-    const user = this.#options.imports ?? {};
+    const { imports = {} } = this.#options;
+    const user = typeof imports === 'function' ? imports(this) : imports;
     const env = {};
     for (const { module, name, kind } of WebAssembly.Module.imports(this.#module)) {
       if (module !== 'env' || kind !== 'function') throw new Error(`unexpected import ${module}.${name}`);
@@ -80,7 +81,7 @@ export class Program {
       env[name] = f ?? (() => { throw new Error(`the program called '${name}', which this host does not provide`); });
     }
     if (this.jspi) {
-      for (const name of ['bhop_host_park', 'bhop_host_read']) {
+      for (const name of ['bhop_host_park', 'bhop_host_read', 'bhop_host_await']) {
         if (env[name]) env[name] = new WebAssembly.Suspending(env[name]);
       }
     }
@@ -273,6 +274,16 @@ export class Program {
     entry.resolve(0);
   }
 
+  /** Suspend the running task until `promise` ends. Its result is what `finish` or `fail` makes of it. */
+  #later(promise, finish, fail) {
+    this.#io++;
+    this.#suspend(this.#context().thread);
+    return new Promise((resolve) => {
+      const end = (f) => this.#ifAlive((v) => { this.#io--; resolve(f(v)); });
+      promise.then(end(finish), end(fail));
+    });
+  }
+
   // ---- libc ----
 
   #view() { return new DataView(this.memory.buffer); }
@@ -300,6 +311,27 @@ export class Program {
     if (p.startsWith('/')) return p;
     const base = dirfd === -100 ? this.cwd : this.#file(dirfd).handle.path;
     return base.replace(/\/$/, '') + '/' + p;
+  }
+
+  /** The text of a shader that the compiler put into the module, or a null pointer. */
+  #shader(wanted) {
+    if (!this.#shaders) {
+      this.#shaders = new Map();
+      for (const section of WebAssembly.Module.customSections(this.#module, 'bhop.shaders')) {
+        const bytes = new Uint8Array(section);
+        let at = 0;
+        const next = () => {
+          let n = 0;
+          for (let shift = 0; ; shift += 7) { const b = bytes[at++]; n += (b & 127) * 2 ** shift; if (b < 128) break; }
+          at += n;
+          return this.#decoder.decode(bytes.subarray(at - n, at));
+        };
+        while (at < bytes.length) { const name = next(); this.#shaders.set(name, next()); }
+      }
+    }
+    const text = this.#shaders.get(wanted);
+    if (typeof text === 'string') this.#shaders.set(wanted, this.allocate(text));
+    return this.#shaders.get(wanted) ?? 0n;
   }
 
   #compare(a, b, max) {
@@ -401,18 +433,22 @@ export class Program {
           const r = this.#readInto(fd, view);
           if (typeof r?.then !== 'function') return finish(r);
           if (!this.jspi) { console.error('reading input that arrives later needs JavaScript Promise Integration'); this.#error('ENOSYS'); }
-          this.#io++;
           const { thread } = this.#context();
-          this.#suspend(thread);
-          return new Promise((resolve) => {
-            const end = (f) => this.#ifAlive((v) => { this.#io--; resolve(f(v)); });
+          return this.#later(r, finish, (e) => {
             // `errno` belongs to the thread that reads.
-            r.then(end(finish), end((e) => {
-              const page = this.exports.bhop_wasm_thread_switch(thread);
-              try { return fail(e); } finally { this.exports.bhop_wasm_thread_switch(page); }
-            }));
+            const page = this.exports.bhop_wasm_thread_switch(thread);
+            try { return fail(e); } finally { this.exports.bhop_wasm_thread_switch(page); }
           });
         } catch (e) { return fail(e); }
+      },
+      bhop_host_await: (name, arg) => {
+        const key = this.cstring(name), f = this.#options.waits?.[key];
+        if (!f) throw new Error(`the program waits for '${key}', which this page does not provide`);
+        const finish = (v) => BigInt(v ?? 0);
+        const r = f(arg, this);
+        if (typeof r?.then !== 'function') return finish(r);
+        if (!this.jspi) throw new Error(`waiting for '${key}' needs JavaScript Promise Integration, which this browser lacks`);
+        return this.#later(r, finish, (e) => { this.#abortAll(e); });
       },
       write: (fd, p, len) => this.#io64(() => this.#writeFrom(fd, this.bytes(p, len))),
       writev: (fd, iov, count) => this.#io64(() => vectors(fd, iov, count, (f, b) => this.#writeFrom(f, b))),
@@ -510,6 +546,8 @@ export class Program {
         if (!this.#env.has(key)) this.#env.set(key, this.allocate(String(value)));
         return this.#env.get(key);
       },
+      bhop_gles_open: () => 3, // unavailable: kernels that compute run on the CPU
+      bhop_gles_shader: (name, len) => this.#shader(this.text(name, len)),
       exit, _Exit: exit,
       abort: () => exit(134),
       raise: (sig) => exit(128 + sig),

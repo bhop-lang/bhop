@@ -19,6 +19,7 @@ not grant std-only builtins or access to runtime internals.
 | `pkg/fft` | parallel Stockham mixed-radix Fast Fourier Transform (`f32`, `f64`) |
 | `pkg/linalg` | SIMD-accelerated dense linear algebra (`f32`, `f64`, `bf16`, `f16`, FP8/FP4) |
 | `pkg/metal` | Apple Silicon Metal GPU compute shaders, unified-memory buffers, and MPS GEMM |
+| `pkg/webgl` | [drawing on a web page](webgl/README.md) with WebGL 2, with `kernel fn`s as the shaders |
 | `pkg/ane` | Apple Neural Engine (ANE / NPU) tensor-graph execution via CoreML MIL |
 | `pkg/tensor` | N-D tensors and tape-based reverse-mode autograd for Transformer workloads |
 | `pkg/nn` | Llama-style Transformer layers, AdamW optimizer, LR schedules, and mmap checkpoints |

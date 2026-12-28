@@ -1,5 +1,6 @@
 import { supported, hasStackSwitching } from './bhop.mjs';
 import { paint } from './highlight.mjs';
+import { listen } from './webgl.mjs';
 
 const $ = (id) => document.getElementById(id);
 const source = $('source'), output = $('output'), run = $('run');
@@ -98,6 +99,7 @@ function makeCompiler() {
 function start() {
   if (busy) { stop('Stopped.'); return; }
   clear();
+  $('view').hidden = true;
   setBusy('compile');
   status('Compiling…');
   compiler.postMessage({ type: 'build', source: source.value, opt: Number($('opt').value) });
@@ -108,6 +110,30 @@ function stop(message, bad) {
   runner?.terminate(); runner = undefined;
   setBusy('');
   status(message, bad);
+}
+
+// A canvas can be handed to a worker once, so each run gets a new one. It shows
+// when the program turns out to draw.
+function makeCanvas() {
+  const canvas = document.createElement('canvas');
+  canvas.setAttribute('role', 'img');
+  canvas.setAttribute('aria-label', 'What the program draws');
+  $('view').replaceChildren(canvas);
+  return canvas;
+}
+const resized = new ResizeObserver(([{ target }]) => {
+  const { width, height } = target.getBoundingClientRect(), scale = devicePixelRatio || 1;
+  if (width > 0) runner?.postMessage({ type: 'resize', width: Math.round(width * scale), height: Math.round(height * scale) });
+});
+function showCanvas() {
+  const canvas = $('view').firstChild;
+  $('view').hidden = false;
+  resized.disconnect();
+  resized.observe(canvas);
+  listen(canvas, {
+    pointer: (x, y, buttons) => runner?.postMessage({ type: 'pointer', x, y, buttons }),
+    key: (name, down) => runner?.postMessage({ type: 'key', name, down }),
+  });
 }
 
 function built({ ok, output: text, wasm, ms: took }) {
@@ -124,12 +150,14 @@ function built({ ok, output: text, wasm, ms: took }) {
       for (const { text, err } of data.parts) print(text, err);
       if (printed > OUTPUT_LIMIT) stop('Stopped after a million characters of output.', true);
     }
+    if (data.type === 'draws') showCanvas();
     if (data.type === 'ask') { $('ask').hidden = false; $('line').focus(); }
     if (data.type === 'failed') stop(data.message, true);
     if (data.type === 'exit') stop(`${compiled}, ran in ${ms(data.ms)}, exit status ${data.status}.`, data.status !== 0);
   };
   runner.onerror = (e) => stop(`The program could not run: ${e.message ?? 'its worker did not load'}`, true);
-  runner.postMessage({ type: 'run', wasm }, [wasm.buffer]);
+  const canvas = makeCanvas().transferControlToOffscreen?.();
+  runner.postMessage({ type: 'run', wasm, canvas }, canvas ? [wasm.buffer, canvas] : [wasm.buffer]);
 }
 
 function reply(line) { $('ask').hidden = true; runner?.postMessage({ type: 'answer', line }); }
