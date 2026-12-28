@@ -102,10 +102,13 @@ fn licm_with_dominance(f: mut LirFunc, preds: []List[usize], idom: []i32) {
                 }
             }
 
-            // Find unique outside pre-header `pre` (strictly dominates `hdr`).
-            // Loads require `pre` to branch unconditionally to `hdr` so we never speculate a fault;
-            // pure non-trapping arithmetic can safely hoist into any unique outside predecessor
-            // strictly outside this loop nesting level (`blk_depth[pre] < blk_depth[hdr]`).
+            // Find outside pre-header `pre` strictly dominating `hdr` and strictly outside
+            // this loop nesting level (`blk_depth[pre] < blk_depth[hdr]`).
+            // When `hdr` has a unique outside predecessor, loads can hoist if `pre` branches
+            // unconditionally to `hdr`. When `hdr` has multiple outside predecessors (e.g. a
+            // scalar tail loop reached from both the normal exit and an early `break` of a
+            // preceding SIMD loop), hoist into `idom[hdr]` for pure ops and already-dereferenced
+            // param loads (provided no intervening block between `idom[hdr]` and `hdr` mutates global memory).
             var pre_idx: i64 = -1;
             var pre_count: usize = 0;
             for (p in preds[hdr]) {
@@ -114,13 +117,50 @@ fn licm_with_dominance(f: mut LirFunc, preds: []List[usize], idom: []i32) {
                     pre_count += 1;
                 }
             }
-            if (pre_count != 1 || pre_idx < 0) { continue; }
-            let pre = pre_idx as usize;
+            if (pre_count == 0) { continue; }
+            var pre: usize = 0;
+            if (pre_count == 1 && pre_idx >= 0) {
+                pre = pre_idx as usize;
+            } else {
+                if (idom[hdr] < 0) { continue; }
+                pre = idom[hdr] as usize;
+            }
             if (blk_depth[pre] >= blk_depth[hdr]) { continue; }
             var pre_is_br = false;
-            match (f.blocks[pre].term) {
-                .Br(br) => { if ((br.target as usize) == hdr) { pre_is_br = true; } },
-                _ => {},
+            if (pre_count == 1) {
+                match (f.blocks[pre].term) {
+                    .Br(br) => { if ((br.target as usize) == hdr) { pre_is_br = true; } },
+                    _ => {},
+                }
+            }
+            var mid_writes_global = false;
+            if (pre_count > 1) {
+                var mid_vis = List[bool].with_capacity(nb);
+                for (_ in 0..nb) { mid_vis.push(false); }
+                var mid_stk = List[usize].new();
+                for (p in preds[hdr]) {
+                    if (idom[p] >= 0 && !in_loop[p] && p != pre && !mid_vis[p]) {
+                        mid_vis[p] = true;
+                        mid_stk.push(p);
+                    }
+                }
+                while (mid_stk.len() > 0 && !mid_writes_global) {
+                    let cur = mid_stk.pop()!;
+                    for (inst in f.blocks[cur].insts) {
+                        if (inst.op == .ListSet || inst.op == .Assembly || (inst.invalidates_memory() && !licm_is_readonly_extern(f, inst))) {
+                            mid_writes_global = true;
+                            break;
+                        }
+                    }
+                    if (!mid_writes_global) {
+                        for (mp in preds[cur]) {
+                            if (idom[mp] >= 0 && mp != pre && !in_loop[mp] && !mid_vis[mp]) {
+                                mid_vis[mp] = true;
+                                mid_stk.push(mp);
+                            }
+                        }
+                    }
+                }
             }
 
             // Count defs of every vreg inside the loop + whether memory facts survive.
@@ -139,16 +179,20 @@ fn licm_with_dominance(f: mut LirFunc, preds: []List[usize], idom: []i32) {
 
             // Also count defs of every vreg OUTSIDE the loop so we never clobber a
             // value that is live on entry to the loop header!
+            // When `pre_count > 1`, also track whether every outside def of a vreg dominates `pre`.
             var outside_defs = List[u32].with_capacity(nv);
-            for (_ in 0..nv) { outside_defs.push(0); }
+            var avail_at_pre = List[bool].with_capacity(nv);
+            for (_ in 0..nv) { outside_defs.push(0); avail_at_pre.push(true); }
             for (p in 0..(f.num_params as usize)) {
                 if (p < nv) { outside_defs[p] += 1; }
             }
             for (bi in 0..nb) {
                 if (in_loop[bi]) { continue; }
+                let dom_pre = pre_count == 1 || dominates(idom, bi, pre);
                 for (inst in f.blocks[bi].insts) {
                     if (lir_op_has_dst(inst.op) && vreg_defined(inst.dst, nv)) {
                         outside_defs[inst.dst as usize] += 1;
+                        if (!dom_pre) { avail_at_pre[inst.dst as usize] = false; }
                     }
                 }
             }
@@ -305,16 +349,16 @@ fn licm_with_dominance(f: mut LirFunc, preds: []List[usize], idom: []i32) {
                     let is_ro_static_load = pre_is_br && inst.op == .Load && !loop_writes_global && vreg_defined(inst.a, nv) &&
                         vreg_static[inst.a as usize];
                     let is_pure_hdr_load = pre_is_br && inst.op == .Load && bi == hdr && !loop_mutates_memory && vreg_defined(inst.a, nv);
-                    let is_deref_param_load = inst.op == .Load && !loop_writes_global && vreg_defined(inst.a, nv) &&
+                    let is_deref_param_load = inst.op == .Load && !loop_writes_global && !mid_writes_global && vreg_defined(inst.a, nv) &&
                         inst.imm >= 0 && inst.imm <= param_max_off[inst.a as usize];
                     let shift_may_trap = (inst.op == .ShiftLeft || inst.op == .ShiftRight) && inst.imm != 0 && (inst.imm & 512) == 0;
-                    let op_hoistable = is_licm_hoistable_op(inst.op, loop_mutates_memory) && (pre_is_br || (!shift_may_trap && inst.op != .ListLen && inst.op != .StrLen));
+                    let op_hoistable = is_licm_hoistable_op(inst.op, loop_mutates_memory || mid_writes_global) && (pre_is_br || (!shift_may_trap && inst.op != .ListLen && inst.op != .StrLen));
                     if ((op_hoistable || safe_frame_load || is_ro_slot_load || is_ro_static_load || is_pure_hdr_load || is_deref_param_load) && vreg_defined(inst.dst, nv)) {
                         let d = inst.dst as usize;
                         let a_lc = vreg_defined(inst.a, nv) && local_const_has[inst.a as usize];
                         let b_lc = vreg_defined(inst.b, nv) && local_const_has[inst.b as usize];
-                        let a_inv = !vreg_defined(inst.a, nv) || loop_defs[inst.a as usize] == 0 || a_lc;
-                        let b_inv = !vreg_defined(inst.b, nv) || loop_defs[inst.b as usize] == 0 || b_lc;
+                        let a_inv = !vreg_defined(inst.a, nv) || (loop_defs[inst.a as usize] == 0 && avail_at_pre[inst.a as usize]) || a_lc;
+                        let b_inv = !vreg_defined(inst.b, nv) || (loop_defs[inst.b as usize] == 0 && avail_at_pre[inst.b as usize]) || b_lc;
                         if (loop_defs[d] == 1 && outside_defs[d] == 0 && a_inv && b_inv) {
                             hoist = true;
                             var hinst = inst;
@@ -333,6 +377,7 @@ fn licm_with_dominance(f: mut LirFunc, preds: []List[usize], idom: []i32) {
                             hoisted.push(hinst);
                             loop_defs[inst.dst as usize] = 0;
                             outside_defs[inst.dst as usize] = 1;
+                            avail_at_pre[inst.dst as usize] = true;
                         }
                     }
                     if (!hoist) {
