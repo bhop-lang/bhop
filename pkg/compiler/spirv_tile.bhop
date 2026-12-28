@@ -1,0 +1,565 @@
+import "std/fmt";
+
+// Vulkan SPIR-V `SPV_KHR_cooperative_matrix` emitter for `tile[T, M, N]` ops:
+// zero, fill, load, load_t, load_or, load_t_or, store, store_bounds, mma,
+// row_max, row_sum, scale, sub_rows, mul_rows, mul_cols, add, exp,
+// mask_causal, cast_f16, cast_f32.
+//
+// Elementwise / reduction / bounded-IO ops stage through a per-subgroup
+// 16x16 @workgroup scratch slice (`sg_id * 256`) with workgroup-memory
+// subgroup barriers, matching the `msl_tile.bhop` design while keeping
+// `mma` / `load` / `store` on native hardware Tensor Cores.
+
+const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+
+fn SpvCtx.ensure_tile_stg_f32(mut self)(u32, u32) {
+    if (self.tile_stg_f32 == 0) {
+        let len_c = self.const_u32(4096); // 16 subgroups * 256 f32
+        let arr_ty = self.alloc(); self.types.op3(OP_TYPE_ARRAY, arr_ty, self.ty_f32, len_c);
+        let ptr_arr = self.alloc(); self.types.op3(OP_TYPE_POINTER, ptr_arr, SC_WORKGROUP, arr_ty);
+        self.tile_stg_f32_ptr = self.alloc(); self.types.op3(OP_TYPE_POINTER, self.tile_stg_f32_ptr, SC_WORKGROUP, self.ty_f32);
+        self.tile_stg_f32 = self.alloc(); self.types.op3(OP_VARIABLE, ptr_arr, self.tile_stg_f32, SC_WORKGROUP);
+    }
+    return (self.tile_stg_f32, self.tile_stg_f32_ptr);
+}
+
+fn SpvCtx.ensure_tile_stg_f16(mut self)(u32, u32) {
+    if (self.tile_stg_f16 == 0) {
+        let len_c = self.const_u32(4096); // 16 subgroups * 256 f16
+        let arr_ty = self.alloc(); self.types.op3(OP_TYPE_ARRAY, arr_ty, self.ty_f16, len_c);
+        let ptr_arr = self.alloc(); self.types.op3(OP_TYPE_POINTER, ptr_arr, SC_WORKGROUP, arr_ty);
+        self.tile_stg_f16_ptr = self.alloc(); self.types.op3(OP_TYPE_POINTER, self.tile_stg_f16_ptr, SC_WORKGROUP, self.ty_f16);
+        self.tile_stg_f16 = self.alloc(); self.types.op3(OP_VARIABLE, ptr_arr, self.tile_stg_f16, SC_WORKGROUP);
+    }
+    return (self.tile_stg_f16, self.tile_stg_f16_ptr);
+}
+
+fn SpvCtx.emit_sg_base_256(mut self) u32 {
+    let sgid_gv = self.ensure_sg_id();
+    let sgid = self.alloc();
+    self.body.op3(OP_LOAD, self.ty_u32, sgid, sgid_gv);
+    let c256 = self.const_u32(256);
+    let base = self.alloc();
+    self.body.op4(OP_I_MUL, self.ty_u32, base, sgid, c256);
+    return base;
+}
+
+fn SpvCtx.emit_sg_wg_barrier(mut self) {
+    let c_sg = self.const_u32(SCOPE_SUBGROUP);
+    self.body.op3(OP_CONTROL_BARRIER, c_sg, c_sg, self.c_wg_sem);
+}
+
+fn SpvCtx.to_u32(mut self, v: u32, ty: TypeId) u32 {
+    if (ty == TY_U64 || ty == TY_USIZE || ty == TY_I64) {
+        let r = self.alloc();
+        self.body.op3(OP_U_CONVERT, self.ty_u32, r, v);
+        return r;
+    }
+    return v;
+}
+
+fn SpvCtx.emit_tile_buf_ptr(mut self, types: TypeStore, b: KirBody, slice_op: KirOperand, off_op: KirOperand)(u32, bool) {
+    let sp = match (slice_op) { .Copy(c) => c.place, .Move(m) => m.place, _ => return (0, false) };
+    if (sp.base_kind != .Local || sp.nproj != 0) { return (0, false); }
+    let (off_v, off_ty, ok_off) = self.emit_operand(types, b, off_op);
+    if (!ok_off) { return (0, false); }
+    let off_u32 = self.to_u32(off_v, off_ty);
+    if (sp.base >= 1 && sp.base <= self.num_slices) {
+        let si = (sp.base - 1) as usize;
+        let eu = self.slice_elem_tys[si];
+        let ptr = self.alloc();
+        self.body.op5(OP_ACCESS_CHAIN, self.ptr_sb_ty(eu), ptr, self.slice_vars[si], self.c_i32_0, off_u32);
+        return (ptr, true);
+    }
+    let bi = sp.base as usize;
+    if (bi < self.local_is_arr.len() && self.local_is_arr[bi]) {
+        let ptr = self.alloc();
+        self.body.op4(OP_ACCESS_CHAIN, self.local_arr_elem_ptr[bi], ptr, self.local_vars[bi], off_u32);
+        return (ptr, true);
+    }
+    return (0, false);
+}
+
+fn SpvCtx.emit_slice_elem_ptr_u32(mut self, b: KirBody, slice_op: KirOperand, idx_u32: u32)(u32, TypeId, bool) {
+    let sp = match (slice_op) { .Copy(c) => c.place, .Move(m) => m.place, _ => return (0, TY_VOID, false) };
+    if (sp.base_kind != .Local || sp.nproj != 0) { return (0, TY_VOID, false); }
+    if (sp.base >= 1 && sp.base <= self.num_slices) {
+        let si = (sp.base - 1) as usize;
+        let eu = self.slice_elem_tys[si];
+        let ptr = self.alloc();
+        self.body.op5(OP_ACCESS_CHAIN, self.ptr_sb_ty(eu), ptr, self.slice_vars[si], self.c_i32_0, idx_u32);
+        return (ptr, eu, true);
+    }
+    let bi = sp.base as usize;
+    if (bi < self.local_is_arr.len() && self.local_is_arr[bi]) {
+        let ptr = self.alloc();
+        self.body.op4(OP_ACCESS_CHAIN, self.local_arr_elem_ptr[bi], ptr, self.local_vars[bi], idx_u32);
+        let eu = TY_F32; // handled by caller via tile type
+        return (ptr, eu, true);
+    }
+    return (0, TY_VOID, false);
+}
+
+fn SpvCtx.emit_tile_assign(mut self, types: TypeStore, b: KirBody, dst: KirPlace, top: KirGpuOp, args_start: u32) bool {
+    let a0 = args_start as usize;
+    match (top) {
+        .TileZero => {
+            if (dst.base_kind != .Local || dst.nproj != 0) { return false; }
+            let bi = dst.base as usize;
+            let cty = self.local_tile_ty[bi];
+            if (cty == 0) { return false; }
+            let null_v = self.alloc();
+            self.types.op2(OP_CONSTANT_NULL, cty, null_v);
+            self.body.op2(OP_STORE, self.local_vars[bi], null_v);
+            return true;
+        },
+        .TileFill => {
+            if (dst.base_kind != .Local || dst.nproj != 0) { return false; }
+            let bi = dst.base as usize;
+            let cty = self.local_tile_ty[bi];
+            if (cty == 0) { return false; }
+            let (val, _, ok) = self.emit_operand(types, b, b.call_args[a0]);
+            if (!ok) { return false; }
+            let res = self.alloc();
+            self.body.op3(OP_COMPOSITE_CONSTRUCT, cty, res, val);
+            self.body.op2(OP_STORE, self.local_vars[bi], res);
+            return true;
+        },
+        .TileLoad, .TileLoadT => {
+            if (dst.base_kind != .Local || dst.nproj != 0) { return false; }
+            let bi = dst.base as usize;
+            let cty = self.local_tile_ty[bi];
+            if (cty == 0) { return false; }
+            let (ptr, pok) = self.emit_tile_buf_ptr(types, b, b.call_args[a0], b.call_args[a0 + 1]);
+            if (!pok) { return false; }
+            let (str_v, str_ty, sok) = self.emit_operand(types, b, b.call_args[a0 + 2]);
+            if (!sok) { return false; }
+            let str_u32 = self.to_u32(str_v, str_ty);
+            let layout = if (top == .TileLoad) self.c_u32_0 else self.c_u32_1;
+            let res = self.alloc();
+            self.body.op5(OP_COOP_MAT_LOAD_KHR, cty, res, ptr, layout, str_u32);
+            self.body.op2(OP_STORE, self.local_vars[bi], res);
+            return true;
+        },
+        .TileLoadOr, .TileLoadTOr => {
+            if (dst.base_kind != .Local || dst.nproj != 0) { return false; }
+            let bi = dst.base as usize;
+            let cty = self.local_tile_ty[bi];
+            if (cty == 0) { return false; }
+            let tt = types.items[types.underlying(b.locals[bi].ty) as usize];
+            let eu = types.underlying(tt.a);
+            let rows = tt.b;
+            let cols = tt.n as u32;
+            let total = rows * cols;
+            if (total > 256) { return false; }
+
+            let (off_v, off_ty, ok1) = self.emit_operand(types, b, b.call_args[a0 + 1]);
+            let (str_v, str_ty, ok2) = self.emit_operand(types, b, b.call_args[a0 + 2]);
+            let (vr_v, vr_ty, ok3) = self.emit_operand(types, b, b.call_args[a0 + 3]);
+            let (vc_v, vc_ty, ok4) = self.emit_operand(types, b, b.call_args[a0 + 4]);
+            let (pad_v, _, ok5) = self.emit_operand(types, b, b.call_args[a0 + 5]);
+            if (!ok1 || !ok2 || !ok3 || !ok4 || !ok5) { return false; }
+            let off_u = self.to_u32(off_v, off_ty);
+            let str_u = self.to_u32(str_v, str_ty);
+            let vr_u = self.to_u32(vr_v, vr_ty);
+            let vc_u = self.to_u32(vc_v, vc_ty);
+
+            let (stg, stg_ptr) = if (eu == TY_F16) self.ensure_tile_stg_f16() else self.ensure_tile_stg_f32();
+            let base = self.emit_sg_base_256();
+            let lane_gv = self.ensure_sg_lane();
+            let lane = self.alloc(); self.body.op3(OP_LOAD, self.ty_u32, lane, lane_gv);
+            let sgsz_gv = self.ensure_sg_size();
+            let sgsz = self.alloc(); self.body.op3(OP_LOAD, self.ty_u32, sgsz, sgsz_gv);
+
+            let idx_var = self.alloc();
+            self.fn_vars.op3(OP_VARIABLE, self.ptr_fn_u32, idx_var, SC_FUNCTION);
+            self.body.op2(OP_STORE, idx_var, lane);
+
+            let c_tot = self.const_u32(total);
+            let c_cols = self.const_u32(cols);
+            let l_hdr = self.alloc();
+            let l_body = self.alloc();
+            let l_cont = self.alloc();
+            let l_exit = self.alloc();
+            self.body.op1(OP_BRANCH, l_hdr);
+            self.emit_label(l_hdr);
+            let iv = self.alloc(); self.body.op3(OP_LOAD, self.ty_u32, iv, idx_var);
+            let cond = self.alloc(); self.body.op4(OP_U_LESS_THAN, self.ty_bool, cond, iv, c_tot);
+            self.body.op3(OP_LOOP_MERGE, l_exit, l_cont, 0);
+            self.body.op3(OP_BRANCH_CONDITIONAL, cond, l_body, l_exit);
+            self.emit_label(l_body);
+
+            let r = self.alloc(); self.body.op4(OP_U_DIV, self.ty_u32, r, iv, c_cols);
+            let c = self.alloc(); self.body.op4(OP_U_MOD, self.ty_u32, c, iv, c_cols);
+            let in_r = self.alloc(); self.body.op4(OP_U_LESS_THAN, self.ty_bool, in_r, r, vr_u);
+            let in_c = self.alloc(); self.body.op4(OP_U_LESS_THAN, self.ty_bool, in_c, c, vc_u);
+            let inb = self.alloc(); self.body.op4(OP_LOGICAL_AND, self.ty_bool, inb, in_r, in_c);
+
+            let dst_idx = self.alloc(); self.body.op4(OP_I_ADD, self.ty_u32, dst_idx, base, iv);
+            let dptr = self.alloc(); self.body.op4(OP_ACCESS_CHAIN, stg_ptr, dptr, stg, dst_idx);
+
+            let t_lbl = self.alloc();
+            let f_lbl = self.alloc();
+            let m_lbl = self.alloc();
+            self.body.op2(OP_SELECTION_MERGE, m_lbl, 0);
+            self.body.op3(OP_BRANCH_CONDITIONAL, inb, t_lbl, f_lbl);
+            self.emit_label(t_lbl);
+            let mr = if (top == .TileLoadOr) r else c;
+            let mc = if (top == .TileLoadOr) c else r;
+            let roff = self.alloc(); self.body.op4(OP_I_MUL, self.ty_u32, roff, mr, str_u);
+            let soff0 = self.alloc(); self.body.op4(OP_I_ADD, self.ty_u32, soff0, off_u, roff);
+            let soff = self.alloc(); self.body.op4(OP_I_ADD, self.ty_u32, soff, soff0, mc);
+            let (sptr, _, spok) = self.emit_slice_elem_ptr_u32(b, b.call_args[a0], soff);
+            if (!spok) { return false; }
+            let lv = self.alloc(); self.body.op3(OP_LOAD, self.spv_ty(eu), lv, sptr);
+            self.body.op2(OP_STORE, dptr, lv);
+            self.body.op1(OP_BRANCH, m_lbl);
+            self.emit_label(f_lbl);
+            self.body.op2(OP_STORE, dptr, pad_v);
+            self.body.op1(OP_BRANCH, m_lbl);
+            self.emit_label(m_lbl);
+
+            let inext = self.alloc(); self.body.op4(OP_I_ADD, self.ty_u32, inext, iv, sgsz);
+            self.body.op2(OP_STORE, idx_var, inext);
+            self.body.op1(OP_BRANCH, l_cont);
+            self.emit_label(l_cont);
+            self.body.op1(OP_BRANCH, l_hdr);
+            self.emit_label(l_exit);
+
+            self.emit_sg_wg_barrier();
+            let bptr = self.alloc(); self.body.op4(OP_ACCESS_CHAIN, stg_ptr, bptr, stg, base);
+            let res = self.alloc();
+            self.body.op5(OP_COOP_MAT_LOAD_KHR, cty, res, bptr, self.c_u32_0, c_cols);
+            self.body.op2(OP_STORE, self.local_vars[bi], res);
+            self.emit_sg_wg_barrier();
+            return true;
+        },
+        .TileMma => {
+            if (dst.base_kind != .Local || dst.nproj != 0) { return false; }
+            let bi = dst.base as usize;
+            let cty = self.local_tile_ty[bi];
+            if (cty == 0) { return false; }
+            let (va, _, oka) = self.emit_operand(types, b, b.call_args[a0]);
+            let (vb, _, okb) = self.emit_operand(types, b, b.call_args[a0 + 1]);
+            let (vc, _, okc) = self.emit_operand(types, b, b.call_args[a0 + 2]);
+            if (!oka || !okb || !okc) { return false; }
+            let res = self.alloc();
+            self.body.op5(OP_COOP_MAT_MUL_ADD_KHR, cty, res, va, vb, vc);
+            self.body.op2(OP_STORE, self.local_vars[bi], res);
+            return true;
+        },
+        .TileStore => {
+            let (val, _, okv) = self.emit_operand(types, b, b.call_args[a0]);
+            if (!okv) { return false; }
+            let (ptr, pok) = self.emit_tile_buf_ptr(types, b, b.call_args[a0 + 1], b.call_args[a0 + 2]);
+            if (!pok) { return false; }
+            let (str_v, str_ty, sok) = self.emit_operand(types, b, b.call_args[a0 + 3]);
+            if (!sok) { return false; }
+            let str_u32 = self.to_u32(str_v, str_ty);
+            self.body.op4(OP_COOP_MAT_STORE_KHR, ptr, val, self.c_u32_0, str_u32);
+            return true;
+        },
+        .TileStoreBounds => {
+            let (val, vty, okv) = self.emit_operand(types, b, b.call_args[a0]);
+            if (!okv) { return false; }
+            let tt = types.items[types.underlying(vty) as usize];
+            let eu = types.underlying(tt.a);
+            let rows = tt.b;
+            let cols = tt.n as u32;
+            let total = rows * cols;
+            if (total > 256) { return false; }
+
+            let (off_v, off_ty, ok1) = self.emit_operand(types, b, b.call_args[a0 + 2]);
+            let (str_v, str_ty, ok2) = self.emit_operand(types, b, b.call_args[a0 + 3]);
+            let (vr_v, vr_ty, ok3) = self.emit_operand(types, b, b.call_args[a0 + 4]);
+            let (vc_v, vc_ty, ok4) = self.emit_operand(types, b, b.call_args[a0 + 5]);
+            if (!ok1 || !ok2 || !ok3 || !ok4) { return false; }
+            let off_u = self.to_u32(off_v, off_ty);
+            let str_u = self.to_u32(str_v, str_ty);
+            let vr_u = self.to_u32(vr_v, vr_ty);
+            let vc_u = self.to_u32(vc_v, vc_ty);
+
+            let (stg, stg_ptr) = if (eu == TY_F16) self.ensure_tile_stg_f16() else self.ensure_tile_stg_f32();
+            let base = self.emit_sg_base_256();
+            let c_cols = self.const_u32(cols);
+            let bptr = self.alloc(); self.body.op4(OP_ACCESS_CHAIN, stg_ptr, bptr, stg, base);
+            self.body.op4(OP_COOP_MAT_STORE_KHR, bptr, val, self.c_u32_0, c_cols);
+            self.emit_sg_wg_barrier();
+
+            let lane_gv = self.ensure_sg_lane();
+            let lane = self.alloc(); self.body.op3(OP_LOAD, self.ty_u32, lane, lane_gv);
+            let sgsz_gv = self.ensure_sg_size();
+            let sgsz = self.alloc(); self.body.op3(OP_LOAD, self.ty_u32, sgsz, sgsz_gv);
+            let idx_var = self.alloc();
+            self.fn_vars.op3(OP_VARIABLE, self.ptr_fn_u32, idx_var, SC_FUNCTION);
+            self.body.op2(OP_STORE, idx_var, lane);
+
+            let c_tot = self.const_u32(total);
+            let l_hdr = self.alloc();
+            let l_body = self.alloc();
+            let l_cont = self.alloc();
+            let l_exit = self.alloc();
+            self.body.op1(OP_BRANCH, l_hdr);
+            self.emit_label(l_hdr);
+            let iv = self.alloc(); self.body.op3(OP_LOAD, self.ty_u32, iv, idx_var);
+            let cond = self.alloc(); self.body.op4(OP_U_LESS_THAN, self.ty_bool, cond, iv, c_tot);
+            self.body.op3(OP_LOOP_MERGE, l_exit, l_cont, 0);
+            self.body.op3(OP_BRANCH_CONDITIONAL, cond, l_body, l_exit);
+            self.emit_label(l_body);
+
+            let r = self.alloc(); self.body.op4(OP_U_DIV, self.ty_u32, r, iv, c_cols);
+            let c = self.alloc(); self.body.op4(OP_U_MOD, self.ty_u32, c, iv, c_cols);
+            let in_r = self.alloc(); self.body.op4(OP_U_LESS_THAN, self.ty_bool, in_r, r, vr_u);
+            let in_c = self.alloc(); self.body.op4(OP_U_LESS_THAN, self.ty_bool, in_c, c, vc_u);
+            let inb = self.alloc(); self.body.op4(OP_LOGICAL_AND, self.ty_bool, inb, in_r, in_c);
+
+            let t_lbl = self.alloc();
+            let m_lbl = self.alloc();
+            self.body.op2(OP_SELECTION_MERGE, m_lbl, 0);
+            self.body.op3(OP_BRANCH_CONDITIONAL, inb, t_lbl, m_lbl);
+            self.emit_label(t_lbl);
+            let sidx = self.alloc(); self.body.op4(OP_I_ADD, self.ty_u32, sidx, base, iv);
+            let sptr = self.alloc(); self.body.op4(OP_ACCESS_CHAIN, stg_ptr, sptr, stg, sidx);
+            let sv = self.alloc(); self.body.op3(OP_LOAD, self.spv_ty(eu), sv, sptr);
+            let roff = self.alloc(); self.body.op4(OP_I_MUL, self.ty_u32, roff, r, str_u);
+            let doff0 = self.alloc(); self.body.op4(OP_I_ADD, self.ty_u32, doff0, off_u, roff);
+            let doff = self.alloc(); self.body.op4(OP_I_ADD, self.ty_u32, doff, doff0, c);
+            let (dptr, _, dpok) = self.emit_slice_elem_ptr_u32(b, b.call_args[a0 + 1], doff);
+            if (!dpok) { return false; }
+            self.body.op2(OP_STORE, dptr, sv);
+            self.body.op1(OP_BRANCH, m_lbl);
+            self.emit_label(m_lbl);
+
+            let inext = self.alloc(); self.body.op4(OP_I_ADD, self.ty_u32, inext, iv, sgsz);
+            self.body.op2(OP_STORE, idx_var, inext);
+            self.body.op1(OP_BRANCH, l_cont);
+            self.emit_label(l_cont);
+            self.body.op1(OP_BRANCH, l_hdr);
+            self.emit_label(l_exit);
+            self.emit_sg_wg_barrier();
+            return true;
+        },
+        .TileAdd => {
+            if (dst.base_kind != .Local || dst.nproj != 0) { return false; }
+            let bi = dst.base as usize;
+            let cty = self.local_tile_ty[bi];
+            if (cty == 0) { return false; }
+            let (va, _, oka) = self.emit_operand(types, b, b.call_args[a0]);
+            let (vb, _, okb) = self.emit_operand(types, b, b.call_args[a0 + 1]);
+            if (!oka || !okb) { return false; }
+            let res = self.alloc();
+            self.body.op4(OP_F_ADD, cty, res, va, vb);
+            self.body.op2(OP_STORE, self.local_vars[bi], res);
+            return true;
+        },
+        .TileRowMax, .TileRowSum => {
+            if (dst.base_kind != .Local || dst.nproj != 0) { return false; }
+            let bi = dst.base as usize;
+            if (!self.local_is_arr[bi]) { return false; }
+            let (val, vty, okv) = self.emit_operand(types, b, b.call_args[a0]);
+            if (!okv) { return false; }
+            let tt = types.items[types.underlying(vty) as usize];
+            let rows = tt.b;
+            let cols = tt.n as u32;
+            if (rows * cols > 256) { return false; }
+
+            let (stg, stg_ptr) = self.ensure_tile_stg_f32();
+            let base = self.emit_sg_base_256();
+            let c_cols = self.const_u32(cols);
+            let bptr = self.alloc(); self.body.op4(OP_ACCESS_CHAIN, stg_ptr, bptr, stg, base);
+            self.body.op4(OP_COOP_MAT_STORE_KHR, bptr, val, self.c_u32_0, c_cols);
+            self.emit_sg_wg_barrier();
+
+            let r_var = self.alloc(); self.fn_vars.op3(OP_VARIABLE, self.ptr_fn_u32, r_var, SC_FUNCTION);
+            let c_var = self.alloc(); self.fn_vars.op3(OP_VARIABLE, self.ptr_fn_u32, c_var, SC_FUNCTION);
+            let acc_var = self.alloc(); self.fn_vars.op3(OP_VARIABLE, self.ptr_fn_f32, acc_var, SC_FUNCTION);
+            self.body.op2(OP_STORE, r_var, self.c_u32_0);
+
+            let c_rows = self.const_u32(rows);
+            let rl_hdr = self.alloc(); let rl_body = self.alloc(); let rl_cont = self.alloc(); let rl_exit = self.alloc();
+            self.body.op1(OP_BRANCH, rl_hdr);
+            self.emit_label(rl_hdr);
+            let rv = self.alloc(); self.body.op3(OP_LOAD, self.ty_u32, rv, r_var);
+            let rcond = self.alloc(); self.body.op4(OP_U_LESS_THAN, self.ty_bool, rcond, rv, c_rows);
+            self.body.op3(OP_LOOP_MERGE, rl_exit, rl_cont, 0);
+            self.body.op3(OP_BRANCH_CONDITIONAL, rcond, rl_body, rl_exit);
+            self.emit_label(rl_body);
+
+            let rbase0 = self.alloc(); self.body.op4(OP_I_MUL, self.ty_u32, rbase0, rv, c_cols);
+            let rbase = self.alloc(); self.body.op4(OP_I_ADD, self.ty_u32, rbase, base, rbase0);
+            if (top == .TileRowMax) {
+                let p0 = self.alloc(); self.body.op4(OP_ACCESS_CHAIN, stg_ptr, p0, stg, rbase);
+                let v0 = self.alloc(); self.body.op3(OP_LOAD, self.ty_f32, v0, p0);
+                self.body.op2(OP_STORE, acc_var, v0);
+                self.body.op2(OP_STORE, c_var, self.c_u32_1);
+            } else {
+                let z0 = self.const_f32_bits(0);
+                self.body.op2(OP_STORE, acc_var, z0);
+                self.body.op2(OP_STORE, c_var, self.c_u32_0);
+            }
+
+            let cl_hdr = self.alloc(); let cl_body = self.alloc(); let cl_cont = self.alloc(); let cl_exit = self.alloc();
+            self.body.op1(OP_BRANCH, cl_hdr);
+            self.emit_label(cl_hdr);
+            let cv = self.alloc(); self.body.op3(OP_LOAD, self.ty_u32, cv, c_var);
+            let ccond = self.alloc(); self.body.op4(OP_U_LESS_THAN, self.ty_bool, ccond, cv, c_cols);
+            self.body.op3(OP_LOOP_MERGE, cl_exit, cl_cont, 0);
+            self.body.op3(OP_BRANCH_CONDITIONAL, ccond, cl_body, cl_exit);
+            self.emit_label(cl_body);
+
+            let sidx = self.alloc(); self.body.op4(OP_I_ADD, self.ty_u32, sidx, rbase, cv);
+            let sp = self.alloc(); self.body.op4(OP_ACCESS_CHAIN, stg_ptr, sp, stg, sidx);
+            let sv = self.alloc(); self.body.op3(OP_LOAD, self.ty_f32, sv, sp);
+            let cur_a = self.alloc(); self.body.op3(OP_LOAD, self.ty_f32, cur_a, acc_var);
+            let nxt_a = self.alloc();
+            if (top == .TileRowMax) {
+                self.body.op6(OP_EXT_INST, self.ty_f32, nxt_a, self.ext_glsl, GLSL_FMAX, cur_a, sv);
+            } else {
+                self.body.op4(OP_F_ADD, self.ty_f32, nxt_a, cur_a, sv);
+            }
+            self.body.op2(OP_STORE, acc_var, nxt_a);
+            let cnxt = self.alloc(); self.body.op4(OP_I_ADD, self.ty_u32, cnxt, cv, self.c_u32_1);
+            self.body.op2(OP_STORE, c_var, cnxt);
+            self.body.op1(OP_BRANCH, cl_cont);
+            self.emit_label(cl_cont);
+            self.body.op1(OP_BRANCH, cl_hdr);
+            self.emit_label(cl_exit);
+
+            let fin_a = self.alloc(); self.body.op3(OP_LOAD, self.ty_f32, fin_a, acc_var);
+            let dp = self.alloc(); self.body.op4(OP_ACCESS_CHAIN, self.local_arr_elem_ptr[bi], dp, self.local_vars[bi], rv);
+            self.body.op2(OP_STORE, dp, fin_a);
+
+            let rnxt = self.alloc(); self.body.op4(OP_I_ADD, self.ty_u32, rnxt, rv, self.c_u32_1);
+            self.body.op2(OP_STORE, r_var, rnxt);
+            self.body.op1(OP_BRANCH, rl_cont);
+            self.emit_label(rl_cont);
+            self.body.op1(OP_BRANCH, rl_hdr);
+            self.emit_label(rl_exit);
+
+            self.emit_sg_wg_barrier();
+            return true;
+        },
+        .TileScale, .TileSubRows, .TileMulRows, .TileMulCols, .TileExp, .TileMaskCausal, .TileCastF16, .TileCastF32 => {
+            if (dst.base_kind != .Local || dst.nproj != 0) { return false; }
+            let bi = dst.base as usize;
+            let dst_cty = self.local_tile_ty[bi];
+            if (dst_cty == 0) { return false; }
+            let (val, vty, okv) = self.emit_operand(types, b, b.call_args[a0]);
+            if (!okv) { return false; }
+            let src_tt = types.items[types.underlying(vty) as usize];
+            let src_eu = types.underlying(src_tt.a);
+            let dst_tt = types.items[types.underlying(b.locals[bi].ty) as usize];
+            let dst_eu = types.underlying(dst_tt.a);
+            let rows = dst_tt.b;
+            let cols = dst_tt.n as u32;
+            let total = rows * cols;
+            if (total > 256) { return false; }
+
+            var scale_v: u32 = 0;
+            var arr_loc: usize = 0;
+            var qr0_u: u32 = 0;
+            var kc0_u: u32 = 0;
+            var vc_u: u32 = 0;
+            var fill_v: u32 = 0;
+            if (top == .TileScale) {
+                let (sv, _, ok) = self.emit_operand(types, b, b.call_args[a0 + 1]);
+                if (!ok) { return false; }
+                scale_v = sv;
+            } else if (top == .TileSubRows || top == .TileMulRows || top == .TileMulCols) {
+                let ap = match (b.call_args[a0 + 1]) { .Copy(cp) => cp.place, .Move(mv) => mv.place, _ => return false };
+                if (ap.base_kind != .Local || ap.nproj != 0 || !self.local_is_arr[ap.base as usize]) { return false; }
+                arr_loc = ap.base as usize;
+            } else if (top == .TileMaskCausal) {
+                let (q1, qt1, o1) = self.emit_operand(types, b, b.call_args[a0 + 1]);
+                let (q2, qt2, o2) = self.emit_operand(types, b, b.call_args[a0 + 2]);
+                let (q3, qt3, o3) = self.emit_operand(types, b, b.call_args[a0 + 3]);
+                let (q4, _, o4) = self.emit_operand(types, b, b.call_args[a0 + 4]);
+                if (!o1 || !o2 || !o3 || !o4) { return false; }
+                qr0_u = self.to_u32(q1, qt1);
+                kc0_u = self.to_u32(q2, qt2);
+                vc_u = self.to_u32(q3, qt3);
+                fill_v = q4;
+            }
+
+            let (src_stg, src_ptr) = if (src_eu == TY_F16) self.ensure_tile_stg_f16() else self.ensure_tile_stg_f32();
+            let (dst_stg, dst_ptr) = if (dst_eu == TY_F16) self.ensure_tile_stg_f16() else self.ensure_tile_stg_f32();
+            let base = self.emit_sg_base_256();
+            let c_cols = self.const_u32(cols);
+            let sbptr = self.alloc(); self.body.op4(OP_ACCESS_CHAIN, src_ptr, sbptr, src_stg, base);
+            self.body.op4(OP_COOP_MAT_STORE_KHR, sbptr, val, self.c_u32_0, c_cols);
+            self.emit_sg_wg_barrier();
+
+            let lane_gv = self.ensure_sg_lane();
+            let lane = self.alloc(); self.body.op3(OP_LOAD, self.ty_u32, lane, lane_gv);
+            let sgsz_gv = self.ensure_sg_size();
+            let sgsz = self.alloc(); self.body.op3(OP_LOAD, self.ty_u32, sgsz, sgsz_gv);
+            let idx_var = self.alloc();
+            self.fn_vars.op3(OP_VARIABLE, self.ptr_fn_u32, idx_var, SC_FUNCTION);
+            self.body.op2(OP_STORE, idx_var, lane);
+
+            let c_tot = self.const_u32(total);
+            let l_hdr = self.alloc(); let l_body = self.alloc(); let l_cont = self.alloc(); let l_exit = self.alloc();
+            self.body.op1(OP_BRANCH, l_hdr);
+            self.emit_label(l_hdr);
+            let iv = self.alloc(); self.body.op3(OP_LOAD, self.ty_u32, iv, idx_var);
+            let cond = self.alloc(); self.body.op4(OP_U_LESS_THAN, self.ty_bool, cond, iv, c_tot);
+            self.body.op3(OP_LOOP_MERGE, l_exit, l_cont, 0);
+            self.body.op3(OP_BRANCH_CONDITIONAL, cond, l_body, l_exit);
+            self.emit_label(l_body);
+
+            let sidx = self.alloc(); self.body.op4(OP_I_ADD, self.ty_u32, sidx, base, iv);
+            let sp = self.alloc(); self.body.op4(OP_ACCESS_CHAIN, src_ptr, sp, src_stg, sidx);
+            let elem = self.alloc(); self.body.op3(OP_LOAD, self.spv_ty(src_eu), elem, sp);
+            let dp = self.alloc(); self.body.op4(OP_ACCESS_CHAIN, dst_ptr, dp, dst_stg, sidx);
+
+            if (top == .TileScale) {
+                let res = self.alloc(); self.body.op4(OP_F_MUL, self.ty_f32, res, elem, scale_v);
+                self.body.op2(OP_STORE, dp, res);
+            } else if (top == .TileExp) {
+                let res = self.alloc(); self.body.op5(OP_EXT_INST, self.ty_f32, res, self.ext_glsl, GLSL_EXP, elem);
+                self.body.op2(OP_STORE, dp, res);
+            } else if (top == .TileCastF16) {
+                let res = self.alloc(); self.body.op3(OP_F_CONVERT, self.ty_f16, res, elem);
+                self.body.op2(OP_STORE, dp, res);
+            } else if (top == .TileCastF32) {
+                let res = self.alloc(); self.body.op3(OP_F_CONVERT, self.ty_f32, res, elem);
+                self.body.op2(OP_STORE, dp, res);
+            } else if (top == .TileSubRows || top == .TileMulRows || top == .TileMulCols) {
+                let r_or_c = self.alloc();
+                self.body.op4(if (top == .TileMulCols) OP_U_MOD else OP_U_DIV, self.ty_u32, r_or_c, iv, c_cols);
+                let ap = self.alloc(); self.body.op4(OP_ACCESS_CHAIN, self.local_arr_elem_ptr[arr_loc], ap, self.local_vars[arr_loc], r_or_c);
+                let av = self.alloc(); self.body.op3(OP_LOAD, self.ty_f32, av, ap);
+                let res = self.alloc();
+                self.body.op4(if (top == .TileSubRows) OP_F_SUB else OP_F_MUL, self.ty_f32, res, elem, av);
+                self.body.op2(OP_STORE, dp, res);
+            } else {
+                // TileMaskCausal: if (kc0 + c > qr0 + r || c >= vc) fill_v else elem
+                let r = self.alloc(); self.body.op4(OP_U_DIV, self.ty_u32, r, iv, c_cols);
+                let c = self.alloc(); self.body.op4(OP_U_MOD, self.ty_u32, c, iv, c_cols);
+                let kr = self.alloc(); self.body.op4(OP_I_ADD, self.ty_u32, kr, qr0_u, r);
+                let kc = self.alloc(); self.body.op4(OP_I_ADD, self.ty_u32, kc, kc0_u, c);
+                let m1 = self.alloc(); self.body.op4(OP_U_GREATER_THAN, self.ty_bool, m1, kc, kr);
+                let m2 = self.alloc(); self.body.op4(OP_U_GREATER_THAN_EQUAL, self.ty_bool, m2, c, vc_u);
+                let masked = self.alloc(); self.body.op4(OP_LOGICAL_OR, self.ty_bool, masked, m1, m2);
+                let res = self.alloc(); self.body.op5(OP_SELECT, self.ty_f32, res, masked, fill_v, elem);
+                self.body.op2(OP_STORE, dp, res);
+            }
+
+            let inext = self.alloc(); self.body.op4(OP_I_ADD, self.ty_u32, inext, iv, sgsz);
+            self.body.op2(OP_STORE, idx_var, inext);
+            self.body.op1(OP_BRANCH, l_cont);
+            self.emit_label(l_cont);
+            self.body.op1(OP_BRANCH, l_hdr);
+            self.emit_label(l_exit);
+
+            self.emit_sg_wg_barrier();
+            let dbptr = self.alloc(); self.body.op4(OP_ACCESS_CHAIN, dst_ptr, dbptr, dst_stg, base);
+            let res_mat = self.alloc();
+            self.body.op5(OP_COOP_MAT_LOAD_KHR, dst_cty, res_mat, dbptr, self.c_u32_0, c_cols);
+            self.body.op2(OP_STORE, self.local_vars[bi], res_mat);
+            self.emit_sg_wg_barrier();
+            return true;
+        },
+        _ => return false,
+    }
+}
