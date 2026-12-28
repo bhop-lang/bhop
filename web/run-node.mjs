@@ -62,8 +62,10 @@ try {
     stdin: readStdin, stdoutBytes: writeAll(1), stderrBytes: writeAll(2),
     stackSwitching: process.env.BHOP_WASM_NO_JSPI ? false : undefined,
   });
-  process.exit(await program.run());
+  // Let Node end by itself. On ARM64, process.exit() right after a short program
+  // sometimes waits forever for one of Node's own threads (seen with 24.22).
+  process.exitCode = await program.run();
 } catch (e) {
   console.error(e.stack ?? String(e));
-  process.exit(70);
+  process.exitCode = 70;
 }
