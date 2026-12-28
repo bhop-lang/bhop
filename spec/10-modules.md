@@ -221,7 +221,7 @@ building for a matching target:
 |---|---|
 | `_linux`, `_macos`, `_windows`, `_freebsd`, ... | that operating system |
 | `_unix` | any Unix-like operating system (Linux, macOS, the BSDs) |
-| `_x86_64`, `_aarch64`, `_riscv64`, ... | that architecture |
+| `_x86_64`, `_aarch64`, `_riscv64`, `_wasm64`, ... | that architecture |
 | `_linux_aarch64`, ... | that operating system on that architecture |
 
 The suffix comes directly before `.bhop`, or before `_test.bhop` for test files:

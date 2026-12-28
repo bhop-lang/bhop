@@ -1,0 +1,603 @@
+// pkg/compiler: links `LirModule`s (program, then runtime) into one wasm64 module.
+//
+// Memory:  [stack, growing down][zero data][data][literals][heap ...]
+// Functions with a frame check the stack limit on entry.
+//
+// Internal functions take and return `i64`: a vreg holds a 64-bit value or
+// the bits of a float. Second and later result words travel in globals.
+// Imports, and the wrappers exported to JavaScript, have typed signatures.
+
+import "std/fmt";
+
+const WASM_PAGE: u64 = 65536;
+const WASM_STACK_SIZE: u64 = 64 * 1024 * 1024; // pages are committed on use
+const WASM_STACK_RESERVE: u64 = 65536; // for reporting an overflow
+
+const WG_SP: u64 = 0;
+const WG_RET1: u64 = 1; // WG_RET1 + k holds result word k + 1, for k in 0..3
+const WG_HEAP_BASE: u64 = 4;
+const WG_LIMIT: u64 = 5; // lowest value `WG_SP` may take
+
+const WSYM_FN: u8 = 0;
+const WSYM_STATIC: u8 = 1;
+const WSYM_IMPORT: u8 = 2;
+
+struct WasmSym: Plain {
+    kind: u8;
+    unit: u32;
+    idx: u32;
+}
+
+struct WasmImport {
+    name: str;
+    params: List[u32]; // valtype | c_scalar_size << 8
+    ret: u32;          // same encoding; WT_VOID if no call uses a result
+}
+
+struct WasmLinker {
+    globals: Map[str, WasmSym];
+    locals: List[Map[str, WasmSym]];
+    imports: List[WasmImport];
+    import_idx: Map[str, u32];
+    fn_num: List[List[u32]];     // unit, function -> function index, VREG_NONE if dead
+    fns: List[WasmSym];          // live functions in index order (after imports)
+    static_live: List[List[bool]];
+    static_addr: List[List[u64]];
+    statics: List[WasmSym];
+    table: List[WasmSym];        // entry i has table index i + 1
+    table_idx: Map[u64, u32];
+    type_idx: Map[str, u32];
+    type_bytes: List[List[u8]];
+    lit_base: u64;
+    lits: List[u8];
+    lit_idx: Map[str, u64];
+    errors: List[str];
+}
+
+fn wasm_key(s: WasmSym) u64 { return ((s.unit as u64) << 32) | (s.idx as u64); }
+
+fn WasmLinker.type_index(mut self, params: []u8, results: []u8) u32 {
+    var sb = StringBuilder.new();
+    for (p in params) { sb.push_char((p as u32) as char); }
+    sb.push(":");
+    for (r in results) { sb.push_char((r as u32) as char); }
+    let key = sb.finish();
+    if let (i = self.type_idx.get_ref(key)) { return *i; }
+    let id = self.type_bytes.len() as u32;
+    var t = WasmBuf.new();
+    t.op(0x60);
+    t.u(params.len() as u64);
+    t.bytes(params);
+    t.u(results.len() as u64);
+    t.bytes(results);
+    self.type_bytes.push(take(mut t.b));
+    _ = self.type_idx.insert(key, id);
+    return id;
+}
+
+fn WasmLinker.internal_type(mut self, nparams: usize) u32 {
+    var ps = List[u8].with_capacity(nparams);
+    for (_ in 0..nparams) { ps.push(WT_I64); }
+    return self.type_index(ps[..], [_]u8{ WT_I64 }[..]);
+}
+
+/// Address of NUL-terminated `bytes` in the literal area.
+fn WasmLinker.literal(mut self, bytes: []u8) u64 {
+    var sb = StringBuilder.new();
+    for (b in bytes) { sb.push_char((b as u32) as char); }
+    let key = sb.finish();
+    if let (a = self.lit_idx.get_ref(key)) { return *a; }
+    while ((self.lits.len() & 7) != 0) { self.lits.push(0); }
+    let addr = self.lit_base + (self.lits.len() as u64);
+    for (b in bytes) { self.lits.push(b); }
+    self.lits.push(0);
+    _ = self.lit_idx.insert(key, addr);
+    return addr;
+}
+
+fn WasmLinker.lookup(self, unit: u32, name: str) ?WasmSym {
+    if let (s = self.locals[unit as usize].get_ref(name)) { return *s; }
+    if let (s = self.globals.get_ref(name)) { return *s; }
+    if let (i = self.import_idx.get_ref(name)) { return WasmSym{ kind = WSYM_IMPORT, unit = 0, idx = *i }; }
+    return null;
+}
+
+fn WasmLinker.global(self, name: str) ?WasmSym {
+    if let (s = self.globals.get_ref(name)) { return *s; }
+    return null;
+}
+
+/// `lookup`, recording an error if nothing defines `name`.
+fn WasmLinker.resolve(mut self, unit: u32, name: str) ?WasmSym {
+    let s = self.lookup(unit, name);
+    if (s == null) { self.errors.push(fmt.str("undefined symbol '{}'", name)); }
+    return s;
+}
+
+/// Calls that `WasmFn.intrinsic` expands in place.
+fn wasm_is_intrinsic(name: str) bool {
+    if (name.starts_with("__bhop_simd_") || name.starts_with("__bhop_wasm_")) { return true; }
+    return match (name) {
+        "memcpy", "memmove", "memset", "__bhop_str_eq",
+        "bhop_popcnt64_fn", "bhop_clz64_fn", "bhop_ctz64_fn", "bhop_bswap_fn",
+        "__bhop_rol32", "__bhop_ror32", "__bhop_rol64", "__bhop_ror64",
+        "sqrt", "sqrtf", "floor", "floorf", "ceil", "ceilf", "trunc", "truncf", "fabs", "fabsf",
+        "copysign", "round", "roundf" => true,
+        _ => false,
+    };
+}
+
+fn wasm_hfa_count(abi: u8) usize {
+    if (abi >= CABI_HFA_F64_BASE) { return (abi - CABI_HFA_F64_BASE) as usize; }
+    return (abi - CABI_HFA_F32_BASE) as usize;
+}
+
+/// Number of `i64` parameters of the internal signature of `f`.
+fn wasm_param_count(f: LirFunc) usize {
+    if (f.param_c_abi.len() == 0 && !f.sret_x8) { return f.num_params as usize; }
+    var n: usize = if (f.sret_x8) 1 else 0;
+    for (abi in f.param_c_abi) {
+        if (abi == CABI_GPR_PAD) { continue; }
+        n += if (abi >= CABI_HFA_F32_BASE) wasm_hfa_count(abi) else 1;
+    }
+    return n;
+}
+
+fn wasm_result_words(abi: u8) usize {
+    if (abi == CABI_RET_PAIR) { return 2; }
+    if (abi >= CABI_HFA_F32_BASE) { return wasm_hfa_count(abi); }
+    return 1;
+}
+
+// ---- Reachability ----------------------------------------------------------
+
+struct WasmScan { work: List[WasmSym]; }
+
+fn WasmLinker.mark(mut self, scan: mut WasmScan, s: WasmSym) {
+    if (s.kind == WSYM_FN) {
+        if (self.fn_num[s.unit as usize][s.idx as usize] != VREG_NONE) { return; }
+        self.fn_num[s.unit as usize][s.idx as usize] = self.fns.len() as u32;
+        self.fns.push(s);
+        scan.work.push(s);
+    } else if (s.kind == WSYM_STATIC) {
+        if (self.static_live[s.unit as usize][s.idx as usize]) { return; }
+        self.static_live[s.unit as usize][s.idx as usize] = true;
+        self.statics.push(s);
+        scan.work.push(s);
+    }
+}
+
+fn WasmLinker.mark_address(mut self, scan: mut WasmScan, unit: u32, name: str) {
+    let s = self.resolve(unit, name) ?? return;
+    if (s.kind == WSYM_IMPORT) {
+        self.errors.push(fmt.str("wasm cannot take the address of imported function '{}'", name));
+        return;
+    }
+    self.mark(mut scan, s);
+    if (s.kind == WSYM_FN && !self.table_idx.contains(wasm_key(s))) {
+        self.table.push(s);
+        _ = self.table_idx.insert(wasm_key(s), self.table.len() as u32);
+    }
+}
+
+/// Typed parameters of a call to an imported function.
+fn wasm_import_params(f: LirFunc, inst: LirInst) List[u32] {
+    var out_v = List[u32].new();
+    let n = inst.extra_b as usize;
+    for (i in 0..n) {
+        if (inst.vararg_start != 255 && i >= (inst.vararg_start as usize)) { break; }
+        if (inst.c_abi_start != VREG_NONE) {
+            let abi = f.call_arg_abi[(inst.c_abi_start as usize) + i];
+            let size = f.call_arg_sizes[(inst.c_abi_start as usize) + i];
+            if (abi == CABI_GPR_PAD) { continue; }
+            if (abi >= CABI_HFA_F32_BASE) {
+                for (_ in 0..wasm_hfa_count(abi)) { out_v.push((if (abi >= CABI_HFA_F64_BASE) WT_F64 else WT_F32) as u32); }
+            } else if (abi == CABI_F32) { out_v.push(WT_F32 as u32); }
+            else if (abi == CABI_F64) { out_v.push(WT_F64 as u32); }
+            else if (abi == CABI_GPR && size != 0) { out_v.push((WT_I32 as u32) | (size << 8)); }
+            else { out_v.push(WT_I64 as u32); }
+        } else if (i < 8 && (inst.fp_arg_mask & ((1 as u8) << (i as u8))) != 0) { out_v.push(WT_F64 as u32); }
+        else if (i < 8 && (inst.fp_arg_f32_mask & ((1 as u8) << (i as u8))) != 0) { out_v.push(WT_F32 as u32); }
+        else { out_v.push(WT_I64 as u32); }
+    }
+    if (inst.vararg_start != 255) { out_v.push(WT_I64 as u32); } // address of the variadic words
+    return move out_v;
+}
+
+fn wasm_import_result(inst: LirInst) u32 {
+    if (inst.c_abi_start != VREG_NONE) {
+        if (inst.c_ret_abi == CABI_F32) { return WT_F32 as u32; }
+        if (inst.c_ret_abi == CABI_F64) { return WT_F64 as u32; }
+        if (inst.c_ret_abi == CABI_SRET_X8 || (inst.c_ret_size as u32) == C_SIZE_VOID) { return WT_VOID as u32; }
+        if (inst.c_ret_size != 0) { return (WT_I32 as u32) | ((inst.c_ret_size as u32) << 8); }
+        return WT_I64 as u32;
+    }
+    if (inst.dst == VREG_NONE) { return WT_VOID as u32; }
+    if (inst.fp_ret) { return WT_F64 as u32; }
+    if (inst.fp_ret_f32) { return WT_F32 as u32; }
+    return WT_I64 as u32;
+}
+
+fn WasmLinker.scan_function(mut self, scan: mut WasmScan, unit: u32, f: LirFunc) {
+    var helpers = List[str].new();
+    for (bb in f.blocks) {
+        for (inst in bb.insts) {
+            helpers.clear();
+            wasm_inst_helpers(f, inst, mut helpers);
+            for (h in helpers) {
+                if let (s = self.lookup(unit, h)) { self.mark(mut scan, s); }
+            }
+            if (inst.op == .CallDirect) {
+                self.mark(mut scan, WasmSym{ kind = WSYM_FN, unit = unit, idx = inst.imm as u32 });
+            } else if (inst.op == .StaticAddr) {
+                self.mark_address(mut scan, unit, f.extern_names[inst.imm as usize]);
+            } else if (inst.op == .Assembly) {
+                self.errors.push(fmt.str("{}:{}: inline assembly is not available on wasm64 (in '{}')", f.source_path, inst.location.line, f.name));
+            } else if (inst.op == .CallExternal) {
+                let name = f.extern_names[inst.imm as usize];
+                if (wasm_is_intrinsic(name)) { continue; }
+                if let (s = self.lookup(unit, name)) {
+                    if (s.kind != WSYM_IMPORT) { self.mark(mut scan, s); continue; }
+                    self.check_import(f, inst, s.idx as usize, name);
+                    if ((self.imports[s.idx as usize].ret & 0xFF) == (WT_VOID as u32)) {
+                        self.imports[s.idx as usize].ret = wasm_import_result(inst);
+                    }
+                    continue;
+                }
+                if (inst.c_ret_abi == CABI_RET_PAIR || inst.c_ret_abi >= CABI_HFA_F32_BASE) {
+                    self.errors.push(fmt.str("imported function '{}' returns an aggregate in registers, which JavaScript cannot provide", name));
+                }
+                _ = self.import_idx.insert(name, self.imports.len() as u32);
+                self.imports.push(WasmImport{ name = name, params = wasm_import_params(f, inst), ret = wasm_import_result(inst) });
+            }
+        }
+    }
+}
+
+/// An import has one type, which every call must agree with.
+fn WasmLinker.check_import(mut self, f: LirFunc, inst: LirInst, idx: usize, name: str) {
+    let params = wasm_import_params(f, inst);
+    var same = params.len() == self.imports[idx].params.len();
+    if (same) {
+        for (i in 0..params.len()) { if ((params[i] & 0xFF) != (self.imports[idx].params[i] & 0xFF)) { same = false; } }
+    }
+    let ret = wasm_import_result(inst) & 0xFF;
+    let known = self.imports[idx].ret & 0xFF;
+    if (ret != known && ret != (WT_VOID as u32) && known != (WT_VOID as u32)) { same = false; }
+    if (!same) { self.errors.push(fmt.str("'{}' calls the imported function '{}' with other types than another call does", f.name, name)); }
+}
+
+fn WasmLinker.scan_all(mut self, units: []LirModule, scan: mut WasmScan) {
+    while (scan.work.len() > 0) {
+        let s = scan.work.pop()!;
+        if (s.kind == WSYM_FN) {
+            self.scan_function(mut scan, s.unit, units[s.unit as usize].fns[s.idx as usize]);
+        } else {
+            for (name in units[s.unit as usize].statics[s.idx as usize].symbol_refs()) {
+                self.mark_address(mut scan, s.unit, name);
+            }
+        }
+    }
+}
+
+// ---- Linking ---------------------------------------------------------------
+
+pub struct WasmLinkOptions {
+    /// Emit the `name` section, so that engines show function names in traces.
+    pub names: bool = true;
+}
+
+/// A shader for WebGL. The module carries them in the custom section
+/// `bhop.shaders`: for each its name and its text, both with their lengths.
+pub struct WasmShader { pub name: str; pub text: str; }
+
+/// Link `units[0]` (the program) with the remaining units (the runtime).
+pub fn link_wasm(units: []LirModule, shaders: []WasmShader, options: WasmLinkOptions) List[u8] ! str {
+    var lk = WasmLinker{
+        globals = Map[str, WasmSym].new(), locals = List[Map[str, WasmSym]].new(),
+        imports = List[WasmImport].new(), import_idx = Map[str, u32].new(),
+        fn_num = List[List[u32]].new(), fns = List[WasmSym].new(),
+        static_live = List[List[bool]].new(), static_addr = List[List[u64]].new(), statics = List[WasmSym].new(),
+        table = List[WasmSym].new(), table_idx = Map[u64, u32].new(),
+        type_idx = Map[str, u32].new(), type_bytes = List[List[u8]].new(),
+        lit_base = 0, lits = List[u8].new(), lit_idx = Map[str, u64].new(),
+        errors = List[str].new(),
+    };
+    for (ui, m in units) {
+        var names = Map[str, WasmSym].new();
+        var nums = List[u32].with_capacity(m.fns.len());
+        for (fi, f in m.fns) {
+            let s = WasmSym{ kind = WSYM_FN, unit = ui as u32, idx = fi as u32 };
+            nums.push(VREG_NONE);
+            let name = native_symbol(f);
+            _ = names.insert(name, s);
+            if (f.export_name == null && name != "bhop_main") { continue; }
+            if (!lk.globals.contains(name)) { _ = lk.globals.insert(name, s); }
+            else if (ui > 0) { lk.errors.push(fmt.str("the runtime of wasm modules defines '{}'; give the @export another name", name)); }
+        }
+        var live = List[bool].with_capacity(m.statics.len());
+        var addrs = List[u64].with_capacity(m.statics.len());
+        for (si, d in m.statics) {
+            _ = names.insert(d.name, WasmSym{ kind = WSYM_STATIC, unit = ui as u32, idx = si as u32 });
+            live.push(false);
+            addrs.push(0);
+        }
+        lk.locals.push(move names);
+        lk.fn_num.push(move nums);
+        lk.static_live.push(move live);
+        lk.static_addr.push(move addrs);
+    }
+
+    // Roots: the entry point, every `@export` of the program, and the
+    // allocator, through which JavaScript passes buffers.
+    var scan = WasmScan{ work = List[WasmSym].new() };
+    var js_exports = List[WasmSym].new();
+    for (fi, f in units[0].fns) {
+        if (f.export_name != null || f.retained) {
+            let s = WasmSym{ kind = WSYM_FN, unit = 0, idx = fi as u32 };
+            lk.mark(mut scan, s);
+            if (f.export_name != null) { js_exports.push(s); }
+        }
+    }
+    for (si, d in units[0].statics) {
+        if (d.retained) { lk.mark(mut scan, WasmSym{ kind = WSYM_STATIC, unit = 0, idx = si as u32 }); }
+    }
+    for (name in [_]str{ "__errno_location", "bhop_wasm_thread_main", "bhop_wasm_thread_switch", WASM_HELPER_TRAP }) {
+        if let (s = lk.global(name)) { lk.mark(mut scan, s); }
+    }
+    let has_main = lk.globals.contains("bhop_main");
+    if (units.len() > 1) {
+        for (name in [_]str{ "main", "malloc", "free" }) {
+            if (name == "main" && !has_main) { continue; }
+            let s = lk.global(name) ?? fail fmt.str("the wasm runtime does not define '{}'", name);
+            if (s.unit == 0) { continue; }
+            lk.mark(mut scan, s);
+            js_exports.push(s);
+        }
+    }
+    lk.scan_all(units, mut scan);
+    if (lk.errors.len() > 0) { fail lk.error_text(); }
+
+    // Lay out zero data, then initialized data.
+    var cursor = WASM_STACK_SIZE;
+    var zero_static = List[bool].with_capacity(lk.statics.len());
+    for (s in lk.statics) {
+        let zero = units[s.unit as usize].statics[s.idx as usize].needs_no_image();
+        zero_static.push(zero);
+        if (!zero) { continue; }
+        cursor = section_align(cursor as usize, units[s.unit as usize].statics[s.idx as usize].alignment) as u64;
+        lk.static_addr[s.unit as usize][s.idx as usize] = cursor;
+        cursor += units[s.unit as usize].statics[s.idx as usize].width as u64;
+    }
+    // Offsets within the image are aligned, so its base must be too.
+    var data_align: u64 = 16;
+    for (s in lk.statics) {
+        let al = units[s.unit as usize].statics[s.idx as usize].alignment as u64;
+        if (al > data_align) { data_align = al; }
+    }
+    let data_base = (cursor + data_align - 1) & ~(data_align - 1);
+    var image = ObjectSection{ kind = .Data, alignment = 16, bytes = List[u8].new() };
+    var relocs = List[Reloc].new();
+    var reloc_units = List[u32].new();
+    for (i, s in lk.statics) {
+        if (zero_static[i]) { continue; }
+        let off = append_wasm_image(mut image, units[s.unit as usize].statics[s.idx as usize], mut relocs);
+        lk.static_addr[s.unit as usize][s.idx as usize] = data_base + (off as u64);
+        while (reloc_units.len() < relocs.len()) { reloc_units.push(s.unit); }
+    }
+    for (i, r in relocs) {
+        let s = lk.lookup(reloc_units[i], r.symbol) ?? fail fmt.str("undefined symbol '{}'", r.symbol);
+        let v = lk.address_of(s);
+        let width: usize = if (r.kind == .Absolute32) 4 else 8;
+        for (k in 0..width) { image.bytes[r.offset + k] = ((v >> ((k * 8) as u64)) & 0xFF) as u8; }
+    }
+    lk.lit_base = (data_base + (image.bytes.len() as u64) + 15) & ~(15 as u64);
+
+    // Function bodies. Wrappers for JavaScript follow the live functions.
+    let nimports = lk.imports.len();
+    // Entry points that only matter if the program can reach them.
+    for (name in [_]str{ "bhop_wasm_thread_main", "bhop_wasm_thread_switch", "__errno_location" }) {
+        if let (s = lk.global(name)) {
+            if (s.unit != 0) { js_exports.push(s); }
+        }
+    }
+    var taken = Map[str, bool].new();
+    for (name in [_]str{ "__stack_pointer", "__stack_limit", "memory", "table" }) { _ = taken.insert(name, true); }
+    for (s in js_exports) {
+        let name = native_symbol(units[s.unit as usize].fns[s.idx as usize]);
+        if (taken.contains(name)) { lk.errors.push(fmt.str("a wasm module already exports '{}'; give the @export another name", name)); }
+        _ = taken.insert(name, true);
+    }
+    var fn_types = List[u32].new();
+    var code = WasmBuf.new();
+    code.u((lk.fns.len() + js_exports.len()) as u64);
+    for (i in 0..lk.fns.len()) {
+        let s = lk.fns[i];
+        let ty = lk.internal_type(wasm_param_count(units[s.unit as usize].fns[s.idx as usize]));
+        fn_types.push(ty);
+        let body = emit_wasm_function(mut lk, units, s.unit, units[s.unit as usize].fns[s.idx as usize]);
+        code.u(body.b.len() as u64);
+        code.bytes(body.b[..]);
+    }
+    var export_sec = WasmBuf.new();
+    export_sec.u((js_exports.len() + 4) as u64);
+    export_sec.name("__stack_pointer"); export_sec.op(3); export_sec.u(WG_SP);
+    export_sec.name("__stack_limit"); export_sec.op(3); export_sec.u(WG_LIMIT);
+    export_sec.name("memory"); export_sec.op(2); export_sec.u(0);
+    export_sec.name("table"); export_sec.op(1); export_sec.u(0);
+    for (i, s in js_exports) {
+        let target_fn = nimports + (lk.fn_num[s.unit as usize][s.idx as usize] as usize);
+        let (ty, body) = lk.export_wrapper(units[s.unit as usize].fns[s.idx as usize], target_fn as u64);
+        fn_types.push(ty);
+        code.u(body.b.len() as u64);
+        code.bytes(body.b[..]);
+        export_sec.name(native_symbol(units[s.unit as usize].fns[s.idx as usize])); export_sec.op(0); export_sec.u((nimports + lk.fns.len() + i) as u64);
+    }
+    if (lk.errors.len() > 0) { fail lk.error_text(); }
+
+    let data_end = lk.lit_base + (lk.lits.len() as u64);
+    let heap_base = (data_end + 15) & ~(15 as u64);
+    var w = WasmBuf.new();
+    w.bytes([_]u8{ 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 }[..]);
+
+    var import_sec = WasmBuf.new();
+    import_sec.u(nimports as u64);
+    for (i in 0..nimports) {
+        var ps = List[u8].new();
+        for (p in lk.imports[i].params) { ps.push((p & 0xFF) as u8); }
+        var rs = List[u8].new();
+        let r = (lk.imports[i].ret & 0xFF) as u8;
+        if (r != WT_VOID) { rs.push(r); }
+        let ty = lk.type_index(ps[..], rs[..]);
+        import_sec.name("env");
+        import_sec.name(lk.imports[i].name);
+        import_sec.op(0);
+        import_sec.u(ty as u64);
+    }
+
+    var type_sec = WasmBuf.new();
+    type_sec.u(lk.type_bytes.len() as u64);
+    for (t in lk.type_bytes) { type_sec.bytes(t[..]); }
+    w.section(1, type_sec);
+    if (nimports > 0) { w.section(2, import_sec); }
+    var fn_sec = WasmBuf.new();
+    fn_sec.u(fn_types.len() as u64);
+    for (t in fn_types) { fn_sec.u(t as u64); }
+    w.section(3, fn_sec);
+    var table_sec = WasmBuf.new();
+    table_sec.u(1); table_sec.op(0x70); table_sec.op(0); table_sec.u((lk.table.len() + 1) as u64);
+    w.section(4, table_sec);
+    var mem_sec = WasmBuf.new();
+    mem_sec.u(1); mem_sec.op(0x04); mem_sec.u((heap_base + WASM_PAGE - 1) / WASM_PAGE);
+    w.section(5, mem_sec);
+    var global_sec = WasmBuf.new();
+    global_sec.u(6);
+    for (g in 0..(6 as usize)) {
+        global_sec.op(WT_I64);
+        global_sec.op(if (g == 4) 0 else 1);
+        global_sec.const64(if (g == 0) WASM_STACK_SIZE as i64 else if (g == 4) heap_base as i64 else if (g == 5) WASM_STACK_RESERVE as i64 else 0);
+        global_sec.op(W_END);
+    }
+    w.section(6, global_sec);
+    w.section(7, export_sec);
+    if (lk.table.len() > 0) {
+        var elem_sec = WasmBuf.new();
+        elem_sec.u(1); elem_sec.u(0); elem_sec.const32(1); elem_sec.op(W_END);
+        elem_sec.u(lk.table.len() as u64);
+        for (s in lk.table) { elem_sec.u((nimports as u64) + (lk.fn_num[s.unit as usize][s.idx as usize] as u64)); }
+        w.section(9, elem_sec);
+    }
+    w.section(10, code);
+    var data_sec = WasmBuf.new();
+    var nseg: u64 = 0;
+    if (image.bytes.len() > 0) { nseg += 1; }
+    if (lk.lits.len() > 0) { nseg += 1; }
+    data_sec.u(nseg);
+    if (image.bytes.len() > 0) {
+        data_sec.u(0); data_sec.const64(data_base as i64); data_sec.op(W_END);
+        data_sec.u(image.bytes.len() as u64); data_sec.bytes(image.bytes[..]);
+    }
+    if (lk.lits.len() > 0) {
+        data_sec.u(0); data_sec.const64(lk.lit_base as i64); data_sec.op(W_END);
+        data_sec.u(lk.lits.len() as u64); data_sec.bytes(lk.lits[..]);
+    }
+    w.section(11, data_sec);
+    if (shaders.len() > 0) {
+        var texts = WasmBuf.new();
+        texts.name("bhop.shaders");
+        for (s in shaders) { texts.name(s.name); texts.name(s.text); }
+        w.section(0, texts);
+    }
+    if (options.names) {
+        var fns = WasmBuf.new();
+        fns.u((nimports + lk.fns.len()) as u64);
+        for (i in 0..nimports) { fns.u(i as u64); fns.name(lk.imports[i].name); }
+        for (i, s in lk.fns) {
+            fns.u((nimports + i) as u64);
+            fns.name(native_symbol(units[s.unit as usize].fns[s.idx as usize]));
+        }
+        var names = WasmBuf.new();
+        names.name("name");
+        names.section(1, fns);
+        w.section(0, names);
+    }
+    return take(mut w.b);
+}
+
+fn WasmLinker.error_text(self) str {
+    var sb = StringBuilder.new();
+    for (i, e in self.errors) {
+        if (i == 20) { sb.push(fmt.str("\n... and {} more", self.errors.len() - 20)); break; }
+        if (i > 0) { sb.push("\n"); }
+        sb.push(e);
+    }
+    return sb.finish();
+}
+
+/// Data address, or table index for a function.
+fn WasmLinker.address_of(self, s: WasmSym) u64 {
+    if (s.kind == WSYM_STATIC) { return self.static_addr[s.unit as usize][s.idx as usize]; }
+    if let (i = self.table_idx.get_ref(wasm_key(s))) { return (*i) as u64; }
+    return 0;
+}
+
+fn StaticData.needs_no_image(self) bool { return self.raw.len() == 0 && self.is_all_zero(); }
+
+fn append_wasm_image(sec: mut ObjectSection, d: StaticData, relocs: mut List[Reloc]) usize {
+    return append_section_image(mut sec, d, 0, true, mut relocs);
+}
+
+/// Function with JavaScript-friendly types that forwards to an internal one.
+fn WasmLinker.export_wrapper(mut self, f: LirFunc, target_fn: u64) (u32, WasmBuf) {
+    var params = List[u8].new();
+    var body = WasmBuf.new();
+    body.u(0);
+    var pi: u64 = 0;
+    if (f.param_c_abi.len() == 0) {
+        for (_ in 0..wasm_param_count(f)) { params.push(WT_I64); body.op_u(W_LOCAL_GET, pi); pi += 1; }
+    } else {
+        if (f.sret_x8) { params.push(WT_I64); body.op_u(W_LOCAL_GET, pi); pi += 1; }
+        for (i, abi in f.param_c_abi) {
+            if (abi == CABI_GPR_PAD) { continue; }
+            let n = if (abi >= CABI_HFA_F32_BASE) wasm_hfa_count(abi) else 1;
+            for (_ in 0..n) {
+                body.op_u(W_LOCAL_GET, pi);
+                pi += 1;
+                if (abi == CABI_F64 || abi >= CABI_HFA_F64_BASE) { params.push(WT_F64); body.op(W_I64_REINTERPRET_F64); }
+                else if (abi == CABI_F32 || abi >= CABI_HFA_F32_BASE) {
+                    params.push(WT_F32); body.op(W_I32_REINTERPRET_F32); body.op(W_I64_EXTEND_I32_U);
+                } else if (f.param_c_sizes[i] != 0) { params.push(WT_I32); body.widen_c_scalar(f.param_c_sizes[i]); }
+                else { params.push(WT_I64); }
+            }
+        }
+    }
+    body.op_u(W_CALL, target_fn);
+    var results = List[u8].new();
+    let abi = f.ret_c_abi;
+    if (f.sret_x8 || f.ret_c_size == C_SIZE_VOID) { body.op(W_DROP); }
+    else {
+        for (k in 0..wasm_result_words(abi)) {
+            if (k > 0) { body.op_u(W_GLOBAL_GET, WG_RET1 + ((k - 1) as u64)); }
+            if (abi == CABI_F64 || abi >= CABI_HFA_F64_BASE) { results.push(WT_F64); body.op(W_F64_REINTERPRET_I64); }
+            else if (abi == CABI_F32 || abi >= CABI_HFA_F32_BASE) {
+                results.push(WT_F32); body.op(W_I32_WRAP_I64); body.op(W_F32_REINTERPRET_I32);
+            } else if (f.ret_c_size != 0) { results.push(WT_I32); body.op(W_I32_WRAP_I64); }
+            else { results.push(WT_I64); }
+        }
+    }
+    body.op(W_END);
+    return (self.type_index(params[..], results[..]), move body);
+}
+
+/// `i32` on the stack holding a C scalar of `size` -> the canonical 64-bit value.
+fn WasmBuf.widen_c_scalar(mut self, size: u32) {
+    self.op(W_I64_EXTEND_I32_U);
+    match (size) {
+        1 => { self.const64(0xFF); self.op(W_I64_AND); }
+        2 => { self.const64(0xFFFF); self.op(W_I64_AND); }
+        0x101 => self.op(0xC2), // i64.extend8_s
+        0x102 => self.op(0xC3), // i64.extend16_s
+        0x104 => self.op(0xC4), // i64.extend32_s
+        _ => {}
+    }
+}

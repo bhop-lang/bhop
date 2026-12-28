@@ -25,6 +25,7 @@ else
 JOBS ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 endif
 PATTERN ?= *
+NODE ?= node
 BENCH ?= *
 BENCH_DIR ?= build/bench
 BENCH_BACKEND ?= auto
@@ -43,6 +44,9 @@ make test-driver PATTERN=... Run matching driver cases
 make test-build PATTERN=...  Run matching incremental-build scenarios
 make refinement-conformance  Check refinement conformance tests at opt 1 and 3
 make conformance PATTERN=... Run conformance tests against build/bhopc
+make web                     Build the browser playground into build/web
+make test-wasm               Test the wasm64 JavaScript host (needs Node 24 or later)
+make conformance-wasm        Run conformance tests on wasm64 under Node
 make lean                    Build the Lean proofs and oracle
 make bench-build BENCH=...   Build benchmark binaries into BENCH_DIR
 make bench BENCH=...         Build and run benchmark comparisons
@@ -147,6 +151,20 @@ test-ng-regressions: compiler
 	$(PYTHON) tests/driver/differential-variants.py --compiler ./build/bhopc$(EXE) --bootstrap $(HOST_BUILD)/bhopc$(EXE)
 	$(PYTHON) tests/driver/parallel-determinism-and-abi.py --compiler ./build/bhopc$(EXE)
 	$(PYTHON) tests/driver/robustness-corpus.py --compiler ./build/bhopc$(EXE)
+
+.PHONY: web test-wasm conformance-wasm
+web: compiler
+	$(PYTHON) tools/web/build.py --compiler ./build/bhopc$(EXE) $(WEB_ARGS)
+
+test-wasm: compiler
+	./build/bhopc$(EXE) build --opt=1 --target=wasm64-web tests/wasm/sample.bhop -o build/wasm-sample.wasm
+	$(NODE) tests/wasm/host.mjs build/wasm-sample.wasm
+	$(NODE) tests/wasm/build.mjs ./build/bhopc$(EXE)
+	./build/bhopc$(EXE) build --opt=1 --target=wasm64-web tests/wasm/webgl.bhop -o build/wasm-webgl.wasm
+	$(NODE) tests/wasm/webgl.mjs build/wasm-webgl.wasm || test $$? -eq 77
+
+conformance-wasm: compiler
+	$(PYTHON) tests/wasm/conformance.py --compiler ./build/bhopc$(EXE) --jobs $(JOBS) --pattern "$(PATTERN)" $(TEST_ARGS)
 
 lean:
 	cd formal/lean && $(LAKE) build

@@ -1,0 +1,1630 @@
+// pkg/compiler: lowers one LIR function to a wasm function body.
+//
+// A vreg becomes a local. Vregs that are only defined as floats live in
+// `f64`/`f32` locals; all others are `i64`. Constants have no local. Vregs
+// confined to one block share locals once their last use has passed.
+
+import "std/fmt";
+
+const W_TRAP_OVERFLOW: i64 = 0;
+const W_TRAP_DIV_ZERO: i64 = 1;
+const W_TRAP_SHIFT: i64 = 2;
+const W_TRAP_STACK: i64 = 3;
+
+const WASM_HELPER_TRAP: str = "bhop_wasm_trap";
+const WASM_HELPER_MUL_S: str = "bhop_wasm_mul_overflows_s";
+const WASM_HELPER_MUL_U: str = "bhop_wasm_mul_overflows_u";
+const WASM_HELPER_STR_EQ: str = "bhop_wasm_str_eq";
+const WASM_HELPER_COPY: str = "bhop_wasm_copy";
+
+/// Runtime functions that the expansion of `inst` calls.
+fn wasm_inst_helpers(f: LirFunc, inst: LirInst, out_v: mut List[str]) {
+    let op = inst.op;
+    if (op == .AddOvf || op == .SubOvf || op == .AddImmOvf || op == .SubImmOvf || op == .NegOvf ||
+        op == .SDiv || op == .SRem || op == .MulOvf || op == .ShiftLeft || op == .ShiftRight) {
+        out_v.push(WASM_HELPER_TRAP);
+    }
+    if (op == .MulOvf) {
+        out_v.push(WASM_HELPER_MUL_S);
+        out_v.push(WASM_HELPER_MUL_U);
+    }
+    if (op == .CallExternal) {
+        let name = f.extern_names[inst.imm as usize];
+        if (name == "__bhop_str_eq") { out_v.push(WASM_HELPER_STR_EQ); }
+        if (name == "memcpy") { out_v.push(WASM_HELPER_COPY); }
+        if (name.starts_with("__bhop_simd_fp_") && name.ends_with("_f16")) {
+            out_v.push("bhop_rt_f16_to_f64");
+            out_v.push("bhop_rt_f64_to_f16");
+        }
+    }
+}
+
+enum WasmStep {
+    Tree(u32);      // block and everything it dominates
+    Body(u32);      // instructions and terminator
+    Jump(WasmEdge); // transfer control along one edge
+    Else;
+    End;
+}
+
+struct WasmEdge { from: u32; to: u32; }
+
+struct WasmFn {
+    w: WasmBuf;
+    uses: List[u32];
+    ty: List[u8];           // vreg -> local type, 0 if it has none
+    loc: List[u32];         // vreg -> local
+    konst: List[?i64];      // vreg -> value, for single-definition constants
+    local_types: List[u8];  // locals after the parameters
+    nparams: u32;
+    tmp: [3]u32;            // i64 scratch locals
+    slot_off: List[u64];
+    scratch_off: u64;
+    frame: u64;
+    over_aligned: bool;
+    fp: u32;                // local holding the frame address
+    old_sp: u32;            // local holding the caller's stack pointer, if over-aligned
+    path: u64;              // address of the source path, 0 if not yet needed
+    unit: u32;
+    ctx: List[u32];         // enclosing labels: block number, or VREG_NONE for `if`
+}
+
+// ---- Locals ----------------------------------------------------------------
+
+struct WasmVote {
+    f64s: u32;
+    f32s: u32;
+    ints: u32;
+    hard: bool;  // defined by something other than a float operation
+    wide: bool;  // holds, or may hold, more than 32 significant bits
+}
+
+fn wasm_fp_width(inst: LirInst) u8 { return if (inst.width == .Word) WT_F32 else WT_F64; }
+
+/// Type of the value `inst` defines: a float type, WT_I64, or 0 if either will do.
+fn wasm_def_type(inst: LirInst) u8 {
+    let op = inst.op;
+    if (op.is_fp_binary() || op.is_fp_unary() || op == .IToF || op == .UToF) { return wasm_fp_width(inst); }
+    if (op == .FExt) { return WT_F64; }
+    if (op == .FTrunc) { return WT_F32; }
+    if (op == .CallExternal || op == .CallDirect || op == .CallIndirect) {
+        if (inst.c_abi_start != VREG_NONE) {
+            if (inst.c_ret_abi == CABI_F64) { return WT_F64; }
+            if (inst.c_ret_abi == CABI_F32) { return WT_F32; }
+        } else if (inst.fp_ret) { return WT_F64; }
+        else if (inst.fp_ret_f32) { return WT_F32; }
+        return WT_I64;
+    }
+    if (op == .ConstI64 || op == .Copy || op == .Select || op == .Load) { return 0; }
+    return WT_I64;
+}
+
+/// Calls `visit`-like bookkeeping: appends every vreg `inst` reads.
+fn wasm_inst_uses(f: LirFunc, inst: LirInst, out_v: mut List[u32]) {
+    out_v.clear();
+    let op = inst.op;
+    if (inst.a != VREG_NONE) { out_v.push(inst.a); }
+    if (inst.b != VREG_NONE) { out_v.push(inst.b); }
+    if (op == .Select || op == .CompareExchange) {
+        out_v.push(inst.extra_a);
+        if (op == .Select) { out_v.push(inst.extra_b); }
+    }
+    if (op == .CallDirect || op == .CallExternal || op == .CallIndirect) {
+        for (i in 0..inst.extra_b) { out_v.push(f.call_args[(inst.extra_a + i) as usize]); }
+    }
+}
+
+fn wasm_term_uses(t: LirTerm, out_v: mut List[u32]) {
+    out_v.clear();
+    match (t) {
+        .BrCond(b) => { out_v.push(b.a); out_v.push(b.b); }
+        .BrZero(b) => { out_v.push(b.a); }
+        .Ret(r) => { if (r.val != VREG_NONE) { out_v.push(r.val); } }
+        .RetPair(r) => {
+            if (r.val0 != VREG_NONE) { out_v.push(r.val0); }
+            if (r.val1 != VREG_NONE) { out_v.push(r.val1); }
+        }
+        _ => {}
+    }
+}
+
+fn WasmFn.new_local(mut self, ty: u8) u32 {
+    self.local_types.push(ty);
+    return self.nparams + (self.local_types.len() as u32) - 1;
+}
+
+/// A range of positions in `WasmCfg.order`.
+struct WasmSpan: Plain { first: u32; last: u32; }
+
+/// Where each vreg that several blocks mention must keep its value.
+fn wasm_shared_spans(f: LirFunc, cfg: WasmCfg, home: List[u32], defs: List[u32], nprologue: usize) List[WasmSpan] {
+    let (innermost, loops, parent) = wasm_loop_spans(f, cfg);
+    var spans = List[WasmSpan].with_capacity(home.len());
+    var carries = List[bool].with_capacity(home.len()); // may keep its value into the next iteration
+    for (v in 0..home.len()) {
+        spans.push(WasmSpan{ first = VREG_NONE, last = 0 });
+        carries.push(defs[v] != 1);
+    }
+    // LIR need not be in SSA form: a definition that does not come before every
+    // read may have been made in an earlier iteration.
+    var reads = List[u32].new();
+    var def_block = List[u32].with_capacity(home.len());
+    for (_ in 0..home.len()) { def_block.push(VREG_NONE); }
+    for (b in cfg.order) {
+        for (inst in f.blocks[b as usize].insts) {
+            if (inst.dst != VREG_NONE && lir_op_has_dst(inst.op)) { def_block[inst.dst as usize] = b; }
+        }
+    }
+    for (b in cfg.order) {
+        for (inst in f.blocks[b as usize].insts) {
+            wasm_inst_uses(f, inst, mut reads);
+            for (v in reads) { if (def_block[v as usize] != VREG_NONE && !cfg.dominates(def_block[v as usize], b)) { carries[v as usize] = true; } }
+        }
+        wasm_term_uses(f.blocks[b as usize].term, mut reads);
+        for (v in reads) { if (def_block[v as usize] != VREG_NONE && !cfg.dominates(def_block[v as usize], b)) { carries[v as usize] = true; } }
+    }
+    // The prologue sets these before the first block.
+    for (v in 1..nprologue + 1) {
+        if (v >= home.len()) { break; }
+        carries[v] = true;
+        wasm_span_mention(mut spans, v as u32, 0, carries, innermost, loops, parent);
+    }
+    for (at, b in cfg.order) {
+        for (inst in f.blocks[b as usize].insts) {
+            wasm_inst_uses(f, inst, mut reads);
+            for (v in reads) {
+                if (spans[v as usize].first == VREG_NONE) { carries[v as usize] = true; }
+                wasm_span_mention(mut spans, v, at as u32, carries, innermost, loops, parent);
+            }
+            if (inst.dst != VREG_NONE && lir_op_has_dst(inst.op)) {
+                wasm_span_mention(mut spans, inst.dst, at as u32, carries, innermost, loops, parent);
+            }
+        }
+        wasm_term_uses(f.blocks[b as usize].term, mut reads);
+        for (v in reads) {
+            if (spans[v as usize].first == VREG_NONE) { carries[v as usize] = true; }
+            wasm_span_mention(mut spans, v, at as u32, carries, innermost, loops, parent);
+        }
+    }
+    return move spans;
+}
+
+fn wasm_span_mention(spans: mut List[WasmSpan], v: u32, at: u32, carries: List[bool], innermost: List[u32], loops: List[WasmSpan], parent: List[u32]) {
+    let vi = v as usize;
+    let fresh = spans[vi].first == VREG_NONE;
+    if (!fresh && spans[vi].last == at) { return; }
+    if (fresh) { spans[vi].first = at; }
+    if (at > spans[vi].last) { spans[vi].last = at; }
+    // A value defined once, before the loop, must survive every iteration. One
+    // defined several times may also carry from one iteration to the next.
+    var l = innermost[at as usize];
+    while (l != VREG_NONE) {
+        let region = loops[l as usize];
+        if (carries[vi] && region.first < spans[vi].first) { spans[vi].first = region.first; }
+        if ((carries[vi] || region.first > spans[vi].first) && region.last > spans[vi].last) { spans[vi].last = region.last; }
+        l = parent[l as usize];
+    }
+}
+
+/// Loops as nested ranges: the innermost loop at each position, the ranges,
+/// and the loop around each. A range may take in blocks outside its loop.
+fn wasm_loop_spans(f: LirFunc, cfg: WasmCfg) (List[u32], List[WasmSpan], List[u32]) {
+    let n = cfg.order.len();
+    var preds = List[List[u32]].with_capacity(n);
+    for (_ in 0..n) { preds.push(List[u32].new()); }
+    for (at, b in cfg.order) {
+        let e = wasm_succs(f.blocks[b as usize].term);
+        for (i in 0..e.n) { preds[cfg.rpo[e.to[i] as usize] as usize].push(at as u32); }
+    }
+    var loops = List[WasmSpan].new();
+    var seen = List[u32].with_capacity(n); // last header whose walk met the block
+    for (_ in 0..n) { seen.push(VREG_NONE); }
+    var work = List[u32].new();
+    for (h in 0..n) {
+        if (!cfg.is_loop[cfg.order[h] as usize]) { continue; }
+        var last = h as u32;
+        seen[h] = h as u32;
+        for (p in preds[h]) { if ((p as usize) >= h) { work.push(p); } }
+        while (work.len() > 0) {
+            let at = work.pop() ?? break;
+            if (seen[at as usize] == h as u32) { continue; }
+            seen[at as usize] = h as u32;
+            if (at > last) { last = at; }
+            for (p in preds[at as usize]) { work.push(p); }
+        }
+        loops.push(WasmSpan{ first = h as u32, last = last });
+    }
+    // Make overlapping ranges nest: an outer one takes in all of an inner one.
+    var parent = List[u32].with_capacity(loops.len());
+    var open = List[u32].new();
+    for (i in 0..loops.len()) {
+        while (open.len() > 0 && loops[open[open.len() - 1] as usize].last < loops[i].first) { _ = open.pop(); }
+        parent.push(if (open.len() > 0) open[open.len() - 1] else VREG_NONE);
+        for (o in open) { if (loops[o as usize].last < loops[i].last) { loops[o as usize].last = loops[i].last; } }
+        open.push(i as u32);
+    }
+    var innermost = List[u32].with_capacity(n);
+    for (_ in 0..n) { innermost.push(VREG_NONE); }
+    for (i in 0..loops.len()) {
+        for (at in loops[i].first..loops[i].last + 1) { innermost[at as usize] = i as u32; }
+    }
+    return (move innermost, move loops, move parent);
+}
+
+/// Choose a type for every vreg, then assign locals.
+fn WasmFn.plan_locals(mut self, f: LirFunc, cfg: WasmCfg) {
+    let nv = f.num_vregs as usize;
+    var votes = List[WasmVote].with_capacity(nv);
+    var defs = List[u32].with_capacity(nv);
+    var home = List[u32].with_capacity(nv); // sole block that mentions the vreg
+    for (_ in 0..nv) {
+        votes.push(WasmVote{ f64s = 0, f32s = 0, ints = 0, hard = false, wide = false });
+        defs.push(0);
+        home.push(VREG_NONE);
+        self.uses.push(0);
+        self.ty.push(WT_I64);
+        self.loc.push(VREG_NONE);
+        self.konst.push(null);
+    }
+    const SHARED: u32 = 0xFFFFFFFE;
+    let nincoming = wasm_incoming_vregs(f);
+    let nprologue = wasm_prologue_vregs(f);
+    var reads = List[u32].new();
+    for (b in cfg.order) {
+        for (inst in f.blocks[b as usize].insts) {
+            wasm_inst_uses(f, inst, mut reads);
+            let op = inst.op;
+            let neutral = op == .Copy || op == .Select || op == .Store;
+            let fp_op = op.is_fp_binary() || op.is_fp_unary() || op == .FCmp || op == .FToI || op == .FToU || op == .FExt || op == .FTrunc;
+            for (i, v in reads) {
+                let vi = v as usize;
+                self.uses[vi] += 1;
+                home[vi] = if (defs[vi] == 0 || (home[vi] != b && home[vi] != VREG_NONE)) SHARED else b;
+                if (fp_op) {
+                    let is32 = if (op == .FExt) true else if (op == .FTrunc) false else inst.width == .Word;
+                    if (is32) { votes[vi].f32s += 1; } else { votes[vi].f64s += 1; }
+                } else if (!(neutral && (op != .Store || i == 1)) && !(op == .Select && i >= 2)) { votes[vi].ints += 1; }
+            }
+            if (inst.dst != VREG_NONE && lir_op_has_dst(op)) {
+                let d = inst.dst as usize;
+                defs[d] += 1;
+                home[d] = if (home[d] == VREG_NONE || home[d] == b) b else SHARED;
+                let t = wasm_def_type(inst);
+                if (t == WT_F64) { votes[d].f64s += 1; votes[d].wide = true; }
+                else if (t == WT_F32) { votes[d].f32s += 1; }
+                else if (t == WT_I64) { votes[d].hard = true; }
+                else if (op == .ConstI64) { if (inst.imm < 0 || inst.imm > 0xFFFFFFFF) { votes[d].wide = true; } }
+                else if (op == .Load) {
+                    if (inst.width == .Double) { votes[d].wide = true; }
+                    else if (inst.width != .Word || inst.signed_load) { votes[d].hard = true; }
+                }
+                if (op == .ConstI64) { self.konst[d] = inst.imm; }
+            }
+        }
+        wasm_term_uses(f.blocks[b as usize].term, mut reads);
+        let returns_float = f.ret_c_abi == CABI_F64 || f.ret_c_abi == CABI_F32;
+        for (v in reads) {
+            let vi = v as usize;
+            self.uses[vi] += 1;
+            home[vi] = if (defs[vi] == 0 || (home[vi] != b && home[vi] != VREG_NONE)) SHARED else b;
+            if (!returns_float) { votes[vi].ints += 1; }
+        }
+    }
+    for (v in 0..nv) {
+        let incoming = v >= 1 && (v <= nincoming || v <= nprologue);
+        if (defs[v] != 1 || incoming) {
+            self.konst[v] = null;
+            home[v] = SHARED; // a definition after the last use must not hit a reused local
+        }
+        let t = votes[v];
+        if (incoming || t.hard || defs[v] == 0) { continue; }
+        if (t.f64s > 0 && t.f32s == 0 && t.f64s >= t.ints) { self.ty[v] = WT_F64; }
+        if (t.f32s > 0 && t.f64s == 0 && t.f32s >= t.ints && !t.wide) { self.ty[v] = WT_F32; }
+    }
+    // An `f32` local keeps only 32 bits, so whatever is copied into one must be `f32` too.
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (b in cfg.order) {
+            for (inst in f.blocks[b as usize].insts) {
+                if (inst.dst == VREG_NONE || self.ty[inst.dst as usize] != WT_F32) { continue; }
+                let ok = if (inst.op == .Copy) self.narrow_source(inst.a)
+                    else if (inst.op == .Select) self.narrow_source(inst.extra_a) && self.narrow_source(inst.extra_b)
+                    else true;
+                if (!ok) { self.ty[inst.dst as usize] = WT_I64; changed = true; }
+            }
+        }
+    }
+    // Incoming words occupy the parameters.
+    for (v in 1..nincoming + 1) {
+        if (v < nv) { self.loc[v] = (v - 1) as u32; }
+    }
+    // Vregs mentioned in several blocks hold a local over a range of blocks in
+    // reverse postorder; the others take one between definition and last use.
+    var spans = List[WasmSpan].new();
+    var starts = List[List[u32]].with_capacity(cfg.order.len());
+    var ends = List[List[u32]].with_capacity(cfg.order.len());
+    if (cfg.reducible) {
+        spans = wasm_shared_spans(f, cfg, home, defs, nprologue);
+        for (_ in 0..cfg.order.len()) { starts.push(List[u32].new()); ends.push(List[u32].new()); }
+        for (v in 0..nv) {
+            if (home[v] != SHARED || self.loc[v] != VREG_NONE || self.konst[v] != null || self.uses[v] == 0) { continue; }
+            starts[spans[v].first as usize].push(v as u32);
+            ends[spans[v].last as usize].push(v as u32);
+        }
+    }
+    var free64 = List[u32].new();
+    var freef = List[u32].new();
+    var freed = List[u32].new();
+    for (at, b in cfg.order) {
+        if (cfg.reducible) {
+            for (v in starts[at]) { self.take_local(v, mut free64, mut freef, mut freed); }
+        }
+        for (inst in f.blocks[b as usize].insts) {
+            wasm_inst_uses(f, inst, mut reads);
+            for (v in reads) {
+                let vi = v as usize;
+                if (home[vi] != b || self.loc[vi] == VREG_NONE || self.konst[vi] != null) { continue; }
+                self.uses[vi] -= 1;
+                if (self.uses[vi] == 0) { self.give_local(v, mut free64, mut freef, mut freed); }
+            }
+            if (inst.dst != VREG_NONE && lir_op_has_dst(inst.op)) {
+                let d = inst.dst as usize;
+                if (home[d] == b && self.loc[d] == VREG_NONE && self.konst[d] == null && self.uses[d] > 0) {
+                    self.take_local(inst.dst, mut free64, mut freef, mut freed);
+                }
+            }
+        }
+        wasm_term_uses(f.blocks[b as usize].term, mut reads);
+        for (v in reads) {
+            let vi = v as usize;
+            if (home[vi] != b || self.loc[vi] == VREG_NONE || self.konst[vi] != null) { continue; }
+            self.uses[vi] -= 1;
+            if (self.uses[vi] == 0) { self.give_local(v, mut free64, mut freef, mut freed); }
+        }
+        if (cfg.reducible) {
+            for (v in ends[at]) { self.give_local(v, mut free64, mut freef, mut freed); }
+        }
+    }
+    // Without block ranges, or read before any definition (dead paths).
+    for (v in 0..nv) {
+        if (self.loc[v] == VREG_NONE && self.konst[v] == null && self.uses[v] > 0) {
+            self.loc[v] = self.new_local(self.ty[v]);
+        }
+    }
+}
+
+fn WasmFn.take_local(mut self, v: u32, free64: mut List[u32], freef: mut List[u32], freed: mut List[u32]) {
+    let ty = self.ty[v as usize];
+    let reuse = if (ty == WT_I64) free64.pop() else if (ty == WT_F64) freef.pop() else freed.pop();
+    self.loc[v as usize] = reuse ?? self.new_local(ty);
+}
+
+fn WasmFn.give_local(self, v: u32, free64: mut List[u32], freef: mut List[u32], freed: mut List[u32]) {
+    let l = self.loc[v as usize];
+    if (l < self.nparams) { return; }
+    let ty = self.ty[v as usize];
+    if (ty == WT_I64) { free64.push(l); }
+    else if (ty == WT_F64) { freef.push(l); }
+    else { freed.push(l); }
+}
+
+fn WasmFn.narrow_source(self, v: u32) bool {
+    if let (c = self.konst[v as usize]) { return c >= 0 && c <= 0xFFFFFFFF; }
+    return self.ty[v as usize] == WT_F32;
+}
+
+/// Vregs 1..=n hold incoming words on entry. An HFA parameter occupies no vreg
+/// of its own; its lanes go to a slot.
+fn wasm_incoming_vregs(f: LirFunc) usize {
+    if (f.param_c_abi.len() == 0) { return if (f.sret_x8) 1 else f.num_params as usize; }
+    for (abi in f.param_c_abi) {
+        if (abi >= CABI_HFA_F32_BASE || abi == CABI_GPR_PAD) { return 0; } // explicit moves in the prologue
+    }
+    return wasm_param_count(f);
+}
+
+/// How many vregs from 1 the prologue may set, if parameters do not line up with vregs.
+fn wasm_prologue_vregs(f: LirFunc) usize {
+    if (f.param_c_abi.len() == 0 || wasm_incoming_vregs(f) != 0) { return 0; }
+    return f.param_c_abi.len() + (if (f.sret_x8) 1 else 0);
+}
+
+// ---- Values ----------------------------------------------------------------
+
+fn WasmFn.get(mut self, v: u32) {
+    let vi = v as usize;
+    if let (c = self.konst[vi]) { self.w.const64(c); return; }
+    if (self.loc[vi] == VREG_NONE) { self.w.const64(0); return; }
+    self.w.op_u(W_LOCAL_GET, self.loc[vi] as u64);
+    if (self.ty[vi] == WT_F64) { self.w.op(W_I64_REINTERPRET_F64); }
+    else if (self.ty[vi] == WT_F32) { self.w.op(W_I32_REINTERPRET_F32); self.w.op(W_I64_EXTEND_I32_U); }
+}
+
+/// `v` as an `i32`, dropping its upper half.
+fn WasmFn.get32(mut self, v: u32) {
+    if let (c = self.konst[v as usize]) {
+        let low = i64_bits(c) & 0xFFFFFFFF;
+        self.w.const32(if (low >= 0x80000000) (low as i64) - 0x100000000 else low as i64);
+        return;
+    }
+    self.get(v);
+    self.w.op(W_I32_WRAP_I64);
+}
+
+fn WasmFn.get_f(mut self, v: u32, ty: u8) {
+    let vi = v as usize;
+    if (self.konst[vi] == null && self.loc[vi] != VREG_NONE && self.ty[vi] == ty) {
+        self.w.op_u(W_LOCAL_GET, self.loc[vi] as u64);
+        return;
+    }
+    if let (c = self.konst[vi]) {
+        // f64.const / f32.const carry the raw bits.
+        let bits = i64_bits(c);
+        self.w.op(if (ty == WT_F64) 0x44 else 0x43);
+        for (i in 0..(if (ty == WT_F64) 8 else 4) as usize) { self.w.op(((bits >> ((i * 8) as u64)) & 0xFF) as u8); }
+        return;
+    }
+    self.get(v);
+    if (ty == WT_F64) { self.w.op(W_F64_REINTERPRET_I64); }
+    else { self.w.op(W_I32_WRAP_I64); self.w.op(W_F32_REINTERPRET_I32); }
+}
+
+fn WasmFn.has_home(self, v: u32) bool {
+    return v != VREG_NONE && self.konst[v as usize] == null && self.loc[v as usize] != VREG_NONE;
+}
+
+/// Pop an `i64` into `v`.
+fn WasmFn.set(mut self, v: u32) {
+    if (!self.has_home(v)) { self.w.op(W_DROP); return; }
+    let vi = v as usize;
+    if (self.ty[vi] == WT_F64) { self.w.op(W_F64_REINTERPRET_I64); }
+    else if (self.ty[vi] == WT_F32) { self.w.op(W_I32_WRAP_I64); self.w.op(W_F32_REINTERPRET_I32); }
+    self.w.op_u(W_LOCAL_SET, self.loc[vi] as u64);
+}
+
+/// Pop an `i32` truth value into `v`.
+fn WasmFn.set_bool(mut self, v: u32) { self.w.op(W_I64_EXTEND_I32_U); self.set(v); }
+
+fn WasmFn.set_f(mut self, v: u32, ty: u8) {
+    if (!self.has_home(v)) { self.w.op(W_DROP); return; }
+    if (self.ty[v as usize] == ty) { self.w.op_u(W_LOCAL_SET, self.loc[v as usize] as u64); return; }
+    if (ty == WT_F64) { self.w.op(W_I64_REINTERPRET_F64); }
+    else { self.w.op(W_I32_REINTERPRET_F32); self.w.op(W_I64_EXTEND_I32_U); }
+    self.set(v);
+}
+
+fn WasmFn.tmp_set(mut self, i: usize) { self.w.op_u(W_LOCAL_SET, self.tmp[i] as u64); }
+fn WasmFn.tmp_tee(mut self, i: usize) { self.w.op_u(W_LOCAL_TEE, self.tmp[i] as u64); }
+fn WasmFn.tmp_get(mut self, i: usize) { self.w.op_u(W_LOCAL_GET, self.tmp[i] as u64); }
+
+fn WasmFn.k(self, v: u32) ?i64 { return if (v == VREG_NONE) null else self.konst[v as usize]; }
+
+/// Push the address `v + imm`, returning the offset left for the access.
+fn WasmFn.address(mut self, v: u32, imm: i64) u64 {
+    self.get(v);
+    if (imm >= 0) { return imm as u64; }
+    self.w.const64(imm);
+    self.w.op(W_I64_ADD);
+    return 0;
+}
+
+fn WasmFn.normalize(mut self, width: u32, is_signed: bool) {
+    if (width >= 64) { return; }
+    if (is_signed) { self.w.op(if (width == 8) 0xC2 else if (width == 16) 0xC3 else 0xC4); return; }
+    self.w.const64(if (width == 8) 0xFF else if (width == 16) 0xFFFF else 0xFFFFFFFF);
+    self.w.op(W_I64_AND);
+}
+
+fn wasm_icmp(c: LirCond) u8 {
+    return match (c) {
+        .Eq => 0x51, .Ne => 0x52, .Slt => 0x53, .Ult => 0x54, .Sgt => 0x55, .Ugt => 0x56,
+        .Sle => 0x57, .Ule => 0x58, .Sge => 0x59, .Uge => 0x5A,
+    };
+}
+
+fn WasmFn.compare(mut self, c: LirCond, a: u32, b: u32) {
+    if (self.k(b) == 0 && (c == .Eq || c == .Ne)) {
+        self.get(a);
+        self.w.op(W_I64_EQZ);
+        if (c == .Ne) { self.w.op(W_I32_EQZ); }
+        return;
+    }
+    self.get(a);
+    self.get(b);
+    self.w.op(wasm_icmp(c));
+}
+
+// ---- Traps and checked arithmetic ------------------------------------------
+
+/// Pop an `i32`; panic if it is nonzero. `path_lit` is the literal with the path of inlined code, or -1.
+fn WasmFn.trap_if(mut self, lk: mut WasmLinker, f: LirFunc, kind: i64, inst: LirInst) {
+    self.trap_if_at(mut lk, f, kind, inst.location.line, inst.location.col, inst.source_path_lit);
+}
+
+fn WasmFn.trap_if_at(mut self, lk: mut WasmLinker, f: LirFunc, kind: i64, line: u32, col: u32, path_lit: i32) {
+    self.w.op_u(W_IF, WT_VOID as u64);
+    if (kind == W_TRAP_STACK) {
+        self.w.const64(i64.MIN); // let the report use the reserve
+        self.w.op_u(W_GLOBAL_SET, WG_LIMIT);
+    }
+    var path = self.path;
+    if (path_lit >= 0 && (path_lit as usize) < f.literals.len()) { path = lk.literal(f.literals[path_lit as usize][..]); }
+    else if (path == 0) { path = lk.literal(f.source_path.bytes()); self.path = path; }
+    self.w.const64(kind);
+    self.w.const64(path as i64);
+    self.w.const64(line as i64);
+    self.w.const64(col as i64);
+    self.call_helper(mut lk, WASM_HELPER_TRAP);
+    self.w.op(W_DROP);
+    self.w.op(W_UNREACHABLE);
+    self.w.op(W_END);
+}
+
+fn WasmFn.call_helper(mut self, lk: mut WasmLinker, name: str) {
+    let s = lk.resolve(self.unit, name) ?? return;
+    self.w.op_u(W_CALL, lk.function_index(s));
+}
+
+fn WasmLinker.function_index(self, s: WasmSym) u64 {
+    if (s.kind == WSYM_IMPORT) { return s.idx as u64; }
+    return (self.imports.len() as u64) + (self.fn_num[s.unit as usize][s.idx as usize] as u64);
+}
+
+fn WasmFn.arithmetic(mut self, lk: mut WasmLinker, f: LirFunc, inst: LirInst, op: u8, width: u32, is_signed: bool, wrapping: bool) {
+    let a = inst.a;
+    let b = inst.b;
+    let cb = self.k(b);
+    let min_value: i64 = if (width == 64) i64.MIN else -((1 as i64) << ((width - 1) as i64));
+    if (op == b'&' || op == b'|' || op == b'^') {
+        self.get(a);
+        self.get(b);
+        self.w.op(if (op == b'&') W_I64_AND else if (op == b'|') W_I64_OR else W_I64_XOR);
+        self.normalize(width, is_signed);
+        self.set(inst.dst);
+        return;
+    }
+    if (op == b'<' || op == b'>') {
+        let in_range = cb != null && cb! >= 0 && cb! < (width as i64);
+        if (!wrapping && !in_range) {
+            self.get(b);
+            self.w.const64(width as i64);
+            self.w.op(W_I64_GE_U);
+            self.trap_if(mut lk, f, W_TRAP_SHIFT, inst);
+        }
+        self.get(a);
+        if (op == b'>') { self.normalize(width, is_signed); }
+        self.get(b);
+        if (!in_range && width == 32) { self.w.const64(31); self.w.op(W_I64_AND); }
+        self.w.op(if (op == b'<') W_I64_SHL else if (is_signed) W_I64_SHR_S else W_I64_SHR_U);
+        if (op == b'<') { self.normalize(width, is_signed); }
+        self.set(inst.dst);
+        return;
+    }
+    if (op == b'/' || op == b'%') {
+        if (cb == null || cb! == 0) {
+            self.get(b);
+            self.w.op(W_I64_EQZ);
+            self.trap_if(mut lk, f, W_TRAP_DIV_ZERO, inst);
+        }
+        if (is_signed && (cb == null || cb! == -1)) {
+            self.get(b);
+            self.w.const64(-1);
+            self.w.op(W_I64_EQ);
+            self.get(a);
+            self.w.const64(min_value);
+            self.w.op(W_I64_EQ);
+            self.w.op(W_I32_AND);
+            self.trap_if(mut lk, f, W_TRAP_OVERFLOW, inst);
+        }
+        self.get(a);
+        self.get(b);
+        self.w.op(if (op == b'/') (if (is_signed) W_I64_DIV_S else W_I64_DIV_U) else if (is_signed) W_I64_REM_S else W_I64_REM_U);
+        self.set(inst.dst);
+        return;
+    }
+    let wop = if (op == b'+') W_I64_ADD else if (op == b'-') W_I64_SUB else W_I64_MUL;
+    self.get(a);
+    self.get(b);
+    self.w.op(wop);
+    if (wrapping) {
+        self.normalize(width, is_signed);
+        self.set(inst.dst);
+        return;
+    }
+    self.tmp_set(0);
+    if (width < 64) {
+        // The exact result fits in 64 bits.
+        if (is_signed) {
+            self.tmp_get(0);
+            self.normalize(width, true);
+            self.tmp_get(0);
+            self.w.op(W_I64_NE);
+        } else {
+            self.tmp_get(0);
+            self.w.const64(width as i64);
+            self.w.op(W_I64_SHR_U);
+            self.w.const64(0);
+            self.w.op(W_I64_NE);
+        }
+    } else if (op == b'*') {
+        // Factors below 2^31 (2^32 unsigned) cannot overflow.
+        let bias: i64 = if (is_signed) 0x80000000 else 0;
+        self.get(a);
+        if (is_signed) { self.w.const64(bias); self.w.op(W_I64_ADD); }
+        self.get(b);
+        if (is_signed) { self.w.const64(bias); self.w.op(W_I64_ADD); }
+        self.w.op(W_I64_OR);
+        self.w.const64(32);
+        self.w.op(W_I64_SHR_U);
+        self.w.op(W_I64_EQZ);
+        self.w.op_u(W_IF, WT_I32 as u64);
+        self.w.const32(0);
+        self.w.op(W_ELSE);
+        self.get(a);
+        self.get(b);
+        self.call_helper(mut lk, if (is_signed) WASM_HELPER_MUL_S else WASM_HELPER_MUL_U);
+        self.w.op(W_I32_WRAP_I64);
+        self.w.op(W_END);
+    } else if (!is_signed) {
+        if (op == b'+') { self.tmp_get(0); self.get(a); } else { self.get(a); self.get(b); }
+        self.w.op(W_I64_LT_U);
+    } else if (cb != null) {
+        // r < a exactly when a negative amount was added (or a positive one subtracted).
+        self.tmp_get(0);
+        self.get(a);
+        let grows = (cb! >= 0) == (op == b'+');
+        self.w.op(if (grows) 0x53 else 0x55);
+        if (cb! == 0) { self.w.op(W_DROP); self.w.const32(0); }
+    } else {
+        self.get(a);
+        if (op == b'+') { self.tmp_get(0); } else { self.get(b); }
+        self.w.op(W_I64_XOR);
+        if (op == b'+') { self.get(b); } else { self.get(a); }
+        self.tmp_get(0);
+        self.w.op(W_I64_XOR);
+        self.w.op(W_I64_AND);
+        self.w.const64(0);
+        self.w.op(W_I64_LT_S);
+    }
+    self.trap_if(mut lk, f, W_TRAP_OVERFLOW, inst);
+    self.tmp_get(0);
+    self.set(inst.dst);
+}
+
+// ---- Instructions ----------------------------------------------------------
+
+fn wasm_load_op(width: AccessWidth, is_signed: bool) u8 {
+    return match (width) {
+        .Byte => if (is_signed) 0x30 else 0x31,
+        .Half => if (is_signed) 0x32 else 0x33,
+        .Word => if (is_signed) 0x34 else 0x35,
+        .Double => 0x29,
+    };
+}
+
+fn wasm_store_op(width: AccessWidth) u8 {
+    return match (width) { .Byte => 0x3C, .Half => 0x3D, .Word => 0x3E, .Double => 0x37 };
+}
+
+fn WasmFn.fp_op(mut self, inst: LirInst) {
+    let ty = wasm_fp_width(inst);
+    let is64 = ty == WT_F64;
+    let op = inst.op;
+    self.get_f(inst.a, ty);
+    if (op == .FRound) {
+        // Ties away from zero: trunc(x + copysign(pred(0.5), x)).
+        if (is64) {
+            self.w.op(0x44);
+            for (b in [_]u8{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xDF, 0x3F }) { self.w.op(b); }
+        } else {
+            self.w.op(0x43);
+            for (b in [_]u8{ 0xFF, 0xFF, 0xFF, 0x3E }) { self.w.op(b); }
+        }
+        self.get_f(inst.a, ty);
+        self.w.op(if (is64) 0xA6 else 0x98);
+        self.w.op(if (is64) 0xA0 else 0x92);
+        self.w.op(if (is64) 0x9D else 0x8F);
+        self.set_f(inst.dst, ty);
+        return;
+    }
+    if (op.is_fp_binary()) { self.get_f(inst.b, ty); }
+    let base: u8 = match (op) {
+        .FAbs => 0x8B, .FNeg => 0x8C, .FCeil => 0x8D, .FFloor => 0x8E, .FTruncInt => 0x8F, .FSqrt => 0x91,
+        .FAdd => 0x92, .FSub => 0x93, .FMul => 0x94, .FDiv => 0x95, .FMin => 0x96, .FMax => 0x97,
+        _ => panic("unexpected scalar FP operation"),
+    };
+    self.w.op(if (is64) base + 14 else base);
+    self.set_f(inst.dst, ty);
+}
+
+fn WasmFn.instruction(mut self, lk: mut WasmLinker, units: []LirModule, f: LirFunc, inst: LirInst) {
+    let op = inst.op;
+    let mode = scalar_arithmetic_mode(inst);
+    if (op == .ConstI64) {
+        if (self.has_home(inst.dst)) { self.w.const64(inst.imm); self.set(inst.dst); }
+    } else if (op == .Copy) {
+        if (!self.has_home(inst.dst)) { return; }
+        let ty = self.ty[inst.dst as usize];
+        if (ty == WT_I64) { self.get(inst.a); self.set(inst.dst); }
+        else { self.get_f(inst.a, ty); self.set_f(inst.dst, ty); }
+    } else if (mode != 0) {
+        self.arithmetic(mut lk, f, inst, (mode >> 16) as u8, if ((mode & 255) == 0) 64 as u32 else (mode & 255) as u32, (mode & 256) == 0, (mode & 512) != 0);
+    } else if (op == .Add || op == .Sub || op == .Mul || op == .AddOvf || op == .SubOvf || op == .MulOvf) {
+        let c: u8 = if (op == .Add || op == .AddOvf) b'+' else if (op == .Sub || op == .SubOvf) b'-' else b'*';
+        self.arithmetic(mut lk, f, inst, c, 64, true, op == .Add || op == .Sub || op == .Mul);
+    } else if (op == .BitAnd || op == .BitOr || op == .BitXor) {
+        self.arithmetic(mut lk, f, inst, if (op == .BitAnd) b'&' else if (op == .BitOr) b'|' else b'^', 64, true, true);
+    } else if (op == .AddImmOvf || op == .SubImmOvf) {
+        let add = op == .AddImmOvf;
+        self.get(inst.a);
+        self.w.const64(inst.imm);
+        self.w.op(if (add) W_I64_ADD else W_I64_SUB);
+        self.tmp_set(0);
+        if (inst.imm != 0) {
+            self.tmp_get(0);
+            self.get(inst.a);
+            self.w.op(if ((inst.imm > 0) == add) 0x53 else 0x55);
+            self.trap_if(mut lk, f, W_TRAP_OVERFLOW, inst);
+        }
+        self.tmp_get(0);
+        self.set(inst.dst);
+    } else if (op == .NegOvf) {
+        self.get(inst.a);
+        self.w.const64(i64.MIN);
+        self.w.op(W_I64_EQ);
+        self.trap_if(mut lk, f, W_TRAP_OVERFLOW, inst);
+        self.w.const64(0);
+        self.get(inst.a);
+        self.w.op(W_I64_SUB);
+        self.set(inst.dst);
+    } else if (op == .ShlImm) {
+        self.get(inst.a);
+        self.w.const64(inst.imm & 63);
+        self.w.op(W_I64_SHL);
+        self.set(inst.dst);
+    } else if (op.is_fp_binary() || op.is_fp_unary()) {
+        self.fp_op(inst);
+    } else if (op == .IToF || op == .UToF) {
+        self.get(inst.a);
+        // Straight to `f32`: by way of `f64` it would be rounded twice.
+        let base: u8 = if (inst.width == .Word) 0xB4 else 0xB9;
+        self.w.op(if (op == .IToF) base else base + 1);
+        self.set_f(inst.dst, wasm_fp_width(inst));
+    } else if (op == .FToI || op == .FToU) {
+        let ty = wasm_fp_width(inst);
+        self.get_f(inst.a, ty);
+        self.w.op(0xFC);
+        let base: u8 = if (ty == WT_F64) 6 else 4;
+        self.w.op(if (op == .FToU) base + 1 else base);
+        self.set(inst.dst);
+    } else if (op == .FExt) {
+        if (inst.width != .Double) { lk.errors.push("half-precision conversion in wasm LIR"); }
+        self.get_f(inst.a, WT_F32);
+        self.w.op(0xBB);
+        self.set_f(inst.dst, WT_F64);
+    } else if (op == .FTrunc) {
+        if (inst.width == .Half) { lk.errors.push("half-precision conversion in wasm LIR"); }
+        self.get_f(inst.a, WT_F64);
+        self.w.op(0xB6);
+        self.set_f(inst.dst, WT_F32);
+    } else if (op == .ICmp) {
+        self.compare(inst.cond, inst.a, inst.b);
+        self.set_bool(inst.dst);
+    } else if (op == .FCmp) {
+        let ty = wasm_fp_width(inst);
+        self.get_f(inst.a, ty);
+        self.get_f(inst.b, ty);
+        let base: u8 = match (inst.cond) {
+            .Eq => 0x5B, .Ne => 0x5C, .Slt, .Ult => 0x5D, .Sgt, .Ugt => 0x5E, .Sle, .Ule => 0x5F, .Sge, .Uge => 0x60,
+        };
+        self.w.op(if (ty == WT_F64) base + 6 else base);
+        self.set_bool(inst.dst);
+    } else if (op == .NotBool) {
+        self.get(inst.a);
+        self.w.op(W_I64_EQZ);
+        self.set_bool(inst.dst);
+    } else if (op == .Select) {
+        if (!self.has_home(inst.dst)) { return; }
+        let ty = self.ty[inst.dst as usize];
+        if (ty == WT_I64) { self.get(inst.extra_a); self.get(inst.extra_b); }
+        else { self.get_f(inst.extra_a, ty); self.get_f(inst.extra_b, ty); }
+        self.compare(inst.cond, inst.a, inst.b);
+        self.w.op(W_SELECT);
+        if (ty == WT_I64) { self.set(inst.dst); } else { self.set_f(inst.dst, ty); }
+    } else if (op == .Load) {
+        let off = self.address(inst.a, inst.imm);
+        let ty = if (self.has_home(inst.dst)) self.ty[inst.dst as usize] else WT_I64;
+        if (ty == WT_F64 && inst.width == .Double) { self.w.mem(0x2B, off); self.set_f(inst.dst, ty); }
+        else if (ty == WT_F32 && inst.width == .Word) { self.w.mem(0x2A, off); self.set_f(inst.dst, ty); }
+        else { self.w.mem(wasm_load_op(inst.width, inst.signed_load), off); self.set(inst.dst); }
+    } else if (op == .Store) {
+        let off = self.address(inst.a, inst.imm);
+        let ty = if (self.has_home(inst.b)) self.ty[inst.b as usize] else WT_I64;
+        if (ty == WT_F64 && inst.width == .Double) { self.get_f(inst.b, ty); self.w.mem(0x39, off); }
+        else if (ty == WT_F32 && inst.width == .Word) { self.get_f(inst.b, ty); self.w.mem(0x38, off); }
+        else { self.get(inst.b); self.w.mem(wasm_store_op(inst.width), off); }
+    } else if (op == .LoadOff) {
+        let off = self.address(inst.a, inst.imm);
+        self.w.mem(0x29, off);
+        self.set(inst.dst);
+    } else if (op == .StoreOff) {
+        let off = self.address(inst.a, inst.imm);
+        self.get(inst.b);
+        self.w.mem(0x37, off);
+    } else if (op == .OrderedLoad) {
+        self.get(inst.a);
+        self.w.mem(wasm_load_op(inst.width, inst.signed_load), 0);
+        self.set(inst.dst);
+    } else if (op == .OrderedStore) {
+        self.get(inst.a);
+        self.get(inst.b);
+        self.w.mem(wasm_store_op(inst.width), 0);
+    } else if (op.is_atomic_update()) {
+        // The module has one thread, so a read followed by a write is atomic.
+        self.get(inst.a);
+        self.w.mem(wasm_load_op(inst.width, false), 0);
+        self.tmp_set(0);
+        if (op == .CompareExchange) {
+            self.tmp_get(0);
+            self.get(inst.extra_a);
+            self.normalize((8 as u32) << (inst.width as u32), false);
+            self.w.op(W_I64_EQ);
+            self.w.op_u(W_IF, WT_VOID as u64);
+        }
+        self.get(inst.a);
+        self.get(inst.b);
+        if (op == .FetchAdd) { self.tmp_get(0); self.w.op(W_I64_ADD); }
+        self.w.mem(wasm_store_op(inst.width), 0);
+        if (op == .CompareExchange) { self.w.op(W_END); }
+        self.tmp_get(0);
+        self.set(inst.dst);
+    } else if (op == .CompilerFence || op == .HardwareFence) {
+        // Nothing to order against.
+    } else if (op == .SlotAddr) {
+        self.w.op_u(W_LOCAL_GET, self.fp as u64);
+        self.w.const64((self.slot_off[inst.extra_a as usize] as i64) + inst.imm);
+        self.w.op(W_I64_ADD);
+        self.set(inst.dst);
+    } else if (op == .ScratchAddr) {
+        self.w.op_u(W_LOCAL_GET, self.fp as u64);
+        self.w.const64(self.scratch_off as i64);
+        self.w.op(W_I64_ADD);
+        self.set(inst.dst);
+    } else if (op == .LiteralAddr) {
+        self.w.const64(lk.literal(f.literals[inst.imm as usize][..]) as i64);
+        self.set(inst.dst);
+    } else if (op == .SourceAddr) {
+        self.w.const64(lk.literal(f.source_path.bytes()) as i64);
+        self.set(inst.dst);
+    } else if (op == .StaticAddr) {
+        let name = f.extern_names[inst.imm as usize];
+        let s = lk.resolve(self.unit, name) ?? return;
+        self.w.const64(lk.address_of(s) as i64);
+        self.set(inst.dst);
+    } else if (op == .Memcpy) {
+        self.copy_const(inst.a, inst.b, inst.imm as u64);
+    } else if (op == .Memzero) {
+        self.zero_const(inst.a, inst.imm as u64);
+    } else if (op == .GetRet1) {
+        self.w.op_u(W_GLOBAL_GET, WG_RET1 + (inst.imm as u64)); // up to four words
+        self.set(inst.dst);
+    } else if (op == .CallIndirect) {
+        let have = self.push_words(f, inst);
+        self.get32(inst.a);
+        self.w.op_u(W_CALL_INDIRECT, lk.internal_type(have) as u64);
+        self.w.u(0);
+        self.finish_call(inst, inst.b);
+    } else if (op == .CallDirect) {
+        let s = WasmSym{ kind = WSYM_FN, unit = self.unit, idx = inst.imm as u32 };
+        self.call_internal(mut lk, units, f, inst, s);
+    } else if (op == .CallExternal) {
+        let name = f.extern_names[inst.imm as usize];
+        if (wasm_is_intrinsic(name)) {
+            if (!self.intrinsic(mut lk, f, inst, name)) {
+                lk.errors.push(fmt.str("intrinsic '{}' is not implemented for wasm64", name));
+            }
+            return;
+        }
+        let s = lk.resolve(self.unit, name) ?? return;
+        if (s.kind == WSYM_IMPORT) { self.call_import(mut lk, f, inst, s); }
+        else if (s.kind == WSYM_FN) { self.call_internal(mut lk, units, f, inst, s); }
+        else { lk.errors.push(fmt.str("'{}' is data, not a function", name)); }
+    } else {
+        lk.errors.push(fmt.str("LIR operation {} is not implemented for wasm64 (in '{}')", op as u8, f.name));
+    }
+}
+
+/// Copy a fixed, small number of bytes with loads and stores.
+fn WasmFn.copy_const(mut self, dst: u32, src: u32, n: u64) {
+    if (n == 0) { return; }
+    if (n > 128) {
+        self.get(dst);
+        self.get(src);
+        self.w.const64(n as i64);
+        self.w.memory_copy();
+        return;
+    }
+    var off: u64 = 0;
+    while (off < n) {
+        let left = n - off;
+        self.get(dst);
+        self.get(src);
+        if (left >= 16) { self.w.simd_mem(WV_LOAD, off); self.w.simd_mem(WV_STORE, off); off += 16; }
+        else if (left >= 8) { self.w.mem(0x29, off); self.w.mem(0x37, off); off += 8; }
+        else if (left >= 4) { self.w.mem(0x28, off); self.w.mem(0x36, off); off += 4; }
+        else if (left >= 2) { self.w.mem(0x33, off); self.w.mem(0x3D, off); off += 2; }
+        else { self.w.mem(0x31, off); self.w.mem(0x3C, off); off += 1; }
+    }
+}
+
+fn WasmFn.zero_const(mut self, dst: u32, n: u64) {
+    if (n == 0) { return; }
+    if (n > 128) {
+        self.get(dst);
+        self.w.const32(0);
+        self.w.const64(n as i64);
+        self.w.memory_fill();
+        return;
+    }
+    var off: u64 = 0;
+    while (off < n) {
+        let left = n - off;
+        self.get(dst);
+        if (left >= 16) {
+            self.w.simd(12); // v128.const
+            for (_ in 0..16) { self.w.op(0); }
+            self.w.simd_mem(WV_STORE, off);
+            off += 16;
+            continue;
+        }
+        self.w.const64(0);
+        if (left >= 8) { self.w.mem(0x37, off); off += 8; }
+        else if (left >= 4) { self.w.mem(0x3E, off); off += 4; }
+        else if (left >= 2) { self.w.mem(0x3D, off); off += 2; }
+        else { self.w.mem(0x3C, off); off += 1; }
+    }
+}
+
+// ---- Calls -----------------------------------------------------------------
+
+/// Push the arguments of `inst` as `i64` words and return how many there are.
+fn WasmFn.push_words(mut self, f: LirFunc, inst: LirInst) usize {
+    var n: usize = 0;
+    for (i in 0..(inst.extra_b as usize)) {
+        let v = f.call_args[(inst.extra_a as usize) + i];
+        let abi = if (inst.c_abi_start == VREG_NONE) CABI_GPR else f.call_arg_abi[(inst.c_abi_start as usize) + i];
+        if (abi == CABI_GPR_PAD) { continue; }
+        if (abi >= CABI_HFA_F32_BASE) {
+            let is64 = abi >= CABI_HFA_F64_BASE;
+            for (j in 0..wasm_hfa_count(abi)) {
+                self.get(v);
+                self.w.mem(if (is64) 0x29 else 0x35, (j * (if (is64) 8 else 4)) as u64);
+                n += 1;
+            }
+            continue;
+        }
+        self.get(v);
+        n += 1;
+    }
+    return n;
+}
+
+fn WasmFn.call_internal(mut self, lk: mut WasmLinker, units: []LirModule, f: LirFunc, inst: LirInst, s: WasmSym) {
+    let want = wasm_param_count(units[s.unit as usize].fns[s.idx as usize]);
+    var have = self.push_words(f, inst);
+    while (have > want) { self.w.op(W_DROP); have -= 1; }
+    while (have < want) { self.w.const64(0); have += 1; }
+    self.w.op_u(W_CALL, lk.function_index(s));
+    self.finish_call(inst, inst.a);
+}
+
+/// Pop the first result word of a call and put the result where it belongs.
+fn WasmFn.finish_call(mut self, inst: LirInst, ret_ptr: u32) {
+    let abi = if (inst.c_abi_start == VREG_NONE) CABI_GPR else inst.c_ret_abi;
+    if ((abi == CABI_RET_PAIR || abi >= CABI_HFA_F32_BASE) && ret_ptr != VREG_NONE) {
+        let n = wasm_result_words(abi);
+        let narrow = abi >= CABI_HFA_F32_BASE && abi < CABI_HFA_F64_BASE;
+        self.tmp_set(0);
+        for (k in 0..n) {
+            self.get(ret_ptr);
+            if (k == 0) { self.tmp_get(0); } else { self.w.op_u(W_GLOBAL_GET, WG_RET1 + ((k - 1) as u64)); }
+            self.w.mem(if (narrow) 0x3E else 0x37, (k * (if (narrow) 4 else 8)) as u64);
+        }
+        return;
+    }
+    self.set(inst.dst);
+}
+
+fn WasmFn.call_import(mut self, lk: mut WasmLinker, f: LirFunc, inst: LirInst, s: WasmSym) {
+    let variadic = inst.vararg_start != 255;
+    let total = inst.extra_b as usize;
+    let fixed = if (variadic && (inst.vararg_start as usize) < total) inst.vararg_start as usize else total;
+    let extra = total - fixed;
+    // Variadic words go on the stack for the time of the call.
+    let room = ((extra * 8 + 15) & ~(15 as usize)) as i64;
+    if (extra > 0) {
+        self.w.op_u(W_GLOBAL_GET, WG_SP);
+        self.w.const64(room);
+        self.w.op(W_I64_SUB);
+        self.w.op_u(W_GLOBAL_SET, WG_SP);
+    }
+    for (i in 0..extra) {
+        self.w.op_u(W_GLOBAL_GET, WG_SP);
+        self.get(f.call_args[(inst.extra_a as usize) + fixed + i]);
+        self.w.mem(0x37, (i * 8) as u64);
+    }
+    let want = lk.imports[s.idx as usize].params.len();
+    var n: usize = 0;
+    for (i in 0..fixed) {
+        let v = f.call_args[(inst.extra_a as usize) + i];
+        let abi = if (inst.c_abi_start == VREG_NONE) CABI_GPR else f.call_arg_abi[(inst.c_abi_start as usize) + i];
+        if (abi == CABI_GPR_PAD || n >= want) { continue; }
+        if (abi >= CABI_HFA_F32_BASE) {
+            let is64 = abi >= CABI_HFA_F64_BASE;
+            for (j in 0..wasm_hfa_count(abi)) {
+                self.get(v);
+                self.w.mem(if (is64) 0x2B else 0x2A, (j * (if (is64) 8 else 4)) as u64);
+                n += 1;
+            }
+            continue;
+        }
+        let ty = (lk.imports[s.idx as usize].params[n] & 0xFF) as u8;
+        if (ty == WT_I32) { self.get32(v); }
+        else if (ty == WT_I64) { self.get(v); }
+        else { self.get_f(v, ty); }
+        n += 1;
+    }
+    if (variadic) {
+        self.w.op_u(W_GLOBAL_GET, WG_SP);
+        n += 1;
+    }
+    if (n != want) { lk.errors.push(fmt.str("calls to imported function '{}' disagree about its parameters", lk.imports[s.idx as usize].name)); }
+    self.w.op_u(W_CALL, s.idx as u64);
+    if (extra > 0) {
+        self.w.op_u(W_GLOBAL_GET, WG_SP);
+        self.w.const64(room);
+        self.w.op(W_I64_ADD);
+        self.w.op_u(W_GLOBAL_SET, WG_SP);
+    }
+    let ret = lk.imports[s.idx as usize].ret;
+    let ty = (ret & 0xFF) as u8;
+    if (ty == WT_VOID) {
+        if (self.has_home(inst.dst)) { self.w.const64(0); self.set(inst.dst); }
+    } else if (ty == WT_I32) { self.w.widen_c_scalar(ret >> 8); self.set(inst.dst); }
+    else if (ty == WT_I64) { self.set(inst.dst); }
+    else { self.set_f(inst.dst, ty); }
+}
+
+// ---- Intrinsics ------------------------------------------------------------
+
+/// Expand `name` in place. False if there is no expansion.
+fn WasmFn.intrinsic(mut self, lk: mut WasmLinker, f: LirFunc, inst: LirInst, name: str) bool {
+    var args = [8]u32{};
+    let n = inst.extra_b as usize;
+    if (n > 8) { return false; }
+    for (i in 0..n) { args[i] = f.call_args[(inst.extra_a as usize) + i]; }
+    if (name.starts_with("__bhop_simd_")) { return self.simd_intrinsic(mut lk, inst, name, args[..n]); }
+    match (name) {
+        "__bhop_wasm_heap_base" => { self.w.op_u(W_GLOBAL_GET, WG_HEAP_BASE); self.set(inst.dst); return true; }
+        "__bhop_wasm_get_limit" => { self.w.op_u(W_GLOBAL_GET, WG_LIMIT); self.set(inst.dst); return true; }
+        "__bhop_wasm_set_limit" => { self.get(args[0]); self.w.op_u(W_GLOBAL_SET, WG_LIMIT); return true; }
+        "__bhop_wasm_get_sp" => { self.w.op_u(W_GLOBAL_GET, WG_SP); self.set(inst.dst); return true; }
+        "__bhop_wasm_set_sp" => { self.get(args[0]); self.w.op_u(W_GLOBAL_SET, WG_SP); return true; }
+        "__bhop_wasm_memory_size" => { self.w.op(0x3F); self.w.op(0); self.set(inst.dst); return true; }
+        "__bhop_wasm_memory_grow" => { self.get(args[0]); self.w.op(0x40); self.w.op(0); self.set(inst.dst); return true; }
+        "__bhop_wasm_memory_copy" => {
+            self.get(args[0]); self.get(args[1]); self.get(args[2]);
+            self.w.memory_copy();
+            return true;
+        }
+        "__bhop_wasm_memory_fill", "memset" => {
+            let len = self.k(args[2]);
+            if (self.k(args[1]) == 0 && len != null && len! >= 0 && len! <= 128) { self.zero_const(args[0], len! as u64); }
+            else {
+                self.get(args[0]); self.get32(args[1]); self.get(args[2]);
+                self.w.memory_fill();
+            }
+            if (name == "memset" && self.has_home(inst.dst)) { self.get(args[0]); self.set(inst.dst); }
+            return true;
+        }
+        "memcpy" => {
+            let len = self.k(args[2]);
+            if (len != null && len! >= 0 && len! <= 128) { self.copy_const(args[0], args[1], len! as u64); }
+            else {
+                self.get(args[0]); self.get(args[1]); self.get(args[2]);
+                self.call_helper(mut lk, WASM_HELPER_COPY);
+                self.w.op(W_DROP);
+            }
+            if (self.has_home(inst.dst)) { self.get(args[0]); self.set(inst.dst); }
+            return true;
+        }
+        "__bhop_str_eq" => {
+            self.get(args[0]); self.get(args[1]);
+            self.call_helper(mut lk, WASM_HELPER_STR_EQ);
+            self.set(inst.dst);
+            return true;
+        }
+        "memmove" => {
+            self.get(args[0]); self.get(args[1]); self.get(args[2]);
+            self.w.memory_copy();
+            if (self.has_home(inst.dst)) { self.get(args[0]); self.set(inst.dst); }
+            return true;
+        }
+        "bhop_popcnt64_fn" => { self.get(args[0]); self.w.op(W_I64_POPCNT); self.set(inst.dst); return true; }
+        "bhop_clz64_fn" => {
+            self.get(args[0]); self.w.op(W_I64_CLZ);
+            self.w.const64(64); self.get(args[1]); self.w.op(W_I64_SUB);
+            self.w.op(W_I64_SUB);
+            self.set(inst.dst);
+            return true;
+        }
+        "bhop_ctz64_fn" => {
+            self.get(args[0]); self.w.op(W_I64_CTZ); self.tmp_tee(0);
+            self.get(args[1]);
+            self.tmp_get(0); self.get(args[1]); self.w.op(W_I64_LT_U);
+            self.w.op(W_SELECT);
+            self.set(inst.dst);
+            return true;
+        }
+        "bhop_bswap_fn" => {
+            // Swap halves of halves, then rotate the words into place.
+            self.get(args[0]); self.w.const64(8); self.w.op(W_I64_ROTL);
+            self.w.const64(0x000000FF000000FF); self.w.op(W_I64_AND);
+            self.get(args[0]); self.w.const64(24); self.w.op(W_I64_ROTL);
+            self.w.const64(0x0000FF000000FF00); self.w.op(W_I64_AND);
+            self.w.op(W_I64_OR);
+            self.get(args[0]); self.w.const64(40); self.w.op(W_I64_ROTL);
+            self.w.const64(0x00FF000000FF0000); self.w.op(W_I64_AND);
+            self.w.op(W_I64_OR);
+            self.get(args[0]); self.w.const64(56); self.w.op(W_I64_ROTL);
+            self.w.const64(-0x00FFFFFF01000000); self.w.op(W_I64_AND);
+            self.w.op(W_I64_OR);
+            self.w.const64(64); self.get(args[1]); self.w.op(W_I64_SUB); self.w.op(W_I64_SHR_U);
+            self.set(inst.dst);
+            return true;
+        }
+        "__bhop_rol64", "__bhop_ror64" => {
+            self.get(args[0]); self.get(args[1]);
+            self.w.op(if (name == "__bhop_rol64") W_I64_ROTL else W_I64_ROTR);
+            self.set(inst.dst);
+            return true;
+        }
+        "__bhop_rol32", "__bhop_ror32" => {
+            self.get32(args[0]); self.get32(args[1]);
+            self.w.op(if (name == "__bhop_rol32") W_I32_ROTL else W_I32_ROTR);
+            self.w.op(W_I64_EXTEND_I32_U);
+            self.set(inst.dst);
+            return true;
+        }
+        "sqrt" => { return self.math(inst, args[0], WT_F64, 0x9F); }
+        "sqrtf" => { return self.math(inst, args[0], WT_F32, 0x91); }
+        "floor" => { return self.math(inst, args[0], WT_F64, 0x9C); }
+        "floorf" => { return self.math(inst, args[0], WT_F32, 0x8E); }
+        "ceil" => { return self.math(inst, args[0], WT_F64, 0x9B); }
+        "ceilf" => { return self.math(inst, args[0], WT_F32, 0x8D); }
+        "trunc" => { return self.math(inst, args[0], WT_F64, 0x9D); }
+        "truncf" => { return self.math(inst, args[0], WT_F32, 0x8F); }
+        "fabs" => { return self.math(inst, args[0], WT_F64, 0x99); }
+        "fabsf" => { return self.math(inst, args[0], WT_F32, 0x8B); }
+        "copysign" => {
+            self.get_f(args[0], WT_F64); self.get_f(args[1], WT_F64);
+            self.w.op(0xA6);
+            self.set_f(inst.dst, WT_F64);
+            return true;
+        }
+        "round", "roundf" => {
+            var r = LirInst.make(.FRound, inst.dst, args[0], VREG_NONE, 0);
+            r.width = if (name == "roundf") .Word else .Double;
+            self.fp_op(r);
+            return true;
+        }
+        _ => { return false; }
+    }
+}
+
+fn WasmFn.math(mut self, inst: LirInst, a: u32, ty: u8, op: u8) bool {
+    self.get_f(a, ty);
+    self.w.op(op);
+    self.set_f(inst.dst, ty);
+    return true;
+}
+
+fn WasmFn.v_load(mut self, p: u32, off: u64) { self.get(p); self.w.simd_mem(WV_LOAD, off); }
+
+/// Turn a 0/-1 byte mask into the 0/1 bytes of a `bool` vector.
+fn WasmFn.mask_to_bools(mut self) {
+    self.w.const32(1);
+    self.w.simd(WV_I8X16_SPLAT);
+    self.w.simd(WV_AND);
+}
+
+fn WasmFn.simd_intrinsic(mut self, lk: mut WasmLinker, inst: LirInst, name: str, a: []u32) bool {
+    // Two-operand forms on 16 bytes, or on 32 bytes as two halves.
+    let wide = name.starts_with("__bhop_simd_u8x32") || name.starts_with("__bhop_simd_b32");
+    let halves: u64 = if (wide) 2 else 1;
+    var binop: u32 = 0;
+    match (name) {
+        "__bhop_simd_u32x4_add" => { binop = WV_I32X4_ADD; }
+        "__bhop_simd_u64x2_add" => { binop = WV_I64X2_ADD; }
+        "__bhop_simd_u32x4_xor" => { binop = WV_XOR; }
+        "__bhop_simd_u32x4_or", "__bhop_simd_b16_or", "__bhop_simd_b32_or" => { binop = WV_OR; }
+        "__bhop_simd_u32x4_and", "__bhop_simd_b16_and", "__bhop_simd_b32_and" => { binop = WV_AND; }
+        "__bhop_simd_u8x16_eq_v", "__bhop_simd_u8x32_eq_v" => { binop = WV_I8X16_EQ; }
+        "__bhop_simd_fp_add_f32" => { binop = 228; }
+        "__bhop_simd_fp_sub_f32" => { binop = 229; }
+        "__bhop_simd_fp_mul_f32" => { binop = 230; }
+        "__bhop_simd_fp_div_f32" => { binop = 231; }
+        "__bhop_simd_fp_add_f64" => { binop = 240; }
+        "__bhop_simd_fp_sub_f64" => { binop = 241; }
+        "__bhop_simd_fp_mul_f64" => { binop = 242; }
+        "__bhop_simd_fp_div_f64" => { binop = 243; }
+        _ => {}
+    }
+    if (binop != 0) {
+        for (h in 0..halves) {
+            self.get(a[0]);
+            self.v_load(a[1], h * 16);
+            self.v_load(a[2], h * 16);
+            self.w.simd(binop);
+            if (binop == WV_I8X16_EQ) { self.mask_to_bools(); }
+            self.w.simd_mem(WV_STORE, h * 16);
+        }
+        return true;
+    }
+    match (name) {
+        "__bhop_simd_u8x16_eq_s", "__bhop_simd_u8x32_eq_s", "__bhop_simd_u8x16_lt_s", "__bhop_simd_u8x32_lt_s" => {
+            for (h in 0..halves) {
+                self.get(a[0]);
+                self.v_load(a[1], h * 16);
+                self.get32(a[2]);
+                self.w.simd(WV_I8X16_SPLAT);
+                self.w.simd(if (name.ends_with("lt_s")) WV_I8X16_LT_U else WV_I8X16_EQ);
+                self.mask_to_bools();
+                self.w.simd_mem(WV_STORE, h * 16);
+            }
+            return true;
+        }
+        "__bhop_simd_u32x4_shl_s", "__bhop_simd_u32x4_shr_s" => {
+            self.get(a[0]);
+            self.v_load(a[1], 0);
+            self.get32(a[2]);
+            self.w.simd(if (name == "__bhop_simd_u32x4_shl_s") WV_I32X4_SHL else WV_I32X4_SHR_U);
+            self.w.simd_mem(WV_STORE, 0);
+            return true;
+        }
+        "__bhop_simd_u32x4_ror" => {
+            self.get(a[0]);
+            self.v_load(a[1], 0);
+            self.get32(a[2]);
+            self.w.simd(WV_I32X4_SHR_U);
+            self.v_load(a[1], 0);
+            self.w.const32(32);
+            self.get32(a[2]);
+            self.w.op(0x6B); // i32.sub
+            self.w.simd(WV_I32X4_SHL);
+            self.w.simd(WV_OR);
+            self.w.simd_mem(WV_STORE, 0);
+            return true;
+        }
+        "__bhop_simd_b16_any", "__bhop_simd_b32_any" => {
+            self.v_load(a[0], 0);
+            if (wide) { self.v_load(a[0], 16); self.w.simd(WV_OR); }
+            self.w.simd(WV_ANY_TRUE);
+            self.set_bool(inst.dst);
+            return true;
+        }
+        "__bhop_simd_b16_bitmask", "__bhop_simd_b32_bitmask" => {
+            for (h in 0..halves) {
+                self.v_load(a[0], h * 16);
+                self.w.const32(7);
+                self.w.simd(107); // i8x16.shl
+                self.w.simd(WV_BITMASK8);
+                if (h == 1) { self.w.const32(16); self.w.op(W_I32_SHL); self.w.op(W_I32_OR); }
+            }
+            self.set_bool(inst.dst);
+            return true;
+        }
+        "__bhop_simd_i32x4_max_add", "__bhop_simd_i32x4_min_add", "__bhop_simd_i32x16_max_add", "__bhop_simd_i32x16_min_add" => {
+            let rows: u64 = if (name.starts_with("__bhop_simd_i32x16")) 4 else 1;
+            for (r in 0..rows) {
+                self.get(a[0]);
+                self.v_load(a[0], r * 16);
+                self.v_load(a[1], r * 16);
+                self.get32(a[2]);
+                self.w.simd(WV_I32X4_SPLAT);
+                self.w.simd(WV_I32X4_ADD);
+                self.w.simd(if (name.ends_with("max_add")) WV_I32X4_MAX_S else WV_I32X4_MIN_S);
+                self.w.simd_mem(WV_STORE, r * 16);
+            }
+            return true;
+        }
+        "__bhop_simd_count_eq_u8x16" => {
+            self.v_load(a[0], 0);
+            self.get32(a[1]);
+            self.w.simd(WV_I8X16_SPLAT);
+            self.w.simd(WV_I8X16_EQ);
+            self.w.simd(WV_BITMASK8);
+            self.w.op(0x69); // i32.popcnt
+            self.set_bool(inst.dst);
+            return true;
+        }
+        _ => {}
+    }
+    if (name.starts_with("__bhop_simd_fp_") && name.ends_with("_f16")) {
+        // Baseline wasm has no half-precision lanes: compute each in f64.
+        let op: u8 = if (name.contains("add")) 0xA0 else if (name.contains("sub")) 0xA1 else if (name.contains("mul")) 0xA2 else 0xA3;
+        for (lane in 0..(8 as u64)) {
+            self.get(a[0]);
+            for (k in 1..(3 as usize)) {
+                self.get(a[k]);
+                self.w.mem(0x33, lane * 2);
+                self.call_helper(mut lk, "bhop_rt_f16_to_f64");
+                self.w.op(W_F64_REINTERPRET_I64);
+            }
+            self.w.op(op);
+            self.w.op(W_I64_REINTERPRET_F64);
+            self.call_helper(mut lk, "bhop_rt_f64_to_f16");
+            self.w.mem(0x3D, lane * 2);
+        }
+        return true;
+    }
+    return false;
+}
+
+// ---- Function --------------------------------------------------------------
+
+fn WasmFn.leave_frame(mut self) {
+    if (self.frame == 0) { return; }
+    if (self.over_aligned) { self.w.op_u(W_LOCAL_GET, self.old_sp as u64); }
+    else {
+        self.w.op_u(W_LOCAL_GET, self.fp as u64);
+        self.w.const64(self.frame as i64);
+        self.w.op(W_I64_ADD);
+    }
+    self.w.op_u(W_GLOBAL_SET, WG_SP);
+}
+
+fn WasmFn.return_words(mut self, f: LirFunc, v: u32) {
+    let abi = f.ret_c_abi;
+    if ((abi == CABI_RET_PAIR || abi >= CABI_HFA_F32_BASE) && v != VREG_NONE) {
+        let narrow = abi >= CABI_HFA_F32_BASE && abi < CABI_HFA_F64_BASE;
+        for (k in 0..wasm_result_words(abi)) {
+            self.get(v);
+            self.w.mem(if (narrow) 0x35 else 0x29, (k * (if (narrow) 4 else 8)) as u64);
+            if (k > 0) { self.w.op_u(W_GLOBAL_SET, WG_RET1 + ((k - 1) as u64)); }
+        }
+    } else if (v != VREG_NONE) { self.get(v); }
+    else { self.w.const64(0); }
+}
+
+/// Depth of the label that jumps to block `b`.
+fn WasmFn.label(self, b: u32) ?u64 {
+    var i = self.ctx.len();
+    while (i > 0) {
+        i -= 1;
+        if (self.ctx[i] == b) { return (self.ctx.len() - 1 - i) as u64; }
+    }
+    return null;
+}
+
+/// Terminators that do not transfer control within the function.
+fn WasmFn.leave(mut self, f: LirFunc, term: LirTerm) {
+    match (term) {
+        .Ret(r) => {
+            self.return_words(f, r.val);
+            self.leave_frame();
+            self.w.op(W_RETURN);
+        }
+        .RetPair(r) => {
+            if (r.val1 != VREG_NONE) { self.get(r.val1); self.w.op_u(W_GLOBAL_SET, WG_RET1); }
+            if (r.val0 != VREG_NONE) { self.get(r.val0); } else { self.w.const64(0); }
+            self.leave_frame();
+            self.w.op(W_RETURN);
+        }
+        _ => { self.w.op(W_UNREACHABLE); }
+    }
+}
+
+/// Push the condition of a two-way branch: nonzero selects `wasm_succs(term).to[0]`.
+fn WasmFn.condition(mut self, term: LirTerm, negate: bool) {
+    match (term) {
+        .BrCond(b) => { self.compare(if (negate) b.cond.invert() else b.cond, b.a, b.b); }
+        .BrZero(b) => { self.get(b.a); self.w.op(W_I64_EQZ); if (negate) { self.w.op(W_I32_EQZ); } }
+        _ => {}
+    }
+}
+
+fn WasmFn.structured(mut self, lk: mut WasmLinker, units: []LirModule, f: LirFunc, cfg: WasmCfg) {
+    var steps = List[WasmStep].new();
+    steps.push(.Tree(0));
+    while (steps.len() > 0) {
+        match (steps.pop()!) {
+            .Tree(b) => {
+                if (cfg.is_loop[b as usize]) {
+                    self.w.op_u(W_LOOP, WT_VOID as u64);
+                    self.ctx.push(b);
+                    steps.push(.End);
+                }
+                // Merge points that this block dominates follow it, nearest first.
+                let kids_len = cfg.children[b as usize].len();
+                var i = kids_len;
+                while (i > 0) {
+                    i -= 1;
+                    let c = cfg.children[b as usize][i];
+                    if (!cfg.is_merge[c as usize]) { continue; }
+                    self.w.op_u(W_BLOCK, WT_VOID as u64);
+                    self.ctx.push(c);
+                    steps.push(.Tree(c));
+                    steps.push(.End);
+                }
+                steps.push(.Body(b));
+            }
+            .Body(b) => {
+                for (inst in f.blocks[b as usize].insts) { self.instruction(mut lk, units, f, inst); }
+                let term = f.blocks[b as usize].term;
+                let e = wasm_succs(term);
+                if (e.n == 0) { self.leave(f, term); }
+                else if (e.n == 1) { steps.push(.Jump(WasmEdge{ from = b, to = e.to[0] })); }
+                else if (cfg.jumps(b, e.to[0])) {
+                    self.condition(term, false);
+                    self.w.op_u(W_BR_IF, self.label(e.to[0])!);
+                    steps.push(.Jump(WasmEdge{ from = b, to = e.to[1] }));
+                } else if (cfg.jumps(b, e.to[1])) {
+                    self.condition(term, true);
+                    self.w.op_u(W_BR_IF, self.label(e.to[1])!);
+                    steps.push(.Jump(WasmEdge{ from = b, to = e.to[0] }));
+                } else {
+                    self.condition(term, false);
+                    self.w.op_u(W_IF, WT_VOID as u64);
+                    self.ctx.push(VREG_NONE);
+                    steps.push(.End);
+                    steps.push(.Jump(WasmEdge{ from = b, to = e.to[1] }));
+                    steps.push(.Else);
+                    steps.push(.Jump(WasmEdge{ from = b, to = e.to[0] }));
+                }
+            }
+            .Jump(e) => {
+                if (cfg.jumps(e.from, e.to)) { self.w.op_u(W_BR, self.label(e.to)!); }
+                else { steps.push(.Tree(e.to)); }
+            }
+            .Else => { self.w.op(W_ELSE); }
+            .End => {
+                self.w.op(W_END);
+                _ = self.ctx.pop();
+            }
+        }
+    }
+}
+
+/// True if the edge needs a branch; otherwise `to` is emitted in place.
+fn WasmCfg.jumps(self, from: u32, to: u32) bool {
+    return self.is_merge[to as usize] || self.rpo[to as usize] <= self.rpo[from as usize];
+}
+
+/// Irreducible graphs: a loop around `br_table` over all blocks.
+fn WasmFn.dispatched(mut self, lk: mut WasmLinker, units: []LirModule, f: LirFunc, cfg: WasmCfg) {
+    let n = cfg.order.len();
+    let pc = self.new_local(WT_I32);
+    self.w.op_u(W_LOOP, WT_VOID as u64);
+    for (_ in 0..n) { self.w.op_u(W_BLOCK, WT_VOID as u64); }
+    self.w.op_u(W_LOCAL_GET, pc as u64);
+    self.w.op_u(W_BR_TABLE, (n - 1) as u64);
+    for (i in 0..n) { self.w.u(i as u64); }
+    for (i in 0..n) {
+        self.w.op(W_END);
+        let b = cfg.order[i] as usize;
+        let top = (n - 1 - i) as u64; // depth of the loop
+        for (inst in f.blocks[b].insts) { self.instruction(mut lk, units, f, inst); }
+        let term = f.blocks[b].term;
+        let e = wasm_succs(term);
+        if (e.n == 0) { self.leave(f, term); continue; }
+        self.w.const32(cfg.rpo[e.to[0] as usize] as i64);
+        if (e.n == 2) {
+            self.w.const32(cfg.rpo[e.to[1] as usize] as i64);
+            self.condition(term, false);
+            self.w.op(W_SELECT);
+        }
+        self.w.op_u(W_LOCAL_SET, pc as u64);
+        self.w.op_u(W_BR, top);
+    }
+    self.w.op(W_END);
+}
+
+/// Encoded body (locals and code, without its length) of one live function.
+fn emit_wasm_function(lk: mut WasmLinker, units: []LirModule, unit: u32, f: LirFunc) WasmBuf {
+    let cfg = build_wasm_cfg(f);
+    var e = WasmFn{
+        w = WasmBuf.new(), uses = List[u32].new(), ty = List[u8].new(), loc = List[u32].new(),
+        konst = List[?i64].new(), local_types = List[u8].new(), nparams = wasm_param_count(f) as u32,
+        tmp = [3]u32{ 0, 0, 0 }, slot_off = List[u64].new(), scratch_off = 0, frame = 0,
+        over_aligned = false, fp = 0, old_sp = 0, path = 0, unit = unit, ctx = List[u32].new(),
+    };
+    // Frame: slots, then scratch space for outgoing temporaries.
+    var max_align: u64 = 16;
+    var off: u64 = 0;
+    for (slot in f.slots) {
+        let al = slot.align as u64;
+        if (al > max_align) { max_align = al; }
+        off = (off + al - 1) & ~(al - 1);
+        e.slot_off.push(off);
+        off += slot.size as u64;
+    }
+    off = (off + 15) & ~(15 as u64);
+    e.scratch_off = off;
+    off += f.scratch_bytes as u64;
+    if (off == 0 && f.slots.len() > 0) { off = 16; } // empty slots have an address too
+    e.frame = (off + 15) & ~(15 as u64);
+    e.over_aligned = max_align > 16;
+    e.plan_locals(f, cfg);
+    for (i in 0..(3 as usize)) { e.tmp[i] = e.new_local(WT_I64); }
+    if (e.frame != 0) { e.fp = e.new_local(WT_I64); }
+    if (e.over_aligned) { e.old_sp = e.new_local(WT_I64); }
+    if (e.frame != 0) {
+        e.w.op_u(W_GLOBAL_GET, WG_SP);
+        if (e.over_aligned) { e.w.op_u(W_LOCAL_TEE, e.old_sp as u64); }
+        e.w.const64(e.frame as i64);
+        e.w.op(W_I64_SUB);
+        if (e.over_aligned) { e.w.const64(-(max_align as i64)); e.w.op(W_I64_AND); }
+        e.w.op_u(W_LOCAL_TEE, e.fp as u64);
+        if (!f.name.starts_with("bhop_wasm_")) {
+            e.w.op_u(W_GLOBAL_GET, WG_LIMIT);
+            e.w.op(W_I64_LT_S);
+            e.trap_if_at(mut lk, f, W_TRAP_STACK, f.location.line, f.location.col, -1);
+            e.w.op_u(W_LOCAL_GET, e.fp as u64);
+        }
+        e.w.op_u(W_GLOBAL_SET, WG_SP);
+    }
+    e.incoming(f);
+    if (cfg.reducible) { e.structured(mut lk, units, f, cfg); }
+    else { e.dispatched(mut lk, units, f, cfg); }
+    e.w.op(W_UNREACHABLE);
+    e.w.op(W_END);
+
+    var out_v = WasmBuf.new();
+    // Runs of equal types.
+    var runs: u64 = 0;
+    for (i, t in e.local_types) { if (i == 0 || t != e.local_types[i - 1]) { runs += 1; } }
+    out_v.u(runs);
+    var i: usize = 0;
+    while (i < e.local_types.len()) {
+        var j = i;
+        while (j < e.local_types.len() && e.local_types[j] == e.local_types[i]) { j += 1; }
+        out_v.u((j - i) as u64);
+        out_v.op(e.local_types[i]);
+        i = j;
+    }
+    out_v.bytes(e.w.b[..]);
+    return move out_v;
+}
+
+/// Move C ABI parameters to their vregs and slots when they do not line up one to one.
+fn WasmFn.incoming(mut self, f: LirFunc) {
+    if (f.param_c_abi.len() == 0 || wasm_incoming_vregs(f) != 0) { return; }
+    var word: u32 = 0;
+    var vreg: u32 = 1;
+    if (f.sret_x8) {
+        self.w.op_u(W_LOCAL_GET, 0);
+        self.set(1);
+        word = 1;
+        vreg = 2;
+    }
+    for (ci, abi in f.param_c_abi) {
+        let dst = vreg + (ci as u32);
+        if (abi == CABI_GPR_PAD) { continue; }
+        if (abi >= CABI_HFA_F32_BASE) {
+            let is64 = abi >= CABI_HFA_F64_BASE;
+            let at = self.slot_off[f.param_hfa_slots[ci] as usize];
+            for (j in 0..wasm_hfa_count(abi)) {
+                self.w.op_u(W_LOCAL_GET, self.fp as u64);
+                self.w.op_u(W_LOCAL_GET, word as u64);
+                self.w.mem(if (is64) 0x37 else 0x3E, at + ((j * (if (is64) 8 else 4)) as u64));
+                word += 1;
+            }
+            continue;
+        }
+        self.w.op_u(W_LOCAL_GET, word as u64);
+        self.set(dst);
+        word += 1;
+    }
+}
