@@ -7,15 +7,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { load } from './bhop.mjs';
+import { O } from './memfs.mjs';
 
 
 /** The operations of `MemFs` on the real file system. */
 class NodeFs {
   open(p, flags, mode) {
-    // O_CLOEXEC, O_PATH, O_DIRECTORY and O_NOFOLLOW as on x86-64; other hosts differ.
-    let real = flags & 0xfff & ~0x10000;
-    if (flags & 0x10000) real |= fs.constants.O_DIRECTORY;
-    if (flags & 0x20000) real |= fs.constants.O_NOFOLLOW;
+    // The module has the numbers of Linux on x86-64. Every host has its own.
+    let real = [fs.constants.O_RDONLY, fs.constants.O_WRONLY, fs.constants.O_RDWR][flags & 3];
+    for (const name of ['CREAT', 'EXCL', 'TRUNC', 'APPEND', 'DIRECTORY', 'NOFOLLOW']) {
+      if (flags & O[name]) real |= fs.constants[`O_${name}`] ?? 0;
+    }
     const fd = fs.openSync(p, real, mode);
     return {
       path: process.platform === 'linux' ? `/proc/self/fd/${fd}` : p, // stays right if the directory is renamed

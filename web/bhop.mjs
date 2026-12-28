@@ -53,7 +53,7 @@ const lineWriter = (sink) => {
 
 export class Program {
   #module; #options; #decoder = new TextDecoder(); #encoder = new TextEncoder();
-  #parked = new Map(); #live = 0; #io = 0; #aborts = new Set(); #page; #yields = 0; #exited = false;
+  #parked = new Map(); #live = 0; #io = 0; #aborts = new Set(); #page; #yields = 0; #epoch = 0; #asking; #pending;
   #fds = []; #dirs = new Map(); #env = new Map(); #roundingMode = 0; #stdin;
 
   constructor(module, options) {
@@ -102,7 +102,8 @@ export class Program {
     try { return await this.#thread('main', [argc, argv, envp]); }
     catch (e) {
       if (e instanceof ExitStatus) return e.status;
-      if (!(e instanceof RangeError) || !/call stack/.test(e.message)) throw e;
+      // A RangeError in most engines, an InternalError in Firefox.
+      if (!/call stack size exceeded|too much recursion/i.test(e?.message)) throw e;
       this.#fds[2].sink(this.#encoder.encode('panic[stack-overflow]: the calls are nested too deeply for this JavaScript engine\n'));
       return 101;
     }
@@ -114,6 +115,7 @@ export class Program {
     const stack = malloc(1048576n);
     const page = change(0n);
     const thread = change(page);
+    if (stack === 0n || thread === page) { free(stack); if (thread !== page) free(thread); throw new Error('out of memory'); }
     try { return await this.#thread(name, args, { thread, top: (stack + 1048576n) & ~15n, limit: stack + 65536n }); }
     finally { free(stack); free(thread); }
   }
@@ -131,6 +133,7 @@ export class Program {
   allocate(data) {
     const bytes = typeof data === 'string' ? this.#encoder.encode(data) : data;
     const p = this.exports.malloc(BigInt(bytes.length + 1));
+    if (p === 0n) throw new Error('out of memory');
     const view = this.bytes(p, bytes.length + 1);
     view.set(bytes);
     view[bytes.length] = 0;
@@ -141,6 +144,7 @@ export class Program {
 
   #pointers(strings) {
     const p = this.exports.malloc(BigInt((strings.length + 1) * 8));
+    if (p === 0n) throw new Error('out of memory');
     const values = [...strings.map((s) => this.allocate(s)), 0n];
     const view = this.#view();
     values.forEach((v, i) => view.setBigUint64(Number(p) + i * 8, v, true));
@@ -153,14 +157,16 @@ export class Program {
     return new Promise((resolve, reject) => {
       this.#aborts.add(reject);
       this.#live++;
+      const epoch = this.#epoch;
       const base = own ? null : this.#context();
       const done = () => {
         // The last thing to run may have been this call, on its own stack.
         if (base) this.#page = base;
         this.#become(this.#page);
+        if (epoch !== this.#epoch) return;
         this.#live--; this.#aborts.delete(reject); this.#checkDeadlock();
       };
-      const fail = (e) => { done(); if (e instanceof ExitStatus) this.#abortAll(e); reject(e); };
+      const fail = (e) => { done(); reject(e); };
       try {
         const r = this.#enter(() => enter(...args), own);
         if (this.jspi) r.then((v) => { done(); resolve(v); }, fail);
@@ -191,10 +197,21 @@ export class Program {
     this.exports.__stack_limit.value = limit;
   }
 
-  #abortAll(e) { this.#exited ||= e instanceof ExitStatus; for (const reject of this.#aborts) reject(e); this.#aborts.clear(); }
+  /** End every call and task. Those that wait are never resumed. */
+  #abortAll(e) {
+    this.#epoch++;
+    this.#live = this.#io = 0;
+    for (const { timer } of this.#parked.values()) clearTimeout(timer);
+    this.#parked.clear();
+    const aborts = [...this.#aborts];
+    this.#aborts.clear();
+    for (const reject of aborts) reject(e);
+  }
+  /** `f`, unless everything has been ended by the time it is called. */
+  #ifAlive(f) { const epoch = this.#epoch; return (...args) => { if (epoch === this.#epoch) return f(...args); }; }
 
   #checkDeadlock() {
-    if (!this.jspi || this.#exited || this.#io > 0 || this.#live === 0 || this.#parked.size < this.#live) return;
+    if (!this.jspi || this.#io > 0 || this.#live === 0 || this.#parked.size < this.#live) return;
     for (const p of this.#parked.values()) if (p.timed) return;
     this.#abortAll(new Deadlock());
   }
@@ -207,10 +224,11 @@ export class Program {
     }
     this.#live++;
     const enter = WebAssembly.promising(this.exports.bhop_wasm_thread_main);
-    queueMicrotask(() => {
-      if (this.#exited) return;
-      this.#enter(() => enter(thread), own).then(() => { this.#become(this.#page); this.#live--; this.#checkDeadlock(); }, (e) => { this.#become(this.#page); this.#abortAll(e); });
-    });
+    queueMicrotask(this.#ifAlive(() => {
+      const ended = this.#ifAlive(() => { this.#live--; this.#checkDeadlock(); });
+      const failed = this.#ifAlive((e) => this.#abortAll(e));
+      this.#enter(() => enter(thread), own).then(() => { this.#become(this.#page); ended(); }, (e) => { this.#become(this.#page); failed(e); });
+    }));
     return 0;
   }
 
@@ -233,7 +251,7 @@ export class Program {
     this.#suspend(th);
     if (until <= now) {
       // Yield. Now and then let timers and events through as well.
-      return ++this.#yields % 64 ? Promise.resolve(1) : new Promise((r) => macrotask(() => r(1)));
+      return new Promise((r) => (++this.#yields % 64 ? queueMicrotask : macrotask)(this.#ifAlive(() => r(1))));
     }
     return new Promise((resolve) => {
       const entry = { resolve, timed: until !== NEVER, timer: undefined };
@@ -321,20 +339,28 @@ export class Program {
       const n = Math.min(bytes.length, view.length);
       view.set(bytes.subarray(0, n));
       if (typeof this.#stdin !== 'function') this.#stdin = bytes.subarray(n);
-      else this.pendingInput = n < bytes.length ? bytes.subarray(n) : undefined;
+      else this.#pending = n < bytes.length ? bytes.subarray(n) : undefined;
       return n;
     };
     if (typeof this.#stdin !== 'function') return take(this.#stdin);
-    return this.pendingInput ? take(this.pendingInput) : this.#then(this.#stdin(view.length), take);
+    if (this.#pending) return take(this.#pending);
+    // One question at a time, if several tasks read.
+    if (this.#asking) return this.#asking.then(() => this.#readStdin(view));
+    const got = this.#stdin(view.length);
+    if (typeof got?.then !== 'function') return take(got);
+    const read = got.then(take);
+    const over = () => { this.#asking = undefined; };
+    this.#asking = read.then(over, over);
+    return read;
   }
-  #then(value, f) { return typeof value?.then === 'function' ? value.then(f) : f(value); }
 
   #writeFrom(fd, bytes) {
     const f = this.#file(fd);
     if (f.stream === 'out') { f.sink(bytes.slice()); return bytes.length; }
     if (!f.handle || !(f.flags & 3)) this.#error('EBADF');
-    const n = f.handle.write(bytes, f.flags & O.APPEND ? undefined : f.pos);
-    f.pos += n;
+    const append = f.flags & O.APPEND;
+    const n = f.handle.write(bytes, append ? undefined : f.pos);
+    f.pos = append ? Number(f.handle.stat().size) : f.pos + n;
     return n;
   }
 
@@ -356,7 +382,8 @@ export class Program {
     const words = (p) => { let at = n(p); return () => { const w = this.#view().getBigInt64(at, true); at += 8; return w; }; };
     const parse = (single) => (s, end) => {
       const mode = single ? 'nearest' : this.#roundingMode === 0x400 ? 'down' : this.#roundingMode === 0x800 ? 'up' : 'nearest';
-      const [value, used] = parseFloatC(this.cstring(s), { single, mode });
+      const [value, used, range] = parseFloatC(this.cstring(s), { single, mode });
+      if (range) this.#setErrno(ERRNO.ERANGE);
       if (end) this.#view().setBigUint64(n(end), s + BigInt(used), true);
       return value;
     };
@@ -365,7 +392,7 @@ export class Program {
       bhop_host_wake: (th) => this.#wake(th),
       bhop_host_spawn: (th, top, limit) => this.#spawn(th, top, limit),
       bhop_host_read: (fd, p, len) => {
-        const fail = (e) => this.#io64(() => { throw e; });
+        const fail = (e) => this.#io64(() => { throw typeof e?.errno === 'number' ? e : Object.assign(new Error('EIO', { cause: e }), { errno: ERRNO.EIO }); });
         // Growing memory while suspended detaches views, so late input is staged.
         const late = this.#fds[fd]?.stream === 'in' && typeof this.#stdin === 'function';
         const view = late ? new Uint8Array(Math.min(n(len), 65536)) : this.bytes(p, len);
@@ -373,14 +400,21 @@ export class Program {
         try {
           const r = this.#readInto(fd, view);
           if (typeof r?.then !== 'function') return finish(r);
-          if (!this.jspi) throw new Error('reading input that arrives later needs JavaScript Promise Integration');
+          if (!this.jspi) { console.error('reading input that arrives later needs JavaScript Promise Integration'); this.#error('ENOSYS'); }
           this.#io++;
-          this.#suspend(this.#context().thread);
-          return r.then((got) => { this.#io--; return finish(got); }, (e) => { this.#io--; throw e; });
+          const { thread } = this.#context();
+          this.#suspend(thread);
+          return new Promise((resolve) => {
+            const end = (f) => this.#ifAlive((v) => { this.#io--; resolve(f(v)); });
+            // `errno` belongs to the thread that reads.
+            r.then(end(finish), end((e) => {
+              const page = this.exports.bhop_wasm_thread_switch(thread);
+              try { return fail(e); } finally { this.exports.bhop_wasm_thread_switch(page); }
+            }));
+          });
         } catch (e) { return fail(e); }
       },
       write: (fd, p, len) => this.#io64(() => this.#writeFrom(fd, this.bytes(p, len))),
-      readv: (fd, iov, count) => this.#io64(() => vectors(fd, iov, count, (f, b) => this.#readInto(f, b))),
       writev: (fd, iov, count) => this.#io64(() => vectors(fd, iov, count, (f, b) => this.#writeFrom(f, b))),
       close: (fd) => this.#io32(() => { this.#file(fd).handle?.close(); this.#fds[fd] = undefined; }),
       openat: (dir, path, flags, va) => this.#io32(() => {
@@ -396,7 +430,7 @@ export class Program {
         this.#writeStat(out, f.handle ? f.handle.stat() : { mode: 0o100600, size: 0, mtimeNs: 0n });
       }),
       fstatat: (dir, path, out, flags) => this.#io32(() => this.#writeStat(out, this.fs.stat(this.#path(dir, path), !(flags & 0x100)))),
-      ftruncate: (fd, size) => this.#io32(() => { const f = this.#file(fd); if (!f.handle || !(f.flags & 3)) this.#error('EINVAL'); f.handle.truncate(n(size)); }),
+      ftruncate: (fd, size) => this.#io32(() => { const f = this.#file(fd); if (!f.handle || !(f.flags & 3) || size < 0n) this.#error('EINVAL'); f.handle.truncate(n(size)); }),
       fsync: (fd) => this.#io32(() => { this.#file(fd); }),
       fcntl: (fd, cmd) => this.#io32(() => { const f = this.#file(fd); return cmd === 3 ? f.flags ?? 2 : 0; }),
       isatty: () => 0,
@@ -424,6 +458,7 @@ export class Program {
         let entries;
         if (this.#io32(() => { entries = this.fs.readdir(this.#file(fd).handle.path); }) < 0) return 0n;
         const d = this.exports.malloc(300n);
+        if (d === 0n) return 0n;
         this.#dirs.set(d, { fd, at: 0, entries: [{ name: '.', kind: 'dir' }, { name: '..', kind: 'dir' }, ...entries] });
         return d;
       },
@@ -433,6 +468,7 @@ export class Program {
         const e = dir.entries[dir.at++];
         if (!e) return 0n;
         const name = this.#encoder.encode(e.name);
+        if (name.length > 255) { this.#setErrno(ERRNO.ENAMETOOLONG); return 0n; }
         const v = this.#view(), at = n(d);
         v.setBigUint64(at, BigInt(e.ino ?? 1), true);
         v.setUint16(at + 16, 280, true);
@@ -440,7 +476,7 @@ export class Program {
         this.bytes(at + 19, name.length + 1).set([...name, 0]);
         return d;
       },
-      closedir: (d) => { this.#fds[this.#dirs.get(d).fd] = undefined; this.#dirs.delete(d); this.exports.free(d); return 0; },
+      closedir: (d) => { const { fd } = this.#dirs.get(d); this.#fds[fd]?.handle?.close(); this.#fds[fd] = undefined; this.#dirs.delete(d); this.exports.free(d); return 0; },
       getcwd: (out, size) => {
         const bytes = this.#encoder.encode(this.cwd + '\0');
         if (bytes.length > n(size)) { this.#setErrno(34); return 0n; }
@@ -449,8 +485,10 @@ export class Program {
       },
       mmap: (_a, len, _p, _f, fd, off) => {
         const p = this.exports.malloc(len);
+        if (p === 0n) return -1n;
         const ok = this.#io32(() => { const view = this.bytes(p, len); view.fill(0); this.#file(fd).handle.read(view, n(off)); });
-        return ok < 0 ? -1n : p;
+        if (ok < 0) { this.exports.free(p); return -1n; }
+        return p;
       },
       munmap: (p) => { this.exports.free(p); return 0; },
       poll: (fds, count) => {
@@ -495,16 +533,22 @@ export class Program {
       strncmp: (a, b, max) => this.#compare(a, b, n(max)),
       strdup: (p) => {
         const all = new Uint8Array(this.memory.buffer);
-        return this.allocate(all.slice(n(p), all.indexOf(0, n(p))));
+        const text = all.slice(n(p), all.indexOf(0, n(p)));
+        const copy = this.exports.malloc(BigInt(text.length + 1));
+        if (copy !== 0n) this.bytes(copy, text.length + 1).set([...text, 0]);
+        return copy;
       },
       strtod: parse(false),
       strtof: parse(true),
       fegetround: () => this.#roundingMode,
       fesetround: (mode) => { this.#roundingMode = mode; return 0; },
       __xpg_strerror_r: (err, out, size) => {
-        const text = this.#encoder.encode((MESSAGES[err] ?? `Unknown error ${err}`) + '\0').subarray(0, n(size));
-        this.bytes(out, text.length).set(text);
-        return 0;
+        const text = this.#encoder.encode((MESSAGES[err] ?? `Unknown error ${err}`) + '\0');
+        if (size === 0n) return ERRNO.ERANGE;
+        const kept = text.subarray(0, n(size));
+        kept[kept.length - 1] = 0;
+        this.bytes(out, kept.length).set(kept);
+        return kept.length < text.length ? ERRNO.ERANGE : 0;
       },
       fflush: () => 0,
       fopen: () => 0n, fclose: () => 0, fwrite: () => 0n,

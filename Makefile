@@ -159,6 +159,7 @@ web: compiler
 test-wasm: compiler
 	./build/bhopc$(EXE) build --opt=1 --target=wasm64-web tests/wasm/sample.bhop -o build/wasm-sample.wasm
 	$(NODE) tests/wasm/host.mjs build/wasm-sample.wasm
+	$(NODE) tests/wasm/build.mjs ./build/bhopc$(EXE)
 
 conformance-wasm: compiler
 	$(PYTHON) tests/wasm/conformance.py --compiler ./build/bhopc$(EXE) --jobs $(JOBS) --pattern "$(PATTERN)" $(TEST_ARGS)

@@ -32,12 +32,14 @@ const handlers = {
     };
     const stdin = () => { flush(); postMessage({ type: 'ask' }); return new Promise((resolve) => { answer = resolve; }); };
     const start = performance.now();
-    const program = await load(wasm, { stdout: sink(false), stderr: sink(true), stdin });
-    const status = await program.run();
-    flush();
+    let status;
+    try {
+      const program = await load(wasm, { stdout: sink(false), stderr: sink(true), stdin });
+      status = await program.run();
+    } finally { flush(); }
     postMessage({ type: 'exit', status, ms: performance.now() - start });
   },
-  answer({ line }) { answer(line); },
+  answer({ line }) { const give = answer; answer = undefined; give?.(line); },
 };
 let answer;
 

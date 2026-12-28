@@ -64,6 +64,6 @@ const { ok, wasm, output } = await compiler.build(source);
 
 ## Tests
 
-`make test-wasm` tests the JavaScript host. `make conformance-wasm` runs the
-language's conformance tests on wasm64 under Node. Those that the target cannot
-pass are listed in [`known-failures.txt`](../tests/wasm/known-failures.txt).
+`make test-wasm` tests the JavaScript host and what the compiler refuses.
+`make conformance-wasm` runs the language's conformance tests on wasm64 under
+Node. Those that the target cannot pass are listed in [`known-failures.txt`](../tests/wasm/known-failures.txt).

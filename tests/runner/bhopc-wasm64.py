@@ -22,7 +22,7 @@ STACK = ["--stack-size=131072", "--wasm-stack-switching-stack-size=131072"]
 def main():
     args = sys.argv[1:]
     cmd = [os.environ.get("BHOPC", os.path.join(ROOT, "build", "bhopc"))] + args
-    output = args[args.index("-o") + 1] if "-o" in args else None
+    output = args[args.index("-o") + 1] if "-o" in args[:-1] else None
     if not args or args[0] != "build" or output is None:
         os.execv(cmd[0], cmd)
     cmd[cmd.index("-o") + 1] = output + ".wasm"
