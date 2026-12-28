@@ -17,6 +17,16 @@ fn c_scalar_size(types: TypeStore, ty: TypeId) u32 {
     return 0;
 }
 
+/// How the C ABI of wasm passes an aggregate: as `n` words of a width, or by address if `n` is 0.
+struct WasmWords: Plain { n: i64; width: AccessWidth; }
+
+fn wasm_aggregate_words(types: TypeStore, syms: []Symbol, sym_fields: []SymField, sym_variants: []SymVariant, ty: TypeId) WasmWords {
+    let hfa = kir_arm64_hfa(types, syms, sym_fields, sym_variants, ty);
+    if (hfa != 0) { return WasmWords{ n = wasm_hfa_count(hfa) as i64, width = if (hfa >= CABI_HFA_F64_BASE) .Double else .Word }; }
+    let size = kir_type_layout_v(types, syms, sym_fields, sym_variants, ty).size;
+    return WasmWords{ n = if (size > 16) 0 else if (size > 8) 2 else 1, width = .Double };
+}
+
 fn lower_lir_body(kb: KirBody, index: usize, variant: bool, has_concurrency: bool, is_sysv_x64: bool, align_i128_reg_pair: bool, debug_info: bool, facts: LoweringFacts, types: TypeStore,
 syms: []Symbol, sym_fields: []SymField, sym_variants: []SymVariant, modules: []LoadedModule, work: mut HostLoweringWork,
 statics: mut List[StaticData], extra_fns: mut List[LirFunc], seen_vt: mut Map[str, bool], seen_drop: mut Map[u32, str], seen_retain: mut Map[u32, str],
@@ -1195,7 +1205,10 @@ debug_types: mut List[DwarfCompType], debug_type_ids: mut List[TypeId], debug_fi
                     kir_type_reg_pair_layout(types, syms, sym_fields, sym_variants, ci.dst.ty)
                 else null;
                 let dst_is_agg = !kir_type_is_scalar_reg(types, syms, ci.dst.ty);
-                let dst_is_sret = dst_is_agg && icall_ret_pair == null;
+                // On wasm a small aggregate of the C ABI is a few words, for a direct call and an indirect one.
+                let c_words = ci.is_extern && facts.target_arch == .Wasm64;
+                let ret_words = if (c_words && dst_is_agg) wasm_aggregate_words(types, syms, sym_fields, sym_variants, ci.dst.ty) else WasmWords{ n = 0, width = .Double };
+                let dst_is_sret = dst_is_agg && icall_ret_pair == null && ret_words.n == 0;
                 var icall_vregs = List[u32].new();
                 if (dst_is_sret) {
                     let sret_ptr = kir_place_addr(kb, types, syms, sym_fields, sym_variants, local_vreg[..], local_is_ptr[..], local_slot[..], ci.dst, mut lb, mut next_vreg);
@@ -1233,7 +1246,24 @@ debug_types: mut List[DwarfCompType], debug_type_ids: mut List[TypeId], debug_fi
                         if (is_move_arg) {
                             emit_retain_if_copied(kb, types, syms, sym_fields, sym_variants, ptr, 0, aop.value_type(), aop, mut extra_fns, mut seen_retain, mut lf, mut lb, mut next_vreg);
                         }
-                        if (!ci.is_extern && kir_type_is_slice(types, aop.value_type())) {
+                        let words = if (c_words) wasm_aggregate_words(types, syms, sym_fields, sym_variants, aop.value_type()) else WasmWords{ n = 0, width = .Double };
+                        if (words.n > 0) {
+                            // Whole words are read from a copy: the value may end before the last one does.
+                            var from = ptr;
+                            let size = kir_type_layout_v(types, syms, sym_fields, sym_variants, aop.value_type()).size;
+                            if (words.width == .Double && size % 8 != 0) {
+                                let sid = lf.add_slot(16, 8, true);
+                                from = next_vreg; next_vreg += 1;
+                                var sa = LirInst.make(.SlotAddr, from, VREG_NONE, VREG_NONE, 0); sa.extra_a = sid; lb.insts.push(sa);
+                                lb.insts.push(LirInst.make(.Memzero, VREG_NONE, from, VREG_NONE, 16));
+                                lb.insts.push(LirInst.make(.Memcpy, VREG_NONE, from, ptr, size as i64));
+                            }
+                            for (k in 0..words.n) {
+                                let w = next_vreg; next_vreg += 1;
+                                var l = LirInst.make(.Load, w, from, VREG_NONE, k * (if (words.width == .Double) 8 else 4)); l.width = words.width; lb.insts.push(l);
+                                icall_vregs.push(w);
+                            }
+                        } else if (!ci.is_extern && kir_type_is_slice(types, aop.value_type())) {
                             let pw: AccessWidth = if (types.ptr_bytes == 4) .Word else .Double;
                             let pb = types.ptr_bytes as i64;
                             let sp = next_vreg; next_vreg += 1;
@@ -1266,7 +1296,7 @@ debug_types: mut List[DwarfCompType], debug_type_ids: mut List[TypeId], debug_fi
                 for (cv in icall_vregs) { lf.call_args.push(cv); }
                 let dst_is_mem = !dst_is_agg && kir_place_is_mem(kb, local_is_ptr[..], local_slot[..], ci.dst);
                 var call_dst: u32 = VREG_NONE;
-                if (icall_ret_pair != null) {
+                if (icall_ret_pair != null || ret_words.n > 0) {
                     call_dst = next_vreg; next_vreg += 1;
                 } else if (!dst_is_agg) {
                     if (dst_is_mem) { call_dst = next_vreg; next_vreg += 1; }
@@ -1281,7 +1311,21 @@ debug_types: mut List[DwarfCompType], debug_type_ids: mut List[TypeId], debug_fi
                     inst.range_idx = refined_sym_tag(types, syms, ci.dst.ty);
                 }
                 lb.insts.push(inst);
-                if let (rp = icall_ret_pair) {
+                if (ret_words.n > 0) {
+                    let sid = lf.add_slot(32, 8, true);
+                    let buf = next_vreg; next_vreg += 1;
+                    var results = [4]u32{ call_dst, 0, 0, 0 };
+                    for (k in 1..ret_words.n) {
+                        results[k as usize] = next_vreg; next_vreg += 1;
+                        lb.insts.push(LirInst.make(.GetRet1, results[k as usize], VREG_NONE, VREG_NONE, k - 1));
+                    }
+                    var sa = LirInst.make(.SlotAddr, buf, VREG_NONE, VREG_NONE, 0); sa.extra_a = sid; lb.insts.push(sa);
+                    for (k in 0..ret_words.n) {
+                        var s = LirInst.make(.Store, VREG_NONE, buf, results[k as usize], k * (if (ret_words.width == .Double) 8 else 4)); s.width = ret_words.width; lb.insts.push(s);
+                    }
+                    let daddr = kir_place_addr(kb, types, syms, sym_fields, sym_variants, local_vreg[..], local_is_ptr[..], local_slot[..], ci.dst, mut lb, mut next_vreg);
+                    lb.insts.push(LirInst.make(.Memcpy, VREG_NONE, daddr, buf, kir_type_layout_v(types, syms, sym_fields, sym_variants, ci.dst.ty).size as i64));
+                } else if let (rp = icall_ret_pair) {
                     var r1: u32 = VREG_NONE;
                     if (rp.has1) {
                         r1 = next_vreg; next_vreg += 1;

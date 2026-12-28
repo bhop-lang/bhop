@@ -5,13 +5,15 @@ export class FsError extends Error {
 }
 const fail = (code) => { throw new FsError(code, ERRNO[code]); };
 export const ERRNO = {
-  EPERM: 1, ENOENT: 2, EIO: 5, EBADF: 9, EACCES: 13, EEXIST: 17, EXDEV: 18, ENOTDIR: 20, EISDIR: 21, EINVAL: 22,
-  ESPIPE: 29, ENAMETOOLONG: 36, ENOSYS: 38, ENOTEMPTY: 39, ELOOP: 40,
+  EPERM: 1, ENOENT: 2, EIO: 5, EBADF: 9, ENOMEM: 12, EACCES: 13, EBUSY: 16, EEXIST: 17, EXDEV: 18, ENOTDIR: 20, EISDIR: 21, EINVAL: 22,
+  ESPIPE: 29, ERANGE: 34, ENAMETOOLONG: 36, ENOSYS: 38, ENOTEMPTY: 39, ELOOP: 40,
 };
 export const O = { WRONLY: 1, RDWR: 2, CREAT: 0x40, EXCL: 0x80, TRUNC: 0x200, APPEND: 0x400, DIRECTORY: 0x10000, NOFOLLOW: 0x20000 };
 const S_IFDIR = 0o040000, S_IFREG = 0o100000, S_IFLNK = 0o120000;
 
 const encoder = new TextEncoder();
+/** What the usual umask of 022 leaves of a mode. */
+const UMASKED = 0o755;
 let nextInode = 1;
 
 class Node {
@@ -56,7 +58,7 @@ class Handle {
     this.node.touch();
     return from.length;
   }
-  truncate(n) { this.node.resize(n); }
+  truncate(n) { if (!(n >= 0)) fail('EINVAL'); this.node.resize(n); }
   stat() { return this.node.stat(); }
   close() {}
 }
@@ -64,7 +66,7 @@ class Handle {
 export class MemFs {
   constructor(files = {}) {
     this.root = new Node('dir', 0o755);
-    for (const dir of ['/tmp', '/home']) this.mkdir(dir, 0o777);
+    for (const dir of ['tmp', 'home']) this.root.put(dir, new Node('dir', 0o777));
     for (const [path, data] of Object.entries(files)) this.writeFile(path, data);
   }
 
@@ -84,11 +86,11 @@ export class MemFs {
         if (last) return { parent: dir, name: '..', node: trail[trail.length - 1], trail: '/' + names.join('/') };
         continue;
       }
-      if (parts[i].length > 255) fail('ENAMETOOLONG');
+      if (encoder.encode(parts[i]).length > 255) fail('ENAMETOOLONG');
       const node = dir.entries.get(parts[i]);
       if (node?.kind === 'link' && (follow || !last || path.endsWith('/'))) {
         const target = node.target.startsWith('/') ? node.target : '/' + [...names, node.target].join('/');
-        return this.#walk([target, ...parts.slice(i + 1)].join('/'), follow, depth + 1);
+        return this.#walk([target, ...parts.slice(i + 1)].join('/') + (path.endsWith('/') ? '/' : ''), follow, depth + 1);
       }
       if (last) {
         if (node && path.endsWith('/') && node.kind !== 'dir') fail('ENOTDIR');
@@ -112,7 +114,7 @@ export class MemFs {
     if (!node) {
       if (!(flags & O.CREAT)) fail('ENOENT');
       if (path.endsWith('/')) fail('EISDIR');
-      node = new Node('file', mode & 0o755);
+      node = new Node('file', mode & UMASKED);
       parent.put(name, node);
     }
     if ((flags & O.DIRECTORY) && node.kind !== 'dir') fail('ENOTDIR');
@@ -124,7 +126,7 @@ export class MemFs {
   mkdir(path, mode = 0o755) {
     const { parent, name, node } = this.#walk(path.replace(/\/+$/, '') || '/', false);
     if (node) fail('EEXIST');
-    parent.put(name, new Node('dir', mode & 0o777));
+    parent.put(name, new Node('dir', mode & UMASKED));
   }
   unlink(path) {
     const { parent, name, node } = this.#need(path, false);
@@ -141,6 +143,8 @@ export class MemFs {
   rename(from, to) {
     const a = this.#need(from, false);
     const b = this.#walk(to, false);
+    // Directories that have no name of their own to move or to replace.
+    for (const { node, name } of [a, b]) if (node === this.root || name === '..') fail('EBUSY');
     if (b.node === a.node) return;
     if (a.node.kind === 'dir') {
       if ((b.trail + '/').startsWith(a.trail + '/')) fail('EINVAL');

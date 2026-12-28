@@ -24,6 +24,23 @@ test('exports convert C types', async () => {
   assert.equal(e.ask_js(20), 41);
 });
 
+test('structs by value and parameters that outlive others', async () => {
+  const { exports: e } = await start();
+  assert.equal(e.testpair(2, 3, 4n, 76n), 76n);
+  assert.equal(e.testpair(2, 3, 7n, 92n), 92n);
+  assert.equal(e.testpair(2, 3, 0n, 76n), 2n);
+  assert.equal(e.via(), 76n);
+  assert.equal(e.via_swaps(), 4501n);
+  assert.equal(e.via_turns(), 612312912n);
+});
+
+test('integers round to f32 once', async () => {
+  const { exports: e } = await start();
+  const bits = (x) => { const v = new DataView(new ArrayBuffer(4)); v.setFloat32(0, x); return v.getUint32(0); };
+  assert.equal(bits(e.signed_f32(0x00400000BFFFFFFFn)), 0x5A800001);
+  assert.equal(bits(e.unsigned_f32(0x00400000BFFFFFFFn)), 0x5A800001);
+});
+
 test('strtol and qsort', async () => {
   const p = await start();
   const end = p.allocate(new Uint8Array(8));
@@ -42,6 +59,12 @@ test('strtol and qsort', async () => {
   assert.deepEqual(parse('9223372036854775808'), [2n ** 63n - 1n, 19]);
   assert.deepEqual(parse('-9223372036854775808'), [-(2n ** 63n), 20]);
   assert.deepEqual(parse('-9223372036854775809'), [-(2n ** 63n), 20]);
+  const errno = () => new DataView(p.memory.buffer).getInt32(Number(p.exports.__errno_location()), true);
+  assert.equal(errno(), 34);
+  for (const base of [1, -1, 37]) {
+    assert.deepEqual(parse('12', base), [0n, 0]);
+    assert.equal(errno(), 22);
+  }
   for (const n of [0, 1, 2, 3, 10, 1000]) {
     const values = BigInt64Array.from({ length: n }, (_, i) => BigInt((i * 7919) % 101 - 50));
     const at = p.allocate(new Uint8Array(values.buffer));
@@ -133,6 +156,22 @@ test('input may arrive later, in pieces', async () => {
   assert.match(p.out(), /^\[one\]\n\[two\]\n\[three\]\n\[four\]\n\[five\]\n5 lines\n/);
 });
 
+test('input that fails is an error of the program, not of the page', async () => {
+  const p = await start({ stdin: () => new Promise((_, no) => setTimeout(no, 2, new Error('gone'))) });
+  const status = await p.run();
+  assert.equal(typeof status, 'number');
+});
+
+test('leaving ends the tasks that sleep', async () => {
+  const p = await start({ stdin: () => new Promise(() => {}) });
+  const main = p.run(), nap = p.call('nap', 60000n);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.throws(() => p.exports.leave(3), ExitStatus);
+  assert.equal(await main, 3);
+  await assert.rejects(nap, ExitStatus);
+  assert.equal(await p.call('nap', 1n), 3); // the exports still work
+});
+
 test('file system', () => {
   const f = new MemFs({ '/d/x': 'text' });
   const code = (c, g) => assert.throws(g, { code: c });
@@ -149,6 +188,16 @@ test('file system', () => {
   assert.equal(h.path, '/e');
   f.symlink('/loop', '/loop');
   code('ELOOP', () => f.stat('/loop'));
+  code('EBUSY', () => f.rename('/', '/r'));
+  code('EBUSY', () => f.rename('/e/..', '/r'));
+  code('EBUSY', () => f.rename('/e', '/tmp/..'));
+  code('ENAMETOOLONG', () => f.writeFile('/' + 'ä'.repeat(128), ''));
+  f.writeFile('/' + 'ä'.repeat(127) + 'x', '');
+  f.symlink('/e/x', '/file');
+  code('ENOTDIR', () => f.stat('/file/'));
+  code('EINVAL', () => f.open('/e/x', 2, 0).truncate(-1));
+  f.mkdir('/open', 0o777);
+  assert.equal(f.stat('/open').mode & 0o777, 0o755);
 });
 
 test('printf rounds exactly', () => {
@@ -161,11 +210,13 @@ test('printf rounds exactly', () => {
   assert.equal(f('%+08.2f|%-8.1f|%8s', -1.005, 2, 0n), '-0001.00|2.0     |    text');
   assert.equal(f('%d %u %x %05d', -1n, -1n, 255n, -42n), '-1 4294967295 ff -0042');
   assert.equal(f('%.1f', 1.7976931348623157e308).length, 311);
+  assert.equal(f('[%.0d][%05.2d][%00005d]', 0n, 7n, -42n), '[][   07][-0042]');
+  assert.equal(f('%#08x %#X %#x %+u', 255n, 255n, 0n, 5n), '0x0000ff 0XFF 0 5');
 });
 
 test('strtod rounds once', () => {
-  assert.deepEqual(parseFloatC(' -1.5e2x'), [-150, 7]);
-  assert.deepEqual(parseFloatC('inf'), [Infinity, 3]);
+  assert.deepEqual(parseFloatC(' -1.5e2x'), [-150, 7, false]);
+  assert.deepEqual(parseFloatC('inf').slice(0, 2), [Infinity, 3]);
   assert.deepEqual(parseFloatC('.'), [0, 0]);
   assert.equal(parseFloatC('1e'  )[1], 1);
   // Just above halfway between two floats; rounding to a double first loses that.
@@ -173,4 +224,13 @@ test('strtod rounds once', () => {
   assert.equal(parseFloatC('1.000000059604644775390625', { single: true })[0], 1);
   assert.ok(parseFloatC('0.1', { mode: 'down' })[0] < parseFloatC('0.1', { mode: 'up' })[0]);
   assert.equal(parseFloatC('0.5', { mode: 'up' })[0], 0.5);
+  assert.deepEqual(parseFloatC('0x1.8p1'), [3, 7, false]);
+  assert.deepEqual(parseFloatC('-0x.8z'), [-0.5, 5, false]);
+  assert.equal(parseFloatC('0xz')[1], 1);
+  assert.deepEqual(parseFloatC('0x1.000003p0', { single: true }), [1 + 2 ** -22, 12, false]);
+  assert.equal(parseFloatC('0x1p-1075', { mode: 'up' })[0], 2 ** -1074);
+  assert.deepEqual(parseFloatC('0x1p1024'), [Infinity, 8, true]);
+  assert.deepEqual(parseFloatC('1e999'), [Infinity, 5, true]);
+  assert.deepEqual(parseFloatC('1e-400'), [0, 6, true]);
+  assert.deepEqual(parseFloatC('1e39', { single: true }), [Infinity, 4, true]);
 });

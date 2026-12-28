@@ -285,5 +285,9 @@ from a terminal with the real files and streams.
 - **Call depth**: the main stack holds 64 MiB of data and a task's 1 MiB, unless
   `spawn (stack = ...)` asks for more. The engine also limits calls, to about
   1 MB of its own stack in Chrome.
-- **Not available**: processes, sockets, C sources in a package, and inline
-  assembly.
+- **Reserved names**: an `@export` cannot be called `memory`, `table`,
+  `__stack_pointer`, `__stack_limit`, or like a function of the runtime, such as
+  `malloc`.
+- **Not available**: processes, sockets, inline assembly, C sources, native
+  libraries and link options, device kernels, `--emit-obj`, `--freestanding`
+  and `--no-simd`. The compiler reports an error for each.

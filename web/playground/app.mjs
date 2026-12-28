@@ -91,7 +91,7 @@ function makeCompiler() {
     if (data.type === 'failed') { setBusy(''); status(`The compiler stopped: ${data.message}`, true); }
     if (data.type === 'built') built(data);
   };
-  compiler.onerror = () => status('The compiler did not load. Reload the page to try again.', true);
+  compiler.onerror = () => { setBusy(''); status('The compiler did not load. Reload the page to try again.', true); };
   compiler.postMessage({ type: 'prepare' });
 }
 
@@ -128,6 +128,7 @@ function built({ ok, output: text, wasm, ms: took }) {
     if (data.type === 'failed') stop(data.message, true);
     if (data.type === 'exit') stop(`${compiled}, ran in ${ms(data.ms)}, exit status ${data.status}.`, data.status !== 0);
   };
+  runner.onerror = (e) => stop(`The program could not run: ${e.message ?? 'its worker did not load'}`, true);
   runner.postMessage({ type: 'run', wasm }, [wasm.buffer]);
 }
 
