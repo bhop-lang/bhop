@@ -290,4 +290,6 @@ from a terminal with the real files and streams.
   `malloc`.
 - **Not available**: processes, sockets, inline assembly, C sources, native
   libraries and link options, device kernels, `--emit-obj`, `--freestanding`
-  and `--no-simd`. The compiler reports an error for each.
+  and `--no-simd`. The compiler reports an error for each. Kernels for `gles`
+  that draw are the exception: they become WebGL shaders, which
+  [`pkg/webgl`](../pkg/webgl/README.md) draws with.

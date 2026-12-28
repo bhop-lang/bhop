@@ -1,7 +1,8 @@
 // Compiles or runs a program away from the page, so that either can be stopped.
 
 import { Compiler, download } from './compiler.mjs';
-import { load } from './bhop.mjs';
+import { compile, load } from './bhop.mjs';
+import { webgl } from './webgl.mjs';
 
 let compiler;
 
@@ -17,7 +18,7 @@ const handlers = {
     const { ok, output, wasm } = await compiler.build(source, { opt });
     postMessage({ type: 'built', ok, output, wasm, ms: performance.now() - start });
   },
-  async run({ wasm }) {
+  async run({ wasm, canvas }) {
     // Batch the output: a message per write would drown the page.
     let batch = [], last = 0, timer;
     const flush = () => {
@@ -34,14 +35,25 @@ const handlers = {
     const start = performance.now();
     let status;
     try {
-      const program = await load(wasm, { stdout: sink(false), stderr: sink(true), stdin });
+      const module = await compile(wasm);
+      let drawing = {};
+      if (WebAssembly.Module.imports(module).some(({ name }) => /^gl[A-Z]/.test(name))) {
+        if (!canvas) throw new Error('this browser cannot draw outside of a page: it has no OffscreenCanvas');
+        screen = drawing = webgl(canvas);
+        // The canvas gets its size when the page shows it.
+        await new Promise((resolve) => { sized = resolve; postMessage({ type: 'draws' }); });
+      }
+      const program = await load(module, { ...drawing, stdout: sink(false), stderr: sink(true), stdin });
       status = await program.run();
     } finally { flush(); }
     postMessage({ type: 'exit', status, ms: performance.now() - start });
   },
+  resize({ width, height }) { screen?.resize(width, height); sized?.(); },
+  pointer({ x, y, buttons }) { screen?.pointer(x, y, buttons); },
+  key({ name, down }) { screen?.key(name, down); },
   answer({ line }) { const give = answer; answer = undefined; give?.(line); },
 };
-let answer;
+let answer, screen, sized;
 
 onmessage = async ({ data }) => {
   try { await handlers[data.type](data); }

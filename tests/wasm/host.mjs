@@ -24,6 +24,14 @@ test('exports convert C types', async () => {
   assert.equal(e.ask_js(20), 41);
 });
 
+test('a program waits for promises of the page', async () => {
+  const waits = { later: (arg, p) => new Promise((done, fail) => setTimeout(() => (arg < 0n ? fail(new RangeError('no')) : done(arg * 2n + BigInt(p.exports.add(1, 2)))), 5)) };
+  const p = await start({ waits });
+  assert.equal(await p.call('promised', 20n), 43n);
+  await assert.rejects((await start({ waits })).call('promised', -1n), /no/);
+  await assert.rejects((await start({ waits })).call('unpromised'), /waits for 'unknown', which this page does not provide/);
+});
+
 test('structs by value and parameters that outlive others', async () => {
   const { exports: e } = await start();
   assert.equal(e.testpair(2, 3, 4n, 76n), 76n);

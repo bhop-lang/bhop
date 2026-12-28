@@ -160,6 +160,8 @@ test-wasm: compiler
 	./build/bhopc$(EXE) build --opt=1 --target=wasm64-web tests/wasm/sample.bhop -o build/wasm-sample.wasm
 	$(NODE) tests/wasm/host.mjs build/wasm-sample.wasm
 	$(NODE) tests/wasm/build.mjs ./build/bhopc$(EXE)
+	./build/bhopc$(EXE) build --opt=1 --target=wasm64-web tests/wasm/webgl.bhop -o build/wasm-webgl.wasm
+	$(NODE) tests/wasm/webgl.mjs build/wasm-webgl.wasm || test $$? -eq 77
 
 conformance-wasm: compiler
 	$(PYTHON) tests/wasm/conformance.py --compiler ./build/bhopc$(EXE) --jobs $(JOBS) --pattern "$(PATTERN)" $(TEST_ARGS)
