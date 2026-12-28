@@ -18,6 +18,9 @@ static void vk_dlclose(void *h) { if (h) dlclose(h); }
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 #include "bhop_kernel_table.h"
 #ifdef _WIN32
@@ -388,6 +391,8 @@ typedef struct {
     VkDescriptorPool desc_pool;
     VkDescriptorPool desc_pool_submit;
     VkPipelineCache pipe_cache;
+    char pipe_cache_path[512];
+    int pipe_cache_dirty;
     VkPhysicalDeviceMemoryProperties mem_props;
     char dev_name[256];
     uint32_t dev_type;
@@ -449,6 +454,7 @@ typedef struct {
     void (*DestroyPipeline)(VkDevice, VkPipeline, const void *);
     VkResult (*CreatePipelineCache)(VkDevice, const VkPipelineCacheCreateInfo *, const void *, VkPipelineCache *);
     void (*DestroyPipelineCache)(VkDevice, VkPipelineCache, const void *);
+    VkResult (*GetPipelineCacheData)(VkDevice, VkPipelineCache, size_t *, void *);
     VkResult (*CreateDescriptorPool)(VkDevice, const VkDescriptorPoolCreateInfo *, const void *, VkDescriptorPool *);
     void (*DestroyDescriptorPool)(VkDevice, VkDescriptorPool, const void *);
     VkResult (*ResetDescriptorPool)(VkDevice, VkDescriptorPool, VkFlags);
@@ -668,7 +674,30 @@ void bhop_vk_close(VkDev *d)
             d->DestroyBuffer(d->dev, d->status_buf, NULL);
             d->FreeMemory(d->dev, d->status_mem, NULL);
         }
-        if (d->pipe_cache && d->DestroyPipelineCache) d->DestroyPipelineCache(d->dev, d->pipe_cache, NULL);
+        if (d->pipe_cache && d->DestroyPipelineCache) {
+            if (d->pipe_cache_dirty && d->pipe_cache_path[0] && d->GetPipelineCacheData) {
+                size_t csz = 0;
+                if (d->GetPipelineCacheData(d->dev, d->pipe_cache, &csz, NULL) == 0 && csz > 0) {
+                    void *cdata = malloc(csz);
+                    if (cdata && d->GetPipelineCacheData(d->dev, d->pipe_cache, &csz, cdata) == 0) {
+                        char tmp_path[528];
+                        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", d->pipe_cache_path);
+                        FILE *f = fopen(tmp_path, "wb");
+                        if (f) {
+                            if (fwrite(cdata, 1, csz, f) == csz) {
+                                fclose(f);
+                                rename(tmp_path, d->pipe_cache_path);
+                            } else {
+                                fclose(f);
+                                remove(tmp_path);
+                            }
+                        }
+                    }
+                    free(cdata);
+                }
+            }
+            d->DestroyPipelineCache(d->dev, d->pipe_cache, NULL);
+        }
         if (d->desc_pool_submit) d->DestroyDescriptorPool(d->dev, d->desc_pool_submit, NULL);
         if (d->desc_pool) d->DestroyDescriptorPool(d->dev, d->desc_pool, NULL);
         if (d->cmd_pool) d->DestroyCommandPool(d->dev, d->cmd_pool, NULL);
@@ -746,6 +775,7 @@ int bhop_vk_open(int mode, uint32_t ordinal, VkDev **out_dev, uint32_t info[8])
     LOAD_I(DestroyPipeline, "vkDestroyPipeline");
     LOAD_I(CreatePipelineCache, "vkCreatePipelineCache");
     LOAD_I(DestroyPipelineCache, "vkDestroyPipelineCache");
+    LOAD_I(GetPipelineCacheData, "vkGetPipelineCacheData");
     LOAD_I(CreateDescriptorPool, "vkCreateDescriptorPool");
     LOAD_I(DestroyDescriptorPool, "vkDestroyDescriptorPool");
     LOAD_I(ResetDescriptorPool, "vkResetDescriptorPool");
@@ -1004,10 +1034,49 @@ int bhop_vk_open(int mode, uint32_t ordinal, VkDev **out_dev, uint32_t info[8])
     }
 
     if (d->CreatePipelineCache) {
+        void *init_data = NULL;
+        size_t init_sz = 0;
+#ifndef _WIN32
+        uint32_t vend_id = 0, dev_id = 0;
+        memcpy(&vend_id, props2.props + 8, 4);
+        memcpy(&dev_id, props2.props + 12, 4);
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            char dir1[480], dir2[496];
+            snprintf(dir1, sizeof(dir1), "%s/.cache", home);
+            mkdir(dir1, 0755);
+            snprintf(dir2, sizeof(dir2), "%s/.cache/bhop", home);
+            mkdir(dir2, 0755);
+            snprintf(d->pipe_cache_path, sizeof(d->pipe_cache_path),
+                     "%s/vk_pipe_%04x_%04x.bin", dir2, vend_id, dev_id);
+            FILE *f = fopen(d->pipe_cache_path, "rb");
+            if (f) {
+                fseek(f, 0, SEEK_END);
+                long fsz = ftell(f);
+                fseek(f, 0, SEEK_SET);
+                if (fsz > 0 && fsz < 64 * 1024 * 1024) {
+                    init_data = malloc((size_t)fsz);
+                    if (init_data && fread(init_data, 1, (size_t)fsz, f) == (size_t)fsz) {
+                        init_sz = (size_t)fsz;
+                    } else {
+                        free(init_data); init_data = NULL;
+                    }
+                }
+                fclose(f);
+            }
+        }
+#endif
         VkPipelineCacheCreateInfo pcci;
         memset(&pcci, 0, sizeof(pcci));
         pcci.sType = VK_STYPE_PIPELINE_CACHE_CREATE_INFO;
-        d->CreatePipelineCache(d->dev, &pcci, NULL, &d->pipe_cache);
+        pcci.initialDataSize = init_sz;
+        pcci.pInitialData = init_data;
+        if (d->CreatePipelineCache(d->dev, &pcci, NULL, &d->pipe_cache) != 0 && init_data) {
+            pcci.initialDataSize = 0;
+            pcci.pInitialData = NULL;
+            d->CreatePipelineCache(d->dev, &pcci, NULL, &d->pipe_cache);
+        }
+        free(init_data);
     }
 
     VkDescriptorPoolSize dps_sub = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 65536 };
@@ -1250,6 +1319,7 @@ int bhop_vk_prepare(VkDev *d, const uint8_t *name, size_t len, const uint32_t wg
         free(k);
         return VK_ERR_COMPILE;
     }
+    d->pipe_cache_dirty = 1;
 
     VkDescriptorSetAllocateInfo dsai;
     memset(&dsai, 0, sizeof(dsai));
