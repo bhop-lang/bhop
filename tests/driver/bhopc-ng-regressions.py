@@ -825,6 +825,46 @@ def test_gles_kernels(compiler):
         assert b"v_uv = failed ? vec2(0.0, 0.0) : r.f1;" in shader_img, "vertex trap must zero varyings"
         assert b"T0();" not in shader_img, "optional const must not emit empty T0()"
 
+        # Whether a call failed is asked only where it can have: after `picked`, whose index is checked, and
+        # after `through`, which calls it, but not after `twice`, nor after `apart`, which only calls that.
+        (d / "failing").mkdir()
+        (d / "failing" / "bhop.manifest").write_text("kernel gles frag\n")
+        (d / "failing" / "main.bhop").write_text(
+            'const ODDS: [4]f32 = [4]f32{ 1.0, 3.0, 5.0, 7.0 };\n'
+            'struct VOut { at: f32x4; uv: f32x2; }\n'
+            'kernel fn twice(x: f32) f32 { return x * 2.0; }\n'
+            'kernel fn apart(x: f32) f32 { return twice(x) + 0.125; }\n'
+            'kernel fn picked(x: f32) f32 { return ODDS[(x as i32) as usize]; }\n'
+            'kernel fn through(x: f32) f32 { return picked(x) + 0.25; }\n'
+            'kernel fn frag(at: f32x4, given: VOut) f32x4 {\n'
+            '    return f32x4{ through(given.uv.x), apart(given.uv.y), twice(at.y), 1.0 };\n'
+            '}\n'
+            'pub fn main() {}\n')
+        proc = build(d / "failing", exe)
+        assert proc.returncode == 0, proc.stderr
+        image = exe.read_bytes()
+        shader = image[image.index(b"#version 310 es"):].split(b"\0", 1)[0].decode()
+        lines = shader.splitlines()
+        bodies, name = {}, ""
+        for line in lines:
+            head = re.match(r"\w+ (k\d+)\(.*\{$", line)
+            name = head[1] if head else name
+            bodies.setdefault(name, []).append(line)
+        def made_of(mark):
+            return next(k for k, body in bodies.items() if k and any(mark in line for line in body))
+        # The constants, as the bits they are written by.
+        apart, through = made_of(str(0x3E000000)), made_of(str(0x3E800000))
+        failing = {k for k, body in bodies.items() if k and any("trap(" in line for line in body)}
+        assert failing and not failing & {apart, through}, shader
+        asked = {}
+        for line, after in zip(lines, lines[1:]):
+            call = re.search(r"= (k\d+)\(", line)
+            if call:
+                asked.setdefault(call[1], set()).add(after.startswith("if (failed) return"))
+        assert asked[through] == {True} and asked[apart] == {False}, shader
+        assert all(asked[k] == {True} for k in failing), shader
+        assert {k for k, v in asked.items() if True in v} == failing | {through}, shader
+
     if platform.system() != "Linux":
         return
     fixture = Path(__file__).resolve().parents[1] / "packages" / "gpu" / "gles"
