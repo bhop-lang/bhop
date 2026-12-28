@@ -1,0 +1,1594 @@
+import "std/fmt";
+
+// CUDA PTX loop optimizations and load/store vectorization.
+// Ported from `bootstrap/src/ptx_emit.c`:
+// - Bottom-tested `for (iv in lo..hi)` loop matching (`ptx_match_for_loop`)
+// - Loop-invariant / affine bounds-check hoisting (`ptx_find_hoisted_checks`)
+// - Weighted-cost automatic loop unrolling (`ptx_select_unroll_loops`)
+// - Contiguous 32-bit `ld/st.{v4,v2}.b32` vector coalescing
+
+struct PtxDefMap {
+    def_bb: List[u32];
+    def_bi: List[u32];
+    def_si: List[u32];
+    has_def: List[bool];
+}
+
+struct PtxForLoop {
+    matched: bool = false;
+    preheader_bb: u32 = PTX_BB_NONE;
+    tail_bb: u32 = PTX_BB_NONE;
+    latch_bb: u32 = PTX_BB_NONE;
+    exit_bb: u32 = PTX_BB_NONE;
+    iv_local: u32 = KIR_LOCAL_NONE;
+    last_op: KirOperand = KirOperand.ConstInt{ val = 0, ty = TY_USIZE };
+    has_const_lo: bool = false;
+    const_lo: u64 = 0;
+    has_const_last: bool = false;
+    const_last: u64 = 0;
+}
+
+struct PtxHoistCheck {
+    preheader_bb: u32 = PTX_BB_NONE;
+    check_bb: u32 = PTX_BB_NONE;
+    header_bb: u32 = PTX_BB_NONE;
+    iv_local: u32 = KIR_LOCAL_NONE;
+    is_for_last: bool = false;
+    slice_root: u32 = KIR_LOCAL_NONE;
+    idx_root: u32 = KIR_LOCAL_NONE;
+    limit_op: KirOperand = KirOperand.ConstInt{ val = 0, ty = TY_USIZE };
+    base_op: KirOperand = KirOperand.ConstInt{ val = 0, ty = TY_USIZE };
+    has_base: bool = false;
+    base2_op: KirOperand = KirOperand.ConstInt{ val = 0, ty = TY_USIZE };
+    has_base2: bool = false;
+    stride_op: KirOperand = KirOperand.ConstInt{ val = 0, ty = TY_USIZE };
+    has_stride: bool = false;
+    mult: u64 = 1;
+    slack: u64 = 0;
+}
+
+struct PtxLoopCost {
+    full_cost: u32 = 0;
+    part_cost: u32 = 0;
+    has_mem_op: bool = false;
+    has_mma: bool = false;
+    has_barrier: bool = false;
+    has_call: bool = false;
+    has_iv_branch: bool = false;
+}
+
+struct PtxEmitTask {
+    bb: u32 = 0;
+    unroll_h: u32 = PTX_BB_NONE;
+    unroll_iter: u32 = 0;
+}
+
+fn ptx_build_def_map(p: PtxCtx, b: KirBody) PtxDefMap {
+    let nl = b.locals.len();
+    var m = PtxDefMap{
+        def_bb = List[u32].with_capacity(nl),
+        def_bi = List[u32].with_capacity(nl),
+        def_si = List[u32].with_capacity(nl),
+        has_def = List[bool].with_capacity(nl),
+    };
+    for (_ in 0..nl) {
+        m.def_bb.push(PTX_BB_NONE);
+        m.def_bi.push(0);
+        m.def_si.push(0);
+        m.has_def.push(false);
+    }
+    let np = b.num_params as usize;
+    for (li in 1..(np + 1)) {
+        if (li < nl) { m.def_bb[li] = 0; }
+    }
+    for (bi in 0..b.blocks.len()) {
+        for (si in 0..b.blocks[bi].stmts.len()) {
+            if let (.Assign(a) = b.blocks[bi].stmts[si].kind) {
+                if (a.dst.base_kind == .Local && a.dst.nproj == 0 && (a.dst.base as usize) < nl) {
+                    let l = a.dst.base as usize;
+                    if (p.ssa_writes[l] == 1) {
+                        m.def_bb[l] = bi as u32;
+                        m.def_bi[l] = bi as u32;
+                        m.def_si[l] = si as u32;
+                        m.has_def[l] = true;
+                    }
+                }
+            }
+        }
+        if let (.Call(cl) = b.blocks[bi].term) {
+            if (cl.dst.base_kind == .Local && cl.dst.nproj == 0 && (cl.dst.base as usize) < nl) {
+                let l = cl.dst.base as usize;
+                if (p.ssa_writes[l] == 1) { m.def_bb[l] = bi as u32; }
+            }
+        }
+    }
+    return move m;
+}
+
+fn ptx_strictly_dom(idom: []u32, a: u32, b_bb: u32) bool {
+    return a != b_bb && gpu_dominates(idom, a, b_bb);
+}
+
+fn ptx_op_local_bare(op: KirOperand) ?u32 {
+    let pl = match (op) { .Copy(c) => c.place, .Move(m) => m.place, _ => return null };
+    if (pl.base_kind == .Local && pl.nproj == 0) { return pl.base; }
+    return null;
+}
+
+fn ptx_is_loop_inv(p: PtxCtx, types: TypeStore, b: KirBody, idom: []u32, dm: PtxDefMap, header_bb: u32, op: KirOperand, depth: i32) bool {
+    if (depth <= 0) { return false; }
+    if let (.ConstInt(ci) = op) { return ci.val >= 0; }
+    let l_opt = ptx_op_local_bare(op);
+    if (l_opt == null) { return false; }
+    let lb = l_opt! as usize;
+    if (lb >= b.locals.len()) { return false; }
+    let l = if (lb < p.copy_of.len()) p.copy_of[lb] as usize else lb;
+    if (l >= b.locals.len() || types.underlying(b.locals[l].ty) != TY_USIZE || p.ssa_writes[l] != 1) {
+        return false;
+    }
+    if (dm.def_bb[l] != PTX_BB_NONE && ptx_strictly_dom(idom, dm.def_bb[l], header_bb)) {
+        return true;
+    }
+    if (!dm.has_def[l]) { return false; }
+    let st = b.blocks[dm.def_bi[l] as usize].stmts[dm.def_si[l] as usize];
+    if let (.Assign(a) = st.kind) {
+        match (a.rvalue) {
+            .Use(u) => return ptx_is_loop_inv(p, types, b, idom, dm, header_bb, u.op, depth - 1),
+            .Binary(bn) => {
+                if (types.underlying(a.dst.ty) != TY_USIZE) { return false; }
+                if (bn.op == .Plus || bn.op == .PlusPct || bn.op == .Minus || bn.op == .MinusPct ||
+                    bn.op == .Star || bn.op == .StarPct || bn.op == .Amp || bn.op == .Pipe) {
+                    return ptx_is_loop_inv(p, types, b, idom, dm, header_bb, bn.lhs, depth - 1) &&
+                           ptx_is_loop_inv(p, types, b, idom, dm, header_bb, bn.rhs, depth - 1);
+                }
+                if (bn.op == .Shl || bn.op == .Shr) {
+                    if let (.ConstInt(ci) = bn.rhs) {
+                        if (ci.val >= 0 && ci.val < 64) {
+                            return ptx_is_loop_inv(p, types, b, idom, dm, header_bb, bn.lhs, depth - 1);
+                        }
+                    }
+                }
+                return false;
+            },
+            _ => return false,
+        }
+    }
+    return false;
+}
+
+fn ptx_emit_inv_expr(p: mut PtxCtx, b: KirBody, idom: []u32, dm: PtxDefMap, header_bb: u32, op: KirOperand, dst: str, depth: i32) {
+    if let (.ConstInt(ci) = op) {
+        ptx_puts(mut p.out_v, fmt.str("      mov.u64 {}, {};\n", dst, ci.val as u64));
+        return;
+    }
+    let lb = ptx_op_local_bare(op)! as usize;
+    let l = if (lb < p.copy_of.len()) p.copy_of[lb] as usize else lb;
+    if (dm.def_bb[l] != PTX_BB_NONE && ptx_strictly_dom(idom, dm.def_bb[l], header_bb)) {
+        ptx_puts(mut p.out_v, fmt.str("      mov.b64 {}, d{};\n", dst, l));
+        return;
+    }
+    if (!dm.has_def[l]) {
+        // Non-SSA loop-invariant local (e.g. `for`-loop `last` decremented in preheader).
+        ptx_puts(mut p.out_v, fmt.str("      mov.b64 {}, d{};\n", dst, l));
+        return;
+    }
+    let st = b.blocks[dm.def_bi[l] as usize].stmts[dm.def_si[l] as usize];
+    if let (.Assign(a) = st.kind) {
+        match (a.rvalue) {
+            .Use(u) => {
+                ptx_emit_inv_expr(mut p, b, idom, dm, header_bb, u.op, dst, depth - 1);
+                return;
+            },
+            .Binary(bn) => {
+                if (bn.op == .Shl || bn.op == .Shr) {
+                    let sh: u64 = match (bn.rhs) { .ConstInt(ci) => ci.val as u64, _ => 0 };
+                    let ta = fmt.str("ta_{}", depth);
+                    ptx_puts(mut p.out_v, fmt.str("      {{ .reg .u64 {};\n", ta));
+                    ptx_emit_inv_expr(mut p, b, idom, dm, header_bb, bn.lhs, ta, depth - 1);
+                    ptx_puts(mut p.out_v, fmt.str("      {} {}, {}, {}; }}\n",
+                        if (bn.op == .Shl) "shl.b64" else "shr.u64", dst, ta, sh));
+                    return;
+                }
+                let ta = fmt.str("ta_{}", depth);
+                let tb = fmt.str("tb_{}", depth);
+                ptx_puts(mut p.out_v, fmt.str("      {{ .reg .u64 {}, {};\n", ta, tb));
+                ptx_emit_inv_expr(mut p, b, idom, dm, header_bb, bn.lhs, ta, depth - 1);
+                ptx_emit_inv_expr(mut p, b, idom, dm, header_bb, bn.rhs, tb, depth - 1);
+                let ins = if (bn.op == .Plus || bn.op == .PlusPct) "add.u64"
+                          else if (bn.op == .Minus || bn.op == .MinusPct) "sub.u64"
+                          else if (bn.op == .Star || bn.op == .StarPct) "mul.lo.u64"
+                          else if (bn.op == .Amp) "and.b64"
+                          else "or.b64";
+                ptx_puts(mut p.out_v, fmt.str("      {} {}, {}, {}; }}\n", ins, dst, ta, tb));
+                return;
+            },
+            _ => {},
+        }
+    }
+}
+
+fn ptx_match_iv_term(p: PtxCtx, types: TypeStore, b: KirBody, dm: PtxDefMap, iv: u32, blk_max: []u64, op: KirOperand, depth: i32) (bool, u64, u64) {
+    if (depth <= 0) { return (false, 0, 0); }
+    let l_opt = ptx_op_local_bare(op);
+    if (l_opt == null) { return (false, 0, 0); }
+    let lb = l_opt! as usize;
+    if (lb >= b.locals.len()) { return (false, 0, 0); }
+    let l = if (lb < p.copy_of.len()) p.copy_of[lb] else (lb as u32);
+    if (l == iv) { return (true, 1, 0); }
+    if ((l as usize) >= b.locals.len() || p.ssa_writes[l as usize] != 1 || !dm.has_def[l as usize]) {
+        return (false, 0, 0);
+    }
+    let st = b.blocks[dm.def_bi[l as usize] as usize].stmts[dm.def_si[l as usize] as usize];
+    if let (.Assign(a) = st.kind) {
+        match (a.rvalue) {
+            .Use(u) => return ptx_match_iv_term(p, types, b, dm, iv, blk_max, u.op, depth - 1),
+            .Binary(bn) => {
+                if (types.underlying(a.dst.ty) != TY_USIZE) { return (false, 0, 0); }
+                if (bn.op == .Star || bn.op == .StarPct) {
+                    if let (kc = ptx_op_const_u64(p, b, bn.rhs)) {
+                        if (kc > 0) {
+                            let (ok, m, sl) = ptx_match_iv_term(p, types, b, dm, iv, blk_max, bn.lhs, depth - 1);
+                            if (ok && m <= PTX_U64_MAX / kc && sl <= PTX_U64_MAX / kc) {
+                                return (true, m * kc, sl * kc);
+                            }
+                        }
+                    } else if let (kc = ptx_op_const_u64(p, b, bn.lhs)) {
+                        if (kc > 0) {
+                            let (ok, m, sl) = ptx_match_iv_term(p, types, b, dm, iv, blk_max, bn.rhs, depth - 1);
+                            if (ok && m <= PTX_U64_MAX / kc && sl <= PTX_U64_MAX / kc) {
+                                return (true, m * kc, sl * kc);
+                            }
+                        }
+                    }
+                } else if (bn.op == .Shl) {
+                    if let (kc = ptx_op_const_u64(p, b, bn.rhs)) {
+                        if (kc < 32) {
+                            let f: u64 = (1 as u64) << kc;
+                            let (ok, m, sl) = ptx_match_iv_term(p, types, b, dm, iv, blk_max, bn.lhs, depth - 1);
+                            if (ok && m <= PTX_U64_MAX / f && sl <= PTX_U64_MAX / f) {
+                                return (true, m * f, sl * f);
+                            }
+                        }
+                    }
+                } else if (bn.op == .Plus || bn.op == .PlusPct) {
+                    let (ok0, m0, sl0) = ptx_match_iv_term(p, types, b, dm, iv, blk_max, bn.lhs, depth - 1);
+                    if (ok0) {
+                        var sm: u64 = PTX_U64_MAX;
+                        if let (kc = ptx_op_const_u64(p, b, bn.rhs)) { sm = kc; }
+                        else if (blk_max.len() > 0) {
+                            if let (rl = ptx_op_local_bare(bn.rhs)) {
+                                if ((rl as usize) < blk_max.len()) { sm = blk_max[rl as usize]; }
+                            }
+                        }
+                        if (sm != PTX_U64_MAX && sl0 <= PTX_U64_MAX - sm) { return (true, m0, sl0 + sm); }
+                    }
+                    let (ok1, m1, sl1) = ptx_match_iv_term(p, types, b, dm, iv, blk_max, bn.rhs, depth - 1);
+                    if (ok1) {
+                        var sm: u64 = PTX_U64_MAX;
+                        if let (kc = ptx_op_const_u64(p, b, bn.lhs)) { sm = kc; }
+                        else if (blk_max.len() > 0) {
+                            if let (ll = ptx_op_local_bare(bn.lhs)) {
+                                if ((ll as usize) < blk_max.len()) { sm = blk_max[ll as usize]; }
+                            }
+                        }
+                        if (sm != PTX_U64_MAX && sl1 <= PTX_U64_MAX - sm) { return (true, m1, sl1 + sm); }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return (false, 0, 0);
+}
+
+fn ptx_decompose_affine(p: PtxCtx, types: TypeStore, b: KirBody, idom: []u32, dm: PtxDefMap, header_bb: u32, iv: u32, blk_max: []u64, op: KirOperand, out_v: mut PtxHoistCheck, depth: i32) bool {
+    if (depth <= 0) { return false; }
+    let l_opt = ptx_op_local_bare(op);
+    if (l_opt == null) { return false; }
+    let lb = l_opt! as usize;
+    if (lb >= b.locals.len()) { return false; }
+    let l = if (lb < p.copy_of.len()) p.copy_of[lb] else (lb as u32);
+    if (l == iv) {
+        out_v.has_base = false; out_v.has_base2 = false; out_v.has_stride = false; out_v.mult = 1; out_v.slack = 0;
+        return true;
+    }
+    if ((l as usize) >= b.locals.len() || p.ssa_writes[l as usize] != 1 || !dm.has_def[l as usize]) {
+        return false;
+    }
+    let st = b.blocks[dm.def_bi[l as usize] as usize].stmts[dm.def_si[l as usize] as usize];
+    if let (.Assign(a) = st.kind) {
+        match (a.rvalue) {
+            .Use(u) => return ptx_decompose_affine(p, types, b, idom, dm, header_bb, iv, blk_max, u.op, mut out_v, depth - 1),
+            .Binary(bn) => {
+                if (types.underlying(a.dst.ty) != TY_USIZE) { return false; }
+                if (bn.op == .Plus || bn.op == .PlusPct) {
+                    for (side in 0..2 as usize) {
+                        let op_a = if (side == 0) bn.lhs else bn.rhs;
+                        let op_b = if (side == 0) bn.rhs else bn.lhs;
+                        if (!ptx_is_loop_inv(p, types, b, idom, dm, header_bb, op_a, 6)) { continue; }
+                        let (mok, m, sl) = ptx_match_iv_term(p, types, b, dm, iv, blk_max, op_b, 6);
+                        if (mok) {
+                            out_v.has_base = true; out_v.base_op = op_a; out_v.has_base2 = false;
+                            out_v.has_stride = false; out_v.mult = m; out_v.slack = sl;
+                            return true;
+                        }
+                        var sub = PtxHoistCheck{};
+                        if (ptx_decompose_affine(p, types, b, idom, dm, header_bb, iv, blk_max, op_b, mut sub, depth - 1) && !sub.has_base2) {
+                            if (!sub.has_base) {
+                                out_v.has_base = true; out_v.base_op = op_a; out_v.has_base2 = false;
+                            } else {
+                                out_v.has_base = true; out_v.base_op = sub.base_op;
+                                out_v.has_base2 = true; out_v.base2_op = op_a;
+                            }
+                            out_v.has_stride = sub.has_stride; out_v.stride_op = sub.stride_op;
+                            out_v.mult = sub.mult; out_v.slack = sub.slack;
+                            return true;
+                        }
+                    }
+                } else if (bn.op == .Star || bn.op == .StarPct) {
+                    for (side in 0..2 as usize) {
+                        let op_a = if (side == 0) bn.lhs else bn.rhs;
+                        let op_b = if (side == 0) bn.rhs else bn.lhs;
+                        let (mok, m, sl) = ptx_match_iv_term(p, types, b, dm, iv, blk_max, op_a, 6);
+                        if (mok && ptx_is_loop_inv(p, types, b, idom, dm, header_bb, op_b, 6)) {
+                            out_v.has_base = false; out_v.has_base2 = false;
+                            out_v.has_stride = true; out_v.stride_op = op_b;
+                            out_v.mult = m; out_v.slack = sl;
+                            return true;
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+fn ptx_body_has_global_store(kir: KirModule, checked: CheckedProgram, fn_idx: u32, depth: i32) bool {
+    if (depth <= 0 || (fn_idx as usize) >= kir.bodies.len()) { return true; }
+    let fi = fn_idx as usize;
+    for (bi in 0..kir.bodies[fi].blocks.len()) {
+        for (st in kir.bodies[fi].blocks[bi].stmts) {
+            if let (.Assign(a) = st.kind) {
+                if (a.dst.nproj > 0 && a.dst.base_kind == .Local && (a.dst.base as usize) < kir.bodies[fi].locals.len()) {
+                    let loc = kir.bodies[fi].locals[a.dst.base as usize];
+                    if (!loc.is_workgroup && kir.types.items[kir.types.underlying(loc.ty) as usize].kind == .Slice) {
+                        return true;
+                    }
+                }
+                if let (top = gpu_tile_op_from_rvalue(a.rvalue)) {
+                    if (top == .TileStore || top == .TileStoreBounds) { return true; }
+                }
+            }
+        }
+        if let (.Call(cl) = kir.bodies[fi].blocks[bi].term) {
+            if (cl.callee_extern != null) { return true; }
+            if ((cl.callee_fn as usize) >= kir.bodies.len()) { return true; }
+            let hsym = kir.bodies[cl.callee_fn as usize].sym_id;
+            if (hsym == SYM_NONE || (hsym as usize) >= checked.syms.len() || !checked.syms[hsym as usize].is_inline) { return true; }
+            if (ptx_body_has_global_store(kir, checked, cl.callee_fn, depth - 1)) { return true; }
+        }
+    }
+    return false;
+}
+
+fn ptx_loop_is_pure_read(p: PtxCtx, kir: KirModule, checked: CheckedProgram, b: KirBody, in_loop: []bool) bool {
+    for (bi in 0..b.blocks.len()) {
+        if (!in_loop[bi]) { continue; }
+        match (b.blocks[bi].term) {
+            .Return, .Unreachable => return false,
+            .Call(cl) => {
+                if (cl.callee_extern != null) { return false; }
+                if ((cl.callee_fn as usize) < kir.bodies.len()) {
+                    let hsym = kir.bodies[cl.callee_fn as usize].sym_id;
+                    if (hsym != SYM_NONE && (hsym as usize) < checked.syms.len() && checked.syms[hsym as usize].is_inline) {
+                        if (ptx_body_has_global_store(kir, checked, cl.callee_fn, 4)) { return false; }
+                    } else {
+                        for (k in 0..(cl.args_len as usize)) {
+                            let op = b.call_args[(cl.args_start as usize) + k];
+                            if (kir.types.items[kir.types.underlying(op.value_type()) as usize].kind == .Slice) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+        for (st in b.blocks[bi].stmts) {
+            if let (.Assign(a) = st.kind) {
+                if (a.dst.nproj > 0 && a.dst.base_kind == .Local && (a.dst.base as usize) < b.locals.len()) {
+                    if (ptx_place_space(p, kir.types, b, a.dst.base) == "global") { return false; }
+                }
+                if let (top = gpu_tile_op_from_rvalue(a.rvalue)) {
+                    if (top == .TileStore || top == .TileStoreBounds) {
+                        let astart = match (a.rvalue) {
+                            .GpuOp(go) => go.args_start,
+                            .BuiltinCall(bc) => bc.args_start,
+                            _ => 0 as u32,
+                        };
+                        let op1 = b.call_args[(astart as usize) + 1];
+                        let pl1 = match (op1) { .Copy(c) => c.place, .Move(m) => m.place, _ => KirPlace.local(KIR_LOCAL_NONE, TY_NONE) };
+                        if (pl1.base_kind != .Local || ptx_place_space(p, kir.types, b, pl1.base) == "global") {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn ptx_extract_lt_limit(p: PtxCtx, types: TypeStore, b: KirBody, idom: []u32, dm: PtxDefMap, header_bb: u32) (bool, u32, KirOperand) {
+    let dummy = KirOperand.ConstInt{ val = 0, ty = TY_USIZE };
+    let hi = header_bb as usize;
+    let cond = match (b.blocks[hi].term) { .Branch(br) => br.cond, _ => return (false, 0, dummy) };
+    let cl_opt = ptx_op_local_bare(cond);
+    if (cl_opt == null) { return (false, 0, dummy); }
+    let clb = cl_opt! as usize;
+    let cl = if (clb < p.copy_of.len()) p.copy_of[clb] else (clb as u32);
+    var si = b.blocks[hi].stmts.len();
+    while (si > 0) {
+        si -= 1;
+        if let (.Assign(a) = b.blocks[hi].stmts[si].kind) {
+            if (a.dst.base_kind != .Local || a.dst.nproj != 0) { continue; }
+            let dl = if ((a.dst.base as usize) < p.copy_of.len()) p.copy_of[a.dst.base as usize] else a.dst.base;
+            if (dl != cl) { continue; }
+            if let (.Binary(bn) = a.rvalue) {
+                if (bn.op != .Lt) { return (false, 0, dummy); }
+                if (types.underlying(bn.lhs.value_type()) != TY_USIZE || types.underlying(bn.rhs.value_type()) != TY_USIZE) {
+                    return (false, 0, dummy);
+                }
+                let vl_opt = ptx_op_local_bare(bn.lhs);
+                if (vl_opt == null) { return (false, 0, dummy); }
+                if (!ptx_is_loop_inv(p, types, b, idom, dm, header_bb, bn.rhs, 4)) {
+                    return (false, 0, dummy);
+                }
+                var vl = vl_opt!;
+                var sj = si;
+                while (sj > 0) {
+                    sj -= 1;
+                    if let (.Assign(a2) = b.blocks[hi].stmts[sj].kind) {
+                        if (a2.dst.base_kind == .Local && a2.dst.nproj == 0 && a2.dst.base == vl) {
+                            if let (.Use(u2) = a2.rvalue) {
+                                if let (src = ptx_op_local_bare(u2.op)) { vl = src; }
+                            }
+                        }
+                    }
+                }
+                return (true, vl, bn.rhs);
+            }
+            return (false, 0, dummy);
+        }
+    }
+    return (false, 0, dummy);
+}
+
+fn ptx_iv_step_is_one(p: PtxCtx, b: KirBody, dm: PtxDefMap, in_loop: []bool, iv: u32) bool {
+    var writes: u32 = 0;
+    var wbi: usize = 0;
+    var wsi: usize = 0;
+    for (bi in 0..b.blocks.len()) {
+        if (!in_loop[bi]) { continue; }
+        for (si in 0..b.blocks[bi].stmts.len()) {
+            if let (.Assign(a) = b.blocks[bi].stmts[si].kind) {
+                if (a.dst.base_kind == .Local && a.dst.nproj == 0 && a.dst.base == iv) {
+                    writes += 1; wbi = bi; wsi = si;
+                }
+            }
+        }
+    }
+    if (writes != 1) { return false; }
+    var rv = match (b.blocks[wbi].stmts[wsi].kind) { .Assign(a) => a.rvalue, _ => return false };
+    if let (.Use(u) = rv) {
+        if let (ul = ptx_op_local_bare(u.op)) {
+            if ((ul as usize) < b.locals.len() && p.ssa_writes[ul as usize] == 1) {
+                let r = p.copy_of[ul as usize] as usize;
+                if (!dm.has_def[r]) { return false; }
+                rv = match (b.blocks[dm.def_bi[r] as usize].stmts[dm.def_si[r] as usize].kind) { .Assign(a2) => a2.rvalue, _ => return false };
+            }
+        }
+    }
+    if let (.Binary(bn) = rv) {
+        if (bn.op != .Plus && bn.op != .PlusPct) { return false; }
+        for (side in 0..2 as usize) {
+            let op_a = if (side == 0) bn.lhs else bn.rhs;
+            let op_k = if (side == 0) bn.rhs else bn.lhs;
+            if let (kc = ptx_op_const_u64(p, b, op_k)) {
+                if (kc == 1) {
+                    if let (al = ptx_op_local_bare(op_a)) {
+                        if (al == iv) { return true; }
+                        if ((al as usize) < b.locals.len() && p.ssa_writes[al as usize] == 1) {
+                            let ar = p.copy_of[al as usize];
+                            if (ar == iv) { return true; }
+                            if (dm.has_def[ar as usize]) {
+                                let dst2 = b.blocks[dm.def_bi[ar as usize] as usize].stmts[dm.def_si[ar as usize] as usize];
+                                if let (.Assign(a3) = dst2.kind) {
+                                    if let (.Use(u3) = a3.rvalue) {
+                                        if let (src = ptx_op_local_bare(u3.op)) {
+                                            if (src == iv) { return true; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn ptx_match_for_loop(p: PtxCtx, types: TypeStore, b: KirBody, dom: GpuDomInfo, dm: PtxDefMap, h_bb: u32) PtxForLoop {
+    var fl = PtxForLoop{};
+    let nb = b.blocks.len();
+    let nl = b.locals.len();
+    var p_bb: u32 = PTX_BB_NONE;
+    var l_bb: u32 = PTX_BB_NONE;
+    var n_nonback: u32 = 0;
+    var n_back: u32 = 0;
+    for (u in dom.rpo) {
+        let (ns, s0, s1) = gpu_term_succs(b.blocks[u as usize].term);
+        let is_pred = (ns >= 1 && s0 == h_bb) || (ns >= 2 && s1 == h_bb);
+        if (!is_pred) { continue; }
+        if (gpu_dominates(dom.idom[..], h_bb, u)) { n_back += 1; l_bb = u; }
+        else { n_nonback += 1; p_bb = u; }
+    }
+    if (n_back != 1 || n_nonback != 1 || p_bb == PTX_BB_NONE || l_bb == PTX_BB_NONE) { return fl; }
+    let p_ok = match (b.blocks[p_bb as usize].term) { .Goto(g) => g.target == h_bb, _ => false };
+    let l_ok = match (b.blocks[l_bb as usize].term) { .Goto(g) => g.target == h_bb, _ => false };
+    if (!p_ok || !l_ok) { return fl; }
+    if (!ptx_strictly_dom(dom.idom[..], p_bb, h_bb)) { return fl; }
+    if (dom.pred_cnt[l_bb as usize] != 1 || (dom.sole_pred[l_bb as usize] as usize) >= nb) { return fl; }
+    let t_bb = dom.sole_pred[l_bb as usize];
+    let ti = t_bb as usize;
+    let (br_cond, br_true, br_false) = match (b.blocks[ti].term) {
+        .Branch(br) => (br.cond, br.true_bb, br.false_bb),
+        _ => return fl,
+    };
+    if (br_false != l_bb) { return fl; }
+    let cl_opt = ptx_op_local_bare(br_cond);
+    if (cl_opt == null) { return fl; }
+    let cl = p.copy_of[cl_opt! as usize];
+    var iv: u32 = KIR_LOCAL_NONE;
+    var last_op = KirOperand.ConstInt{ val = 0, ty = TY_USIZE };
+    var si = b.blocks[ti].stmts.len();
+    while (si > 0) {
+        si -= 1;
+        if let (.Assign(a) = b.blocks[ti].stmts[si].kind) {
+            if (a.dst.base_kind != .Local || a.dst.nproj != 0) { continue; }
+            let dl = p.copy_of[a.dst.base as usize];
+            if (dl != cl) { continue; }
+            if let (.Binary(bn) = a.rvalue) {
+                if (bn.op != .EqEq) { return fl; }
+                if (types.underlying(bn.lhs.value_type()) != TY_USIZE || types.underlying(bn.rhs.value_type()) != TY_USIZE) {
+                    return fl;
+                }
+                let iv_opt = ptx_op_local_bare(bn.lhs);
+                if (iv_opt == null) { return fl; }
+                iv = iv_opt!;
+                last_op = bn.rhs;
+                break;
+            }
+            return fl;
+        }
+    }
+    if ((iv as usize) >= nl) { return fl; }
+
+    // Verify L increments iv = iv + 1
+    let li_bb = l_bb as usize;
+    var inc_ok = false;
+    var lsi = b.blocks[li_bb].stmts.len();
+    while (lsi > 0) {
+        lsi -= 1;
+        if let (.Assign(a) = b.blocks[li_bb].stmts[lsi].kind) {
+            if (a.dst.base_kind != .Local || a.dst.nproj != 0 || a.dst.base != iv) { continue; }
+            var rv = a.rvalue;
+            if let (.Use(u) = rv) {
+                if let (ul = ptx_op_local_bare(u.op)) {
+                    if ((ul as usize) < nl && p.ssa_writes[ul as usize] == 1) {
+                        let r = p.copy_of[ul as usize] as usize;
+                        if (!dm.has_def[r]) { break; }
+                        rv = match (b.blocks[dm.def_bi[r] as usize].stmts[dm.def_si[r] as usize].kind) { .Assign(a2) => a2.rvalue, _ => break };
+                    }
+                }
+            }
+            if let (.Binary(bn) = rv) {
+                if (bn.op != .Plus && bn.op != .PlusPct) { break; }
+                for (side in 0..2 as usize) {
+                    let op_a = if (side == 0) bn.lhs else bn.rhs;
+                    let op_s = if (side == 0) bn.rhs else bn.lhs;
+                    if let (al = ptx_op_local_bare(op_a)) {
+                        if (al == iv) {
+                            if let (kc = ptx_op_const_u64(p, b, op_s)) {
+                                if (kc == 1) { inc_ok = true; break; }
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+    if (!inc_ok) { return fl; }
+
+    // Verify iv is initialized in P or sole_pred[P] (bhopc-ng lowers `for (i in lo..hi)` as:
+    //   sole_pred[P]: iv = lo; last = hi; if (iv < last) goto P else exit
+    //   P:            last = last - 1; goto H)
+    let pi_bb = p_bb as usize;
+    var init_found = false;
+    var psi = b.blocks[pi_bb].stmts.len();
+    while (psi > 0) {
+        psi -= 1;
+        if let (.Assign(a) = b.blocks[pi_bb].stmts[psi].kind) {
+            if (a.dst.base_kind == .Local && a.dst.nproj == 0 && a.dst.base == iv) {
+                if let (.Use(u) = a.rvalue) {
+                    init_found = true;
+                    if let (lo_k = ptx_op_const_u64(p, b, u.op)) {
+                        fl.has_const_lo = true;
+                        fl.const_lo = lo_k;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let has_sp = dom.pred_cnt[pi_bb] == 1 && (dom.sole_pred[pi_bb] as usize) < nb;
+    if (!init_found && has_sp) {
+        let spi = dom.sole_pred[pi_bb] as usize;
+        var ssi = b.blocks[spi].stmts.len();
+        while (ssi > 0) {
+            ssi -= 1;
+            if let (.Assign(a) = b.blocks[spi].stmts[ssi].kind) {
+                if (a.dst.base_kind == .Local && a.dst.nproj == 0 && a.dst.base == iv) {
+                    if let (.Use(u) = a.rvalue) {
+                        init_found = true;
+                        if let (lo_k = ptx_op_const_u64(p, b, u.op)) {
+                            fl.has_const_lo = true;
+                            fl.const_lo = lo_k;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (!init_found) { return fl; }
+    if let (last_k = ptx_op_const_u64(p, b, last_op)) {
+        fl.has_const_last = true;
+        fl.const_last = last_k;
+    } else if (has_sp) {
+        // Check `sole_pred[P]: last = hi_const; P: last = last - 1`
+        if let (ll = ptx_op_local_bare(last_op)) {
+            var dec_by_1 = false;
+            for (st in b.blocks[pi_bb].stmts) {
+                if let (.Assign(a) = st.kind) {
+                    if (a.dst.base_kind == .Local && a.dst.nproj == 0 && a.dst.base == ll) {
+                        if let (.Binary(bn) = a.rvalue) {
+                            if (bn.op == .Minus || bn.op == .MinusPct) {
+                                if let (al = ptx_op_local_bare(bn.lhs)) {
+                                    if (al == ll) {
+                                        if let (kc = ptx_op_const_u64(p, b, bn.rhs)) {
+                                            if (kc == 1) { dec_by_1 = true; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (dec_by_1) {
+                let spi = dom.sole_pred[pi_bb] as usize;
+                var ssi = b.blocks[spi].stmts.len();
+                while (ssi > 0) {
+                    ssi -= 1;
+                    if let (.Assign(a) = b.blocks[spi].stmts[ssi].kind) {
+                        if (a.dst.base_kind == .Local && a.dst.nproj == 0 && a.dst.base == ll) {
+                            if let (.Use(u) = a.rvalue) {
+                                if let (hi_k = ptx_op_const_u64(p, b, u.op)) {
+                                    if (hi_k > 0) {
+                                        fl.has_const_last = true;
+                                        fl.const_last = hi_k - 1;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fl.matched = true;
+    fl.preheader_bb = p_bb;
+    fl.tail_bb = t_bb;
+    fl.latch_bb = l_bb;
+    fl.exit_bb = br_true;
+    fl.iv_local = iv;
+    fl.last_op = last_op;
+    return fl;
+}
+
+fn ptx_latch_is_pure_inc(types: TypeStore, b: KirBody, l_bb: u32, iv: u32) bool {
+    let li_bb = l_bb as usize;
+    match (b.blocks[li_bb].term) { .Goto(_) => {}, _ => return false }
+    for (st in b.blocks[li_bb].stmts) {
+        if let (.Assign(a) = st.kind) {
+            if (a.dst.base_kind != .Local || a.dst.nproj != 0) { return false; }
+            match (a.rvalue) { .Use(_), .Binary(_), .Unary(_) => {}, _ => return false }
+            if (a.dst.base != iv && types.underlying(b.locals[a.dst.base as usize].ty) != TY_USIZE) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn ptx_op_is_iv_derived(op: KirOperand, iv: u32, iv_der: []bool) bool {
+    match (op) {
+        .ConstInt(_), .ConstBool(_) => return true,
+        _ => {},
+    }
+    if let (l = ptx_op_local_bare(op)) {
+        if ((l as usize) < iv_der.len()) { return l == iv || iv_der[l as usize]; }
+    }
+    return false;
+}
+
+fn ptx_measure_loop_cost(types: TypeStore, b: KirBody, in_loop: []bool, l_bb: u32, t_bb: u32, iv: u32) PtxLoopCost {
+    var c = PtxLoopCost{};
+    let nl = b.locals.len();
+    var iv_der = List[bool].with_capacity(nl);
+    for (_ in 0..nl) { iv_der.push(false); }
+    if ((iv as usize) < nl) { iv_der[iv as usize] = true; }
+    for (bi in 0..b.blocks.len()) {
+        if (!in_loop[bi] || (bi as u32) == l_bb) { continue; }
+        for (st in b.blocks[bi].stmts) {
+            match (st.kind) {
+                .Drop(_), .CheckBounds(_) => {},
+                .Barrier => {
+                    c.full_cost += 4; c.part_cost += 4; c.has_barrier = true;
+                },
+                .Assign(a) => {
+                    let dst_opt: u32 = if (a.dst.base_kind == .Local && a.dst.nproj == 0 && (a.dst.base as usize) < nl) a.dst.base else KIR_LOCAL_NONE;
+                    match (a.rvalue) {
+                        .Use(u) => {
+                            var is_mem = a.dst.nproj > 0;
+                            if (!is_mem) {
+                                let upl = match (u.op) { .Copy(cp) => cp.place, .Move(mv) => mv.place, _ => KirPlace.local(KIR_LOCAL_NONE, TY_NONE) };
+                                if (upl.nproj > 0) { is_mem = true; }
+                            }
+                            if (is_mem) {
+                                c.full_cost += 2; c.part_cost += 2; c.has_mem_op = true;
+                            } else if (dst_opt != KIR_LOCAL_NONE && ptx_op_is_iv_derived(u.op, iv, iv_der[..])) {
+                                iv_der[dst_opt as usize] = true;
+                            }
+                        },
+                        .Cast(cs) => {
+                            let dt = types.underlying(a.dst.ty);
+                            let st_ty = types.underlying(cs.val.value_type());
+                            let f_conv = dt == TY_F32 || dt == TY_F64 || dt == TY_F16 ||
+                                         st_ty == TY_F32 || st_ty == TY_F64 || st_ty == TY_F16;
+                            if (f_conv) {
+                                c.full_cost += 1; c.part_cost += 1;
+                            } else if (dst_opt != KIR_LOCAL_NONE && ptx_op_is_iv_derived(cs.val, iv, iv_der[..])) {
+                                iv_der[dst_opt as usize] = true;
+                            }
+                        },
+                        .Binary(bn) => {
+                            let all_iv = ptx_op_is_iv_derived(bn.lhs, iv, iv_der[..]) && ptx_op_is_iv_derived(bn.rhs, iv, iv_der[..]);
+                            if (all_iv) {
+                                if (dst_opt != KIR_LOCAL_NONE) { iv_der[dst_opt as usize] = true; }
+                                c.part_cost += 1;
+                            } else {
+                                c.full_cost += 1; c.part_cost += 1;
+                            }
+                        },
+                        .Unary(un) => {
+                            if (ptx_op_is_iv_derived(un.val, iv, iv_der[..])) {
+                                if (dst_opt != KIR_LOCAL_NONE) { iv_der[dst_opt as usize] = true; }
+                                c.part_cost += 1;
+                            } else {
+                                c.full_cost += 1; c.part_cost += 1;
+                            }
+                        },
+                        .GpuOp(go) => {
+                            if (go.op == .TileMma) {
+                                c.full_cost += 2; c.part_cost += 2; c.has_mma = true;
+                            } else if (go.op == .TileLoad || go.op == .TileLoadT || go.op == .TileLoadOr ||
+                                       go.op == .TileLoadTOr || go.op == .TileLoadPacked || go.op == .TileLoadTPacked ||
+                                       go.op == .TileStore || go.op == .TileStoreBounds) {
+                                c.full_cost += 3; c.part_cost += 3; c.has_mma = true;
+                            } else if (go.op == .SubgroupBarrier) {
+                                c.full_cost += 2; c.part_cost += 2; c.has_barrier = true;
+                            } else if (go.op == .WgIdX || go.op == .WgIdY || go.op == .WgIdZ ||
+                                       go.op == .WgLocalIndex || go.op == .SgLane || go.op == .SgIndex ||
+                                       go.op == .WgSubgroupCount) {
+                                c.full_cost += 1; c.part_cost += 1;
+                            } else {
+                                c.full_cost += 4; c.part_cost += 4;
+                            }
+                        },
+                        _ => { c.full_cost += 1; c.part_cost += 1; },
+                    }
+                },
+                _ => { c.full_cost += 1; c.part_cost += 1; },
+            }
+        }
+        match (b.blocks[bi].term) {
+            .Call(_) => { c.full_cost += 8; c.part_cost += 8; c.has_call = true; },
+            .Branch(br) => {
+                if ((bi as u32) != t_bb) {
+                    if (ptx_op_is_iv_derived(br.cond, iv, iv_der[..])) {
+                        c.has_iv_branch = true; c.part_cost += 2;
+                    } else {
+                        c.full_cost += 2; c.part_cost += 2;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if (c.full_cost == 0) { c.full_cost = 1; }
+    if (c.part_cost == 0) { c.part_cost = 1; }
+    return c;
+}
+
+fn ptx_select_unroll_loops(
+    p: PtxCtx, types: TypeStore, b: KirBody, dom: GpuDomInfo,
+    for_loops: []PtxForLoop, hoisted: []PtxHoistCheck
+) (List[u32], List[u32], List[bool]) {
+    let nb = b.blocks.len();
+    var owner = List[u32].with_capacity(nb);
+    var trip_out = List[u32].with_capacity(nb);
+    var full_out = List[bool].with_capacity(nb);
+    for (_ in 0..nb) { owner.push(PTX_BB_NONE); trip_out.push(0); full_out.push(false); }
+    if (p.site != 0 || nb == 0) { return (move owner, move trip_out, move full_out); }
+
+    var in_loop = List[bool].with_capacity(nb);
+    var q = List[u32].with_capacity(nb);
+    for (_ in 0..nb) { in_loop.push(false); }
+    var kernel_budget: u32 = 2400;
+
+    for (h_bb in dom.rpo) {
+        let fl = for_loops[h_bb as usize];
+        if (!fl.matched || !fl.has_const_lo || !fl.has_const_last) { continue; }
+        if (fl.const_last < fl.const_lo) { continue; }
+        let trip = fl.const_last - fl.const_lo + 1;
+        if (trip < 2 || trip > 64) { continue; }
+        let l_bb = fl.latch_bb; let t_bb = fl.tail_bb; let e_bb = fl.exit_bb;
+        if (l_bb == h_bb || (l_bb as usize) >= nb || (t_bb as usize) >= nb || (e_bb as usize) >= nb) { continue; }
+        if (!ptx_latch_is_pure_inc(types, b, l_bb, fl.iv_local)) { continue; }
+
+        for (bi in 0..nb) { in_loop[bi] = false; }
+        in_loop[h_bb as usize] = true;
+        in_loop[l_bb as usize] = true;
+        q.clear();
+        q.push(l_bb);
+        var qh: usize = 0;
+        while (qh < q.len()) {
+            let v = q[qh]; qh += 1;
+            for (u in dom.rpo) {
+                if (in_loop[u as usize]) { continue; }
+                let (ns, s0, s1) = gpu_term_succs(b.blocks[u as usize].term);
+                if ((ns >= 1 && s0 == v) || (ns >= 2 && s1 == v)) {
+                    in_loop[u as usize] = true;
+                    q.push(u);
+                }
+            }
+        }
+        if (!in_loop[t_bb as usize] || in_loop[e_bb as usize]) { continue; }
+        var ok = true;
+        for (bi in 0..nb) {
+            if (!in_loop[bi]) { continue; }
+            if (owner[bi] != PTX_BB_NONE) { ok = false; break; }
+            if (!gpu_dominates(dom.idom[..], h_bb, bi as u32)) { ok = false; break; }
+            if ((bi as u32) != h_bb && for_loops[bi].matched) { ok = false; break; }
+            if ((bi as u32) != l_bb) {
+                for (st in b.blocks[bi].stmts) {
+                    if let (.Assign(a) = st.kind) {
+                        if (a.dst.base_kind == .Local && a.dst.nproj == 0 && a.dst.base == fl.iv_local) {
+                            ok = false; break;
+                        }
+                    }
+                }
+                if (!ok) { break; }
+            }
+        }
+        if (!ok) { continue; }
+        for (u in dom.rpo) {
+            let (ns, s0, s1) = gpu_term_succs(b.blocks[u as usize].term);
+            for (ti in 0..(ns as usize)) {
+                let v = if (ti == 0) s0 else s1;
+                if ((v as usize) >= nb || !in_loop[v as usize]) { continue; }
+                if (!in_loop[u as usize] && v != h_bb) { ok = false; break; }
+                if (in_loop[u as usize] && v != h_bb && gpu_dominates(dom.idom[..], v, u)) { ok = false; break; }
+            }
+            if (!ok) { break; }
+        }
+        if (!ok) { continue; }
+        for (hc in hoisted) {
+            if (in_loop[hc.header_bb as usize] || in_loop[hc.preheader_bb as usize]) { ok = false; break; }
+        }
+        if (!ok) { continue; }
+
+        let lc = ptx_measure_loop_cost(types, b, in_loop[..], l_bb, t_bb, fl.iv_local);
+        var factor: u32 = 0;
+        var is_full = false;
+        var added_ops: u32 = 0;
+        if (trip <= 16 && (trip <= 8 || (h_bb == t_bb && lc.full_cost <= 24))) {
+            var cap: u32 = 360;
+            if (lc.has_iv_branch) { cap += 120; }
+            if (lc.has_mma && cap < 480) { cap = 480; }
+            let total = lc.full_cost * (trip as u32);
+            let add = lc.full_cost * ((trip as u32) - 1);
+            if (total <= cap && add <= kernel_budget) {
+                factor = trip as u32;
+                is_full = true;
+                added_ops = add;
+            }
+        }
+        if (factor == 0 && trip >= 8 && (trip % 4) == 0 &&
+            lc.has_mem_op && !lc.has_mma && !lc.has_barrier && !lc.has_call && lc.part_cost <= 16) {
+            let add = lc.part_cost * 3;
+            if (add <= kernel_budget) {
+                factor = 4;
+                is_full = false;
+                added_ops = add;
+            }
+        }
+        if (factor < 2) { continue; }
+        kernel_budget = if (added_ops < kernel_budget) kernel_budget - added_ops else 0;
+        trip_out[h_bb as usize] = factor;
+        full_out[h_bb as usize] = is_full;
+        for (bi in 0..nb) {
+            if (in_loop[bi]) { owner[bi] = h_bb; }
+        }
+    }
+    return (move owner, move trip_out, move full_out);
+}
+
+fn ptx_find_hoisted_checks(
+    p: mut PtxCtx, kir: KirModule, checked: CheckedProgram, b: KirBody,
+    dom: GpuDomInfo, dm: PtxDefMap, for_loops: []PtxForLoop, const_cond: []u8
+) List[PtxHoistCheck] {
+    var out_v = List[PtxHoistCheck].new();
+    let nb = b.blocks.len();
+    let nl = b.locals.len();
+    if (nb == 0 || nl == 0) { return move out_v; }
+
+    var in_loop = List[bool].with_capacity(nb);
+    var reach = List[bool].with_capacity(nb);
+    var q = List[u32].with_capacity(nb);
+    for (_ in 0..nb) { in_loop.push(false); reach.push(false); }
+
+    // Pre-compute upper bounds from constant inner `for` loops so affine decomposition sees `sub <= 7`.
+    var saved_cur_max = List[u64].with_capacity(p.cur_max.len());
+    for (v in p.cur_max) { saved_cur_max.push(v); }
+    p.cur_max = List[u64].with_capacity(nl);
+    for (li in 0..nl) { p.cur_max.push(p.max_u64[li]); }
+    for (bi in 0..nb) {
+        if (for_loops[bi].matched && for_loops[bi].has_const_last && (for_loops[bi].iv_local as usize) < nl) {
+            p.cur_max[for_loops[bi].iv_local as usize] = for_loops[bi].const_last;
+        }
+    }
+    for (_ in 0..4 as usize) {
+        for (bi in 0..nb) {
+            for (st in b.blocks[bi].stmts) {
+                if let (.Assign(a) = st.kind) {
+                    if (a.dst.base_kind == .Local && a.dst.nproj == 0 && (a.dst.base as usize) < nl && p.ssa_writes[a.dst.base as usize] == 1) {
+                        let (_, rmax) = ptx_eval_rvalue_range(p, kir.types, b, a.dst.ty, a.rvalue);
+                        if (rmax < p.cur_max[a.dst.base as usize]) { p.cur_max[a.dst.base as usize] = rmax; }
+                    }
+                }
+            }
+        }
+    }
+    var fm_slice = List[u64].with_capacity(nl);
+    for (v in p.cur_max) { fm_slice.push(v); }
+    p.cur_max = move saved_cur_max;
+
+    for (h_bb in dom.rpo) {
+        if (out_v.len() >= 32) { break; }
+        let is_for = for_loops[h_bb as usize].matched && !for_loops[h_bb as usize].has_const_last &&
+                     for_loops[h_bb as usize].has_const_lo && for_loops[h_bb as usize].const_lo == 0;
+        var p_bb: u32 = PTX_BB_NONE;
+        var iv: u32 = 0;
+        var body_bb: u32 = PTX_BB_NONE;
+        var lim = KirOperand.ConstInt{ val = 0, ty = TY_USIZE };
+        if (is_for) {
+            p_bb = for_loops[h_bb as usize].preheader_bb;
+            iv = for_loops[h_bb as usize].iv_local;
+            lim = for_loops[h_bb as usize].last_op;
+            body_bb = h_bb;
+            // `last` may be written twice before H (`sole_pred[P]: last = hi; P: last = last - 1`),
+            // so it is loop-invariant as long as it is never written inside the loop (checked below).
+            var lim_ok = ptx_is_loop_inv(p, kir.types, b, dom.idom[..], dm, h_bb, lim, 4);
+            if (!lim_ok) {
+                if let (ll = ptx_op_local_bare(lim)) {
+                    if ((ll as usize) < nl && kir.types.underlying(b.locals[ll as usize].ty) == TY_USIZE) {
+                        lim_ok = true;
+                        for (bi2 in 0..nb) {
+                            if (gpu_dominates(dom.idom[..], h_bb, bi2 as u32)) {
+                                for (st2 in b.blocks[bi2].stmts) {
+                                    if let (.Assign(a2) = st2.kind) {
+                                        if (a2.dst.base_kind == .Local && a2.dst.nproj == 0 && a2.dst.base == ll) {
+                                            lim_ok = false; break;
+                                        }
+                                    }
+                                }
+                                if (!lim_ok) { break; }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!lim_ok) { continue; }
+        } else {
+            var n_nonback: u32 = 0;
+            var n_back: u32 = 0;
+            for (u in dom.rpo) {
+                let (ns, s0, s1) = gpu_term_succs(b.blocks[u as usize].term);
+                if (!((ns >= 1 && s0 == h_bb) || (ns >= 2 && s1 == h_bb))) { continue; }
+                if (gpu_dominates(dom.idom[..], h_bb, u)) { n_back += 1; }
+                else { n_nonback += 1; p_bb = u; }
+            }
+            if (n_back == 0 || n_nonback != 1 || p_bb == PTX_BB_NONE) { continue; }
+            let p_ok = match (b.blocks[p_bb as usize].term) { .Goto(g) => g.target == h_bb, _ => false };
+            if (!p_ok || !ptx_strictly_dom(dom.idom[..], p_bb, h_bb)) { continue; }
+            let (lt_ok, lt_iv, lt_lim) = ptx_extract_lt_limit(p, kir.types, b, dom.idom[..], dm, h_bb);
+            if (!lt_ok) { continue; }
+            iv = lt_iv; lim = lt_lim;
+            body_bb = match (b.blocks[h_bb as usize].term) { .Branch(br) => br.true_bb, _ => PTX_BB_NONE };
+            if ((body_bb as usize) >= nb || dom.pred_cnt[body_bb as usize] != 1 || dom.sole_pred[body_bb as usize] != h_bb) { continue; }
+        }
+
+        // Collect natural loop blocks via reverse BFS from backedges stopping at H
+        for (bi in 0..nb) { in_loop[bi] = false; }
+        in_loop[h_bb as usize] = true;
+        q.clear();
+        for (u in dom.rpo) {
+            let (ns, s0, s1) = gpu_term_succs(b.blocks[u as usize].term);
+            if (((ns >= 1 && s0 == h_bb) || (ns >= 2 && s1 == h_bb)) && gpu_dominates(dom.idom[..], h_bb, u) && !in_loop[u as usize]) {
+                in_loop[u as usize] = true;
+                q.push(u);
+            }
+        }
+        var qh: usize = 0;
+        while (qh < q.len()) {
+            let cur = q[qh]; qh += 1;
+            for (u in dom.rpo) {
+                if (in_loop[u as usize]) { continue; }
+                let (ns, s0, s1) = gpu_term_succs(b.blocks[u as usize].term);
+                if ((ns >= 1 && s0 == cur) || (ns >= 2 && s1 == cur)) {
+                    in_loop[u as usize] = true;
+                    q.push(u);
+                }
+            }
+        }
+        if (!ptx_loop_is_pure_read(p, kir, checked, b, in_loop[..])) { continue; }
+        if (!is_for && !ptx_iv_step_is_one(p, b, dm, in_loop[..], iv)) { continue; }
+
+        for (u_bb in dom.rpo) {
+            if (out_v.len() >= 32) { break; }
+            if (!in_loop[u_bb as usize] || (!is_for && u_bb == h_bb)) { continue; }
+            var mandatory = u_bb == body_bb;
+            if (!mandatory) {
+                for (bi in 0..nb) { reach[bi] = false; }
+                q.clear();
+                reach[body_bb as usize] = true;
+                q.push(body_bb);
+                var escapes = false;
+                var rh: usize = 0;
+                while (rh < q.len()) {
+                    let cur = q[rh]; rh += 1;
+                    let (ns0, s0_0, s1_0) = gpu_term_succs(b.blocks[cur as usize].term);
+                    var ns = ns0; var s0 = s0_0; var s1 = s1_0;
+                    if (ns == 2 && (cur as usize) < const_cond.len()) {
+                        if (const_cond[cur as usize] == 1) { ns = 1; }
+                        else if (const_cond[cur as usize] == 2) { ns = 1; s0 = s1; }
+                    }
+                    for (k in 0..(ns as usize)) {
+                        let v = if (k == 0) s0 else s1;
+                        if ((v as usize) >= nb) { continue; }
+                        if (is_for && !in_loop[v as usize]) { escapes = true; continue; }
+                        if (in_loop[v as usize] && v != u_bb && !reach[v as usize]) {
+                            reach[v as usize] = true;
+                            if (v != h_bb) { q.push(v); }
+                        }
+                    }
+                }
+                mandatory = if (is_for) !escapes else !reach[h_bb as usize];
+            }
+            if (!mandatory) { continue; }
+
+            let ui = u_bb as usize;
+            // Check explicit CheckBounds statements in U
+            for (st in b.blocks[ui].stmts) {
+                if (out_v.len() >= 32) { break; }
+                if let (.CheckBounds(cb) = st.kind) {
+                    if (kir.types.underlying(cb.index.value_type()) != TY_USIZE || kir.types.underlying(cb.len.value_type()) != TY_USIZE) { continue; }
+                    let bl_opt = ptx_op_local_bare(cb.len);
+                    if (bl_opt == null) { continue; }
+                    let bl = bl_opt! as usize;
+                    if (bl >= p.len_of.len() || p.len_of[bl] == 0) { continue; }
+                    let sl_root = p.len_of[bl] - 1;
+                    if ((sl_root as usize) >= nl || dm.def_bb[sl_root as usize] == PTX_BB_NONE || !ptx_strictly_dom(dom.idom[..], dm.def_bb[sl_root as usize], h_bb)) { continue; }
+                    let il_opt = ptx_op_local_bare(cb.index);
+                    if (il_opt == null || p.ssa_writes[il_opt! as usize] != 1) { continue; }
+                    let idx_root = p.copy_of[il_opt! as usize];
+                    var dup = false;
+                    for (ek in out_v) {
+                        if (ek.check_bb == u_bb && ek.idx_root == idx_root && ek.slice_root == sl_root) { dup = true; break; }
+                    }
+                    if (dup) { continue; }
+                    var hc = PtxHoistCheck{};
+                    if (ptx_decompose_affine(p, kir.types, b, dom.idom[..], dm, h_bb, iv, if (is_for) fm_slice[..] else fm_slice[0..0], cb.index, mut hc, 8) && (hc.slack == 0 || is_for)) {
+                        hc.preheader_bb = p_bb; hc.check_bb = u_bb; hc.header_bb = h_bb;
+                        hc.iv_local = iv; hc.is_for_last = is_for; hc.slice_root = sl_root;
+                        hc.idx_root = idx_root; hc.limit_op = lim;
+                        out_v.push(hc);
+                    }
+                }
+            }
+            // Also check inline call terminator in U (e.g. `cm.q8_word(w, w_at, k0)`)
+            if (out_v.len() < 32) {
+                if let (.Call(cl) = b.blocks[ui].term) {
+                    if (cl.callee_extern == null && (cl.callee_fn as usize) < kir.bodies.len()) {
+                        let hfi = cl.callee_fn as usize;
+                        let hsym = kir.bodies[hfi].sym_id;
+                        if (hsym != SYM_NONE && (hsym as usize) < checked.syms.len() && checked.syms[hsym as usize].is_inline && kir.bodies[hfi].blocks.len() > 0) {
+                            let hnp = kir.bodies[hfi].num_params;
+                            for (ci in 0..kir.bodies[hfi].blocks[0].stmts.len()) {
+                                if (out_v.len() >= 32) { break; }
+                                if let (.CheckBounds(cb) = kir.bodies[hfi].blocks[0].stmts[ci].kind) {
+                                    let pi_i_opt = ptx_op_local_bare(cb.index);
+                                    let pi_b_opt = ptx_op_local_bare(cb.len);
+                                    if (pi_i_opt == null || pi_b_opt == null) { continue; }
+                                    var pi_i = pi_i_opt!;
+                                    let pi_b = pi_b_opt!;
+                                    var pi_sl: u32 = 0;
+                                    var cj = ci;
+                                    while (cj > 0) {
+                                        cj -= 1;
+                                        if let (.Assign(a2) = kir.bodies[hfi].blocks[0].stmts[cj].kind) {
+                                            if (a2.dst.base_kind != .Local || a2.dst.nproj != 0) { continue; }
+                                            if (a2.dst.base == pi_i) {
+                                                if let (.Use(u2) = a2.rvalue) {
+                                                    if let (src = ptx_op_local_bare(u2.op)) { pi_i = src; }
+                                                }
+                                            }
+                                            if (a2.dst.base == pi_b) {
+                                                if let (.Len(ln) = a2.rvalue) {
+                                                    if let (src = ptx_op_local_bare(ln.op)) { pi_sl = src; }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (pi_i >= 1 && pi_i <= hnp && pi_i <= cl.args_len &&
+                                        pi_sl >= 1 && pi_sl <= hnp && pi_sl <= cl.args_len) {
+                                        let os = b.call_args[(cl.args_start as usize) + ((pi_sl - 1) as usize)];
+                                        let oi = b.call_args[(cl.args_start as usize) + ((pi_i - 1) as usize)];
+                                        let osl = ptx_op_local_bare(os);
+                                        let oil = ptx_op_local_bare(oi);
+                                        if (osl != null && oil != null && p.ssa_writes[osl! as usize] == 1 && p.ssa_writes[oil! as usize] == 1) {
+                                            let sl_root = p.copy_of[osl! as usize];
+                                            let idx_root = p.copy_of[oil! as usize];
+                                            if ((sl_root as usize) < nl && dm.def_bb[sl_root as usize] != PTX_BB_NONE && ptx_strictly_dom(dom.idom[..], dm.def_bb[sl_root as usize], h_bb)) {
+                                                var dup = false;
+                                                for (ek in out_v) {
+                                                    if (ek.check_bb == u_bb && ek.idx_root == idx_root && ek.slice_root == sl_root) { dup = true; break; }
+                                                }
+                                                if (!dup) {
+                                                    var hc = PtxHoistCheck{};
+                                                    if (ptx_decompose_affine(p, kir.types, b, dom.idom[..], dm, h_bb, iv, if (is_for) fm_slice[..] else fm_slice[0..0], oi, mut hc, 8) && (hc.slack == 0 || is_for)) {
+                                                        hc.preheader_bb = p_bb; hc.check_bb = u_bb; hc.header_bb = h_bb;
+                                                        hc.iv_local = iv; hc.is_for_last = is_for; hc.slice_root = sl_root;
+                                                        hc.idx_root = idx_root; hc.limit_op = lim;
+                                                        out_v.push(hc);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return move out_v;
+}
+
+fn ptx_emit_hoisted_check(p: mut PtxCtx, b: KirBody, idom: []u32, dm: PtxDefMap, hc: PtxHoistCheck) {
+    ptx_puts(mut p.out_v,
+        "  { .reg .u64 h_lim, h_base, h_str, h_n1, h_hi, h_span, h_max;\n    .reg .pred h_z, h_ov1, h_ov2, h_ov3, h_oob;\n");
+    if (hc.is_for_last) {
+        ptx_emit_inv_expr(mut p, b, idom, dm, hc.header_bb, hc.limit_op, "h_n1", 6);
+    } else {
+        ptx_emit_inv_expr(mut p, b, idom, dm, hc.header_bb, hc.limit_op, "h_lim", 6);
+        ptx_puts(mut p.out_v, fmt.str(
+            "    setp.ge.u64 h_z, d{}, h_lim; @h_z bra $hok;\n    sub.u64 h_n1, h_lim, 1;\n", hc.iv_local));
+    }
+    if (hc.mult > 1) {
+        ptx_puts(mut p.out_v, fmt.str(
+            "    mul.hi.u64 h_hi, h_n1, {}; setp.ne.u64 h_ov3, h_hi, 0;\n    mul.lo.u64 h_n1, h_n1, {};\n", hc.mult, hc.mult));
+    } else {
+        ptx_puts(mut p.out_v, "    setp.ne.u64 h_ov3, 0, 0;\n");
+    }
+    if (hc.slack > 0) {
+        ptx_puts(mut p.out_v, fmt.str(
+            "    add.u64 h_span, h_n1, {}; setp.lt.u64 h_ov1, h_span, h_n1;\n    or.pred h_ov3, h_ov3, h_ov1; mov.b64 h_n1, h_span;\n", hc.slack));
+    }
+    if (hc.has_stride) {
+        ptx_emit_inv_expr(mut p, b, idom, dm, hc.header_bb, hc.stride_op, "h_str", 6);
+        ptx_puts(mut p.out_v,
+            "    mul.hi.u64 h_hi, h_n1, h_str; setp.ne.u64 h_ov1, h_hi, 0;\n    mul.lo.u64 h_span, h_n1, h_str;\n");
+    } else {
+        ptx_puts(mut p.out_v, "    setp.ne.u64 h_ov1, 0, 0; mov.b64 h_span, h_n1;\n");
+    }
+    if (hc.has_base) {
+        ptx_emit_inv_expr(mut p, b, idom, dm, hc.header_bb, hc.base_op, "h_base", 6);
+        if (hc.has_base2) {
+            ptx_puts(mut p.out_v, "    { .reg .u64 h_b2;\n");
+            ptx_emit_inv_expr(mut p, b, idom, dm, hc.header_bb, hc.base2_op, "h_b2", 6);
+            ptx_puts(mut p.out_v, "      add.u64 h_base, h_base, h_b2; }\n");
+        }
+        ptx_puts(mut p.out_v, "    add.u64 h_max, h_base, h_span; setp.lt.u64 h_ov2, h_max, h_base;\n");
+    } else {
+        ptx_puts(mut p.out_v, "    setp.ne.u64 h_ov2, 0, 0; mov.b64 h_max, h_span;\n");
+    }
+    ptx_puts(mut p.out_v, fmt.str(
+        "    setp.ge.u64 h_oob, h_max, len{};\n    or.pred h_oob, h_oob, h_ov1; or.pred h_oob, h_oob, h_ov2; or.pred h_oob, h_oob, h_ov3;\n    @h_oob bra bounds_error;\n  $hok: }}\n",
+        hc.slice_root));
+}
+
+// --- Contiguous 32-bit ld/st.{v4,v2}.b32 vectorization ---
+
+fn ptx_decompose_base_off(p: PtxCtx, b: KirBody, dm: PtxDefMap, loc: u32) (u32, u64) {
+    let r = if ((loc as usize) < p.copy_of.len()) p.copy_of[loc as usize] as usize else (loc as usize);
+    if (r < b.locals.len() && p.ssa_writes[r] == 1 && dm.has_def[r]) {
+        let st = b.blocks[dm.def_bi[r] as usize].stmts[dm.def_si[r] as usize];
+        if let (.Assign(a) = st.kind) {
+            if let (.Binary(bn) = a.rvalue) {
+                if (bn.op == .Plus || bn.op == .PlusPct) {
+                    for (side in 0..2 as usize) {
+                        let op_a = if (side == 0) bn.lhs else bn.rhs;
+                        let op_k = if (side == 0) bn.rhs else bn.lhs;
+                        if let (kc = ptx_op_const_u64(p, b, op_k)) {
+                            if let (al = ptx_op_local_bare(op_a)) {
+                                let ar = if ((al as usize) < p.copy_of.len()) p.copy_of[al as usize] else al;
+                                return (ar, kc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return (r as u32, 0);
+}
+
+fn ptx_idx_is_plus(p: PtxCtx, b: KirBody, dm: PtxDefMap, idx_l: u32, base_l: u32, delta: u64) bool {
+    let (b1, o1) = ptx_decompose_base_off(p, b, dm, base_l);
+    let (b2, o2) = ptx_decompose_base_off(p, b, dm, idx_l);
+    if (b1 == b2 && o2 >= o1 && (o2 - o1) == delta) { return true; }
+    let r = if ((idx_l as usize) < p.copy_of.len()) p.copy_of[idx_l as usize] as usize else (idx_l as usize);
+    let br = if ((base_l as usize) < p.copy_of.len()) p.copy_of[base_l as usize] else base_l;
+    if (r >= b.locals.len() || p.ssa_writes[r] != 1 || !dm.has_def[r]) { return false; }
+    let st = b.blocks[dm.def_bi[r] as usize].stmts[dm.def_si[r] as usize];
+    if let (.Assign(a) = st.kind) {
+        if let (.Binary(bn) = a.rvalue) {
+            if (bn.op != .Plus && bn.op != .PlusPct) { return false; }
+            for (side in 0..2 as usize) {
+                let op_a = if (side == 0) bn.lhs else bn.rhs;
+                let op_k = if (side == 0) bn.rhs else bn.lhs;
+                if let (kc = ptx_op_const_u64(p, b, op_k)) {
+                    if (kc == delta) {
+                        if let (al = ptx_op_local_bare(op_a)) {
+                            let ar = if ((al as usize) < p.copy_of.len()) p.copy_of[al as usize] else al;
+                            if (ar == br) { return true; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn ptx_place_vec_align(
+    p: PtxCtx, types: TypeStore, syms: []Symbol, sym_fields: []SymField, sym_variants: []SymVariant,
+    b: KirBody, place: KirPlace
+) u32 {
+    if (place.base_kind != .Local || place.nproj == 0 || (place.base as usize) >= b.locals.len()) { return 4; }
+    let is_wg = b.locals[place.base as usize].is_workgroup;
+    let is_loc = ptx_local_array(types, b, place.base);
+    if (!ptx_slice_local(types, b, place.base) && !is_wg && !is_loc) { return 4; }
+    var cur_ty = types.underlying(b.locals[place.base as usize].ty);
+    var aln: u32 = 16;
+    for (i in 0..(place.nproj as usize)) {
+        let ct = types.items[cur_ty as usize];
+        let proj = b.projs[(place.first_proj as usize) + i];
+        if (ct.kind == .Struct && proj.kind == .Field) {
+            let (ok, off, fty) = ptx_struct_field_offset(types, syms, sym_fields, sym_variants, cur_ty, proj.a);
+            if (!ok) { return 4; }
+            cur_ty = types.underlying(fty);
+            if ((off & 15) != 0) {
+                let f_aln: u32 = if ((off & 7) == 0) 8 else 4;
+                if (f_aln < aln) { aln = f_aln; }
+            }
+            continue;
+        }
+        let want_arr = i > 0 || is_wg || is_loc;
+        if ((if (want_arr) ct.kind != .Array else ct.kind != .Slice) ||
+            proj.kind != .Index || types.underlying(b.locals[proj.a as usize].ty) != TY_USIZE) {
+            return 4;
+        }
+        cur_ty = types.underlying(ct.a);
+        let stride_opt = ptx_element_layout(types, syms, sym_fields, sym_variants, cur_ty);
+        if (stride_opt == null) { return 4; }
+        let stride = stride_opt!;
+        let idx_op = KirOperand.Copy{ place = KirPlace.local(proj.a, TY_USIZE) };
+        let rem16 = stride & 15;
+        let need_m16: u64 = if (rem16 == 0) 1 else if ((stride & 7) == 0) 2 else 4;
+        let m16 = rem16 == 0 || ((stride & 3) == 0 && ptx_is_mult(b, idx_op, need_m16, 16));
+        let m8 = (stride & 7) == 0 || ((stride & 3) == 0 && ptx_is_mult(b, idx_op, 2, 16));
+        if (!m16) {
+            let a2: u32 = if (m8) 8 else 4;
+            if (a2 < aln) { aln = a2; }
+        }
+    }
+    if (cur_ty != types.underlying(place.ty) || ptx_width(types, cur_ty) != 32) { return 4; }
+    return aln;
+}
+
+fn ptx_place_is_next(p: PtxCtx, types: TypeStore, b: KirBody, dm: PtxDefMap, p1: KirPlace, p2: KirPlace, delta: u64) bool {
+    if (p1.base_kind != .Local || p2.base_kind != .Local || p1.nproj == 0 || p1.nproj != p2.nproj) { return false; }
+    if (types.underlying(p1.ty) != types.underlying(p2.ty) || ptx_width(types, p1.ty) != 32) { return false; }
+    let b1 = p.copy_of[p1.base as usize];
+    let b2 = p.copy_of[p2.base as usize];
+    if (b1 != b2) { return false; }
+    for (k in 0..((p1.nproj as usize) - 1)) {
+        let a = b.projs[(p1.first_proj as usize) + k];
+        let bp = b.projs[(p2.first_proj as usize) + k];
+        if (a.kind != bp.kind) { return false; }
+        if (a.kind == .Field && a.a != bp.a) { return false; }
+        if (a.kind == .Index) {
+            if (p.copy_of[a.a as usize] != p.copy_of[bp.a as usize]) { return false; }
+        }
+    }
+    let l1 = b.projs[(p1.first_proj as usize) + (p1.nproj as usize) - 1];
+    let l2 = b.projs[(p2.first_proj as usize) + (p2.nproj as usize) - 1];
+    if (l1.kind != .Index || l2.kind != .Index) { return false; }
+    return ptx_idx_is_plus(p, b, dm, l2.a, l1.a, delta);
+}
+
+fn ptx_stmt_reads_local(b: KirBody, st: KirStmt, local: u32) bool {
+    match (st.kind) {
+        .Assign(a) => {
+            for (op in ptx_rvalue_ops(b, a.rvalue)) {
+                let pl = match (op) { .Copy(c) => c.place, .Move(m) => m.place, _ => KirPlace.local(KIR_LOCAL_NONE, TY_NONE) };
+                if (pl.base_kind == .Local) {
+                    if (pl.base == local) { return true; }
+                    for (pi in 0..(pl.nproj as usize)) {
+                        let pr = b.projs[(pl.first_proj as usize) + pi];
+                        if (pr.kind == .Index && pr.a == local) { return true; }
+                    }
+                }
+            }
+            for (pi in 0..(a.dst.nproj as usize)) {
+                let pr = b.projs[(a.dst.first_proj as usize) + pi];
+                if (pr.kind == .Index && pr.a == local) { return true; }
+            }
+        },
+        .CheckBounds(cb) => {
+            if let (l0 = ptx_op_local_bare(cb.index)) { if (l0 == local) { return true; } }
+            if let (l1 = ptx_op_local_bare(cb.len)) { if (l1 == local) { return true; } }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn ptx_vec_check_elided(p: PtxCtx, types: TypeStore, b: KirBody, dm: PtxDefMap, cb_idx: KirOperand, cb_len: KirOperand) bool {
+    if let (bk = ptx_op_const_u64(p, b, cb_len)) {
+        if (ptx_op_max_u64(p, b, cb_idx) < bk) { return true; }
+        if let (il = ptx_op_local_bare(cb_idx)) {
+            if ((il as usize) < b.locals.len() && dm.has_def[il as usize]) {
+                let dst = b.blocks[dm.def_bi[il as usize] as usize].stmts[dm.def_si[il as usize] as usize];
+                if let (.Assign(a) = dst.kind) {
+                    let (_, rmax) = ptx_eval_rvalue_range(p, types, b, a.dst.ty, a.rvalue);
+                    if (rmax < bk) { return true; }
+                }
+            }
+        }
+    }
+    if let (il = ptx_op_local_bare(cb_idx)) {
+        if let (ll = ptx_op_local_bare(cb_len)) {
+            if ((il as usize) < p.ssa_writes.len() && (ll as usize) < p.ssa_writes.len() &&
+                p.ssa_writes[il as usize] == 1 && p.ssa_writes[ll as usize] == 1 && p.len_of[ll as usize] != 0) {
+                let ci = p.copy_of[il as usize];
+                let cs = p.len_of[ll as usize] - 1;
+                for (ck in p.blk_checks) {
+                    if (ck.bound_kind == 2 && ck.idx == ci && ck.bound == cs) { return true; }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn ptx_try_coalesce_vec_load(
+    p: mut PtxCtx, types: TypeStore, syms: []Symbol, sym_fields: []SymField, sym_variants: []SymVariant,
+    b: KirBody, dm: PtxDefMap, blk_idx: usize, j: usize, skip_st: mut List[bool]
+) bool {
+    if (p.site != 0) { return false; }
+    let st = b.blocks[blk_idx].stmts[j];
+    var dst = KirPlace.local(KIR_LOCAL_NONE, TY_NONE);
+    var op0 = KirOperand.ConstInt{ val = 0, ty = TY_USIZE };
+    if let (.Assign(a) = st.kind) {
+        if (a.dst.base_kind != .Local || a.dst.nproj != 0) { return false; }
+        let du = types.underlying(a.dst.ty);
+        if (du != TY_U32 && du != TY_I32 && du != TY_F32) { return false; }
+        if let (.Use(u) = a.rvalue) { dst = a.dst; op0 = u.op; } else { return false; }
+    } else {
+        return false;
+    }
+    let pl0 = match (op0) { .Copy(c) => c.place, .Move(m) => m.place, _ => return false };
+    if (pl0.base_kind != .Local || pl0.nproj == 0 || (pl0.base as usize) >= b.locals.len()) { return false; }
+    let aln = ptx_place_vec_align(p, types, syms, sym_fields, sym_variants, b, pl0);
+    if (aln < 8) { return false; }
+    let want: usize = if (aln >= 16) 4 else 2;
+    var match_j: [4]usize = [4]usize{ j, 0, 0, 0 };
+    var match_dst: [4]u32 = [4]u32{ dst.base, 0, 0, 0 };
+    var found: usize = 1;
+    let nst = b.blocks[blk_idx].stmts.len();
+    let scan_end = if (j + 36 < nst) j + 36 else nst;
+    let sp0 = ptx_place_space(p, types, b, pl0.base);
+    for (k in (j + 1)..scan_end) {
+        if (found >= want) { break; }
+        if (skip_st[k]) { continue; }
+        let sk = b.blocks[blk_idx].stmts[k];
+        if let (.CheckBounds(cb) = sk.kind) {
+            if (!ptx_vec_check_elided(p, types, b, dm, cb.index, cb.len)) { break; }
+            continue;
+        }
+        if let (.Assign(ak) = sk.kind) {
+            if (ak.dst.nproj > 0 && ptx_place_space(p, types, b, ak.dst.base) == sp0) { break; }
+            if let (.GpuOp(_) = ak.rvalue) { break; }
+            if let (.BuiltinCall(_) = ak.rvalue) { break; }
+            if (ak.dst.base_kind == .Local && ak.dst.nproj == 0 && types.underlying(ak.dst.ty) == types.underlying(dst.ty)) {
+                if let (.Use(uk) = ak.rvalue) {
+                    let plk = match (uk.op) { .Copy(c) => c.place, .Move(m) => m.place, _ => KirPlace.local(KIR_LOCAL_NONE, TY_NONE) };
+                    if (plk.base_kind == .Local && plk.nproj > 0 && ptx_place_is_next(p, types, b, dm, pl0, plk, found as u64)) {
+                        var conflict = false;
+                        for (m in (j + 1)..k) {
+                            if (!skip_st[m] && ptx_stmt_reads_local(b, b.blocks[blk_idx].stmts[m], ak.dst.base)) { conflict = true; break; }
+                        }
+                        if (!conflict) {
+                            match_j[found] = k;
+                            match_dst[found] = ak.dst.base;
+                            found += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (found == 4 || (found >= 2 && aln >= 8)) {
+        let vec: usize = if (found == 4 && aln >= 16) 4 else 2;
+        if (ptx_indexed(mut p, types, syms, sym_fields, sym_variants, b, pl0)) {
+            let ar = ptx_addr_reg(p, types, b, pl0.base);
+            if (vec == 4) {
+                ptx_puts(mut p.out_v, fmt.str("  ld.{}.v4.b32 {{r{}, r{}, r{}, r{}}}, [{}];\n",
+                    sp0, match_dst[0], match_dst[1], match_dst[2], match_dst[3], ar));
+            } else {
+                ptx_puts(mut p.out_v, fmt.str("  ld.{}.v2.b32 {{r{}, r{}}}, [{}];\n",
+                    sp0, match_dst[0], match_dst[1], ar));
+            }
+            for (m in 1..vec) { skip_st[match_j[m]] = true; }
+            return true;
+        }
+    }
+    return false;
+}
+
+fn ptx_try_coalesce_vec_store(
+    p: mut PtxCtx, types: TypeStore, syms: []Symbol, sym_fields: []SymField, sym_variants: []SymVariant,
+    b: KirBody, dm: PtxDefMap, blk_idx: usize, j: usize, skip_st: mut List[bool]
+) bool {
+    if (p.site != 0) { return false; }
+    let st = b.blocks[blk_idx].stmts[j];
+    var dst = KirPlace.local(KIR_LOCAL_NONE, TY_NONE);
+    var vop0 = KirOperand.ConstInt{ val = 0, ty = TY_USIZE };
+    if let (.Assign(a) = st.kind) {
+        if (a.dst.base_kind != .Local || a.dst.nproj == 0 || (a.dst.base as usize) >= b.locals.len()) { return false; }
+        if (!b.locals[a.dst.base as usize].is_workgroup) { return false; }
+        let du = types.underlying(a.dst.ty);
+        if (du != TY_U32 && du != TY_I32 && du != TY_F32) { return false; }
+        if let (.Use(u) = a.rvalue) { dst = a.dst; vop0 = u.op; } else { return false; }
+    } else {
+        return false;
+    }
+    let v0_opt = ptx_op_local_bare(vop0);
+    if (v0_opt == null || (v0_opt! as usize) >= b.locals.len()) { return false; }
+    let aln = ptx_place_vec_align(p, types, syms, sym_fields, sym_variants, b, dst);
+    if (aln < 8) { return false; }
+    let want: usize = if (aln >= 16) 4 else 2;
+    var match_j: [4]usize = [4]usize{ j, 0, 0, 0 };
+    var match_src: [4]u32 = [4]u32{ v0_opt!, 0, 0, 0 };
+    var found: usize = 1;
+    let nst = b.blocks[blk_idx].stmts.len();
+    let scan_end = if (j + 36 < nst) j + 36 else nst;
+    for (k in (j + 1)..scan_end) {
+        if (found >= want) { break; }
+        if (skip_st[k]) { continue; }
+        let sk = b.blocks[blk_idx].stmts[k];
+        if let (.CheckBounds(cb) = sk.kind) {
+            if (!ptx_vec_check_elided(p, types, b, dm, cb.index, cb.len)) { break; }
+            continue;
+        }
+        if let (.Assign(ak) = sk.kind) {
+            if let (.GpuOp(_) = ak.rvalue) { break; }
+            if let (.BuiltinCall(_) = ak.rvalue) { break; }
+            if let (.Use(uk) = ak.rvalue) {
+                let rpl = match (uk.op) { .Copy(c) => c.place, .Move(m) => m.place, _ => KirPlace.local(KIR_LOCAL_NONE, TY_NONE) };
+                if (rpl.base_kind == .Local && rpl.nproj > 0 && (rpl.base as usize) < b.locals.len() && b.locals[rpl.base as usize].is_workgroup) {
+                    break;
+                }
+            }
+            if (ak.dst.base_kind == .Local && ak.dst.nproj > 0 && (ak.dst.base as usize) < b.locals.len() && b.locals[ak.dst.base as usize].is_workgroup) {
+                if (types.underlying(ak.dst.ty) == types.underlying(dst.ty) && ptx_place_is_next(p, types, b, dm, dst, ak.dst, found as u64)) {
+                    if let (.Use(uk) = ak.rvalue) {
+                        if let (vk = ptx_op_local_bare(uk.op)) {
+                            if ((vk as usize) < b.locals.len()) {
+                                var written_between = false;
+                                for (m in (j + 1)..k) {
+                                    if (skip_st[m]) { continue; }
+                                    if let (.Assign(am) = b.blocks[blk_idx].stmts[m].kind) {
+                                        if (am.dst.base_kind == .Local && am.dst.nproj == 0 && am.dst.base == vk) {
+                                            written_between = true; break;
+                                        }
+                                    }
+                                }
+                                if (!written_between) {
+                                    match_j[found] = k;
+                                    match_src[found] = vk;
+                                    found += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if (found == 4 || (found >= 2 && aln >= 8)) {
+        let vec: usize = if (found == 4 && aln >= 16) 4 else 2;
+        if (ptx_indexed(mut p, types, syms, sym_fields, sym_variants, b, dst)) {
+            let ar = ptx_addr_reg(p, types, b, dst.base);
+            if (vec == 4) {
+                ptx_puts(mut p.out_v, fmt.str("  st.shared.v4.b32 [{}], {{r{}, r{}, r{}, r{}}};\n",
+                    ar, match_src[0], match_src[1], match_src[2], match_src[3]));
+            } else {
+                ptx_puts(mut p.out_v, fmt.str("  st.shared.v2.b32 [{}], {{r{}, r{}}};\n",
+                    ar, match_src[0], match_src[1]));
+            }
+            for (m in 1..vec) { skip_st[match_j[m]] = true; }
+            return true;
+        }
+    }
+    return false;
+}

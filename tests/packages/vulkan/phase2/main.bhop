@@ -1,0 +1,433 @@
+import "std/io";
+import "std/math";
+import "std/time";
+import "pkg/compute";
+import "pkg/vulkan";
+import "pkg/ptx";
+
+// 1. 2D tuple grid index
+kernel fn transpose_2d(src: []f32, dst: []mut f32, rows: usize, cols: usize, grid: (usize, usize)) {
+    let (x, y) = grid;
+    dst[x * rows + y] = src[y * cols + x];
+}
+
+// 2. Workgroup collectives (sum, max, min) across multiple subgroups
+kernel fn wg_collectives(src: []f32, out_sum: []mut f32, out_max: []mut f32, out_min: []mut f32) {
+    let lid = workgroup.local_index();
+    let gid = workgroup.id_x();
+    let sz = workgroup.size_x();
+    let v = src[gid * sz + lid];
+    let s = workgroup.sum(v);
+    let mx = workgroup.max(v);
+    let mn = workgroup.min(v);
+    if (lid == 0) {
+        out_sum[gid] = s;
+        out_max[gid] = mx;
+        out_min[gid] = mn;
+    }
+}
+
+// 3. Subgroup ballot (count & prefix_count)
+kernel fn sg_ballot(src: []u32, out_cnt: []mut u32, out_pfx: []mut u32, i: usize) {
+    let pred = (src[i] & 1) != 0;
+    out_cnt[i] = subgroup.count(pred);
+    out_pfx[i] = subgroup.prefix_count(pred);
+}
+
+// 4. Helper kernel fn + private local array
+kernel fn poly_eval(x: f32) f32 {
+    return (2.0 * x - 3.0) * x + 1.0;
+}
+
+kernel fn helper_and_arr(src: []f32, dst: []mut f32, i: usize) {
+    var tmp = [4]f32{};
+    let x = src[i];
+    tmp[0] = poly_eval(x);
+    tmp[1] = poly_eval(x + 1.0);
+    tmp[2] = tmp[0] + tmp[1];
+    tmp[3] = tmp[2] * 0.5;
+    dst[i] = tmp[3];
+}
+
+// 5. Stockham radix-2 FFT butterfly (identical to pkg/fft/device_kernels.bhop)
+kernel fn stockham_f32(re: []f32, im: []f32, dst_re: []mut f32, dst_im: []mut f32,
+                       tw_re: []f32, tw_im: []f32, half: usize, m: usize, id: usize) {
+    let group = id & ~(m -% 1);
+    let dst = id +% group;
+    let ar = re[id];
+    let ai = im[id];
+    let br = re[id +% half];
+    let bi = im[id +% half];
+    let wr = tw_re[group];
+    let wi = tw_im[group];
+    dst_re[dst] = ar + br;
+    dst_im[dst] = ai + bi;
+    dst_re[dst +% m] = wr * (ar - br) - wi * (ai - bi);
+    dst_im[dst +% m] = wr * (ai - bi) + wi * (ar - br);
+}
+
+// 6. 2D Shared-memory tiled SGEMM (16x16 workgroup tiles, C = A * B)
+kernel fn tiled_sgemm(a: []f32, b: []f32, c: []mut f32, n: usize) {
+    @workgroup var tile_a: [256]f32;
+    @workgroup var tile_b: [256]f32;
+    let lx = workgroup.local_id_x();
+    let ly = workgroup.local_id_y();
+    let row = workgroup.id_y() * 16 + ly;
+    let col = workgroup.id_x() * 16 + lx;
+    var acc: f32 = 0.0;
+    var t: usize = 0;
+    while (t < n) {
+        tile_a[ly * 16 + lx] = a[row * n + (t + lx)];
+        tile_b[ly * 16 + lx] = b[(t + ly) * n + col];
+        workgroup.barrier();
+        var k: usize = 0;
+        while (k < 16) {
+            acc += tile_a[ly * 16 + k] * tile_b[k * 16 + lx];
+            k += 1;
+        }
+        workgroup.barrier();
+        t += 16;
+    }
+    c[row * n + col] = acc;
+}
+
+fn pack_u64(v: u64) [8]u8 {
+    return [8]u8{
+        (v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8, ((v >> 24) & 0xFF) as u8,
+        ((v >> 32) & 0xFF) as u8, ((v >> 40) & 0xFF) as u8, ((v >> 48) & 0xFF) as u8, ((v >> 56) & 0xFF) as u8,
+    };
+}
+
+fn pack_u64_pair(a: u64, b: u64) [16]u8 {
+    let pa = pack_u64(a);
+    let pb = pack_u64(b);
+    return [16]u8{
+        pa[0], pa[1], pa[2], pa[3], pa[4], pa[5], pa[6], pa[7],
+        pb[0], pb[1], pb[2], pb[3], pb[4], pb[5], pb[6], pb[7],
+    };
+}
+
+fn make_twiddles(n: usize)(List[f32], List[f32]) {
+    let half = n / 2;
+    var wr = List[f32].with_capacity(half);
+    var wi = List[f32].with_capacity(half);
+    let pi2 = -6.2831853071795864769 / (n as f64);
+    for (k in 0..half) {
+        let ang = pi2 * (k as f64);
+        wr.push(math.cos(ang) as f32);
+        wi.push(math.sin(ang) as f32);
+    }
+    return (move wr, move wi);
+}
+
+fn test_features(label: str, dev: vulkan.Device) void ! vulkan.DeviceError {
+    let caps = dev.capabilities();
+    io.print("\n[{}] {} (sg_size={})\n", label, dev.name(), caps.subgroup_min);
+    let empty_p = [0]u8{};
+
+    // 1. 2D tuple grid transpose (37 x 29 non-multiple of workgroup size)
+    let rows: usize = 37;
+    let cols: usize = 29;
+    var msrc = List[f32].with_capacity(rows * cols);
+    for (r in 0..rows) {
+        for (c in 0..cols) { msrc.push((r * 100 + c) as f32); }
+    }
+    let dmsrc = try dev.upload[f32](msrc[..]);
+    let dmdst = try dev.zeros[f32](rows * cols);
+    let k_tr = try dev.prepare("transpose_2d", compute.KernelConfig{ workgroup = [3]u32{ 8, 8, 1 } });
+    let p_rc = pack_u64_pair(rows as u64, cols as u64);
+    try k_tr.dispatch_grid([_]vulkan.Slice{ dmsrc.slice(), dmdst.slice() }[..], p_rc[..], [3]u32{ cols as u32, rows as u32, 1 });
+    var hmdst = List[f32].with_capacity(rows * cols);
+    for (_ in 0..(rows * cols)) { hmdst.push(0.0); }
+    try dmdst.download(mut hmdst[..]);
+    for (r in 0..rows) {
+        for (c in 0..cols) {
+            assert(math.abs(hmdst[c * rows + r] - msrc[r * cols + c]) < 1e-5);
+        }
+    }
+    io.print("  transpose_2d (2D tuple grid): PASS\n");
+
+    // 2. Workgroup sum/max/min across multiple subgroups (wg=128)
+    let ng: usize = 4;
+    let wg: usize = 128;
+    var wsrc = List[f32].with_capacity(ng * wg);
+    for (g in 0..ng) {
+        for (l in 0..wg) { wsrc.push(((l as i32) - 50) as f32 + (g as f32) * 10.0); }
+    }
+    let dwsrc = try dev.upload[f32](wsrc[..]);
+    let dwsum = try dev.zeros[f32](ng);
+    let dwmax = try dev.zeros[f32](ng);
+    let dwmin = try dev.zeros[f32](ng);
+    let k_wgc = try dev.prepare("wg_collectives", compute.KernelConfig{ workgroup = [3]u32{ 128, 1, 1 } });
+    try k_wgc.dispatch_groups([_]vulkan.Slice{ dwsrc.slice(), dwsum.slice(), dwmax.slice(), dwmin.slice() }[..], empty_p[..], ng as u32, 1, 1);
+    var hsum = [4]f32{};
+    var hmax = [4]f32{};
+    var hmin = [4]f32{};
+    try dwsum.download(mut hsum[..]);
+    try dwmax.download(mut hmax[..]);
+    try dwmin.download(mut hmin[..]);
+    for (g in 0..ng) {
+        var want_s: f32 = 0.0;
+        var want_mx: f32 = -1e30;
+        var want_mn: f32 = 1e30;
+        for (l in 0..wg) {
+            let v = wsrc[g * wg + l];
+            want_s += v;
+            if (v > want_mx) { want_mx = v; }
+            if (v < want_mn) { want_mn = v; }
+        }
+        assert(math.abs(hsum[g] - want_s) < 1e-2);
+        assert(math.abs(hmax[g] - want_mx) < 1e-4);
+        assert(math.abs(hmin[g] - want_mn) < 1e-4);
+    }
+    io.print("  wg_collectives (sum/max/min, wg=128): PASS\n");
+
+    // 3. Subgroup ballot count & prefix_count
+    let sg_n: usize = 64;
+    var bsrc = List[u32].with_capacity(sg_n);
+    for (i in 0..sg_n) { bsrc.push(if ((i % 3) == 0) 1 else 0); }
+    let dbsrc = try dev.upload[u32](bsrc[..]);
+    let dbcnt = try dev.zeros[u32](sg_n);
+    let dbpfx = try dev.zeros[u32](sg_n);
+    let k_sg = try dev.prepare("sg_ballot", compute.KernelConfig{ workgroup = [3]u32{ 64, 1, 1 } });
+    try k_sg.dispatch([_]vulkan.Slice{ dbsrc.slice(), dbcnt.slice(), dbpfx.slice() }[..], empty_p[..], sg_n as u32);
+    var hcnt = [64]u32{};
+    var hpfx = [64]u32{};
+    try dbcnt.download(mut hcnt[..]);
+    try dbpfx.download(mut hpfx[..]);
+    let sg_sz = caps.subgroup_min as usize;
+    var base: usize = 0;
+    while (base < sg_n) {
+        var total: u32 = 0;
+        for (j in 0..sg_sz) {
+            if (bsrc[base + j] == 1) {
+                assert(hpfx[base + j] == total);
+                total += 1;
+            }
+        }
+        for (j in 0..sg_sz) { assert(hcnt[base + j] == total); }
+        base += sg_sz;
+    }
+    io.print("  sg_ballot (count & prefix_count): PASS\n");
+
+    // 4. Helper kernel fn + private local array
+    let hn: usize = 128;
+    var hsrc = List[f32].with_capacity(hn);
+    for (i in 0..hn) { hsrc.push((i as f32) * 0.25 - 4.0); }
+    let dhsrc = try dev.upload[f32](hsrc[..]);
+    let dhdst = try dev.zeros[f32](hn);
+    let k_hlp = try dev.prepare("helper_and_arr", compute.KernelConfig{ workgroup = [3]u32{ 64, 1, 1 } });
+    try k_hlp.dispatch([_]vulkan.Slice{ dhsrc.slice(), dhdst.slice() }[..], empty_p[..], hn as u32);
+    var hhdst = [128]f32{};
+    try dhdst.download(mut hhdst[..]);
+    for (i in 0..hn) {
+        let want = (poly_eval(hsrc[i]) + poly_eval(hsrc[i] + 1.0)) * 0.5;
+        assert(math.abs(hhdst[i] - want) < 1e-4);
+    }
+    io.print("  helper_and_arr (OpFunctionCall + local [4]f32): PASS\n");
+
+    // 5. Batched Stockham FFT correctness (N=256, impulse -> all 1s)
+    let fn_n: usize = 256;
+    var fre = List[f32].with_capacity(fn_n);
+    var fim = List[f32].with_capacity(fn_n);
+    for (i in 0..fn_n) { fre.push(if (i == 0) 1.0 else 0.0); fim.push(0.0); }
+    let (tw_re, tw_im) = make_twiddles(fn_n);
+    let d_re0 = try dev.upload[f32](fre[..]);
+    let d_im0 = try dev.upload[f32](fim[..]);
+    let d_re1 = try dev.zeros[f32](fn_n);
+    let d_im1 = try dev.zeros[f32](fn_n);
+    let d_twr = try dev.upload[f32](tw_re[..]);
+    let d_twi = try dev.upload[f32](tw_im[..]);
+    let k_fft = try dev.prepare("stockham_f32", compute.KernelConfig{ workgroup = [3]u32{ 64, 1, 1 } });
+    var batch = vulkan.Batch.new();
+    var m: usize = 1;
+    var ping = true;
+    while (m < fn_n) {
+        let p = pack_u64_pair((fn_n / 2) as u64, m as u64);
+        if (ping) {
+            try batch.push_grid(k_fft, [_]vulkan.Slice{ d_re0.slice(), d_im0.slice(), d_re1.slice(), d_im1.slice(), d_twr.slice(), d_twi.slice() }[..], p[..], [3]u32{ (fn_n / 2) as u32, 1, 1 });
+        } else {
+            try batch.push_grid(k_fft, [_]vulkan.Slice{ d_re1.slice(), d_im1.slice(), d_re0.slice(), d_im0.slice(), d_twr.slice(), d_twi.slice() }[..], p[..], [3]u32{ (fn_n / 2) as u32, 1, 1 });
+        }
+        ping = !ping;
+        m *= 2;
+    }
+    try dev.submit(batch);
+    var out_re = [256]f32{};
+    var out_im = [256]f32{};
+    if (ping) {
+        try d_re0.download(mut out_re[..]);
+        try d_im0.download(mut out_im[..]);
+    } else {
+        try d_re1.download(mut out_re[..]);
+        try d_im1.download(mut out_im[..]);
+    }
+    for (i in 0..fn_n) {
+        assert(math.abs(out_re[i] - 1.0) < 1e-4);
+        assert(math.abs(out_im[i]) < 1e-4);
+    }
+    io.print("  stockham_f32 (8-stage vulkan.Batch FFT): PASS\n");
+
+    // 6. Tiled SGEMM correctness (64x64)
+    let gn: usize = 64;
+    var ga = List[f32].with_capacity(gn * gn);
+    var gb = List[f32].with_capacity(gn * gn);
+    for (r in 0..gn) {
+        for (c in 0..gn) {
+            ga.push((((r + c) % 7) as f32) * 0.25);
+            gb.push((((r * 3 + c) % 5) as f32) * 0.5);
+        }
+    }
+    let dga = try dev.upload[f32](ga[..]);
+    let dgb = try dev.upload[f32](gb[..]);
+    let dgc = try dev.zeros[f32](gn * gn);
+    let k_gemm = try dev.prepare("tiled_sgemm", compute.KernelConfig{ workgroup = [3]u32{ 16, 16, 1 } });
+    let p_gn = pack_u64(gn as u64);
+    try k_gemm.dispatch_groups([_]vulkan.Slice{ dga.slice(), dgb.slice(), dgc.slice() }[..], p_gn[..], (gn / 16) as u32, (gn / 16) as u32, 1);
+    var hgc = List[f32].with_capacity(gn * gn);
+    for (_ in 0..(gn * gn)) { hgc.push(0.0); }
+    try dgc.download(mut hgc[..]);
+    for (r in 0..gn) {
+        for (c in 0..gn) {
+            var want: f32 = 0.0;
+            for (k in 0..gn) { want += ga[r * gn + k] * gb[k * gn + c]; }
+            assert(math.abs(hgc[r * gn + c] - want) < 1e-2);
+        }
+    }
+    io.print("  tiled_sgemm (64x64 shared-mem 16x16 tiles): PASS\n");
+}
+
+fn bench_real_workloads(dev_idx: u32) void ! vulkan.DeviceError {
+    let vk_dev = try vulkan.Device.open_index(dev_idx);
+    io.print("\n=== Real Workload Benchmark on {} ===\n", vk_dev.name());
+
+    // --- A. 1M-point (2^20, 20-stage) Stockham FFT (block=128) ---
+    let fft_n: usize = 1024 * 1024;
+    let fft_reps: u32 = 10;
+    var fre = List[f32].with_capacity(fft_n);
+    var fim = List[f32].with_capacity(fft_n);
+    for (i in 0..fft_n) { fre.push(((i & 255) as f32) * 0.01); fim.push(0.0); }
+    let (tw_re, tw_im) = make_twiddles(fft_n);
+
+    let v_re0 = try vk_dev.upload[f32](fre[..]);
+    let v_im0 = try vk_dev.upload[f32](fim[..]);
+    let v_re1 = try vk_dev.zeros[f32](fft_n);
+    let v_im1 = try vk_dev.zeros[f32](fft_n);
+    let v_twr = try vk_dev.upload[f32](tw_re[..]);
+    let v_twi = try vk_dev.upload[f32](tw_im[..]);
+    let vk_fft = try vk_dev.prepare("stockham_f32", compute.KernelConfig{ workgroup = [3]u32{ 128, 1, 1 } });
+
+    var v_batch = vulkan.Batch.new();
+    for (_ in 0..fft_reps) {
+        var m: usize = 1;
+        var ping = true;
+        while (m < fft_n) {
+            let p = pack_u64_pair((fft_n / 2) as u64, m as u64);
+            if (ping) {
+                try v_batch.push_grid(vk_fft, [_]vulkan.Slice{ v_re0.slice(), v_im0.slice(), v_re1.slice(), v_im1.slice(), v_twr.slice(), v_twi.slice() }[..], p[..], [3]u32{ (fft_n / 2) as u32, 1, 1 });
+            } else {
+                try v_batch.push_grid(vk_fft, [_]vulkan.Slice{ v_re1.slice(), v_im1.slice(), v_re0.slice(), v_im0.slice(), v_twr.slice(), v_twi.slice() }[..], p[..], [3]u32{ (fft_n / 2) as u32, 1, 1 });
+            }
+            ping = !ping;
+            m *= 2;
+        }
+    }
+    try vk_dev.submit(v_batch); // warmup
+    let ft0 = time.now();
+    try vk_dev.submit(v_batch);
+    let vk_fft_ns = ft0.elapsed() as i64;
+    let fft_ms = (vk_fft_ns as f64) / (1e6 * (fft_reps as f64));
+    // 5 * N * log2(N) FLOPs per FFT
+    let fft_flops = 5.0 * (fft_n as f64) * 20.0 * (fft_reps as f64);
+    io.print("  Vulkan FFT-1M (20 stages, wg=128): {:.3} ms/FFT ({:.1} GFLOP/s)\n", fft_ms, fft_flops / (vk_fft_ns as f64));
+
+    if (ptx.available()) {
+        let sess = ptx.Session.open_device(dev_idx) catch return;
+        let p_re0 = sess.upload_static[f32](fre[..]) catch return;
+        let p_im0 = sess.upload_static[f32](fim[..]) catch return;
+        let p_re1 = sess.upload_static[f32](fim[..]) catch return;
+        let p_im1 = sess.upload_static[f32](fim[..]) catch return;
+        let p_twr = sess.upload_static[f32](tw_re[..]) catch return;
+        let p_twi = sess.upload_static[f32](tw_im[..]) catch return;
+        let bufs_a = [_]ptx.Transfer{ p_re0.bind(), p_im0.bind(), p_re1.bind(), p_im1.bind(), p_twr.bind(), p_twi.bind() };
+        let bufs_b = [_]ptx.Transfer{ p_re1.bind(), p_im1.bind(), p_re0.bind(), p_im0.bind(), p_twr.bind(), p_twi.bind() };
+        var stage_params = List[[16]u8].with_capacity(20);
+        var sm: usize = 1;
+        while (sm < fft_n) {
+            stage_params.push(pack_u64_pair((fft_n / 2) as u64, sm as u64));
+            sm *= 2;
+        }
+        var p_cmds = List[ptx.Launch].with_capacity((fft_reps as usize) * 20);
+        for (_ in 0..fft_reps) {
+            for (si in 0..20 as usize) {
+                if ((si & 1) == 0) {
+                    p_cmds.push(unsafe { ptx.prepare("stockham_f32", bufs_a[..], stage_params[si][..], [3]u32{ (fft_n / 2) as u32, 1, 1 }) });
+                } else {
+                    p_cmds.push(unsafe { ptx.prepare("stockham_f32", bufs_b[..], stage_params[si][..], [3]u32{ (fft_n / 2) as u32, 1, 1 }) });
+                }
+            }
+        }
+        unsafe { sess.submit(p_cmds[..]) catch return; } // warmup
+        let pft0 = time.now();
+        unsafe { sess.submit(p_cmds[..]) catch return; }
+        let ptx_fft_ns = pft0.elapsed() as i64;
+        io.print("  PTX    FFT-1M (20 stages, wg=128): {:.3} ms/FFT ({:.1} GFLOP/s)  [sm_{}]\n",
+            (ptx_fft_ns as f64) / (1e6 * (fft_reps as f64)), fft_flops / (ptx_fft_ns as f64), sess.compute_capability());
+    }
+
+    // --- B. 1024x1024 Shared-Memory Tiled SGEMM (16x16 workgroup = 256 threads) ---
+    let gn: usize = 1024;
+    let greps: u32 = 20;
+    var ga = List[f32].with_capacity(gn * gn);
+    var gb = List[f32].with_capacity(gn * gn);
+    for (i in 0..(gn * gn)) {
+        ga.push(((i & 63) as f32) * 0.01);
+        gb.push((((i * 7) & 63) as f32) * 0.01);
+    }
+    let v_ga = try vk_dev.upload[f32](ga[..]);
+    let v_gb = try vk_dev.upload[f32](gb[..]);
+    let v_gc = try vk_dev.zeros[f32](gn * gn);
+    let vk_gemm = try vk_dev.prepare("tiled_sgemm", compute.KernelConfig{ workgroup = [3]u32{ 16, 16, 1 } });
+    let p_gn = pack_u64(gn as u64);
+    let ng_xy = (gn / 16) as u32;
+    try vk_gemm.dispatch_groups_repeat([_]vulkan.Slice{ v_ga.slice(), v_gb.slice(), v_gc.slice() }[..], p_gn[..], ng_xy, ng_xy, 1, 3);
+    let gt0 = time.now();
+    try vk_gemm.dispatch_groups_repeat([_]vulkan.Slice{ v_ga.slice(), v_gb.slice(), v_gc.slice() }[..], p_gn[..], ng_xy, ng_xy, 1, greps);
+    let vk_gemm_ns = gt0.elapsed() as i64;
+    let gemm_flops = 2.0 * (gn as f64) * (gn as f64) * (gn as f64) * (greps as f64);
+    io.print("  Vulkan SGEMM 1024^3 (16x16 tile) : {:.3} ms/matmul ({:.2} TFLOP/s)\n",
+        (vk_gemm_ns as f64) / (1e6 * (greps as f64)), gemm_flops / ((vk_gemm_ns as f64) * 1000.0));
+
+    if (ptx.available()) {
+        let sess = ptx.Session.open_device(dev_idx) catch return;
+        let p_ga = sess.upload_static[f32](ga[..]) catch return;
+        let p_gb = sess.upload_static[f32](gb[..]) catch return;
+        let p_gc = sess.upload_static[f32](gb[..]) catch return;
+        let gbufs = [_]ptx.Transfer{ p_ga.bind(), p_gb.bind(), p_gc.bind() };
+        let gcfg = compute.KernelConfig{ workgroup = [3]u32{ 16, 16, 1 } };
+        for (_ in 0..3 as u32) {
+            unsafe { sess.launch_groups("tiled_sgemm", gbufs[..], p_gn[..], [3]u32{ ng_xy, ng_xy, 1 }, gcfg) catch return; }
+        }
+        let pgt0 = time.now();
+        for (_ in 0..greps) {
+            unsafe { sess.launch_groups("tiled_sgemm", gbufs[..], p_gn[..], [3]u32{ ng_xy, ng_xy, 1 }, gcfg) catch return; }
+        }
+        let ptx_gemm_ns = pgt0.elapsed() as i64;
+        io.print("  PTX    SGEMM 1024^3 (16x16 tile) : {:.3} ms/matmul ({:.2} TFLOP/s)  [sm_{}]\n",
+            (ptx_gemm_ns as f64) / (1e6 * (greps as f64)), gemm_flops / ((ptx_gemm_ns as f64) * 1000.0), sess.compute_capability());
+    }
+}
+
+pub fn main() void ! vulkan.DeviceError {
+    let gpu0 = try vulkan.Device.open_index(0);
+    try test_features("GPU0", gpu0);
+
+    let cpu = try vulkan.Device.open_cpu();
+    try test_features("CPU/llvmpipe", cpu);
+
+    try bench_real_workloads(0);
+
+    let gpu1 = try vulkan.Device.open_index(1);
+    try test_features("GPU1", gpu1);
+    try bench_real_workloads(1);
+}
