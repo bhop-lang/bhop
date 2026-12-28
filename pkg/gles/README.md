@@ -101,7 +101,8 @@ functions that can be called, and so tested, on the CPU.
 - A parameter that is a view of `f32x4` is a texture, `u_clouds` here, and is
   read by `gles.sample`, `sample_level`, `sample_grad` and `texel` if it has rank
   2. With rank 3 it is an array of layers for `sample_layer`,
-  `sample_layer_grad` and `texel_layer`, or a volume for `sample_volume`. A
+  `sample_layer_grad` and `texel_layer`, a volume for `sample_volume`, or a
+  texture of several samples a pixel for `texel_sample`, samples first. A
   `[rank 2]f32` is a depth texture that compares, for `sample_compare`. On the CPU
   a view has one level, is filtered linearly, and repeats.
 - `gles.change_x(v)` and `change_y(v)` are `dFdx` and `dFdy`; 0 on the CPU.

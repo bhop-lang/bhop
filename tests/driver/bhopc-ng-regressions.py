@@ -13,6 +13,8 @@ Covers:
     surrogate-pair JSON escapes, accented/CJK/combining marks, and CRLF.
   - `parallel` statements call the runtime thread pool.
   - kernels compiled to OpenGL ES shaders agree with the CPU.
+  - a constant whose value is not known at compile time is refused in another
+    file, not read as zero.
 """
 import argparse
 import json
@@ -839,6 +841,24 @@ def test_gles_kernels(compiler):
         assert proc.returncode == 0 and proc.stdout == "GLES kernels agree with the CPU\n", (proc.stdout, proc.stderr)
 
 
+def test_unevaluated_constant(compiler):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "values").mkdir()
+        (root / "values" / "values.bhop").write_text("pub const CHOSEN: f32 = if (1 < 2) 1.5 else 2.5;\n")
+        (root / "main.bhop").write_text(
+            'import "std/fmt";\nimport "std/io";\nimport "values";\n\n'
+            'pub fn main() {\n    io.print(fmt.str("{}\\n", values.CHOSEN));\n}\n'
+        )
+        exe = root / "main"
+        proc = subprocess.run(
+            [str(compiler), "build", "-o", str(exe), str(root)],
+            capture_output=True, text=True, timeout=60,
+        )
+        assert proc.returncode != 0 and not exe.exists(), (proc.returncode, proc.stdout, proc.stderr)
+        assert "main.bhop:6:30: error[unsupported-lowering]: this constant's initializer" in proc.stderr, proc.stderr
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", required=True)
@@ -856,6 +876,7 @@ def main():
     test_x64_packed_vectors(compiler)
     test_parallel_uses_thread_pool(compiler)
     test_gles_kernels(compiler)
+    test_unevaluated_constant(compiler)
     print("bhopc-ng-regressions: all passed")
 
 
