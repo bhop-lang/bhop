@@ -2,13 +2,12 @@
 
 Notes on hardcoded heuristic limits or benchmark-shaped patterns observed in `pkg/compiler/` during the x86-64 performance work, along with analysis-based replacements to consider.
 
-## 1. `pkg/compiler/regalloc.bhop`
+## 1. `pkg/compiler/regalloc.bhop` *(addressed)*
 
-- **Lines 1105–1128 (`if (arm64)` remat overrides)**:
-  - `if (f.slots[sr.slot as usize].size >= 4096)` (with `weights[r] >= 256`): disables `SlotAddr` rematerialization for large stack arrays. This is a proxy for "frame offset might exceed ARM64's 12-bit `ADD` immediate", not an actual frame-offset check.
-    - *Proper fix*: compute frame layout (or an upper bound on stack offset) and disable rematerialization only when the actual resolved `slot_off` cannot be encoded in a single `ADD`/`SUB` immediate (and when `weights[r]` justifies holding a register over 2-instruction `ADD` materialization).
-  - `if (blk_depth[bi] < 2 || blk.insts.len() < 4)` + `stores == 4` on a self-loop `.Ult`/`.Ule` latch: specifically targets 4x-unrolled byte-fill inner loops (e.g. `primes` / `subset-sum`) to keep a constant byte in a register.
-    - *Proper fix*: cost-model constant rematerialization per target — keep a constant in a register when `materialize_cost * use_weight` beats the spill cost of the displaced register (which naturally handles 4x-unrolled byte stores without matching `stores == 4` or `blk_depth >= 2`).
+- Replaced the two benchmark-shaped `if (arm64)` remat overrides with:
+  - Estimated `LirSlot` frame offsets (`off < 0 || off >= 4096`) instead of `slot.size >= 4096`.
+  - Loop-weighted register-only constant use cost (`non_imm_weight >= 1024`) instead of matching `stores == 4` on a self-loop `.Ult`/`.Ule` latch.
+  - Spill-to-remat fallback: if linear scan spills a promoted constant or slot address under high register pressure, it falls back to rematerialization instead of allocating a spill slot.
 
 ## 2. `pkg/compiler/lir_opt_vec.bhop`
 
@@ -22,11 +21,9 @@ Notes on hardcoded heuristic limits or benchmark-shaped patterns observed in `pk
   - Checks `f.codegen_limits.unroll != 4` and exact block instruction counts (`size == 6`, `size == 8`, `n == 2 || n == 3`).
   - *Proper fix*: match the dataflow DAG (induction variable + two affine loads + mul + add reduction) rather than exact block instruction counts.
 
-## 3. `pkg/compiler/lir_opt.bhop`
+## 3. `pkg/compiler/lir_opt.bhop` *(addressed)*
 
-- **Lines 157, 240, 352–358, 692 (`off >= -256 && off < 4096`, `imm < 4096`)**:
-  - Encodes ARM64's 12-bit unsigned / 9-bit signed immediate limits directly in target-independent LIR passes (`AddImmOvf`, `Load`/`Store` offset folding).
-  - *Proper fix*: parameterize by target immediate range (e.g. x86-64 supports full signed `i32` displacements and `imm32` ALU immediates) or fold unrestricted in LIR and legalize in each backend.
+- Parameterized load/store displacement bounds (`mem_off_min`, `mem_off_max`) and overflow-checked immediate bounds (`alu_imm_min`, `alu_imm_max`) via `LirPipelineOptions`, using `[-2147483648, 2147483647]` on x86-64 and ARM64's `[-256, 4095]` / `[0, 4095]` on ARM64/ARM32.
 
 ## 4. `pkg/compiler/lir_opt_cfg.bhop`
 
