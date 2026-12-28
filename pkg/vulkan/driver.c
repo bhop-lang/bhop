@@ -396,6 +396,8 @@ typedef struct {
     VkPhysicalDeviceMemoryProperties mem_props;
     char dev_name[256];
     uint32_t dev_type;
+    uint32_t vendor_id;
+    uint32_t subgroup_size;
     uint64_t min_sbo_align;
     int has_coop_mat;
     int has_f16;
@@ -497,6 +499,7 @@ typedef struct VkKern_s {
     uint32_t pc_size;
     uint32_t wg[3];
     uint32_t grid_dims;
+    uint32_t write_mask;
 } VkKern;
 
 static const BhopKernelEntry *find_kernel(const char *name, size_t len)
@@ -579,9 +582,16 @@ static int ensure_staging(VkDev *d, size_t bytes)
         d->stage_buf = 0; d->stage_mem = 0; d->stage_ptr = NULL; d->stage_cap = 0;
     }
     size_t cap = bytes < 4096 ? 4096 : bytes;
+    /* Prefer HOST_CACHED | HOST_COHERENT so CPU readbacks (e.g. 16 MB multi-GPU
+       pipeline activations) run at ~30 GB/s instead of ~150 MB/s uncached WC! */
     int rc = create_raw_buffer(d, cap, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                               VK_MEM_HOST_VISIBLE_BIT | VK_MEM_HOST_COHERENT_BIT | 0x00000008u /* HOST_CACHED */,
+                               &d->stage_buf, &d->stage_mem);
+    if (rc != VK_OK) {
+        rc = create_raw_buffer(d, cap, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                VK_MEM_HOST_VISIBLE_BIT | VK_MEM_HOST_COHERENT_BIT,
                                &d->stage_buf, &d->stage_mem);
+    }
     if (rc != VK_OK) return rc;
     if (d->MapMemory(d->dev, d->stage_mem, 0, VK_WHOLE_SIZE, 0, &d->stage_ptr) != 0) {
         d->DestroyBuffer(d->dev, d->stage_buf, NULL);
@@ -1033,13 +1043,15 @@ int bhop_vk_open(int mode, uint32_t ordinal, VkDev **out_dev, uint32_t info[8])
         return VK_ERR_MEMORY;
     }
 
+    uint32_t vend_id = 0, dev_id = 0;
+    memcpy(&vend_id, props2.props + 8, 4);
+    memcpy(&dev_id, props2.props + 12, 4);
+    d->vendor_id = vend_id;
+    d->subgroup_size = sg_props.subgroupSize;
     if (d->CreatePipelineCache) {
         void *init_data = NULL;
         size_t init_sz = 0;
 #ifndef _WIN32
-        uint32_t vend_id = 0, dev_id = 0;
-        memcpy(&vend_id, props2.props + 8, 4);
-        memcpy(&dev_id, props2.props + 12, 4);
         const char *home = getenv("HOME");
         if (home && home[0]) {
             char dir1[480], dir2[496];
@@ -1249,6 +1261,43 @@ int bhop_vk_prepare(VkDev *d, const uint8_t *name, size_t len, const uint32_t wg
     k->pc_size = (hdr_end + e->args_size + 3u) & ~3u;
     k->wg[0] = wg[0]; k->wg[1] = wg[1]; k->wg[2] = wg[2];
     k->grid_dims = e->grid_dims;
+    /* Infer writable binding bitmask from SPIR-V OpDecorate Binding(33) & NonWritable(24). */
+    k->write_mask = (k->num_buffers >= 32) ? 0xFFFFFFFFu : ((1u << k->num_buffers) - 1u);
+    {
+        const uint32_t *w = (const uint32_t *)e->source;
+        size_t nw = e->source_len / 4;
+        uint32_t bind_var[17];
+        uint32_t nonw_vars[64];
+        size_t n_nonw = 0;
+        memset(bind_var, 0, sizeof(bind_var));
+        size_t wi = 5;
+        while (wi < nw) {
+            uint32_t wc = w[wi] >> 16;
+            uint32_t op = w[wi] & 0xFFFFu;
+            if (wc == 0 || wi + wc > nw) break;
+            if (op == 71u /* OpDecorate */) {
+                if (wc >= 4 && w[wi + 2] == 33u /* Binding */) {
+                    uint32_t bnum = w[wi + 3];
+                    if (bnum >= 1 && bnum <= 16) bind_var[bnum] = w[wi + 1];
+                } else if (wc >= 3 && w[wi + 2] == 24u /* NonWritable */) {
+                    if (n_nonw < 64) nonw_vars[n_nonw++] = w[wi + 1];
+                }
+            } else if (op >= 19u && op <= 33u /* OpType* -> past decoration section */) {
+                break;
+            }
+            wi += wc;
+        }
+        for (uint32_t bnum = 1; bnum <= k->num_buffers && bnum <= 16; bnum++) {
+            uint32_t vid = bind_var[bnum];
+            if (!vid) continue;
+            for (size_t ni = 0; ni < n_nonw; ni++) {
+                if (nonw_vars[ni] == vid) {
+                    k->write_mask &= ~(1u << (bnum - 1u));
+                    break;
+                }
+            }
+        }
+    }
 
     VkShaderModuleCreateInfo smci;
     memset(&smci, 0, sizeof(smci));
@@ -1295,12 +1344,17 @@ int bhop_vk_prepare(VkDev *d, const uint8_t *name, size_t len, const uint32_t wg
         return VK_ERR_COMPILE;
     }
 
-    VkSpecializationMapEntry spec_entries[3] = {
+    uint32_t spec_data[4] = {
+        k->wg[0], k->wg[1], k->wg[2],
+        (d->vendor_id == 0x10DEu && d->subgroup_size == 32u && d->has_coop_mat) ? 1u : 0u
+    };
+    VkSpecializationMapEntry spec_entries[4] = {
         { 0, 0, 4 },
         { 1, 4, 4 },
-        { 2, 8, 4 }
+        { 2, 8, 4 },
+        { 3, 12, 4 }
     };
-    VkSpecializationInfo spec_info = { 3, spec_entries, 12, k->wg };
+    VkSpecializationInfo spec_info = { 4, spec_entries, 16, spec_data };
 
     VkComputePipelineCreateInfo cpci;
     memset(&cpci, 0, sizeof(cpci));
@@ -1735,8 +1789,36 @@ uint64_t bhop_vk_device_memory(uint32_t ordinal)
 
 uint32_t bhop_vk_device_sm_count(uint32_t ordinal)
 {
-    (void)ordinal;
-    return 64;
+    void *lib = vk_dlopen();
+    if (!lib) return 0;
+    VkInstance inst = NULL;
+    void (*destroy)(VkInstance, const void *) = NULL;
+    void (*get_props)(VkPhysicalDevice, void *) = NULL;
+    void (*get_mem)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *) = NULL;
+    VkPhysicalDevice devs[32]; uint32_t n = 0;
+    if (vk_enum_gpu_list(lib, &inst, &destroy, devs, &n, &get_props, &get_mem) != 0 || ordinal >= n) {
+        if (inst && destroy) destroy(inst, NULL);
+        vk_dlclose(lib); return 0;
+    }
+    void *(*gipa)(VkInstance, const char *) = (void *(*)(VkInstance, const char *))vk_dlsym(lib, "vkGetInstanceProcAddr");
+    void (*get_props2)(VkPhysicalDevice, void *) =
+        gipa ? (void (*)(VkPhysicalDevice, void *))gipa(inst, "vkGetPhysicalDeviceProperties2") : NULL;
+    uint32_t sm_count = 0;
+    if (get_props2) {
+        /* VK_NV_shader_sm_builtins: VkPhysicalDeviceShaderSMBuiltinsPropertiesNV (sType = 1000154001) */
+        struct { int32_t sType; void *pNext; uint32_t shaderSMCount; uint32_t shaderWarpsPerSM; } nv_sm;
+        memset(&nv_sm, 0, sizeof(nv_sm));
+        nv_sm.sType = 1000154001;
+        VkPhysicalDeviceProperties2 p2;
+        memset(&p2, 0, sizeof(p2));
+        p2.sType = VK_STYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &nv_sm;
+        get_props2(devs[ordinal], &p2);
+        sm_count = nv_sm.shaderSMCount;
+    }
+    destroy(inst, NULL);
+    vk_dlclose(lib);
+    return sm_count;
 }
 
 int32_t bhop_vk_session_open_device(uint32_t ordinal, VkDev **out_dev)
@@ -2104,13 +2186,63 @@ int32_t bhop_vk_submit(VkDev *d, const VkLaunch *launches, size_t count)
 
     VkPipeline cur_pipe = 0;
     uint64_t align_mask = d->min_sbo_align - 1;
+    typedef struct { VkBuffer buf; uint64_t lo; uint64_t hi; } VkBufSpan;
+    VkBufSpan dirty_spans[64];
+    VkBufSpan read_spans[64];
+    size_t n_dirty = 0, n_read = 0;
     bind_idx = 0;
     for (size_t j = 0; j < count; j++) {
         const VkLaunch *l = &launches[j];
         VkKern *k = kerns[j];
-        if (j > 0) {
+
+        /* Sound RAW + WAW + WAR hazard detection: emit vkCmdPipelineBarrier only when
+           dispatch j overlaps a buffer range written (or read, for WAR) since last barrier. */
+        VkBufSpan cur_spans[16];
+        int need_bar = 0;
+        for (uint32_t i = 0; i < k->num_buffers; i++) {
+            const VkTransfer *t = &l->buf[i];
+            VkBuffer vbuf = d->dummy_buf;
+            uint64_t boff = 0, blen = t->len;
+            if (blen > 0) {
+                if (t->region) { vbuf = d->regions[t->region].buf; boff = t->offset; }
+                else if (t->workspace) { vbuf = d->slots[2 * t->workspace - 1].buf; boff = t->offset; }
+                else { vbuf = d->slots[2 * (bind_idx + i + 1)].buf; boff = 0; }
+            }
+            cur_spans[i].buf = vbuf;
+            cur_spans[i].lo = boff;
+            cur_spans[i].hi = boff + (blen > 0 ? blen : 4u);
+            if (blen == 0) continue;
+            int is_wr = (int)((k->write_mask >> i) & 1u);
+            for (size_t di = 0; di < n_dirty && !need_bar; di++) {
+                if (dirty_spans[di].buf == vbuf && cur_spans[i].lo < dirty_spans[di].hi && dirty_spans[di].lo < cur_spans[i].hi) {
+                    need_bar = 1;
+                }
+            }
+            if (is_wr && !need_bar) {
+                for (size_t ri = 0; ri < n_read; ri++) {
+                    if (read_spans[ri].buf == vbuf && cur_spans[i].lo < read_spans[ri].hi && read_spans[ri].lo < cur_spans[i].hi) {
+                        need_bar = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if (n_dirty + k->num_buffers > 64 || n_read + k->num_buffers > 64) {
+            if (j > 0) need_bar = 1;
+        }
+        if (need_bar) {
             d->CmdPipelineBarrier(d->cmd, VK_PIPELINE_STAGE_COMPUTE_BIT, VK_PIPELINE_STAGE_COMPUTE_BIT,
                                   0, 1, &cbar, 0, NULL, 0, NULL);
+            n_dirty = 0;
+            n_read = 0;
+        }
+        for (uint32_t i = 0; i < k->num_buffers; i++) {
+            if (l->buf[i].len == 0) continue;
+            if ((k->write_mask >> i) & 1u) {
+                if (n_dirty < 64) dirty_spans[n_dirty++] = cur_spans[i];
+            } else {
+                if (n_read < 64) read_spans[n_read++] = cur_spans[i];
+            }
         }
         VkDescriptorSet dset = 0;
         VkDescriptorSetAllocateInfo dsai; memset(&dsai, 0, sizeof(dsai));
