@@ -58,6 +58,7 @@ struct WasmFn {
     local_types: List[u8];  // locals after the parameters
     nparams: u32;
     tmp: [3]u32;            // i64 scratch locals
+    vtmps: List[u32] = List[u32].new(); // v128 scratch locals
     slot_off: List[u64];
     scratch_off: u64;
     frame: u64;
@@ -1239,6 +1240,187 @@ fn WasmFn.mask_to_bools(mut self) {
     self.w.simd(WV_AND);
 }
 
+// ---- Reductions ----
+
+fn WasmFn.lget(mut self, l: u32) { self.w.op_u(W_LOCAL_GET, l as u64); }
+fn WasmFn.lset(mut self, l: u32) { self.w.op_u(W_LOCAL_SET, l as u64); }
+
+/// Add to an i64 local.
+fn WasmFn.bump(mut self, l: u32, by: i64) { self.lget(l); self.w.const64(by); self.w.op(W_I64_ADD); self.lset(l); }
+
+/// Count `n` down and go round the innermost loop again while it is not zero.
+fn WasmFn.loop_down(mut self, n: u32) {
+    self.lget(n);
+    self.w.const64(1);
+    self.w.op(W_I64_SUB);
+    self.w.op_u(W_LOCAL_TEE, n as u64);
+    self.w.op(0x50); // i64.eqz
+    self.w.op(0x45); // i32.eqz
+    self.w.op_u(W_BR_IF, 0);
+    self.w.op(W_END);
+}
+
+/// Pop a vector of lanes of `8 << size` bits and fold it into the local `acc`.
+fn WasmFn.fold_into(mut self, acc: u32, name: str, size: u32, signed: bool) {
+    let tmp = self.vtmp(3);
+    let minimum = name == "__bhop_simd_fold_min";
+    if (!minimum && name != "__bhop_simd_fold_max") {
+        self.lget(acc);
+        self.w.simd(match (name) {
+            "__bhop_simd_fold_and" => WV_AND, "__bhop_simd_fold_or" => WV_OR, "__bhop_simd_fold_xor" => WV_XOR,
+            _ => ([4]u32{ WV_I8X16_ADD, WV_I16X8_ADD, WV_I32X4_ADD, WV_I64X2_ADD })[size as usize],
+        });
+    } else if (size < 3) {
+        self.lget(acc);
+        let first = ([3]u32{ WV_I8X16_MIN_S, WV_I16X8_MIN_S, WV_I32X4_MIN_S })[size as usize]; // min_s, min_u, max_s, max_u
+        self.w.simd(first + (if (minimum) 0 else 2) + (if (signed) 0 else 1));
+    } else {
+        // Only signed comparisons of 64-bit lanes exist; flipping the top bits makes them unsigned.
+        self.lset(tmp);
+        self.lget(acc);
+        self.lget(tmp);
+        for (v in [2]u32{ acc, tmp }) {
+            self.lget(v);
+            if (!signed) { self.w.const64(i64.MIN); self.w.simd(WV_I64X2_SPLAT); self.w.simd(WV_XOR); }
+        }
+        self.w.simd(if (minimum) WV_I64X2_LT_S else WV_I64X2_GT_S);
+        self.w.simd(WV_BITSELECT);
+    }
+    self.lset(acc);
+}
+
+/// Fold the lanes of `acc` into one and set `dst` to it.
+fn WasmFn.fold_lanes(mut self, dst: u32, acc: u32, name: str, size: u32, signed: bool) {
+    var bytes: u32 = 8;
+    while (bytes >= (1 as u32) << size) {
+        self.lget(acc);
+        self.lget(acc);
+        self.w.simd(WV_I8X16_SHUFFLE);
+        for (i in 0..(16 as u32)) { self.w.op(((i + bytes) & 15) as u8); }
+        self.fold_into(acc, name, size, signed);
+        bytes >>= 1;
+    }
+    self.lget(acc);
+    self.w.simd(match (size) {
+        0 => if (signed) WV_I8X16_EXTRACT_S else WV_I8X16_EXTRACT_S + 1,
+        1 => if (signed) WV_I16X8_EXTRACT_S else WV_I16X8_EXTRACT_S + 1,
+        2 => WV_I32X4_EXTRACT,
+        _ => WV_I64X2_EXTRACT,
+    });
+    self.w.op(0);
+    if (size < 3) { self.w.op(if (signed) W_I64_EXTEND_I32_S else W_I64_EXTEND_I32_U); }
+    self.set(dst);
+}
+
+/// Pop a vector and push the sums of its neighbouring lanes, in lanes of twice the width.
+fn WasmFn.widen_pairs(mut self, size: u32, signed: bool) {
+    let u: u32 = if (signed) 0 else 1;
+    if (size < 2) { self.w.simd((if (size == 0) WV_I16X8_EXTADD_S else WV_I32X4_EXTADD_S) + u); return; }
+    let tmp = self.vtmp(3);
+    self.w.op_u(W_LOCAL_TEE, tmp as u64);
+    self.w.simd(WV_I64X2_EXTEND_LOW_S + 2 * u);
+    self.lget(tmp);
+    self.w.simd(WV_I64X2_EXTEND_LOW_S + 1 + 2 * u);
+    self.w.simd(WV_I64X2_ADD);
+}
+
+/// Sums, folds and dot products of `count` (at least 1) chunks of 64 bytes:
+/// (pointer, count) or (pointer, count, other pointer).
+fn WasmFn.reduce_chunks(mut self, inst: LirInst, name: str, a: []u32) {
+    let size = (inst.width as u8) as u32;
+    let signed = inst.signed_load;
+    let dot = a.len() == 3;
+    let fold = name.starts_with("__bhop_simd_fold_");
+    let bytes_dot = name == "__bhop_simd_dot_u8_u32";
+    // The lanes to add up. Bytes have no product of their own size; the caller drops the bits above.
+    let dest: u32 = if (fold) size
+        else if (bytes_dot) 2
+        else if (dot) (if (name == "__bhop_simd_dot_wide" || size == 0) size + 1 else size)
+        else match (name) { "__bhop_simd_sum_64bytes_64" => 3, "__bhop_simd_sum_64bytes_32" => 2, "__bhop_simd_sum_64bytes_16" => 1, _ => 0 };
+    let (p, n, q) = (self.tmp[0], self.tmp[1], self.tmp[2]);
+    self.get(a[0]); self.lset(p);
+    self.get(a[1]); self.lset(n);
+    if (dot) { self.get(a[2]); self.lset(q); }
+    let acc = self.vtmp(0);
+    if (fold) {
+        // No identity is needed: folding the first vector again changes nothing, except for xor.
+        if (name == "__bhop_simd_fold_xor") { self.zero_vector(); }
+        else { self.lget(p); self.w.simd_mem(WV_LOAD, 0); }
+    } else { self.zero_vector(); }
+    self.lset(acc);
+    self.w.op_u(W_LOOP, WT_VOID as u64);
+    for (k in 0..(4 as u64)) {
+        if (!dot) {
+            self.lget(p);
+            self.w.simd_mem(WV_LOAD, k * 16);
+            for (s in size..dest) { self.widen_pairs(s, signed); }
+            self.fold_into(acc, name, dest, signed);
+            continue;
+        }
+        let (x, y) = (self.vtmp(1), self.vtmp(2));
+        self.lget(p); self.w.simd_mem(WV_LOAD, k * 16); self.lset(x);
+        self.lget(q); self.w.simd_mem(WV_LOAD, k * 16); self.lset(y);
+        if (dest == size) {
+            self.lget(x); self.lget(y);
+            self.w.simd(match (size) { 1 => WV_I16X8_MUL, 2 => WV_I32X4_MUL, _ => WV_I64X2_MUL });
+            self.fold_into(acc, name, dest, signed);
+            continue;
+        }
+        let low = ([3]u32{ WV_I16X8_EXTMUL_LOW_S, WV_I32X4_EXTMUL_LOW_S, WV_I64X2_EXTMUL_LOW_S })[size as usize] + (if (signed) 0 else 2);
+        for (half in 0..(2 as u32)) {
+            self.lget(x); self.lget(y);
+            self.w.simd(low + half);
+            for (s in (size + 1)..dest) { self.widen_pairs(s, signed); }
+            self.fold_into(acc, name, dest, signed);
+        }
+    }
+    self.bump(p, 64);
+    if (dot) { self.bump(q, 64); }
+    self.loop_down(n);
+    self.fold_lanes(inst.dst, acc, name, dest, signed); // signed bytes can have a negative checked sum
+}
+
+/// best = min(best, a[k] + b[k] * factor + c[k * stride]) for 4n values of k:
+/// (a, b, c, stride, factor, n, best), with n at least 1.
+fn WasmFn.min_3load(mut self, inst: LirInst, a: []u32) {
+    let (acc, column) = (self.vtmp(0), self.vtmp(1));
+    let n = self.new_local(WT_I64);
+    for (i in 0..(3 as usize)) { self.get(a[i]); self.lset(self.tmp[i]); }
+    self.get(a[5]); self.lset(n);
+    self.get32(a[6]); self.w.simd(WV_I32X4_SPLAT); self.lset(acc);
+    self.w.op_u(W_LOOP, WT_VOID as u64);
+    for (lane in 0..(4 as u8)) {
+        self.lget(self.tmp[2]);
+        self.lget(column);
+        self.w.simd_mem(WV_LOAD32_LANE, 0);
+        self.w.op(lane);
+        self.lset(column);
+        self.lget(self.tmp[2]); self.get(a[3]); self.w.op(W_I64_ADD); self.lset(self.tmp[2]);
+    }
+    self.lget(self.tmp[0]); self.w.simd_mem(WV_LOAD, 0);
+    self.lget(self.tmp[1]); self.w.simd_mem(WV_LOAD, 0);
+    self.get32(a[4]); self.w.simd(WV_I32X4_SPLAT);
+    self.w.simd(WV_I32X4_MUL);
+    self.w.simd(WV_I32X4_ADD);
+    self.lget(column); self.w.simd(WV_I32X4_ADD);
+    self.fold_into(acc, "__bhop_simd_fold_min", 2, true);
+    self.bump(self.tmp[0], 16);
+    self.bump(self.tmp[1], 16);
+    self.loop_down(n);
+    self.fold_lanes(inst.dst, acc, "__bhop_simd_fold_min", 2, true);
+}
+
+fn WasmFn.zero_vector(mut self) {
+    self.w.simd(12); // v128.const
+    for (_ in 0..16) { self.w.op(0); }
+}
+
+/// The i-th vector local for use within one instruction, made when first asked for.
+fn WasmFn.vtmp(mut self, i: usize) u32 {
+    while (self.vtmps.len() <= i) { let l = self.new_local(WT_V128); self.vtmps.push(l); }
+    return self.vtmps[i];
+}
+
 fn WasmFn.simd_intrinsic(mut self, lk: mut WasmLinker, inst: LirInst, name: str, a: []u32) bool {
     // Two-operand forms on 16 bytes, or on 32 bytes as two halves.
     let wide = name.starts_with("__bhop_simd_u8x32") || name.starts_with("__bhop_simd_b32");
@@ -1349,7 +1531,12 @@ fn WasmFn.simd_intrinsic(mut self, lk: mut WasmLinker, inst: LirInst, name: str,
             self.set_bool(inst.dst);
             return true;
         }
+        "__bhop_simd_i32x4_min_3load_loop" => { self.min_3load(inst, a); return true; }
         _ => {}
+    }
+    if (name.starts_with("__bhop_simd_sum_64bytes_") || name.starts_with("__bhop_simd_fold_") || name.starts_with("__bhop_simd_dot")) {
+        self.reduce_chunks(inst, name, a);
+        return true;
     }
     if (name.starts_with("__bhop_simd_fp_") && name.ends_with("_f16")) {
         // Baseline wasm has no half-precision lanes: compute each in f64.
