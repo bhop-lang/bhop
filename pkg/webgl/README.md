@@ -59,6 +59,14 @@ in GLSL ES 3.00, so a few things differ:
 The parameters that are the same for a whole drawing are set by name:
 `program.set_f32("turn", 0.5)`. A name that the shaders do not use is ignored.
 
+## Speed
+
+- Draw many small shapes in one call. `program.draw(.Triangles, n)` with the
+  shape worked out from the vertex number is much faster than one instance per
+  shape when a shape has only a few corners, above all without a GPU.
+- Without a GPU the browser draws on the CPU, and the vertex shader costs the
+  most. A program can watch the time between frames and draw less.
+
 ## Frames
 
 `next_frame` waits until the browser wants a picture. Other tasks run meanwhile,
