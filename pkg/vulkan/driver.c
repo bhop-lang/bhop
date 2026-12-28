@@ -92,7 +92,9 @@ enum {
     VK_STYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES = 1000082000,
     VK_STYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES = 1000083000,
     VK_STYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES = 1000094000,
+    VK_STYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES = 1000177000,
     VK_STYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES = 1000211000,
+    VK_STYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES = 1000221000,
     VK_STYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR = 1000506000
 };
 
@@ -329,9 +331,35 @@ typedef struct {
 
 typedef struct {
     int32_t sType; void *pNext;
+    VkBool32 storageBuffer8BitAccess;
+    VkBool32 uniformAndStorageBuffer8BitAccess;
+    VkBool32 storagePushConstant8;
+} VkPhysicalDevice8BitStorageFeatures;
+
+typedef struct {
+    int32_t sType; void *pNext;
+    VkBool32 scalarBlockLayout;
+} VkPhysicalDeviceScalarBlockLayoutFeatures;
+
+typedef struct {
+    int32_t sType; void *pNext;
     VkBool32 cooperativeMatrix;
     VkBool32 cooperativeMatrixRobustBufferAccess;
 } VkPhysicalDeviceCooperativeMatrixFeaturesKHR;
+
+typedef struct VkSlot {
+    VkBuffer buf;
+    VkDeviceMemory mem;
+    size_t capacity;
+} VkSlot;
+
+typedef struct VkKernCacheEntry {
+    char *name;
+    size_t name_len;
+    uint32_t wg[3];
+    struct VkKern_s *k;
+    struct VkKernCacheEntry *next;
+} VkKernCacheEntry;
 
 typedef struct {
     void *lib;
@@ -343,11 +371,22 @@ typedef struct {
     VkCommandPool cmd_pool;
     VkCommandBuffer cmd;
     VkDescriptorPool desc_pool;
+    VkDescriptorPool desc_pool_submit;
     VkPhysicalDeviceMemoryProperties mem_props;
     char dev_name[256];
     uint32_t dev_type;
+    uint64_t min_sbo_align;
     int has_coop_mat;
     int has_f16;
+
+    /* Session regions (StaticBuffer / DeviceBuffer) and workspace / host scratch slots. */
+    VkSlot *regions;
+    size_t region_cap;
+    VkSlot *slots;
+    size_t slot_cap;
+    VkKernCacheEntry *kcache;
+    VkBuffer dummy_buf;
+    VkDeviceMemory dummy_mem;
 
     /* Persistent 4-byte host-visible status buffer for trap reporting. */
     VkBuffer status_buf;
@@ -394,6 +433,7 @@ typedef struct {
     void (*DestroyPipeline)(VkDevice, VkPipeline, const void *);
     VkResult (*CreateDescriptorPool)(VkDevice, const VkDescriptorPoolCreateInfo *, const void *, VkDescriptorPool *);
     void (*DestroyDescriptorPool)(VkDevice, VkDescriptorPool, const void *);
+    VkResult (*ResetDescriptorPool)(VkDevice, VkDescriptorPool, VkFlags);
     VkResult (*AllocateDescriptorSets)(VkDevice, const VkDescriptorSetAllocateInfo *, VkDescriptorSet *);
     VkResult (*FreeDescriptorSets)(VkDevice, VkDescriptorPool, uint32_t, const VkDescriptorSet *);
     void (*UpdateDescriptorSets)(VkDevice, uint32_t, const VkWriteDescriptorSet *, uint32_t, const void *);
@@ -408,6 +448,7 @@ typedef struct {
     void (*CmdPushConstants)(VkCommandBuffer, VkPipelineLayout, VkFlags, uint32_t, uint32_t, const void *);
     void (*CmdDispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
     void (*CmdCopyBuffer)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy *);
+    void (*CmdFillBuffer)(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, uint32_t);
     void (*CmdPipelineBarrier)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const VkMemoryBarrier *, uint32_t, const void *, uint32_t, const void *);
 } VkDev;
 
@@ -421,7 +462,7 @@ typedef struct {
     void *mapped;
 } VkBuf;
 
-typedef struct {
+typedef struct VkKern_s {
     VkDev *dev;
     VkDescriptorSetLayout dsl;
     VkPipelineLayout layout;
@@ -562,10 +603,32 @@ static int dev_score(uint32_t dev_type, const char *name)
     }
 }
 
+void bhop_vk_release(VkKern *k);
+
 void bhop_vk_close(VkDev *d)
 {
     if (!d) return;
     if (d->dev) {
+        VkKernCacheEntry *kc = d->kcache;
+        while (kc) {
+            VkKernCacheEntry *nx = kc->next;
+            if (kc->k) bhop_vk_release(kc->k);
+            free(kc->name);
+            free(kc);
+            kc = nx;
+        }
+        for (size_t i = 0; i < d->region_cap; i++) {
+            if (d->regions[i].buf) d->DestroyBuffer(d->dev, d->regions[i].buf, NULL);
+            if (d->regions[i].mem) d->FreeMemory(d->dev, d->regions[i].mem, NULL);
+        }
+        free(d->regions);
+        for (size_t i = 0; i < d->slot_cap; i++) {
+            if (d->slots[i].buf) d->DestroyBuffer(d->dev, d->slots[i].buf, NULL);
+            if (d->slots[i].mem) d->FreeMemory(d->dev, d->slots[i].mem, NULL);
+        }
+        free(d->slots);
+        if (d->dummy_buf) d->DestroyBuffer(d->dev, d->dummy_buf, NULL);
+        if (d->dummy_mem) d->FreeMemory(d->dev, d->dummy_mem, NULL);
         if (d->stage_buf) {
             if (d->stage_ptr) d->UnmapMemory(d->dev, d->stage_mem);
             d->DestroyBuffer(d->dev, d->stage_buf, NULL);
@@ -576,6 +639,7 @@ void bhop_vk_close(VkDev *d)
             d->DestroyBuffer(d->dev, d->status_buf, NULL);
             d->FreeMemory(d->dev, d->status_mem, NULL);
         }
+        if (d->desc_pool_submit) d->DestroyDescriptorPool(d->dev, d->desc_pool_submit, NULL);
         if (d->desc_pool) d->DestroyDescriptorPool(d->dev, d->desc_pool, NULL);
         if (d->cmd_pool) d->DestroyCommandPool(d->dev, d->cmd_pool, NULL);
         d->DestroyDevice(d->dev, NULL);
@@ -652,6 +716,7 @@ int bhop_vk_open(int mode, uint32_t ordinal, VkDev **out_dev, uint32_t info[8])
     LOAD_I(DestroyPipeline, "vkDestroyPipeline");
     LOAD_I(CreateDescriptorPool, "vkCreateDescriptorPool");
     LOAD_I(DestroyDescriptorPool, "vkDestroyDescriptorPool");
+    LOAD_I(ResetDescriptorPool, "vkResetDescriptorPool");
     LOAD_I(AllocateDescriptorSets, "vkAllocateDescriptorSets");
     LOAD_I(FreeDescriptorSets, "vkFreeDescriptorSets");
     LOAD_I(UpdateDescriptorSets, "vkUpdateDescriptorSets");
@@ -666,6 +731,7 @@ int bhop_vk_open(int mode, uint32_t ordinal, VkDev **out_dev, uint32_t info[8])
     LOAD_I(CmdPushConstants, "vkCmdPushConstants");
     LOAD_I(CmdDispatch, "vkCmdDispatch");
     LOAD_I(CmdCopyBuffer, "vkCmdCopyBuffer");
+    LOAD_I(CmdFillBuffer, "vkCmdFillBuffer");
     LOAD_I(CmdPipelineBarrier, "vkCmdPipelineBarrier");
 #undef LOAD_I
 
@@ -741,35 +807,41 @@ int bhop_vk_open(int mode, uint32_t ordinal, VkDev **out_dev, uint32_t info[8])
     if (qfam < 0) { bhop_vk_close(d); return VK_ERR_UNAVAILABLE; }
     d->qfam = (uint32_t)qfam;
 
-    /* Enable shaderInt64 (and shaderFloat64 if supported). */
+    /* Enable shaderInt64, shaderInt16, and shaderFloat64 if supported. */
     uint8_t avail_feats[220];
     uint8_t enable_feats[220];
     memset(avail_feats, 0, sizeof(avail_feats));
     memset(enable_feats, 0, sizeof(enable_feats));
     d->GetPhysicalDeviceFeatures(d->phys, avail_feats);
-    uint32_t has_i64 = 0, has_f64 = 0;
-    memcpy(&has_i64, avail_feats + 160, 4);
+    uint32_t has_i64 = 0, has_f64 = 0, has_i16 = 0;
     memcpy(&has_f64, avail_feats + 156, 4);
-    if (has_i64) memcpy(enable_feats + 160, &has_i64, 4);
+    memcpy(&has_i64, avail_feats + 160, 4);
+    memcpy(&has_i16, avail_feats + 164, 4);
     if (has_f64) memcpy(enable_feats + 156, &has_f64, 4);
+    if (has_i64) memcpy(enable_feats + 160, &has_i64, 4);
+    if (has_i16) memcpy(enable_feats + 164, &has_i16, 4);
+    memcpy(&d->min_sbo_align, props_raw + 624, 8);
+    if (d->min_sbo_align < 16) d->min_sbo_align = 16;
 
-    /* Query device extensions for optional f16 / cooperative matrix support. */
-    int has_ext_16bit = 0, has_ext_f16i8 = 0, has_ext_vmm = 0, has_ext_coop = 0;
+    /* Query device extensions for optional f16 / i8 / scalar layout / cooperative matrix support. */
+    int has_ext_16bit = 0, has_ext_8bit = 0, has_ext_f16i8 = 0, has_ext_vmm = 0, has_ext_coop = 0, has_ext_scalar = 0;
     uint32_t ext_cnt = 0;
     if (d->EnumerateDeviceExtensionProperties(d->phys, NULL, &ext_cnt, NULL) == 0 && ext_cnt > 0) {
         VkExtensionProperties *exts = (VkExtensionProperties *)malloc(ext_cnt * sizeof(VkExtensionProperties));
         if (exts && d->EnumerateDeviceExtensionProperties(d->phys, NULL, &ext_cnt, exts) == 0) {
             for (uint32_t i = 0; i < ext_cnt; i++) {
                 if (strcmp(exts[i].extensionName, "VK_KHR_16bit_storage") == 0) has_ext_16bit = 1;
+                else if (strcmp(exts[i].extensionName, "VK_KHR_8bit_storage") == 0) has_ext_8bit = 1;
                 else if (strcmp(exts[i].extensionName, "VK_KHR_shader_float16_int8") == 0) has_ext_f16i8 = 1;
                 else if (strcmp(exts[i].extensionName, "VK_KHR_vulkan_memory_model") == 0) has_ext_vmm = 1;
                 else if (strcmp(exts[i].extensionName, "VK_KHR_cooperative_matrix") == 0) has_ext_coop = 1;
+                else if (strcmp(exts[i].extensionName, "VK_EXT_scalar_block_layout") == 0) has_ext_scalar = 1;
             }
         }
         free(exts);
     }
 
-    const char *en_exts[4];
+    const char *en_exts[8];
     uint32_t en_ext_cnt = 0;
     void *pnext = NULL;
 
@@ -778,10 +850,21 @@ int bhop_vk_open(int mode, uint32_t ordinal, VkDev **out_dev, uint32_t info[8])
     f16_store.sType = VK_STYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
     f16_store.storageBuffer16BitAccess = 1;
 
+    VkPhysicalDevice8BitStorageFeatures f8_store;
+    memset(&f8_store, 0, sizeof(f8_store));
+    f8_store.sType = VK_STYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
+    f8_store.storageBuffer8BitAccess = 1;
+
     VkPhysicalDeviceShaderFloat16Int8Features f16_arith;
     memset(&f16_arith, 0, sizeof(f16_arith));
     f16_arith.sType = VK_STYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
     f16_arith.shaderFloat16 = 1;
+    f16_arith.shaderInt8 = 1;
+
+    VkPhysicalDeviceScalarBlockLayoutFeatures scalar_feat;
+    memset(&scalar_feat, 0, sizeof(scalar_feat));
+    scalar_feat.sType = VK_STYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES;
+    scalar_feat.scalarBlockLayout = 1;
 
     VkPhysicalDeviceVulkanMemoryModelFeatures vmm_feat;
     memset(&vmm_feat, 0, sizeof(vmm_feat));
@@ -800,6 +883,14 @@ int bhop_vk_open(int mode, uint32_t ordinal, VkDev **out_dev, uint32_t info[8])
         f16_store.pNext = pnext; pnext = &f16_store;
         f16_arith.pNext = pnext; pnext = &f16_arith;
         d->has_f16 = 1;
+    }
+    if (has_ext_8bit) {
+        en_exts[en_ext_cnt++] = "VK_KHR_8bit_storage";
+        f8_store.pNext = pnext; pnext = &f8_store;
+    }
+    if (has_ext_scalar) {
+        en_exts[en_ext_cnt++] = "VK_EXT_scalar_block_layout";
+        scalar_feat.pNext = pnext; pnext = &scalar_feat;
     }
     if (has_ext_vmm) {
         en_exts[en_ext_cnt++] = "VK_KHR_vulkan_memory_model";
@@ -857,15 +948,33 @@ int bhop_vk_open(int mode, uint32_t ordinal, VkDev **out_dev, uint32_t info[8])
         return VK_ERR_MEMORY;
     }
 
-    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048 };
+    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192 };
     VkDescriptorPoolCreateInfo dpci;
     memset(&dpci, 0, sizeof(dpci));
     dpci.sType = VK_STYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dpci.flags = VK_DESC_POOL_FREE_SET_BIT;
-    dpci.maxSets = 256;
+    dpci.maxSets = 1024;
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = &dps;
     if (d->CreateDescriptorPool(d->dev, &dpci, NULL, &d->desc_pool) != 0) {
+        bhop_vk_close(d);
+        return VK_ERR_MEMORY;
+    }
+
+    VkDescriptorPoolSize dps_sub = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 65536 };
+    VkDescriptorPoolCreateInfo dpci_sub;
+    memset(&dpci_sub, 0, sizeof(dpci_sub));
+    dpci_sub.sType = VK_STYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci_sub.flags = 0;
+    dpci_sub.maxSets = 8192;
+    dpci_sub.poolSizeCount = 1;
+    dpci_sub.pPoolSizes = &dps_sub;
+    if (d->CreateDescriptorPool(d->dev, &dpci_sub, NULL, &d->desc_pool_submit) != 0) {
+        bhop_vk_close(d);
+        return VK_ERR_MEMORY;
+    }
+    if (create_raw_buffer(d, 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          VK_MEM_DEVICE_LOCAL_BIT, &d->dummy_buf, &d->dummy_mem) != VK_OK) {
         bhop_vk_close(d);
         return VK_ERR_MEMORY;
     }
@@ -1011,14 +1120,15 @@ int bhop_vk_prepare(VkDev *d, const uint8_t *name, size_t len, const uint32_t wg
     if (!d) return VK_ERR_UNAVAILABLE;
     const BhopKernelEntry *e = find_kernel((const char *)name, len);
     if (!e) return VK_ERR_MISSING;
-    if (e->source_len == 0 || (e->source_len % 4) != 0 || e->num_buffers > 8) return VK_ERR_COMPILE;
+    if (e->source_len == 0 || (e->source_len % 4) != 0 || e->num_buffers > 16) return VK_ERR_COMPILE;
 
     VkKern *k = (VkKern *)calloc(1, sizeof(VkKern));
     if (!k) return VK_ERR_MEMORY;
     k->dev = d;
     k->num_buffers = e->num_buffers;
     k->args_size = e->args_size;
-    k->pc_size = (16 + e->num_buffers * 8 + e->args_size + 3) & ~3u;
+    uint32_t hdr_end = (16u + e->num_buffers * 4u + ((e->num_buffers + 3u) / 4u) * 4u + 7u) & ~7u;
+    k->pc_size = (hdr_end + e->args_size + 3u) & ~3u;
     k->wg[0] = wg[0]; k->wg[1] = wg[1]; k->wg[2] = wg[2];
     k->grid_dims = e->grid_dims;
 
@@ -1033,7 +1143,7 @@ int bhop_vk_prepare(VkDev *d, const uint8_t *name, size_t len, const uint32_t wg
         return VK_ERR_COMPILE;
     }
 
-    VkDescriptorSetLayoutBinding bindings[9];
+    VkDescriptorSetLayoutBinding bindings[17];
     memset(bindings, 0, sizeof(bindings));
     for (uint32_t i = 0; i <= k->num_buffers; i++) {
         bindings[i].binding = i;
@@ -1132,8 +1242,8 @@ int bhop_vk_dispatch(VkKern *k, VkBuf *const *bufs, size_t nbufs,
     VkDev *d = k->dev;
 
     /* Update descriptor bindings 0..num_buffers. */
-    VkDescriptorBufferInfo dbis[9];
-    VkWriteDescriptorSet writes[9];
+    VkDescriptorBufferInfo dbis[17];
+    VkWriteDescriptorSet writes[17];
     memset(writes, 0, sizeof(writes));
     dbis[0].buffer = d->status_buf;
     dbis[0].offset = 0;
@@ -1145,7 +1255,7 @@ int bhop_vk_dispatch(VkKern *k, VkBuf *const *bufs, size_t nbufs,
     writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     writes[0].pBufferInfo = &dbis[0];
 
-    uint8_t pc[128];
+    uint8_t pc[256];
     memset(pc, 0, sizeof(pc));
     memcpy(pc + 0, &grid_x, 4);
     memcpy(pc + 4, &grid_y, 4);
@@ -1162,11 +1272,12 @@ int bhop_vk_dispatch(VkKern *k, VkBuf *const *bufs, size_t nbufs,
         writes[i + 1].descriptorCount = 1;
         writes[i + 1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[i + 1].pBufferInfo = &dbis[i + 1];
-        uint64_t elen = (uint64_t)bufs[i]->elem_count;
-        memcpy(pc + 16 + i * 8, &elen, 8);
+        uint32_t blen = (uint32_t)bufs[i]->byte_size;
+        memcpy(pc + 16 + i * 4, &blen, 4);
     }
+    uint32_t hdr_end = (16u + k->num_buffers * 4u + ((k->num_buffers + 3u) / 4u) * 4u + 7u) & ~7u;
     if (params_len > 0) {
-        memcpy(pc + 16 + k->num_buffers * 8, params, params_len);
+        memcpy(pc + hdr_end, params, params_len);
     }
     d->UpdateDescriptorSets(d->dev, k->num_buffers + 1, writes, 0, NULL);
 
@@ -1344,17 +1455,18 @@ int bhop_vk_submit_batch(VkDev *d, const VkBatchStep *steps, size_t nsteps)
         VkDescriptorSet dset = uniq[step_ds[s]].dset;
         d->CmdBindDescriptorSets(d->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, st->k->layout, 0, 1, &dset, 0, NULL);
 
-        uint8_t pc[128];
+        uint8_t pc[256];
         memset(pc, 0, sizeof(pc));
         memcpy(pc + 0, &st->grid_x, 4);
         memcpy(pc + 4, &st->grid_y, 4);
         memcpy(pc + 8, &st->grid_z, 4);
         for (uint32_t i = 0; i < st->nbufs; i++) {
-            uint64_t elen = (uint64_t)st->bufs[i]->elem_count;
-            memcpy(pc + 16 + i * 8, &elen, 8);
+            uint32_t blen = (uint32_t)st->bufs[i]->byte_size;
+            memcpy(pc + 16 + i * 4, &blen, 4);
         }
+        uint32_t hdr_end = (16u + st->nbufs * 4u + ((st->nbufs + 3u) / 4u) * 4u + 7u) & ~7u;
         if (st->params_len > 0) {
-            memcpy(pc + 16 + st->nbufs * 8, st->params, st->params_len);
+            memcpy(pc + hdr_end, st->params, st->params_len);
         }
         d->CmdPushConstants(d->cmd, st->k->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, st->k->pc_size, pc);
         d->CmdDispatch(d->cmd, st->gx, st->gy, st->gz);
@@ -1389,4 +1501,617 @@ cleanup:
     }
     free(step_ds);
     return rc;
+}
+
+/* =========================================================================
+ * PTX-compatible Session / StaticBuffer / DeviceBuffer / Batch Submit API
+ * for `pkg/llmserve` (multi-GPU, chunked VRAM uploads, workspace scratch).
+ * ========================================================================= */
+
+typedef struct {
+    const uint8_t *input;
+    uint8_t *output;
+    size_t len;
+    size_t region;
+    size_t offset;
+    VkDev *owner;
+    size_t workspace;
+} VkTransfer;
+
+typedef struct {
+    const uint8_t *name;
+    size_t name_len;
+    const VkTransfer *buf;
+    size_t count;
+    const uint8_t *params;
+    size_t size;
+    uint32_t x, y, z;
+    uint32_t shape[3];
+} VkLaunch;
+
+static int vk_enum_gpu_list(void *lib, VkInstance *out_inst,
+                            void (**out_destroy)(VkInstance, const void *),
+                            VkPhysicalDevice out_devs[32], uint32_t *out_n,
+                            void (**out_get_props)(VkPhysicalDevice, void *),
+                            void (**out_get_mem)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *))
+{
+    void *(*gipa)(VkInstance, const char *) = (void *(*)(VkInstance, const char *))vk_dlsym(lib, "vkGetInstanceProcAddr");
+    if (!gipa) return -1;
+    VkResult (*ci)(const VkInstanceCreateInfo *, const void *, VkInstance *) =
+        (VkResult (*)(const VkInstanceCreateInfo *, const void *, VkInstance *))gipa(NULL, "vkCreateInstance");
+    if (!ci) return -1;
+    VkApplicationInfo app; memset(&app, 0, sizeof(app));
+    app.sType = VK_STYPE_APPLICATION_INFO; app.pAppName = "bhop"; app.pEngineName = "bhop";
+    app.apiVersion = VK_MAKE_VERSION(1, 2, 0);
+    VkInstanceCreateInfo ici; memset(&ici, 0, sizeof(ici));
+    ici.sType = VK_STYPE_INSTANCE_CREATE_INFO; ici.pAppInfo = &app;
+    if (ci(&ici, NULL, out_inst) != 0) return -1;
+    *out_destroy = (void (*)(VkInstance, const void *))gipa(*out_inst, "vkDestroyInstance");
+    VkResult (*epd)(VkInstance, uint32_t *, VkPhysicalDevice *) =
+        (VkResult (*)(VkInstance, uint32_t *, VkPhysicalDevice *))gipa(*out_inst, "vkEnumeratePhysicalDevices");
+    *out_get_props = (void (*)(VkPhysicalDevice, void *))gipa(*out_inst, "vkGetPhysicalDeviceProperties");
+    *out_get_mem = (void (*)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *))gipa(*out_inst, "vkGetPhysicalDeviceMemoryProperties");
+    if (!epd || !*out_get_props || !*out_get_mem) { (*out_destroy)(*out_inst, NULL); return -1; }
+    uint32_t n = 0;
+    if (epd(*out_inst, &n, NULL) != 0 || n == 0) { (*out_destroy)(*out_inst, NULL); return -1; }
+    if (n > 32) n = 32;
+    VkPhysicalDevice all[32];
+    if (epd(*out_inst, &n, all) != 0) { (*out_destroy)(*out_inst, NULL); return -1; }
+    uint32_t gpu_n = 0;
+    uint8_t pr[824];
+    for (uint32_t i = 0; i < n; i++) {
+        memset(pr, 0, sizeof(pr));
+        (*out_get_props)(all[i], pr);
+        uint32_t dtype = 0; memcpy(&dtype, pr + 16, 4);
+        if (dtype != VK_DEV_CPU) out_devs[gpu_n++] = all[i];
+    }
+    if (gpu_n == 0) {
+        for (uint32_t i = 0; i < n; i++) out_devs[gpu_n++] = all[i];
+    }
+    *out_n = gpu_n;
+    return 0;
+}
+
+uint32_t bhop_vk_device_count(void)
+{
+    void *lib = vk_dlopen();
+    if (!lib) return 0;
+    VkInstance inst = NULL;
+    void (*destroy)(VkInstance, const void *) = NULL;
+    void (*get_props)(VkPhysicalDevice, void *) = NULL;
+    void (*get_mem)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *) = NULL;
+    VkPhysicalDevice devs[32]; uint32_t n = 0;
+    if (vk_enum_gpu_list(lib, &inst, &destroy, devs, &n, &get_props, &get_mem) != 0) {
+        vk_dlclose(lib); return 0;
+    }
+    destroy(inst, NULL);
+    vk_dlclose(lib);
+    return n;
+}
+
+uint64_t bhop_vk_device_memory(uint32_t ordinal)
+{
+    void *lib = vk_dlopen();
+    if (!lib) return 0;
+    VkInstance inst = NULL;
+    void (*destroy)(VkInstance, const void *) = NULL;
+    void (*get_props)(VkPhysicalDevice, void *) = NULL;
+    void (*get_mem)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *) = NULL;
+    VkPhysicalDevice devs[32]; uint32_t n = 0;
+    if (vk_enum_gpu_list(lib, &inst, &destroy, devs, &n, &get_props, &get_mem) != 0 || ordinal >= n) {
+        if (inst && destroy) destroy(inst, NULL);
+        vk_dlclose(lib); return 0;
+    }
+    VkPhysicalDeviceMemoryProperties mp;
+    memset(&mp, 0, sizeof(mp));
+    get_mem(devs[ordinal], &mp);
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < mp.memoryHeapCount; i++) {
+        if (mp.memoryHeaps[i].flags & VK_MEM_DEVICE_LOCAL_BIT) total += mp.memoryHeaps[i].size;
+    }
+    destroy(inst, NULL);
+    vk_dlclose(lib);
+    return total;
+}
+
+uint32_t bhop_vk_device_sm_count(uint32_t ordinal)
+{
+    (void)ordinal;
+    return 64;
+}
+
+int32_t bhop_vk_session_open_device(uint32_t ordinal, VkDev **out_dev)
+{
+    uint32_t info[8];
+    int rc = bhop_vk_open(2, ordinal, out_dev, info);
+    return rc == VK_OK ? 0 : -1;
+}
+
+int32_t bhop_vk_session_open(VkDev **out_dev)
+{
+    return bhop_vk_session_open_device(0, out_dev);
+}
+
+uint32_t bhop_vk_session_compute_capability(VkDev *d)
+{
+    if (!d) return 0;
+    /* Report 80 when VK_KHR_cooperative_matrix is available (enables FP16/INT8
+     * Tensor Core paths without requesting SM 8.9 PTX-only FP8 instructions). */
+    return d->has_coop_mat ? 80u : 0u;
+}
+
+static int vk_slot_reserve(VkDev *d, VkSlot *sl, size_t need)
+{
+    if (need == 0) need = 256;
+    if (sl->buf && sl->capacity >= need) return 0;
+    if (sl->buf) {
+        d->DestroyBuffer(d->dev, sl->buf, NULL);
+        d->FreeMemory(d->dev, sl->mem, NULL);
+        sl->buf = 0; sl->mem = 0; sl->capacity = 0;
+    }
+    size_t cap = (need + 255u) & ~(size_t)255u;
+    int rc = create_raw_buffer(d, cap,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEM_DEVICE_LOCAL_BIT, &sl->buf, &sl->mem);
+    if (rc != VK_OK) return 2;
+    sl->capacity = cap;
+    return 0;
+}
+
+static int vk_ensure_regions(VkDev *d, size_t *out_idx)
+{
+    for (size_t i = 1; i < d->region_cap; i++) {
+        if (!d->regions[i].buf) { *out_idx = i; return 0; }
+    }
+    size_t ncap = d->region_cap ? d->region_cap * 2 : 64;
+    VkSlot *nr = (VkSlot *)realloc(d->regions, ncap * sizeof(VkSlot));
+    if (!nr) return 2;
+    memset(nr + d->region_cap, 0, (ncap - d->region_cap) * sizeof(VkSlot));
+    size_t idx = d->region_cap ? d->region_cap : 1;
+    d->regions = nr;
+    d->region_cap = ncap;
+    *out_idx = idx;
+    return 0;
+}
+
+static int vk_upload_chunked(VkDev *d, VkBuffer dst, size_t dst_off, const uint8_t *src, size_t len)
+{
+    const size_t CHUNK = 64u * 1024u * 1024u;
+    size_t stage_sz = len < CHUNK ? len : CHUNK;
+    if (ensure_staging(d, stage_sz) != VK_OK) return 2;
+    size_t done = 0;
+    while (done < len) {
+        size_t n = len - done;
+        if (n > CHUNK) n = CHUNK;
+        memcpy(d->stage_ptr, src + done, n);
+        d->ResetCommandBuffer(d->cmd, 0);
+        VkCommandBufferBeginInfo bi; memset(&bi, 0, sizeof(bi));
+        bi.sType = VK_STYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_CMD_BUF_ONE_TIME_SUBMIT_BIT;
+        if (d->BeginCommandBuffer(d->cmd, &bi) != 0) return 5;
+        VkBufferCopy reg = { 0, dst_off + done, n };
+        d->CmdCopyBuffer(d->cmd, d->stage_buf, dst, 1, &reg);
+        if (d->EndCommandBuffer(d->cmd) != 0) return 5;
+        VkSubmitInfo si; memset(&si, 0, sizeof(si));
+        si.sType = VK_STYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &d->cmd;
+        if (d->QueueSubmit(d->queue, 1, &si, 0) != 0) return 5;
+        if (d->QueueWaitIdle(d->queue) != 0) return 5;
+        done += n;
+    }
+    return 0;
+}
+
+static int vk_download_chunked(VkDev *d, VkBuffer src, size_t src_off, uint8_t *dst, size_t len)
+{
+    const size_t CHUNK = 64u * 1024u * 1024u;
+    size_t stage_sz = len < CHUNK ? len : CHUNK;
+    if (ensure_staging(d, stage_sz) != VK_OK) return 2;
+    size_t done = 0;
+    while (done < len) {
+        size_t n = len - done;
+        if (n > CHUNK) n = CHUNK;
+        d->ResetCommandBuffer(d->cmd, 0);
+        VkCommandBufferBeginInfo bi; memset(&bi, 0, sizeof(bi));
+        bi.sType = VK_STYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_CMD_BUF_ONE_TIME_SUBMIT_BIT;
+        if (d->BeginCommandBuffer(d->cmd, &bi) != 0) return 5;
+        VkBufferCopy reg = { src_off + done, 0, n };
+        d->CmdCopyBuffer(d->cmd, src, d->stage_buf, 1, &reg);
+        if (d->EndCommandBuffer(d->cmd) != 0) return 5;
+        VkSubmitInfo si; memset(&si, 0, sizeof(si));
+        si.sType = VK_STYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &d->cmd;
+        if (d->QueueSubmit(d->queue, 1, &si, 0) != 0) return 5;
+        if (d->QueueWaitIdle(d->queue) != 0) return 5;
+        memcpy(dst + done, d->stage_ptr, n);
+        done += n;
+    }
+    return 0;
+}
+
+int32_t bhop_vk_upload_static(VkDev *d, const uint8_t *data, size_t size, size_t *out_region)
+{
+    if (!d || !data || !size || !out_region) return -3;
+    size_t idx = 0;
+    int rc = vk_ensure_regions(d, &idx);
+    if (rc) return rc;
+    rc = vk_slot_reserve(d, &d->regions[idx], size);
+    if (rc) return rc;
+    rc = vk_upload_chunked(d, d->regions[idx].buf, 0, data, size);
+    if (rc) {
+        d->DestroyBuffer(d->dev, d->regions[idx].buf, NULL);
+        d->FreeMemory(d->dev, d->regions[idx].mem, NULL);
+        memset(&d->regions[idx], 0, sizeof(VkSlot));
+        return rc;
+    }
+    *out_region = idx;
+    return 0;
+}
+
+int32_t bhop_vk_zero_region(VkDev *d, size_t region, size_t offset, size_t len)
+{
+    if (!d || region == 0 || region >= d->region_cap || !d->regions[region].buf) return -3;
+    if (len == 0) return 0;
+    if (offset > d->regions[region].capacity || len > d->regions[region].capacity - offset) return -3;
+    d->ResetCommandBuffer(d->cmd, 0);
+    VkCommandBufferBeginInfo bi; memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STYPE_COMMAND_BUFFER_BEGIN_INFO; bi.flags = VK_CMD_BUF_ONE_TIME_SUBMIT_BIT;
+    if (d->BeginCommandBuffer(d->cmd, &bi) != 0) return 5;
+    size_t fill_off = offset & ~(size_t)3u;
+    size_t fill_len = ((offset + len + 3u) & ~(size_t)3u) - fill_off;
+    d->CmdFillBuffer(d->cmd, d->regions[region].buf, fill_off, fill_len, 0);
+    if (d->EndCommandBuffer(d->cmd) != 0) return 5;
+    VkSubmitInfo si; memset(&si, 0, sizeof(si));
+    si.sType = VK_STYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &d->cmd;
+    if (d->QueueSubmit(d->queue, 1, &si, 0) != 0) return 5;
+    if (d->QueueWaitIdle(d->queue) != 0) return 5;
+    return 0;
+}
+
+int32_t bhop_vk_zeros(VkDev *d, size_t size, size_t *out_region)
+{
+    if (!d || !out_region) return -3;
+    size_t idx = 0;
+    int rc = vk_ensure_regions(d, &idx);
+    if (rc) return rc;
+    rc = vk_slot_reserve(d, &d->regions[idx], size ? size : 256);
+    if (rc) return rc;
+    if (size > 0) {
+        rc = bhop_vk_zero_region(d, idx, 0, size);
+        if (rc) return rc;
+    }
+    *out_region = idx;
+    return 0;
+}
+
+void bhop_vk_drop_region(VkDev *d, size_t region)
+{
+    if (!d || region == 0 || region >= d->region_cap) return;
+    if (d->regions[region].buf) d->DestroyBuffer(d->dev, d->regions[region].buf, NULL);
+    if (d->regions[region].mem) d->FreeMemory(d->dev, d->regions[region].mem, NULL);
+    memset(&d->regions[region], 0, sizeof(VkSlot));
+}
+
+int32_t bhop_vk_download_region(VkDev *d, size_t region, size_t offset, uint8_t *dst, size_t len)
+{
+    if (!d || region == 0 || region >= d->region_cap || !d->regions[region].buf) return -3;
+    if (len == 0) return 0;
+    if (offset > d->regions[region].capacity || len > d->regions[region].capacity - offset) return -3;
+    return vk_download_chunked(d, d->regions[region].buf, offset, dst, len);
+}
+
+int32_t bhop_vk_upload_region(VkDev *d, size_t region, size_t offset, const uint8_t *src, size_t len)
+{
+    if (!d || region == 0 || region >= d->region_cap || !d->regions[region].buf) return -3;
+    if (len == 0) return 0;
+    if (offset > d->regions[region].capacity || len > d->regions[region].capacity - offset) return -3;
+    return vk_upload_chunked(d, d->regions[region].buf, offset, src, len);
+}
+
+int32_t bhop_vk_copy_region(VkDev *d, size_t dst_region, size_t dst_off, size_t src_region, size_t src_off, size_t len)
+{
+    if (!d || dst_region == 0 || dst_region >= d->region_cap || !d->regions[dst_region].buf) return -3;
+    if (src_region == 0 || src_region >= d->region_cap || !d->regions[src_region].buf) return -3;
+    if (len == 0) return 0;
+    d->ResetCommandBuffer(d->cmd, 0);
+    VkCommandBufferBeginInfo bi; memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STYPE_COMMAND_BUFFER_BEGIN_INFO; bi.flags = VK_CMD_BUF_ONE_TIME_SUBMIT_BIT;
+    if (d->BeginCommandBuffer(d->cmd, &bi) != 0) return 5;
+    VkBufferCopy reg = { src_off, dst_off, len };
+    d->CmdCopyBuffer(d->cmd, d->regions[src_region].buf, d->regions[dst_region].buf, 1, &reg);
+    if (d->EndCommandBuffer(d->cmd) != 0) return 5;
+    VkSubmitInfo si; memset(&si, 0, sizeof(si));
+    si.sType = VK_STYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &d->cmd;
+    if (d->QueueSubmit(d->queue, 1, &si, 0) != 0) return 5;
+    if (d->QueueWaitIdle(d->queue) != 0) return 5;
+    return 0;
+}
+
+static VkKern *vk_get_cached_kernel(VkDev *d, const uint8_t *name, size_t len, const uint32_t wg[3], int *out_rc)
+{
+    for (VkKernCacheEntry *kc = d->kcache; kc; kc = kc->next) {
+        if (kc->name_len == len && memcmp(kc->name, name, len) == 0 &&
+            kc->wg[0] == wg[0] && kc->wg[1] == wg[1] && kc->wg[2] == wg[2]) {
+            *out_rc = 0;
+            return kc->k;
+        }
+    }
+    VkKern *k = NULL;
+    int rc = bhop_vk_prepare(d, name, len, wg, &k);
+    if (rc != VK_OK) {
+        if (rc == VK_ERR_MISSING) *out_rc = -2;
+        else *out_rc = 5;
+        return NULL;
+    }
+    VkKernCacheEntry *ne = (VkKernCacheEntry *)calloc(1, sizeof(VkKernCacheEntry));
+    ne->name = (char *)malloc(len + 1);
+    memcpy(ne->name, name, len); ne->name[len] = 0;
+    ne->name_len = len;
+    ne->wg[0] = wg[0]; ne->wg[1] = wg[1]; ne->wg[2] = wg[2];
+    ne->k = k;
+    ne->next = d->kcache;
+    d->kcache = ne;
+    *out_rc = 0;
+    return k;
+}
+
+static int vk_ensure_slots(VkDev *d, size_t need)
+{
+    if (need <= d->slot_cap) return 0;
+    VkSlot *ns = (VkSlot *)realloc(d->slots, need * sizeof(VkSlot));
+    if (!ns) return 2;
+    memset(ns + d->slot_cap, 0, (need - d->slot_cap) * sizeof(VkSlot));
+    d->slots = ns;
+    d->slot_cap = need;
+    return 0;
+}
+
+int32_t bhop_vk_submit(VkDev *d, const VkLaunch *launches, size_t count)
+{
+    if (!d || !count) return -3;
+    VkKern **kerns = (VkKern **)calloc(count, sizeof(VkKern *));
+    if (!kerns) return 2;
+
+    size_t bindings = 0, max_ws = 0, total_in = 0, total_out = 0;
+    int rc = 0;
+    for (size_t j = 0; j < count; j++) {
+        const VkLaunch *l = &launches[j];
+        if (!l->x || !l->y || !l->z) { free(kerns); return (count == 1) ? 0 : -3; }
+        uint32_t wg[3];
+        if (l->shape[0]) {
+            wg[0] = l->shape[0]; wg[1] = l->shape[1] ? l->shape[1] : 1; wg[2] = l->shape[2] ? l->shape[2] : 1;
+        } else {
+            wg[0] = 128; wg[1] = 1; wg[2] = 1;
+        }
+        kerns[j] = vk_get_cached_kernel(d, l->name, l->name_len, wg, &rc);
+        if (!kerns[j]) { free(kerns); return rc; }
+        if (l->count != kerns[j]->num_buffers || l->size < kerns[j]->args_size || l->size > ((kerns[j]->args_size + 7u) & ~7u)) {
+            free(kerns); return -3;
+        }
+        bindings += l->count;
+        for (size_t i = 0; i < l->count; i++) {
+            const VkTransfer *t = &l->buf[i];
+            if (t->workspace > max_ws) max_ws = t->workspace;
+            if (t->input && t->len) total_in += (t->len + 15u) & ~(size_t)15u;
+            if (t->output && t->len) total_out += (t->len + 15u) & ~(size_t)15u;
+        }
+    }
+
+    size_t need_slots = 1 + 2 * (bindings > max_ws ? bindings : max_ws) + 2;
+    if ((rc = vk_ensure_slots(d, need_slots))) { free(kerns); return rc; }
+
+    /* Reserve workspace and host-transfer device buffers before recording. */
+    size_t bind_idx = 0;
+    for (size_t j = 0; j < count; j++) {
+        for (size_t i = 0; i < launches[j].count; i++) {
+            const VkTransfer *t = &launches[j].buf[i];
+            if (t->region) {
+                if (t->owner != d || t->region >= d->region_cap || !d->regions[t->region].buf) { free(kerns); return -3; }
+            } else if (t->workspace) {
+                size_t sl = 2 * t->workspace - 1;
+                if ((rc = vk_slot_reserve(d, &d->slots[sl], t->offset + t->len))) { free(kerns); return rc; }
+            } else if (t->len > 0) {
+                size_t sl = 2 * (bind_idx + 1);
+                if ((rc = vk_slot_reserve(d, &d->slots[sl], t->len))) { free(kerns); return rc; }
+            }
+            bind_idx++;
+        }
+    }
+
+    size_t stage_need = total_in + total_out;
+    if (stage_need > 0 && ensure_staging(d, stage_need) != VK_OK) { free(kerns); return 2; }
+
+    /* Copy host inputs into staging buffer. */
+    size_t in_off = 0;
+    for (size_t j = 0; j < count; j++) {
+        for (size_t i = 0; i < launches[j].count; i++) {
+            const VkTransfer *t = &launches[j].buf[i];
+            if (!t->region && t->input && t->len) {
+                memcpy((uint8_t *)d->stage_ptr + in_off, t->input, t->len);
+                in_off += (t->len + 15u) & ~(size_t)15u;
+            }
+        }
+    }
+
+    d->ResetDescriptorPool(d->dev, d->desc_pool_submit, 0);
+    *d->status_ptr = 0;
+
+    d->ResetCommandBuffer(d->cmd, 0);
+    VkCommandBufferBeginInfo bi; memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STYPE_COMMAND_BUFFER_BEGIN_INFO; bi.flags = VK_CMD_BUF_ONE_TIME_SUBMIT_BIT;
+    if (d->BeginCommandBuffer(d->cmd, &bi) != 0) { free(kerns); return 5; }
+
+    /* Record staging -> device copies for host inputs. */
+    in_off = 0;
+    bind_idx = 0;
+    int any_in = 0;
+    for (size_t j = 0; j < count; j++) {
+        for (size_t i = 0; i < launches[j].count; i++) {
+            const VkTransfer *t = &launches[j].buf[i];
+            if (!t->region && t->input && t->len) {
+                size_t sl = t->workspace ? (2 * t->workspace - 1) : (2 * (bind_idx + 1));
+                size_t dst_off = t->workspace ? t->offset : 0;
+                VkBufferCopy reg = { in_off, dst_off, t->len };
+                d->CmdCopyBuffer(d->cmd, d->stage_buf, d->slots[sl].buf, 1, &reg);
+                in_off += (t->len + 15u) & ~(size_t)15u;
+                any_in = 1;
+            }
+            bind_idx++;
+        }
+    }
+    if (any_in) {
+        VkMemoryBarrier tb; memset(&tb, 0, sizeof(tb));
+        tb.sType = VK_STYPE_MEMORY_BARRIER;
+        tb.srcAccessMask = 0x00001000; /* TRANSFER_WRITE */
+        tb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        d->CmdPipelineBarrier(d->cmd, 0x00001000 /* TRANSFER */, VK_PIPELINE_STAGE_COMPUTE_BIT,
+                              0, 1, &tb, 0, NULL, 0, NULL);
+    }
+
+    VkMemoryBarrier cbar; memset(&cbar, 0, sizeof(cbar));
+    cbar.sType = VK_STYPE_MEMORY_BARRIER;
+    cbar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    cbar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+
+    VkPipeline cur_pipe = 0;
+    uint64_t align_mask = d->min_sbo_align - 1;
+    bind_idx = 0;
+    for (size_t j = 0; j < count; j++) {
+        const VkLaunch *l = &launches[j];
+        VkKern *k = kerns[j];
+        if (j > 0) {
+            d->CmdPipelineBarrier(d->cmd, VK_PIPELINE_STAGE_COMPUTE_BIT, VK_PIPELINE_STAGE_COMPUTE_BIT,
+                                  0, 1, &cbar, 0, NULL, 0, NULL);
+        }
+        VkDescriptorSet dset = 0;
+        VkDescriptorSetAllocateInfo dsai; memset(&dsai, 0, sizeof(dsai));
+        dsai.sType = VK_STYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = d->desc_pool_submit;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &k->dsl;
+        if (d->AllocateDescriptorSets(d->dev, &dsai, &dset) != 0) { free(kerns); return 2; }
+
+        VkDescriptorBufferInfo dbis[17];
+        VkWriteDescriptorSet writes[17];
+        memset(writes, 0, sizeof(writes));
+        dbis[0].buffer = d->status_buf; dbis[0].offset = 0; dbis[0].range = 4;
+        writes[0].sType = VK_STYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = dset; writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 1; writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[0].pBufferInfo = &dbis[0];
+
+        uint32_t gx, gy, gz, grid_x, grid_y, grid_z;
+        if (l->shape[0]) {
+            gx = l->x; gy = l->y; gz = l->z;
+            grid_x = gx * k->wg[0]; grid_y = gy * k->wg[1]; grid_z = gz * k->wg[2];
+        } else {
+            gx = (l->x + k->wg[0] - 1u) / k->wg[0]; gy = l->y; gz = l->z;
+            grid_x = l->x; grid_y = l->y; grid_z = l->z;
+        }
+
+        uint8_t pc[256];
+        memset(pc, 0, sizeof(pc));
+        memcpy(pc + 0, &grid_x, 4);
+        memcpy(pc + 4, &grid_y, 4);
+        memcpy(pc + 8, &grid_z, 4);
+        uint32_t base_pack_off = 16u + k->num_buffers * 4u;
+
+        for (uint32_t i = 0; i < k->num_buffers; i++) {
+            const VkTransfer *t = &l->buf[i];
+            VkBuffer vbuf = d->dummy_buf;
+            uint64_t boff = 0;
+            uint64_t blen = t->len;
+            if (blen > 0) {
+                if (t->region) { vbuf = d->regions[t->region].buf; boff = t->offset; }
+                else if (t->workspace) { vbuf = d->slots[2 * t->workspace - 1].buf; boff = t->offset; }
+                else { vbuf = d->slots[2 * (bind_idx + 1)].buf; boff = 0; }
+            }
+            uint64_t aligned_off = boff & ~align_mask;
+            uint32_t delta = (uint32_t)(boff - aligned_off);
+            uint64_t range = blen > 0 ? ((delta + blen + 3u) & ~(uint64_t)3u) : 4u;
+            dbis[i + 1].buffer = vbuf;
+            dbis[i + 1].offset = aligned_off;
+            dbis[i + 1].range = range;
+            writes[i + 1].sType = VK_STYPE_WRITE_DESCRIPTOR_SET;
+            writes[i + 1].dstSet = dset; writes[i + 1].dstBinding = i + 1;
+            writes[i + 1].descriptorCount = 1; writes[i + 1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i + 1].pBufferInfo = &dbis[i + 1];
+
+            uint32_t blen32 = (uint32_t)blen;
+            memcpy(pc + 16u + i * 4u, &blen32, 4);
+            pc[base_pack_off + i] = (uint8_t)(delta & 0xFFu);
+            bind_idx++;
+        }
+        uint32_t hdr_end = (base_pack_off + ((k->num_buffers + 3u) / 4u) * 4u + 7u) & ~7u;
+        if (k->args_size > 0 && l->params) {
+            memcpy(pc + hdr_end, l->params, k->args_size);
+        }
+        d->UpdateDescriptorSets(d->dev, k->num_buffers + 1, writes, 0, NULL);
+
+        if (k->pipe != cur_pipe) {
+            d->CmdBindPipeline(d->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, k->pipe);
+            cur_pipe = k->pipe;
+        }
+        d->CmdBindDescriptorSets(d->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, k->layout, 0, 1, &dset, 0, NULL);
+        d->CmdPushConstants(d->cmd, k->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, k->pc_size, pc);
+        d->CmdDispatch(d->cmd, gx, gy, gz);
+    }
+
+    /* Record device -> staging copies for host outputs. */
+    if (total_out > 0) {
+        VkMemoryBarrier ob; memset(&ob, 0, sizeof(ob));
+        ob.sType = VK_STYPE_MEMORY_BARRIER;
+        ob.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        ob.dstAccessMask = 0x00000800; /* TRANSFER_READ */
+        d->CmdPipelineBarrier(d->cmd, VK_PIPELINE_STAGE_COMPUTE_BIT, 0x00001000 /* TRANSFER */,
+                              0, 1, &ob, 0, NULL, 0, NULL);
+        size_t out_off = total_in;
+        bind_idx = 0;
+        for (size_t j = 0; j < count; j++) {
+            for (size_t i = 0; i < launches[j].count; i++) {
+                const VkTransfer *t = &launches[j].buf[i];
+                if (!t->region && t->output && t->len) {
+                    size_t sl = 2 * (bind_idx + 1);
+                    VkBufferCopy reg = { 0, out_off, t->len };
+                    d->CmdCopyBuffer(d->cmd, d->slots[sl].buf, d->stage_buf, 1, &reg);
+                    out_off += (t->len + 15u) & ~(size_t)15u;
+                }
+                bind_idx++;
+            }
+        }
+    }
+
+    VkMemoryBarrier hbar; memset(&hbar, 0, sizeof(hbar));
+    hbar.sType = VK_STYPE_MEMORY_BARRIER;
+    hbar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | 0x00001000;
+    hbar.dstAccessMask = 0x00002000; /* HOST_READ */
+    d->CmdPipelineBarrier(d->cmd, VK_PIPELINE_STAGE_COMPUTE_BIT | 0x00001000, 0x00004000 /* HOST */,
+                          0, 1, &hbar, 0, NULL, 0, NULL);
+
+    if (d->EndCommandBuffer(d->cmd) != 0) { free(kerns); return 5; }
+    VkSubmitInfo si; memset(&si, 0, sizeof(si));
+    si.sType = VK_STYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &d->cmd;
+    if (d->QueueSubmit(d->queue, 1, &si, 0) != 0) { free(kerns); return 5; }
+    if (d->QueueWaitIdle(d->queue) != 0) { free(kerns); return 5; }
+
+    uint32_t traps = *d->status_ptr;
+    if (traps != 0) {
+        free(kerns);
+        return -4;
+    }
+
+    if (total_out > 0) {
+        size_t out_off = total_in;
+        for (size_t j = 0; j < count; j++) {
+            for (size_t i = 0; i < launches[j].count; i++) {
+                const VkTransfer *t = &launches[j].buf[i];
+                if (!t->region && t->output && t->len) {
+                    memcpy(t->output, (uint8_t *)d->stage_ptr + out_off, t->len);
+                    out_off += (t->len + 15u) & ~(size_t)15u;
+                }
+            }
+        }
+    }
+
+    free(kerns);
+    return 0;
 }
