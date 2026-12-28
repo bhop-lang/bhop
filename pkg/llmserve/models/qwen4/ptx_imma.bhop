@@ -295,6 +295,141 @@ kernel fn qwen4_q5_k_imma(
     }
 }
 
+// --- Q5_K INT8 Tensor Core Dense GEMM (16 rows x 64 tokens per warp, 128 rows/block, 8 warps) ---
+// Supports both column-major PackedQ8 (`x_row_major == 0`) and row-major PackedQ8 (`x_row_major != 0`,
+// e.g. MTP `eh_proj`). 37 KiB shared memory (2-phase epilogue) for high occupancy on PTX and Vulkan.
+// Grid: groups = ((n + 63) / 64, gy, gz), shape = (256, 1, 1).
+@workgroup_size(256, 2)
+kernel fn qwen4_q5_k_dense_imma(
+    w: []Q5KBlock, x: []cm.PackedQ8, out_v: []mut f32,
+    nb: usize, rows: usize, n: usize, x_row_major: usize
+) {
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let row_blk = (workgroup.id_y() + workgroup.id_z() * 65535) * 128;
+
+    @workgroup var sa: [4608]u32; // 128 rows x 36 u32 = 18 KiB
+    @workgroup var sb: [2304]u32; // 64 toks x 36 u32 = 9 KiB
+    @workgroup var rs: [512]f32;  // 4 subblocks x 128 rows = 2 KiB
+    @workgroup var rm: [512]f32;  // 4 subblocks x 128 rows = 2 KiB
+    @workgroup var cs: [256]f32;  // 4 subblocks x 64 toks = 1 KiB
+    @workgroup var cx: [256]f32;  // 4 subblocks x 64 toks = 1 KiB
+    @workgroup var sc: [1024]f32; // 4 warps x 256 f32 (2-phase epilogue) = 4 KiB (total = 37 KiB)
+
+    let w_t = tid & 7;
+    let w_r0 = tid >> 3; // 0..31 -> 4 passes cover 128 rows
+    let x_col = tid & 63;
+    let x_q = (tid >> 6) << 1;
+    let x_tok = cm.padded_token(workgroup.id_x() * 64 + x_col, n);
+    let blocks_q8 = nb << 3;
+
+    var acc0 = tile[f32, 16, 16].zero();
+    var acc1 = tile[f32, 16, 16].zero();
+    var acc2 = tile[f32, 16, 16].zero();
+    var acc3 = tile[f32, 16, 16].zero();
+
+    for (bi in 0..nb) {
+        for (hbi in 0..2 as usize) {
+            let g0 = hbi << 1;
+            let sh0: u32 = (hbi << 2) as u32;
+            for (p in 0..4 as usize) {
+                let rr = p * 32 + w_r0;
+                let wr = row_blk + rr;
+                let at = (if (wr < rows) wr else 0 as usize) * nb + bi;
+                let qh_v = w[at].qh[w_t];
+                let qs_a = w[at].qs[(g0 << 3) + w_t];
+                let qs_b = w[at].qs[((g0 + 1) << 3) + w_t];
+                let dst = rr * 36 + w_t;
+                sa[dst] = pack_q5k_word(qs_a, qh_v, false, sh0);
+                sa[dst + 8] = pack_q5k_word(qs_a, qh_v, true, sh0 + 1);
+                sa[dst + 16] = pack_q5k_word(qs_b, qh_v, false, sh0 + 2);
+                sa[dst + 24] = pack_q5k_word(qs_b, qh_v, true, sh0 + 3);
+                if (w_t < 4) {
+                    let sub = (hbi << 2) + w_t;
+                    let d = w[at].d as f32;
+                    let dmin = w[at].dmin as f32;
+                    let sc_v = if (sub < 4)((w[at].scales[sub] as u32) & 63) else (((w[at].scales[sub + 4] as u32) & 15) | (((w[at].scales[sub - 4] as u32) >> 6) << 4));
+                    let m_v = if (sub < 4)((w[at].scales[sub + 4] as u32) & 63) else (((w[at].scales[sub + 4] as u32) >> 4) | (((w[at].scales[sub] as u32) >> 6) << 4));
+                    rs[w_t * 128 + rr] = d * (sc_v as f32);
+                    rm[w_t * 128 + rr] = -(dmin * (m_v as f32));
+                }
+            }
+            for (sub_i in 0..4 as usize) {
+                let blk_idx = (bi << 3) + (hbi << 2) + sub_i;
+                let x_at = if (x_row_major != 0) (x_tok * blocks_q8 + blk_idx) else (x_tok + blk_idx * n);
+                let sb_d = x_col * 36 + sub_i * 8 + x_q;
+                sb[sb_d] = x[x_at].quants[x_q];
+                sb[sb_d + 1] = x[x_at].quants[x_q + 1];
+                if (x_q == 0) {
+                    cs[sub_i * 64 + x_col] = x[x_at].scale;
+                    cx[sub_i * 64 + x_col] = x[x_at].sum;
+                }
+            }
+            workgroup.barrier();
+
+            for (sub_i in 0..4 as usize) {
+                let sa_off = sg * 576 + sub_i * 8;
+                let sb_off = sub_i * 8;
+                let rs_off = sub_i * 128 + sg * 16;
+                let cv_off = sub_i * 64;
+
+                let ta = tile[i8, 16, 32].load_packed(sa[..], sa_off, 36);
+                let rm_t = tile[f32, 16, 16].fill(1.0).mul_rows_slice(rm[..], rs_off);
+
+                let tb0 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off, 36);
+                let v0 = subgroup.mma(ta, tb0, tile[i32, 16, 16].zero());
+                acc0 = acc0.add(v0.cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cv_off));
+                acc0 = acc0.add(rm_t.mul_cols_slice(cx[..], cv_off));
+
+                let tb1 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 576, 36);
+                let v1 = subgroup.mma(ta, tb1, tile[i32, 16, 16].zero());
+                acc1 = acc1.add(v1.cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cv_off + 16));
+                acc1 = acc1.add(rm_t.mul_cols_slice(cx[..], cv_off + 16));
+
+                let tb2 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 1152, 36);
+                let v2 = subgroup.mma(ta, tb2, tile[i32, 16, 16].zero());
+                acc2 = acc2.add(v2.cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cv_off + 32));
+                acc2 = acc2.add(rm_t.mul_cols_slice(cx[..], cv_off + 32));
+
+                let tb3 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 1728, 36);
+                let v3 = subgroup.mma(ta, tb3, tile[i32, 16, 16].zero());
+                acc3 = acc3.add(v3.cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cv_off + 48));
+                acc3 = acc3.add(rm_t.mul_cols_slice(cx[..], cv_off + 48));
+            }
+            workgroup.barrier();
+        }
+    }
+
+    let lane = subgroup.lane() as usize;
+    let r = lane >> 1;
+    let c_off = (lane & 1) * 8;
+    let sc_base = (sg & 3) * 256;
+    let row = row_blk + sg * 16 + r;
+    let t_base = workgroup.id_x() * 64 + c_off;
+
+    if (sg < 4) {
+        acc0.store(mut sc[..], sc_base, 16);
+        if (row < rows) { for (dc in 0..8 as usize) { let t = t_base + dc; if (t < n) { out_v[t * rows + row] = sc[sc_base + r * 16 + c_off + dc]; } } }
+        acc1.store(mut sc[..], sc_base, 16);
+        if (row < rows) { for (dc in 0..8 as usize) { let t = t_base + 16 + dc; if (t < n) { out_v[t * rows + row] = sc[sc_base + r * 16 + c_off + dc]; } } }
+        acc2.store(mut sc[..], sc_base, 16);
+        if (row < rows) { for (dc in 0..8 as usize) { let t = t_base + 32 + dc; if (t < n) { out_v[t * rows + row] = sc[sc_base + r * 16 + c_off + dc]; } } }
+        acc3.store(mut sc[..], sc_base, 16);
+        if (row < rows) { for (dc in 0..8 as usize) { let t = t_base + 48 + dc; if (t < n) { out_v[t * rows + row] = sc[sc_base + r * 16 + c_off + dc]; } } }
+    }
+    workgroup.barrier();
+    if (sg >= 4) {
+        acc0.store(mut sc[..], sc_base, 16);
+        if (row < rows) { for (dc in 0..8 as usize) { let t = t_base + dc; if (t < n) { out_v[t * rows + row] = sc[sc_base + r * 16 + c_off + dc]; } } }
+        acc1.store(mut sc[..], sc_base, 16);
+        if (row < rows) { for (dc in 0..8 as usize) { let t = t_base + 16 + dc; if (t < n) { out_v[t * rows + row] = sc[sc_base + r * 16 + c_off + dc]; } } }
+        acc2.store(mut sc[..], sc_base, 16);
+        if (row < rows) { for (dc in 0..8 as usize) { let t = t_base + 32 + dc; if (t < n) { out_v[t * rows + row] = sc[sc_base + r * 16 + c_off + dc]; } } }
+        acc3.store(mut sc[..], sc_base, 16);
+        if (row < rows) { for (dc in 0..8 as usize) { let t = t_base + 48 + dc; if (t < n) { out_v[t * rows + row] = sc[sc_base + r * 16 + c_off + dc]; } } }
+    }
+}
+
 // --- Q6_K INT8 Tensor Core MoE GEMM (16 rows x 64 routes per warp, 128 rows/block, 8 warps) ---
 // Coalesced K=128 (4 subblocks/barrier) stride-36 shared memory: 8 threads/row read 32B qh + 64B ql coalesced.
 @workgroup_size(256, 2)
