@@ -4485,7 +4485,11 @@ def case_project_c_library(compiler, tmp):
 
     for backend in ("c", "native"):
         driver = C_COMPILER if backend == "c" and C_COMPILER else compiler
+        # Do not let a previous backend's artifacts satisfy these checks.
+        shlib = build_dir / ("geom.dll" if windows else f"libgeom.{ext}")
         hdr = build_dir / f"geom_{backend}.h"
+        for artifact in (static_lib, shlib, hdr):
+            artifact.unlink(missing_ok=True)
         r = subprocess.run(
             driver + ["build", f"--backend={backend}", "--emit-lib=static", "--emit-header", str(hdr)],
             cwd=str(work), capture_output=True, text=True, timeout=60,
@@ -4510,7 +4514,6 @@ def case_project_c_library(compiler, tmp):
             driver + ["build", f"--backend={backend}", "--emit-lib=shared"],
             cwd=str(work), capture_output=True, text=True, timeout=60,
         )
-        shlib = build_dir / ("geom.dll" if windows else f"libgeom.{ext}")
         if r.returncode != 0 or not shlib.exists():
             raise Failure(f"shared lib build ({backend}) failed: rc={r.returncode} err={r.stderr!r}")
 
