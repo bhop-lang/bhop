@@ -1099,7 +1099,7 @@ def case_extern_mma(compiler, tmp):
     exe = build(compiler, tmp, src, "mma", ["--opt=3"])
     with open(exe, "rb") as f:
         image = f.read()
-    for name in ("attention", "native_attention", "packed_attention", "projection", "native_projection", "split_projection", "decode"):
+    for name in ("attention", "native_attention", "packed_attention", "native_packed", "projection", "native_projection", "split_projection", "decode"):
         module = embedded_ptx_module(image, name)
         if b".shared" in module or b".local" in module:
             raise Failure(f"{name} staged register fragments in memory")
