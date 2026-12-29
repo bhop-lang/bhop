@@ -727,3 +727,107 @@ fn lower_gpu_op_cpu(
         _ => {},
     }
 }
+
+// Native tile ABI (lib/runtime/rt_native_ops.bhop). Both the older transfer
+// builtins and GpuOp use the same checked slice and aggregate conventions.
+fn lower_tile_cpu(
+    span: Span, op: KirGpuOp, dst: KirPlace, rv: KirRvalue, kb: KirBody,
+    types: TypeStore, syms: []Symbol, fields: []SymField, variants: []SymVariant,
+    modules: []LoadedModule, regs: []u32, ptrs: []bool, slots: []u32,
+    lf: mut LirFunc, lb: mut LirBlock, next: mut u32
+) {
+    let (start, count) = match (rv) {
+        .GpuOp(g) => (g.args_start, g.args_len),
+        .BuiltinCall(b) => (b.args_start, b.args_len),
+        _ => panic("expected tile operation"),
+    };
+    let store = op == .TileStore || op == .TileStoreBounds;
+    let src_ty = if (count > 0) kb.call_args[start as usize].value_type() else dst.ty;
+    let src = types.items[types.underlying(src_ty) as usize];
+    let t = if (store || op == .TileRowMax || op == .TileRowSum) src else types.items[types.underlying(dst.ty) as usize];
+    let rows = t.b as i64;
+    let cols = t.n as i64;
+    let mn = rows | (cols << 8);
+    let size = kir_type_layout_v(types, syms, fields, variants, t.a).size as i64;
+    let zero = lb.define(.ConstI64, 0, mut next);
+    let d = if (store) zero else kir_place_addr(kb, types, syms, fields, variants, regs, ptrs, slots, dst, mut lb, mut next);
+    var a = [_]u32{ zero, zero, zero, zero, zero, zero };
+    for (i in 0..(count as usize)) {
+        let arg = kb.call_args[(start as usize) + i];
+        if (kir_type_is_scalar_reg(types, syms, arg.value_type())) {
+            a[i] = kir_op_to_vreg(kb, types, syms, fields, variants, regs, ptrs, slots, arg, mut lb, mut next);
+        } else {
+            let p = match (arg) { .Copy(c) => c.place, .Move(m) => m.place, _ => panic("expected tile operand place") };
+            a[i] = kir_place_addr(kb, types, syms, fields, variants, regs, ptrs, slots, p, mut lb, mut next);
+        }
+    }
+    if (op == .TileZero || op == .TileFill) {
+        let n = lb.define(.ConstI64, rows * cols, mut next);
+        let width = lb.define(.ConstI64, size, mut next);
+        lf.runtime_call(span, "bhop_native_tile_fill", VREG_NONE, [_]u32{ d, n, width, a[0] }, mut lb);
+        return;
+    }
+    if (op == .TileMma) {
+        let kind: i64 = if (src.a == TY_I8) 2 else if (src.a == TY_F16) 1 else 0;
+        let mode = lb.define(.ConstI64, mn | ((src.n as i64) << 16) | (kind << 24), mut next);
+        lf.runtime_call(span, "bhop_native_tile_mma", VREG_NONE, [_]u32{ d, a[0], a[1], a[2], mode }, mut lb);
+        return;
+    }
+    if (op == .TileScale || op == .TileMaskCausal) {
+        if (op == .TileScale) { a[4] = a[1]; a[1] = zero; }
+        let mode = lb.define(.ConstI64, if (op == .TileScale) mn else mn | (1 << 16), mut next);
+        lf.runtime_call(span, "bhop_native_tile_scale_mask", VREG_NONE, [_]u32{ d, a[0], a[1], a[2], a[3], a[4], mode }, mut lb);
+        lb.insts[lb.insts.len() - 1].fp_arg_f32_mask = 1 << 5;
+        return;
+    }
+    let vector = op == .TileMulRowsSlice || op == .TileMulColsSlice;
+    let transfer: i64 = match (op) {
+        .TileLoad, .TileMulRowsSlice, .TileMulColsSlice => 0,
+        .TileLoadOr => 1, .TileLoadT, .TileLoadTOr => 2,
+        .TileStore => 3, .TileStoreBounds => 4,
+        .TileLoadPacked => 5, .TileLoadTPacked => 6,
+        _ => -1,
+    };
+    if (transfer >= 0) {
+        let base: usize = if (store || vector) 1 else 0;
+        let data = next; next += 1;
+        let len = next; next += 1;
+        lb.insts.push(LirInst.make(.Load, data, a[base], VREG_NONE, 0));
+        lb.insts.push(LirInst.make(.Load, len, a[base], VREG_NONE, 8));
+        var shape = mn;
+        var tile = if (store) a[0] else d;
+        if (vector) {
+            // A slice factor is a checked 1 x N load, not a raw pointer.
+            let n = if (op == .TileMulRowsSlice) rows else cols;
+            shape = 1 | (n << 8);
+            tile = lb.define(.SlotAddr, 0, mut next);
+            lb.insts[lb.insts.len() - 1].extra_a = lf.add_slot((4 * n) as u32, 4, true);
+        }
+        if (op == .TileLoadT) {
+            a[3] = lb.define(.ConstI64, cols, mut next);
+            a[4] = lb.define(.ConstI64, rows, mut next);
+        }
+        // offset, stride, valid rows/columns, padding bits
+        let params = lb.define(.SlotAddr, 0, mut next);
+        lb.insts[lb.insts.len() - 1].extra_a = lf.add_slot(40, 8, true);
+        for (i in 0..5 as usize) {
+            let v = if (base + 1 + i < a.len()) a[base + 1 + i] else zero;
+            lb.insts.push(LirInst.make(.Store, VREG_NONE, params, v, (i * 8) as i64));
+        }
+        let mode = lb.define(.ConstI64, shape | (size << 16) | (transfer << 19), mut next);
+        let (file, loc) = emit_source_location(span, kb, modules, syms, mut lf, mut lb, mut next);
+        let line = lb.define(.ConstI64, loc.line as i64, mut next);
+        let col = lb.define(.ConstI64, loc.col as i64, mut next);
+        lf.runtime_call(span, "bhop_native_tile_xfer", VREG_NONE, [_]u32{ tile, data, len, params, mode, file, line, col }, mut lb);
+        if (!vector) { return; }
+        a[1] = tile;
+    }
+    let kind: i64 = match (op) {
+        .TileRowMax => 0, .TileRowSum => 1, .TileSubRows => 2,
+        .TileMulRows, .TileMulRowsSlice => 3, .TileExp => 4, .TileCastF16 => 5,
+        .TileMulCols, .TileMulColsSlice => 6, .TileAdd => 7, .TileCastF32 => 8,
+        _ => panic("unknown tile operation"),
+    };
+    let mode = lb.define(.ConstI64, mn | (kind << 16), mut next);
+    lf.runtime_call(span, "bhop_native_tile_row_op", VREG_NONE, [_]u32{ d, a[0], a[1], mode }, mut lb);
+}

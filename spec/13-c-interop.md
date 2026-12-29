@@ -17,8 +17,8 @@ The following operations are allowed only in an `unsafe` block or an
   `cstr` of a raw pointer with `cstr.from_ptr` (below), and reading through
   a `cstr`;
 - reading a field of an untagged `union`, including by compound assignment;
-- calling an `unsafe fn`, a C function declared `extern` (13.4), or an
-  `extern fn` value;
+- calling an `unsafe fn`, an ordinary `extern fn` (13.4), an `extern fn`
+  value, or an `extern kernel fn` outside kernel code (12.5);
 - accessing a module-level `var`;
 - `bitcast[T](x)`, reinterpreting the bits of a plain value as another plain
   type of the same size;
@@ -292,6 +292,11 @@ promise: a pointer that C may give as null is declared `?*T`, and one that
 C requires to be non-null is declared `*T`. Declarations of one symbol in
 several modules each make the same promise, and are not compared.
 
+An [`extern kernel fn`](12-kernels.md#external-kernel-helpers) declaration
+uses this ABI on the CPU, with the narrower signature and direct-call rules
+of 12.5. The host implementation is a link dependency only when referenced
+by host code. Device implementations are separate from the C link.
+
 The rest of a C interface is written in BunnyHopper too:
 
 - a struct as a BunnyHopper struct with the same fields in the same order,
@@ -476,8 +481,10 @@ register name:
 ### Safety and semantics
 
 - `asm` requires an `unsafe` block or `unsafe fn` (`unsafe-required`).
-- `asm` is rejected in `kernel fn` (`asm-in-kernel`), `pure` or `hermetic`
-  code (`impure-operation`), and `assert`.
+- Inline `asm` is rejected in kernel code (`asm-in-kernel`), `pure` or
+  `hermetic` code (`impure-operation`), and `assert`. This restriction does
+  not prohibit direct calls to separately implemented `extern kernel fn`
+  helpers (12.5).
 - Every `out`, `lateout`, and `inout` target must be written with `mut` and
   name a mutable place (`assign-to-immutable`).
 - Operands must have a supported scalar type: integers up to 64 bits
@@ -496,7 +503,7 @@ register name:
 
 ## 13.8 Assembly source files
 
-For whole assembly routines (boot stubs, trap handlers, context switches, or
+For whole **host** assembly routines (boot stubs, trap handlers, context switches, or
 hand-tuned SIMD kernels), `.S` (C-preprocessed) and `.s` (raw) assembly files
 can be listed alongside `.c` files in `bhop.manifest` `src` entries and called
 through `extern fn` (13.4) or call into `@export` functions (13.5).

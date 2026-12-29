@@ -21,7 +21,9 @@ kernel fn blur_at(img: []f32, w: usize, i: usize) f32 {
 `kernel fn` declares a function that obeys the kernel subset. A kernel function
 can be called from anywhere. Calls from kernel code may only go to kernel
 functions. Whether a function is a kernel is part of its signature, so the check
-is local to each function.
+is local to each function. An `extern kernel fn` declares a separately
+implemented helper, not a kernel body or a dispatch entry (see
+[12.5](#external-kernel-helpers)).
 
 ## 12.2 The kernel subset
 
@@ -45,7 +47,10 @@ Code in a `kernel fn`:
   `task_local var`, or `once let`; module-level `let` and `const` values can
   be read;
 - calls only kernel functions, directly or through `fn` closures
-  (see below), and never through function pointers (`extern fn`);
+  (see below), and never through function pointers (`extern fn`). A direct
+  call to an `extern kernel fn` is allowed; an ordinary `extern fn` is not;
+- does not contain inline `asm` (`asm-in-kernel`, 13.7). A call to an
+  external helper implemented in assembly is not an `asm` statement;
 - is not recursive, directly or through other kernel functions;
 - does not use `unsafe`, `defer`, `scope`, `spawn`, `select`, or a blocking
   operation (11.1);
@@ -328,7 +333,7 @@ kernel fn reduce_tile(src: []f32, out_v: []mut f32, grid: (usize, usize)) {
   - On CPU targets, `@workgroup_size` has no effect on execution.
 - **Explicit device compilation (`@device`)**: a non-generic `kernel fn`
   declaration may carry `@device` or `@device(metal, ptx, ...)` (listing one or
-  more of `metal`, `ptx`, `d3d12`, `ane`, `gles`) to explicitly opt into device code
+  more of `metal`, `ptx`, `d3d12`, `ane`, `gles`, `vulkan`) to explicitly opt into device code
   generation without duplicating the kernel name in `bhop.manifest`.
   - Bare `@device` selects the target OS's default GPU backend (`metal` on
     macOS, `ptx` on Linux, `d3d12` on Windows). A backend list compiles the
@@ -336,7 +341,7 @@ kernel fn reduce_tile(src: []f32, out_v: []mut f32, grid: (usize, usize)) {
     explicit `--kernel-target` flag; unlisted backends are not emitted.
   - A `kernel fn` without `@device` (and without a manifest `kernel` entry)
     compiles for CPU only.
-  - Placing `@device` on a non-kernel `fn`, a `kernel? fn`, or a generic
+  - Placing `@device` on an `extern kernel fn`, a non-kernel `fn`, a `kernel? fn`, or a generic
     `kernel fn` is rejected with `misplaced-attribute`; unknown target names
     are rejected with `invalid-attribute-argument`.
 - **Typed kernel dispatch (`dispatch`)**: the predeclared builtin
@@ -433,6 +438,52 @@ kernel fn reduce_tile(src: []f32, out_v: []mut f32, grid: (usize, usize)) {
 
 Using `@workgroup var`, `workgroup.*`, `subgroup.*`, or `tile[T, M, N]` operations
 outside a `kernel fn` is rejected with `kernel-only-operation`.
+
+### External kernel helpers
+
+```c
+extern kernel fn mix32(x: u32, mask: u32) u32;
+
+kernel fn transform(dst: []mut u32, x: u32, i: usize) {
+    dst[i] = mix32(x, 3);
+}
+```
+
+An `extern kernel fn` is a helper, not a launch entry. Its fixed, by-value
+parameters and single result must be `u32`, `i32`, `f32`, `u64`, `i64` or
+`f64` (`invalid-extern`). A direct call from a `kernel fn`, `kernel? fn`,
+or a literal passed to a kernel closure parameter does not need `unsafe`.
+The declaration itself has no body. It does not declare a new function
+pointer type or permit indirect C calls in kernel code.
+The declaration is a trust boundary: the provider guarantees the signature,
+equivalent results across targets, and a terminating, side-effect-free,
+lane-local operation without hidden memory accesses or synchronization.
+The compiler does not verify the implementation against this contract.
+
+For PTX, supply `<name>.ptx` in the declaring module directory. It defines a
+same-named `.func` with `.param .b32` or `.param .b64` parameters and result
+in declaration order, carrying the scalar bit patterns. Omit the module
+header and entry point. For Metal, supply `<name>.metal` defining an MSL
+function with the matching name and scalar types. Each source is included
+once per generated entry module. The backend toolchain checks its syntax.
+Missing sources are build errors.
+
+For Vulkan, provide exactly one `<name>.spvasm` or `<name>.spv` in the
+same directory. This is a separate SPIR-V 1.3 library module, not a shader
+entry point. Use `OpCapability Linkage` and export the matching function
+with `OpDecorate %fn LinkageAttributes "<name>" Export`. The function type
+must match the declaration, including integer signedness. The memory model
+must match the caller (normally `Logical GLSL450`). See the complete
+[example library](../tests/driver/extern-kernel/mix32.spvasm).
+
+Only Vulkan entries using external helpers require SPIRV-Tools on `PATH`:
+`spirv-as` for text, `spirv-link` for module linking and `spirv-val` for
+validation of the final Vulkan 1.1 shader. These are build-time dependencies.
+
+CPU execution uses a matching host C ABI symbol (13.4), for example from
+`src host.c` in the package manifest. Calling the extern directly outside
+kernel code still requires `unsafe`. No host definition is needed if no
+host code references it. Inline assembly remains forbidden in kernels.
 
 ## 12.6 Numeric semantics on devices
 
