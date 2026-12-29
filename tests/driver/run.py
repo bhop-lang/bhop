@@ -1010,6 +1010,45 @@ def embedded_ptx_module(image, name):
     return image[start:end]
 
 
+def case_extern_packed(compiler, tmp):
+    src = os.path.join(tmp, "packed")
+    shutil.copytree(os.path.join(ROOT, "tests", "driver", "extern-packed"), src)
+    manifest = os.path.join(src, "bhop.manifest")
+    os.rename(os.path.join(src, "unpack_q4.ptx"), os.path.join(src, "quant.ptx"))
+    targets = ["cpu", "ptx", "metal"]
+    if all(shutil.which(t) for t in ("spirv-as", "spirv-link", "spirv-opt", "spirv-val")):
+        targets.append("vulkan")
+    for target in targets:
+        with open(manifest, "w", encoding="utf-8") as f:
+            f.write("package packed 0.1.0\nsrc host.c\n")
+            if target != "cpu":
+                f.write(f"kernel {target} expand\n")
+            if target == "ptx":
+                f.write("kernel-lib ptx fallback.ptx unpack_q4\n"
+                        "kernel-lib ptx:sm_80 quant.ptx unpack_q4\n"
+                        "kernel-lib ptx:sm_90 future.ptx unpack_q4\n")
+        exe = build(compiler, tmp, src, "packed-" + target, ["--opt=3"])
+        if tool_output([exe], tmp) != (0, "", ""):
+            raise Failure("Q4 unpack disagrees with signed nibble reference")
+        with open(exe, "rb") as f:
+            image = f.read()
+        if target == "ptx" and b"call unpack_q4," not in embedded_ptx_module(image, "expand"):
+            raise Failure("missing external void call")
+        if target == "metal" and b"unpack_q4(_1, _len_1, _2, _len_2," not in image:
+            raise Failure("missing Metal element counts")
+
+
+def case_extern_fragment(compiler, tmp):
+    src = os.path.join(ROOT, "tests", "driver", "extern-fragment")
+    exe = build(compiler, tmp, src, "fragment")
+    with open(exe, "rb") as f:
+        ptx = embedded_ptx_module(f.read(), "apply")
+    if b"max.f32 ext_r3, ext_v3" not in ptx or b"call " in ptx:
+        raise Failure("expected inlined four-register tile ReLU")
+    if tool_output([exe], tmp) != (0, "", ""):
+        raise Failure("CUDA tile ReLU disagrees with scalar reference")
+
+
 def case_extern_kernel_cpu(compiler, tmp):
     # The seed has no device backend. A host call only needs the C ABI symbol.
     src = os.path.join(tmp, "routines")
@@ -4811,6 +4850,8 @@ CASES = [
     ("opt-levels-behave", case_opt_levels_behave),
     *((f"kernel-broadcast-{t}", kernel_oracle(t, "broadcast")) for t in ("c", "native", "metal", "ptx")),
     *((f"kernel-oracle-{t}", kernel_oracle(t)) for t in ("c", "native", "metal", "ptx")),
+    ("extern-packed", case_extern_packed),
+    ("extern-fragment", case_extern_fragment),
     ("extern-kernel-cpu", case_extern_kernel_cpu),
     ("extern-kernel", case_extern_kernel),
     ("extern-kernel-vulkan", case_extern_kernel_vulkan),

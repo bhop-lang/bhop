@@ -449,36 +449,79 @@ kernel fn transform(dst: []mut u32, x: u32, i: usize) {
 }
 ```
 
-An `extern kernel fn` is a helper, not a launch entry. Its fixed, by-value
-parameters and single result must be `u32`, `i32`, `f32`, `u64`, `i64` or
-`f64` (`invalid-extern`). A direct call from a `kernel fn`, `kernel? fn`,
-or a literal passed to a kernel closure parameter does not need `unsafe`.
-The declaration itself has no body. It does not declare a new function
-pointer type or permit indirect C calls in kernel code.
-The declaration is a trust boundary: the provider guarantees the signature,
-equivalent results across targets, and a terminating, side-effect-free,
-lane-local operation without hidden memory accesses or synchronization.
-The compiler does not verify the implementation against this contract.
+An `extern kernel fn` is a helper, not a launch entry. A direct call from a
+`kernel fn`, `kernel? fn` or kernel closure literal does not require `unsafe`.
+The declaration has no body and does not permit indirect C calls in kernels.
+The signature is fixed (no variadics, `mut` or `move` parameter modes):
 
-For PTX, supply `<name>.ptx` in the declaring module directory. It defines a
-same-named `.func` with `.param .b32` or `.param .b64` parameters and result
-in declaration order, carrying the scalar bit patterns. Omit the module
-header and entry point. For Metal, supply `<name>.metal` defining an MSL
-function with the matching name and scalar types. Each source is included
-once per generated entry module. The backend toolchain checks its syntax.
-Missing sources are build errors.
+- Values may be `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`,
+  `usize`, `f16`, `bf16`, `f32`, `f64` or vectors of these scalar types.
+  The result may also be void. Device support depends on the target.
+- `[]T` and `[]mut T` borrow scalar buffers for the duration of a call.
+  Normal borrowing rules apply. A provider must not retain pointers, read
+  outside the slice, write through a read-only borrow or race other lanes.
+  Slices cannot be returned. Counts are in **elements**, not bytes.
+- `@subgroup` helpers may also take or return `tile[f32, 16, 8]` by value.
+  This is a cooperative accumulator, not a per-thread array on the GPU.
+  Other signatures are `invalid-extern`.
 
-For Vulkan, provide exactly one `<name>.spvasm` or `<name>.spv` in the
-same directory. This is a separate SPIR-V 1.3 library module, not a shader
-entry point. Use `OpCapability Linkage` and export the matching function
-with `OpDecorate %fn LinkageAttributes "<name>" Export`. The function type
-must match the declaration, including integer signedness. The memory model
-must match the caller (normally `Logical GLSL450`). See the complete
-[example library](../tests/driver/extern-kernel/mix32.spvasm).
+```bhop
+extern kernel fn unpack_q4(src: []u8, dst: []mut i32, index: usize, zero: i32);
+@workgroup extern kernel fn gather(scratch: []f32, i: usize) f32;
+@inline(always) @subgroup extern kernel fn relu(t: tile[f32, 16, 8]) tile[f32, 16, 8];
+```
 
-Only Vulkan entries using external helpers require SPIRV-Tools on `PATH`:
-`spirv-as` for text, `spirv-link` for module linking and `spirv-val` for
-validation of the final Vulkan 1.1 shader. These are build-time dependencies.
+By default a provider executes independently per invocation. `@subgroup`
+or `@workgroup` (one, without arguments) requires uniform participation at
+that scope, including through kernel helpers. Divergent calls are
+`non-uniform-workgroup-op`. Scalar inputs need not agree across lanes.
+The declaration is a trust boundary: the provider guarantees equivalent
+results, termination, the declared synchronization scope and no undeclared
+memory effects. The compiler does not verify provider code.
+
+**Device libraries.** A declaring module's `bhop.manifest` may map several
+symbols to one provider file, relative to the manifest:
+
+```text
+kernel-lib ptx quant.ptx unpack_q4 dot_q4
+kernel-lib ptx:sm_90 quant90.ptx unpack_q4 dot_q4
+kernel-lib metal:3.1 quant.metal unpack_q4 dot_q4
+kernel-lib vulkan quant.spvasm unpack_q4 dot_q4
+```
+
+For each emitted architecture the highest compatible floor wins. An exact
+`sm_NNa` requires the same exact target and outranks its numeric floor.
+Ties are errors. The file is included once per entry. With no matching
+mapping, use the per-symbol files below in the declaring module directory.
+Missing required providers are build errors.
+
+**PTX.** `<name>.ptx` defines a same-named `.func` without a module header
+or entry point. Flatten parameters in order: scalar bits in `.param .b32`
+(or `.b64` for 64-bit values and `usize`), slices as generic address and
+count (two `.b64`s, including shared-memory conversion), `vec[f16, 2]`
+packed into one word, four-wide `f32`, `i32` or `u32` vectors as four words.
+The accumulator uses four words per lane in PTX m16n8 accumulator order.
+Four-word results use `.param .align 4 .b8` storage of 16 bytes. Void has
+no result parameter. For `@inline(always)` use a separate `<name>.ptxi`
+instead of a function library: the compiler inserts this scoped body at the
+call, with flattened registers `ext_v0`, `ext_v1`, … and output `ext_ret`
+or `ext_r0` through `ext_r3`. The body must fall through. See the
+[fragment example](../tests/driver/extern-fragment/).
+
+**Metal.** `<name>.metal` defines a matching MSL function. Slices expand to
+a pointer in the actual `device` or `threadgroup` address space and a
+`ulong` count. The accumulator is `bhop_tile_f32_16x8`. For
+`@inline(always)` supply a function-like macro named after the helper.
+
+**Vulkan.** Provide exactly one `<name>.spvasm` or `<name>.spv` SPIR-V 1.3
+library, using `OpCapability Linkage` and `LinkageAttributes "<name>" Export`.
+Match signedness and memory model (`Logical GLSL450`). Storage slices expand
+to the descriptor block pointer, `u32` base element and `u64` count. Shared
+slices and external accumulator tiles are not supported on this path.
+See the [Q4 provider](../tests/driver/extern-packed/unpack_q4.spvasm).
+Build tools are `spirv-as` for text, `spirv-link`, and `spirv-val` for the
+final Vulkan 1.1 shader. Slice calls and `@inline(always)` additionally use
+`spirv-opt` before validation; forced inlining rejects residual calls.
 
 CPU execution uses a matching host C ABI symbol (13.4), for example from
 `src host.c` in the package manifest. Calling the extern directly outside

@@ -902,6 +902,8 @@ static const struct { const char *name; uint32_t targets; } attr_table[] = {
     { "bytes", ATB(AT_FIELD) | ATB(AT_PAYLOAD_FIELD) },
     { "proof", ATB(AT_FN) },
     { "track_caller", ATB(AT_FN) },
+    { "workgroup", ATB(AT_FN) },
+    { "subgroup", ATB(AT_FN) },
     { "workgroup_size", ATB(AT_FN) },
     { "target_feature", ATB(AT_FN) },
     { "device", ATB(AT_FN) },
@@ -1105,6 +1107,13 @@ static uint16_t check_attributes_ex(Compiler *c, const Ast *ast, NodeId item, At
         } else if (strcmp(name, "track_caller") == 0) {
             /* A panic in the body is reported at the call (4.7). */
             flags |= DA_TRACK_CALLER;
+        } else if (!strcmp(name, "workgroup") || !strcmp(name, "subgroup")) {
+            if ((ast_node(ast, it->b)->flags & (NF_KERNEL | NF_EXTERN)) != (NF_KERNEL | NF_EXTERN))
+                diag_at(c, ast, an, "misplaced-attribute", "collective participation requires an extern kernel fn");
+            else if (nargs || (flags & (DA_KERNEL_WG | DA_KERNEL_SG)))
+                diag_at(c, ast, an, "invalid-attribute-argument", "use one argument-free participation attribute");
+            else
+                flags |= !strcmp(name, "workgroup") ? DA_KERNEL_WG : DA_KERNEL_SG;
         } else if (strcmp(name, "workgroup_size") == 0) {
             if ((ast_node(ast, it->b)->flags & NF_KERNEL) == 0) {
                 diag_at(c, ast, an, "misplaced-attribute",
@@ -4043,7 +4052,17 @@ static void check_export_signature(Compiler *c, DeclId d, const Ast *ast, FnReco
 
 static bool kernel_extern_scalar(TypeId t)
 {
-    return t == TY_U32 || t == TY_I32 || t == TY_F32 || t == TY_U64 || t == TY_I64 || t == TY_F64;
+    return t == TY_I8 || t == TY_U8 || t == TY_I16 || t == TY_U16 || t == TY_F16 || t == TY_BF16 ||
+           t == TY_U32 || t == TY_I32 || t == TY_F32 || t == TY_U64 || t == TY_I64 || t == TY_F64 || t == TY_USIZE;
+}
+
+static bool kernel_extern_value(Compiler *c, TypeId t, bool parameter)
+{
+    TypeKind k = type_kind(c, t);
+    if (k == TY_TILE)
+        return type_elem(c, t) == TY_F32 && type_tile_rows(c, t) == 16 && type_tile_cols(c, t) == 8;
+    return kernel_extern_scalar(t) || ((k == TY_VECTOR || (parameter && k == TY_SLICE)) &&
+                                       kernel_extern_scalar(type_elem(c, t)));
 }
 
 /* The signature of `extern fn` d (13.4), whose parameters are the last
@@ -4057,9 +4076,15 @@ static void check_extern_signature(Compiler *c, DeclId d, const Ast *ast, FnReco
 
     uint32_t flags = ast_node(ast, dp->node)->flags;
     if (flags & NF_KERNEL) {
-        bool valid = !(flags & NF_VARIADIC) && kernel_extern_scalar(ret);
-        for (uint32_t i = 0; i < np; i++) valid &= kernel_extern_scalar(ps[i].type);
-        if (!valid) diag_at(c, ast, dp->node, "invalid-extern", "expected fixed 32/64-bit scalar arguments and result");
+        bool valid = !(flags & NF_VARIADIC) && (ret == TY_VOID || kernel_extern_value(c, ret, false));
+        bool tile_sig = type_kind(c, ret) == TY_TILE;
+        for (uint32_t i = 0; i < np; i++) {
+            valid &= ps[i].mode == PM_BORROW && kernel_extern_value(c, ps[i].type, true);
+            tile_sig |= type_kind(c, ps[i].type) == TY_TILE;
+        }
+        if (tile_sig && !(dp->attrs & DA_KERNEL_SG)) valid = false;
+        if (!valid) diag_at(c, ast, dp->node, "invalid-extern", "expected fixed numeric or vector values, borrowed slice arguments or void result; tile[f32, 16, 8] requires @subgroup");
+        return;
     }
     for (uint32_t i = 0; i < np; i++) {
         if (ps[i].mode != PM_BORROW) {
