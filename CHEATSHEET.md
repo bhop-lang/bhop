@@ -75,16 +75,20 @@ fn parse_header(line: str) ?(str, str) {
     let trimmed = line.trim();
     if (!trimmed.contains(":")) { return null; }
     let (k, v) = trimmed.cut(":") ?? return null;
+    let tail = v.trim().suffix_bytes(24);           // UTF-8 safe; never `slice_bytes` arbitrary offsets
+    let b0 = if (tail.byte_len() > 0) tail.bytes()[0] else 0;
     var out_v = StringBuilder.new();
     out_v.push(k.trim().to_ascii_lower());
     out_v.push("=");
     out_v.push(v.trim());
+    if (b0 == b'#') { return null; }
     return (k.trim(), out_v.finish());
 }
 ```
 
 - **Iterate safely**: use `s.chars()` for Unicode scalars (`char`), `s.char_indices()` for `(scalar_index, char)`,
   and `s.bytes()` only when intentionally working on raw bytes. Never sort or reverse raw bytes of a `str`.
+  `s.slice_bytes(i, j)` panics (`not-char-boundary`) if `i` or `j` splits a multi-byte UTF-8 sequence — only pass known char boundaries (e.g. from `find_bytes`).
 - **Search and split**: `cut`, `split`, `lines`, `fields`, `trim`, `starts_with`, `ends_with`, `contains`, `replace`
   all preserve UTF-8 boundaries (`bhopc info str`).
 - **Build strings**: there is no `+` on `str`. Use `StringBuilder` (`push`, `push_char`, `push_utf8`, `finish`)
@@ -149,6 +153,20 @@ fn ownership(obj: mut Holder, a: mut Node, docs: mut List[Doc]) {
     docs.swap(0, 1);
     io.print("{} {} {} {}\n", c.get(), n, items.len(), old);
 }
+
+// Read params borrow owned/drop types in place (no copy, no drop). `&T` / `?&T` cannot be returned.
+fn draw_mesh(prog: Prog, m: Mesh, texs: []?Tex, tid: usize) {
+    if let (t = texs[tid]) { prog.bind(t); }        // borrows owned ?Tex in place; no take/move
+    prog.draw(m);
+}
+
+fn render_node(w: mut Win, mid: usize, tid: usize) {
+    // Calling `w.draw(w.meshes[mid])` with `mut self` overlaps on `w`;
+    // pass disjoint fields (or use read `self`) instead of `take` + `move` (which drops `m`!).
+    if let (m = w.meshes[mid]) {
+        draw_mesh(w.prog, m, w.textures[..], tid);  // [..] views List as []T; m stays owned
+    }
+}
 ```
 
 - **Modes**: read `x: T` (default, by reference — never copies), `mut`, `move`. Omitted result is `void`.
@@ -172,7 +190,7 @@ fn control(xs: []i32, n: usize, s: Shape, kind: Kind, broken: bool) f32 {
     for (k in 0..n) { io.print("{}\n", k); }        // 0..n-1; 0..=n includes n
     for (j, v in xs) { io.print("{}: {}\n", j, v); }
     let label = match (kind) {                      // exhaustive; every arm ends with ','
-        .Dir => "d",
+        .Dir, .File => "d",                         // multi-pattern uses ',', never '|'
         .Link if (broken) => "!",
         _ => "-",
     };
@@ -235,10 +253,16 @@ fn parse_u32(s: str) u32 ! ParseError {
 }
 
 fn run(path: str, name: ?str) void ! Error {
+    defer io.print("done\n");                       // runs on any exit (`errdefer` only on error)
     let text = fs.read_to_str(path) catch (e) fail Error.from[io.IoError](e);
     let n = parse_u32(text.trim()) catch (e) fail Error.from[ParseError](e);
     let port = parse_u32("80") catch 8080;          // fallback value
     let key = name ?? "anonymous";                  // also '?? return', '?? fail ...'
+    if let (who = name) { io.print("hi {}\n", who); } // ?T unwraps directly (no `Some`)
+    match (parse_u32(key)) {                        // lowercase `ok`/`err`, never `Ok`/`Err`
+        ok(v) => io.print("{}\n", v),
+        err(_) => {},
+    }
     io.print("{} {} {}\n", n, port, key);
 }
 ```
@@ -307,15 +331,19 @@ fn concurrency(a: []u8, d: Doc) {
 | Habit from another language | BunnyHopper |
 |---|---|
 | `if x > 0 { ... }`, `if (x) f();` | `if (x > 0) { f(); }`: parentheses and braces |
+| `let mut x = 0;` | `var x = 0;` |
 | `for (int i = 0; i < n; i++)`, `i++` | `for (i in 0..n)`, `i += 1;` |
 | `[1, 2, 3]`, `vec![1, 2, 3]` | `[_]{ 1, 2, 3 }`, `seq.from[i64]([_]{ 1, 2, 3 })` |
 | `Vec<T>`, `Option<T>`, `Result<T, E>` | `List[T]`, `?T`, `T ! E` |
 | `s[i..j]` on arbitrary byte offsets, `s + t` | `s.chars()`, `s.cut()`, `s.split()`, `StringBuilder`, `fmt.str` |
 | `f()?`, `try f() + try g()` | `try f()`, `try f() + g()`: one prefix over the expression |
-| `opt.unwrap()`, `None` | `opt ?? default`, `opt!`, `null` |
+| `opt.unwrap()`, `None`, `Some(x)`, `Ok(v)` | `opt ?? default`, `null`, `if let (x = opt)`, `ok(v)` / `err(e)` |
 | `Point { x: 1, y: 2 }` | `Point{ x = 1, y = 2 }` |
 | `enum E { A, B(i32, u8) }` | `enum E { A; B { v: i32; w: u8; } }`; one value: `B(i32);` |
 | `f(&mut x)`, `&x`, `fn f(x: &T)` | `f(mut x)`, `f(x)`, `fn f(x: T)`: modes, not references |
+| `fn get(self, i: usize) ?&T` | `&T` cannot be returned; pass `x: T` or `if let (v = xs[i])` |
+| `take(mut xs[i])` just to read a `drop` type | `if let (v = xs[i]) { draw(v); }` (pass disjoint fields if `mut self` overlaps) |
+| `A | B => ...` in `match` | `A, B => ...` (comma, not pipe) |
 | `let s = &xs[1..];`, a field `s: []u8` | pass `xs[1..]` as an argument; store `List[u8]` or `str` |
 | `m.iter().filter(p).map(f)` | `for (k, mut v in m) { ... }`: loops and `do` blocks |
 | `List.new()`, `max(a, b)` | `List[i32].new()`, `math.max[i32](a, b)` |
@@ -326,4 +354,4 @@ fn concurrency(a: []u8, d: Doc) {
 | `A => x = 1,` or `A => f();` as a match arm | `A => { x = 1; },` and `A => f(),` |
 | `fn mk() fn() i32`, a field `f: fn()` | `shared fn() i32`, `f: shared fn()` |
 | `%d`, `{0}` | `{}`, `{:x}`, in order (`bhopc info formatting`) |
-| reserved words as names (`match`, `type`, `move`, `in`, `is`, `not`, `do`) | `kind`, `ty`, `target` |
+| reserved words as names (`match`, `type`, `move`, `out`, `in`, `is`, `not`, `do`) | `kind`, `ty`, `target`, `out_v` |
