@@ -461,14 +461,15 @@ The signature is fixed (no variadics, `mut` or `move` parameter modes):
   Normal borrowing rules apply. A provider must not retain pointers, read
   outside the slice, write through a read-only borrow or race other lanes.
   Slices cannot be returned. Counts are in **elements**, not bytes.
-- `@subgroup` helpers may also take or return `tile[f32, 16, 8]` by value.
-  This is a cooperative accumulator, not a per-thread array on the GPU.
-  Other signatures are `invalid-extern`.
+- `@subgroup` helpers may also take or return cooperative tiles by value.
+  The supported shapes are listed below. A tile represents a subgroup-wide
+  matrix, not a per-thread array. Other signatures are `invalid-extern`.
 
 ```bhop
 extern kernel fn unpack_q4(src: []u8, dst: []mut i32, index: usize, zero: i32);
 @workgroup extern kernel fn gather(scratch: []f32, i: usize) f32;
-@inline(always) @subgroup extern kernel fn relu(t: tile[f32, 16, 8]) tile[f32, 16, 8];
+@inline(always) @subgroup
+extern kernel fn imma(a: tile[i8, 16, 32], b: tile[i8, 32, 16], acc: tile[i32, 16, 16]) tile[i32, 16, 16];
 ```
 
 By default a provider executes independently per invocation. `@subgroup`
@@ -500,24 +501,39 @@ or entry point. Flatten parameters in order: scalar bits in `.param .b32`
 (or `.b64` for 64-bit values and `usize`), slices as generic address and
 count (two `.b64`s, including shared-memory conversion), `vec[f16, 2]`
 packed into one word, four-wide `f32`, `i32` or `u32` vectors as four words.
-The accumulator uses four words per lane in PTX m16n8 accumulator order.
-Four-word results use `.param .align 4 .b8` storage of 16 bytes. Void has
-no result parameter. For `@inline(always)` use a separate `<name>.ptxi`
+Matrix fragments use the same per-lane register order as `subgroup.mma`:
+
+| Role | Element | Rows × columns | 32-bit words per lane |
+|---|---|---|---|
+| A | `f16` | 16×16 | 4 |
+| A | `i8` | 16×16, 16×32 | 2, 4 |
+| B | `f16` | 16×8, 16×16 | 2, 4 |
+| B | `i8` | 16×8, 16×16, 32×8, 32×16 | 1, 2, 2, 4 |
+| Accumulator | `f32`, `i32` | 16×8, 16×16 | 4, 8 |
+
+Narrow fragments require SM 80 or newer. For a narrow 16×16 parameter,
+use A if it is the first narrow tile argument, B otherwise. A narrow square
+result uses A. Other shapes determine their own role. B and accumulator
+words are ordered by successive eight-column panels. Conflicting roles for
+one register fragment are unsupported; use separate loads for A and B.
+Tile and four-word vector results use `.param .align 4 .b8` storage of
+four bytes per word. Void has no result parameter. For `@inline(always)` use a separate `<name>.ptxi`
 instead of a function library: the compiler inserts this scoped body at the
 call, with flattened registers `ext_v0`, `ext_v1`, … and output `ext_ret`
-or `ext_r0` through `ext_r3`. The body must fall through. See the
-[fragment example](../tests/driver/extern-fragment/).
+or `ext_r0` through `ext_rN` for a tile or four-word vector (N is the
+word count minus one). The body must fall through. See the
+[FP16 and INT8 inference examples](../tests/driver/extern-mma/).
 
 **Metal.** `<name>.metal` defines a matching MSL function. Slices expand to
 a pointer in the actual `device` or `threadgroup` address space and a
-`ulong` count. The accumulator is `bhop_tile_f32_16x8`. For
+`ulong` count. The only external Metal tile is `bhop_tile_f32_16x8`. For
 `@inline(always)` supply a function-like macro named after the helper.
 
 **Vulkan.** Provide exactly one `<name>.spvasm` or `<name>.spv` SPIR-V 1.3
 library, using `OpCapability Linkage` and `LinkageAttributes "<name>" Export`.
 Match signedness and memory model (`Logical GLSL450`). Storage slices expand
 to the descriptor block pointer, `u32` base element and `u64` count. Shared
-slices and external accumulator tiles are not supported on this path.
+slices and external tiles are not supported on this path.
 See the [Q4 provider](../tests/driver/extern-packed/unpack_q4.spvasm).
 Build tools are `spirv-as` for text, `spirv-link`, and `spirv-val` for the
 final Vulkan 1.1 shader. Slice calls and `@inline(always)` additionally use

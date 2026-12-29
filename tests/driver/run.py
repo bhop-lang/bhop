@@ -1038,6 +1038,36 @@ def case_extern_packed(compiler, tmp):
             raise Failure("missing Metal element counts")
 
 
+def case_extern_mma(compiler, tmp):
+    src = os.path.join(ROOT, "tests", "driver", "extern-mma")
+    exe = build(compiler, tmp, src, "mma", ["--opt=3"])
+    with open(exe, "rb") as f:
+        image = f.read()
+    for name in ("attention", "native_attention", "packed_attention", "projection", "native_projection", "split_projection", "decode"):
+        module = embedded_ptx_module(image, name)
+        if b".shared" in module or b".local" in module:
+            raise Failure(f"{name} staged register fragments in memory")
+        if name == "split_projection":
+            if module.count(b"call (ext_ret), imma16,") != 2 or b"ext_ret[32]" not in module:
+                raise Failure("expected two K16 calls returning eight words")
+        elif b"call " in module:
+            raise Failure(f"unexpected out-of-line call in {name}")
+        elif name == "decode":
+            if module.count(b"dp4a.s32.s32") != 2:
+                raise Failure("expected two signed Q4/Q8 dot products")
+        elif module.count(b"mma.sync.aligned.") != 2:
+            raise Failure(f"expected two MMA panels in {name}")
+        if shutil.which("ptxas"):
+            with open(os.path.join(tmp, name + ".ptx"), "wb") as f:
+                f.write(module)
+            status, _, err = tool_output(["ptxas", "-arch=sm_80", name + ".ptx", "-o", name + ".cubin"], tmp)
+            if status:
+                raise Failure(f"{name}: {err}")
+    status, _, err = tool_output([exe], tmp)
+    if status:
+        raise Failure(f"CUDA inference fragment check failed: {err}")
+
+
 def case_extern_fragment(compiler, tmp):
     src = os.path.join(ROOT, "tests", "driver", "extern-fragment")
     exe = build(compiler, tmp, src, "fragment")
@@ -4851,6 +4881,7 @@ CASES = [
     *((f"kernel-broadcast-{t}", kernel_oracle(t, "broadcast")) for t in ("c", "native", "metal", "ptx")),
     *((f"kernel-oracle-{t}", kernel_oracle(t)) for t in ("c", "native", "metal", "ptx")),
     ("extern-packed", case_extern_packed),
+    ("extern-mma", case_extern_mma),
     ("extern-fragment", case_extern_fragment),
     ("extern-kernel-cpu", case_extern_kernel_cpu),
     ("extern-kernel", case_extern_kernel),

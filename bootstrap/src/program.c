@@ -4059,8 +4059,14 @@ static bool kernel_extern_scalar(TypeId t)
 static bool kernel_extern_value(Compiler *c, TypeId t, bool parameter)
 {
     TypeKind k = type_kind(c, t);
-    if (k == TY_TILE)
-        return type_elem(c, t) == TY_F32 && type_tile_rows(c, t) == 16 && type_tile_cols(c, t) == 8;
+    if (k == TY_TILE) {
+        TypeId e = type_elem(c, t);
+        uint32_t m = type_tile_rows(c, t), n = type_tile_cols(c, t);
+        if (e == TY_I8 && m == 16 && n == 32) return true;
+        if (n != 8 && n != 16) return false;
+        if (e == TY_I8) return m == 16 || m == 32;
+        return m == 16 && (e == TY_F16 || e == TY_F32 || e == TY_I32);
+    }
     return kernel_extern_scalar(t) || ((k == TY_VECTOR || (parameter && k == TY_SLICE)) &&
                                        kernel_extern_scalar(type_elem(c, t)));
 }
@@ -4083,7 +4089,7 @@ static void check_extern_signature(Compiler *c, DeclId d, const Ast *ast, FnReco
             tile_sig |= type_kind(c, ps[i].type) == TY_TILE;
         }
         if (tile_sig && !(dp->attrs & DA_KERNEL_SG)) valid = false;
-        if (!valid) diag_at(c, ast, dp->node, "invalid-extern", "expected fixed numeric or vector values, borrowed slice arguments or void result; tile[f32, 16, 8] requires @subgroup");
+        if (!valid) diag_at(c, ast, dp->node, "invalid-extern", "expected fixed numeric or vector values, borrowed slice arguments or void result; tiles require @subgroup and a supported matrix fragment shape");
         return;
     }
     for (uint32_t i = 0; i < np; i++) {
