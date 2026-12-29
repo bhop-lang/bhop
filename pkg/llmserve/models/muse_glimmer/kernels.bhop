@@ -2,8 +2,35 @@
 // Compiles cleanly to CUDA PTX, Vulkan SPIR-V, and Metal MSL.
 
 import "std/math";
+import "std/target";
 
 import "pkg/llmserve/common" as cm;
+
+// Forced-inline PTX cp.async helpers (used only inside `target.ptx_sm() >= 80` branches;
+// portable Vulkan/Metal targets compile the pure `.bhop` fallback path).
+@inline(always) extern kernel fn mg_cp_async_16_f16(dst: []mut f16, dst_off: usize, src: []f16, src_off: usize);
+@inline(always) extern kernel fn mg_cp_async_16_u32_ca(dst: []mut u32, dst_off: usize, src: []u32, src_off: usize);
+@inline(always) extern kernel fn mg_cp_async_commit();
+@inline(always) @workgroup extern kernel fn mg_cp_async_wait0_bar();
+@inline(always) extern kernel fn mg_load_q4k_8rows_sa(
+    qs0: []u32, nb: usize, lane: usize,
+    sa: []mut u32, sa_off: usize, sa_lo: usize
+);
+@inline(always) extern kernel fn mg_shared_ptr_u32(buf: []u32) u32;
+@inline(always) extern kernel fn mg_shared_ptr_f32(buf: []f32) u32;
+@inline(always) extern kernel fn mg_shared_ptr_f16(buf: []f16) u32;
+@inline(always) extern kernel fn mg_load_q4k_r_rm(scales0: []u32, r_dst: u32, rm_dst: u32);
+@inline(always) extern kernel fn mg_load_x_sb_cs_cx(quants0: []u32, sb_dst: u32, cs_dst: u32, cx_dst: u32);
+@inline(always) @subgroup extern kernel fn mg_imma_q4k_col16_f32(
+    ta: tile[i8, 16, 32],
+    acc: tile[f32, 16, 16],
+    r0: f32, r1: f32,
+    sb_p: u32, cs_p: u32
+) tile[f32, 16, 16];
+@inline(always) @workgroup extern kernel fn mg_q4k_imma16_body(
+    w_scales: []u32, x_quants: []u32, out_v: []mut f32,
+    sm_p: u32, nb: usize, rows: usize, n: usize
+);
 
 // Exact GGUF Q4_K block layout (144 bytes per 256 elements, 4-byte aligned `scales: [3]u32`).
 pub struct Q4KBlock: Plain { d: f16; dmin: f16; scales: [3]u32; qs: [32]u32; }
@@ -634,6 +661,23 @@ kernel fn mg_quantize_q8(
     let b = flat % nblk;
     let idx = (flat << 5) + lane;
     mg_write_q8_warp(src[idx], mut dst_q8, b * n + t, lane);
+}
+
+// dst_flat = FlatQ8Tile128 quantize(src) for batched IMMA (`n > 1`).
+// Grid: groups = ((n * nblk + 3) / 4, 1, 1), shape = (128, 1, 1).
+@workgroup_size(128, 4)
+kernel fn mg_quantize_q8_flat128(
+    src: []f32, dst_flat: []mut FlatQ8Tile128,
+    nblk: usize, n: usize
+) {
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane() as usize;
+    let flat = workgroup.id_x() * 4 + sg;
+    if (flat >= n * nblk) { return; }
+    let t = flat / nblk;
+    let b = flat % nblk;
+    let idx = (flat << 5) + lane;
+    mg_write_q8_flat128_warp(src[idx], mut dst_flat, b, t, (n + 127) >> 7, lane);
 }
 
 // dst_flat = FlatQ8Tile128 quantize(silu(gate) * up) for small-batch `2 <= n <= 16`.
@@ -1311,14 +1355,16 @@ kernel fn mg_sum_splitk(parts: []f32, out_v: []mut f32, total: usize, split_k: u
     out_v[idx] = sum;
 }
 
-// Stream-K Q4_K INT8 Tensor Core IMMA GEMM (64x128, 8 warps, 44 KiB smem, 2 blocks/SM).
-// Issues cp.async for sb BEFORE Q4_K weight load/unpack so DRAM-to-smem overlaps with dequant.
+// Register-Direct Q4_K + 2-Stage cp.async.ca Stream-K IMMA GEMM (64x128, 8 warps, 46 KiB dynamic smem, 2 blocks/SM!).
+// 128x128 Stream-K Q4_K IMMA GEMM (K=256 super-block, 62 KiB dynamic smem <= 64 KiB -> 64 KiB L1 cache,
+// 1 block/SM, 0 spills, 32-threads/row 128B W load, LDG.128 s_dm, cp.async.ca sb, packed f16x2 s_ds, ntx=2).
 // Grid: groups = (n_ctas, 1, 1), shape = (256, 1, 1).
-@workgroup_size(256, 2)
+@workgroup_size(256, 1)
 kernel fn mg_q4_k_dense_imma_streamk(
     w: []Q4KBlock, x: []FlatQ8Tile128, out_v: []mut f32, fixup: []mut f32,
     nb: usize, rows: usize, n: usize, gx: usize, gy: usize, n_ctas: usize
 ) {
+    if (target.ptx_sm() < 80) { return; }
     let cid = workgroup.id_x();
     let total_tiles = gx * gy;
     let total_iters = total_tiles * nb;
@@ -1332,24 +1378,35 @@ kernel fn mg_q4_k_dense_imma_streamk(
     let sg = subgroup.index() as usize;
     let warp_r = sg >> 1;
     let warp_c = sg & 1;
-    let tid = workgroup.local_index();
     let lane = subgroup.lane() as usize;
-    let sc_base = sg * 256;
+    let gid = lane >> 2;
+    let tid4 = lane & 3;
+    let sc_base = (sg & 3) * 256;
+
+    @workgroup var sa: [8704]u32;   // 128 rows x 68 u32 = 34 KiB (full K=256 super-block)
+    @workgroup var s_r: [1024]f32;  // 128 rows x 8 sub-blocks f32 (d*sc) = 4 KiB (0 HADD2!)
+    @workgroup var s_rm: [2048]f16; // 128 rows x 16 sub-blocks f16 (-dmin*m) = 4 KiB (batched HMMA!)
+    @workgroup var sb: [9216]u32;   // 2 stages x 128 toks x 36 u32 = 36 KiB
+    @workgroup var cs: [1024]f32;   // 2 stages x 512 f32 = 4 KiB (0 HADD2!)
+    @workgroup var s_cx: [2048]f16; // 128 toks x 16 sub-blocks f16 = 4 KiB (batched HMMA!)
+    @workgroup var sc: [1024]f32;   // 4 warps x 256 f32 = 4 KiB (Total = 90 KiB <= 100 KiB)
+
+    let tid = workgroup.local_index();
     let z16: f16 = (0.0 as f32) as f16;
-
-    @workgroup var sa: [2304]u32;   // 64 rows x 36 u32 = 9 KiB
-    @workgroup var sb: [4608]u32;   // 128 toks x 36 u32 = 18 KiB
-    @workgroup var sc: [2048]f32;   // 8 warps x 256 f32 = 8 KiB
-    @workgroup var rs: [256]f32;    // 4 subblocks x 64 rows = 1 KiB
-    @workgroup var cs: [512]f32;    // 4 subblocks x 128 toks = 2 KiB
-    @workgroup var s_rm: [1024]f16; // 64 rows x 16 subblocks = 2 KiB
-    @workgroup var s_cx: [2048]f16; // 128 toks x 16 subblocks = 4 KiB (Total = 44 KiB, 2 blocks/SM!)
-
-    let w_t = tid & 3;
-    let w_r = tid >> 2;
-    let w_sa_dst = w_r * 36 + ((w_t >> 1) << 4) + ((w_t & 1) << 2);
-    let x_sdst0 = (tid >> 3) * 36 + ((tid & 7) << 2);
-    let sc_i = tid << 1;
+    let sa_blk = lane >> 3;
+    let sa_lo_off = (sa_blk << 4) + (lane & 7);
+    let sa_hi_off = sa_lo_off + 8;
+    let dm_r = sg * 16 + (lane >> 1);
+    let dm_sub0 = (lane & 1) << 2;
+    let rA0 = warp_r * 32;
+    let rA1 = rA0 + 16;
+    let sb_ptr0: u32 = mg_shared_ptr_u32(sb[..]);
+    let cs_ptr0: u32 = mg_shared_ptr_f32(cs[..]);
+    let cx_ptr0: u32 = mg_shared_ptr_f16(s_cx[..]);
+    let r_dst: u32 = mg_shared_ptr_f32(s_r[..]) + (((dm_r * 8 + dm_sub0) << 2) as u32);
+    let rm_dst0: u32 = mg_shared_ptr_f16(s_rm[..]) + (((dm_r * 16 + dm_sub0) << 1) as u32);
+    let sb_base: u32 = sb_ptr0 + (((warp_c * 2304 + gid * 36 + tid4) << 2) as u32);
+    let cs_base: u32 = cs_ptr0 + (((warp_c * 64 + (tid4 << 1)) << 2) as u32);
 
     var cur_iter = iter_start;
     while (cur_iter < iter_end) {
@@ -1359,144 +1416,222 @@ kernel fn mg_q4_k_dense_imma_streamk(
         let next_iter = if (tile_end_iter < iter_end) tile_end_iter else iter_end;
         let bi_hi = next_iter - tile_id * nb;
 
-        let tok_blk = tile_id / gy;
-        let row_blk = (tile_id - tok_blk * gy) * 64;
+        let row_tile = tile_id / gx;
+        let tok_blk = tile_id - row_tile * gx;
+        let row_blk = row_tile * 128;
         let tok_base = tok_blk * 128;
-        let row_base = row_blk + warp_r * 16;
+        let row_base0 = row_blk + rA0;
+        let row_base1 = row_blk + rA1;
         let col_base = tok_base + warp_c * 64;
-        let active = row_base < rows && col_base < n;
 
-        let w_wr = row_blk + w_r;
-        let w_row_clamped = if (w_wr < rows) w_wr else rows - 1;
-        let w_row_base = w_row_clamped * nb;
+        var acc00 = tile[f32, 16, 16].zero();
+        var acc01 = tile[f32, 16, 16].zero();
+        var acc02 = tile[f32, 16, 16].zero();
+        var acc03 = tile[f32, 16, 16].zero();
+        var acc10 = tile[f32, 16, 16].zero();
+        var acc11 = tile[f32, 16, 16].zero();
+        var acc12 = tile[f32, 16, 16].zero();
+        var acc13 = tile[f32, 16, 16].zero();
 
-        var acc0 = tile[f32, 16, 16].zero();
-        var acc1 = tile[f32, 16, 16].zero();
-        var acc2 = tile[f32, 16, 16].zero();
-        var acc3 = tile[f32, 16, 16].zero();
+        let dgr = row_blk + dm_r;
+        let dgrc = if (dgr < rows) dgr else rows - 1;
+        let full_tile = row_blk + 128 <= rows;
+        let w_sg0 = (row_blk + sg * 16) * nb;
+        let w_sg1 = (row_blk + sg * 16 + 8) * nb;
+        let sa_sg0 = sg * 16 * 68;
+        let sa_sg1 = (sg * 16 + 8) * 68;
 
         for (bi in bi_lo..bi_hi) {
-            let bi_rel = bi - bi_lo;
-            let rm_half = (bi_rel & 1) << 3;
-            let at = w_row_base + bi;
-            let d = w[at].d as f32;
-            let dm = w[at].dmin as f32;
-            let s0 = w[at].scales[0];
-            let s1 = w[at].scales[1];
-            let s2 = w[at].scales[2];
+            let bi_idx = bi - bi_lo;
+            let rm_half = (bi_idx & 1) << 3;
+            let rm_off_b: u32 = (rm_half << 1) as u32;
+            // 1. 100% async cp.async.ca for half 0 (quants + scale + sum16, 0 stalls!) BEFORE loading W!
+            let xt0 = (bi << 1) * n_tblks + tok_blk;
+            mg_load_x_sb_cs_cx(x[xt0].quants[..], sb_ptr0, cs_ptr0, cx_ptr0 + rm_off_b);
+
+            // 2. Load 128 rows x K=256 Q4_K weights + LDG.128 s_r/s_rm in parallel with sb[0] DMA!
+            if (full_tile) {
+                mg_load_q4k_8rows_sa(w[w_sg0 + bi].qs[..], nb, lane, mut sa[..], sa_sg0, sa_lo_off);
+                mg_load_q4k_8rows_sa(w[w_sg1 + bi].qs[..], nb, lane, mut sa[..], sa_sg1, sa_lo_off);
+            } else {
+                for (ir in 0..16 as usize) {
+                    let r = sg * 16 + ir;
+                    let gr = row_blk + r;
+                    let grc = if (gr < rows) gr else rows - 1;
+                    let qs0 = w[grc * nb + bi].qs[lane];
+                    sa[r * 68 + sa_lo_off] = qs0 & 0x0f0f0f0f;
+                    sa[r * 68 + sa_hi_off] = (qs0 >> 4) & 0x0f0f0f0f;
+                }
+            }
+            mg_load_q4k_r_rm(w[dgrc * nb + bi].scales[..], r_dst, rm_dst0 + rm_off_b);
+            mg_cp_async_wait0_bar();
+
+            // 3. 100% async cp.async.ca for half 1 (0 stalls!) BEFORE running 64 IMMAs of half 0!
+            mg_load_x_sb_cs_cx(x[xt0 + n_tblks].quants[..], sb_ptr0 + 18432, cs_ptr0 + 2048, cx_ptr0 + rm_off_b + 8);
+
+            // 4. Compute half 0 (stage 0) and half 1 (stage 1): ZERO HADD2, ZERO rm*x FFMA!
             for (g2 in 0..2 as usize) {
-                let sub_base = g2 << 2;
-                let q_off = (g2 << 4) + (w_t << 2);
-
-                // 1. Unpack Q4_K weights into sa + rs + s_rm FIRST (consumes d/dm/s0..s2 immediately).
-                let q0 = w[at].qs[q_off];
-                let q1 = w[at].qs[q_off + 1];
-                let q2 = w[at].qs[q_off + 2];
-                let q3 = w[at].qs[q_off + 3];
-                sa[w_sa_dst] = q0 & 0x0f0f0f0f; sa[w_sa_dst + 1] = q1 & 0x0f0f0f0f; sa[w_sa_dst + 2] = q2 & 0x0f0f0f0f; sa[w_sa_dst + 3] = q3 & 0x0f0f0f0f;
-                sa[w_sa_dst + 8] = (q0 >> 4) & 0x0f0f0f0f; sa[w_sa_dst + 9] = (q1 >> 4) & 0x0f0f0f0f; sa[w_sa_dst + 10] = (q2 >> 4) & 0x0f0f0f0f; sa[w_sa_dst + 11] = (q3 >> 4) & 0x0f0f0f0f;
-                let sub = sub_base + w_t;
-                rs[w_t * 64 + w_r] = d * (mg_q4k_sc(s0, s2, sub) as f32);
-                s_rm[w_r * 16 + rm_half + sub] = (-(dm * (mg_q4k_mm(s1, s2, sub) as f32))) as f16;
-
-                // 2. Load X into sb + cs + s_cx.
-                let xt = ((bi << 1) + g2) * n_tblks + tok_blk;
-                for (c4 in 0..4 as usize) {
-                    let s_off = c4 * 1024 + (tid << 2);
-                    let d_off = c4 * 1152 + x_sdst0;
-                    let xv0 = x[xt].quants[s_off];
-                    let xv1 = x[xt].quants[s_off + 1];
-                    let xv2 = x[xt].quants[s_off + 2];
-                    let xv3 = x[xt].quants[s_off + 3];
-                    sb[d_off] = xv0;
-                    sb[d_off + 1] = xv1;
-                    sb[d_off + 2] = xv2;
-                    sb[d_off + 3] = xv3;
+                let sub0 = g2 << 2;
+                let sb_b = sb_base + ((g2 * 18432) as u32);
+                let cs_b = cs_base + ((g2 * 2048) as u32);
+                {
+                    let a0 = tile[i8, 16, 32].load_packed(sa[..], rA0 * 68 + sub0 * 8, 68);
+                    let a1 = tile[i8, 16, 32].load_packed(sa[..], rA1 * 68 + sub0 * 8, 68);
+                    let r00 = s_r[(rA0 + gid) * 8 + sub0]; let r01 = s_r[(rA0 + gid + 8) * 8 + sub0];
+                    let r10 = s_r[(rA1 + gid) * 8 + sub0]; let r11 = s_r[(rA1 + gid + 8) * 8 + sub0];
+                    acc00 = mg_imma_q4k_col16_f32(a0, acc00, r00, r01, sb_b,        cs_b);
+                    acc10 = mg_imma_q4k_col16_f32(a1, acc10, r10, r11, sb_b,        cs_b);
+                    acc01 = mg_imma_q4k_col16_f32(a0, acc01, r00, r01, sb_b + 2304, cs_b + 64);
+                    acc11 = mg_imma_q4k_col16_f32(a1, acc11, r10, r11, sb_b + 2304, cs_b + 64);
+                    acc02 = mg_imma_q4k_col16_f32(a0, acc02, r00, r01, sb_b + 4608, cs_b + 128);
+                    acc12 = mg_imma_q4k_col16_f32(a1, acc12, r10, r11, sb_b + 4608, cs_b + 128);
+                    acc03 = mg_imma_q4k_col16_f32(a0, acc03, r00, r01, sb_b + 6912, cs_b + 192);
+                    acc13 = mg_imma_q4k_col16_f32(a1, acc13, r10, r11, sb_b + 6912, cs_b + 192);
                 }
-                let sc0 = x[xt].scale[sc_i]; let sc1 = x[xt].scale[sc_i + 1];
-                cs[sc_i] = sc0; cs[sc_i + 1] = sc1;
-                let cx_d = (tid >> 1) * 16 + rm_half + sub_base + ((tid & 1) << 1);
-                s_cx[cx_d] = x[xt].sum16[sc_i];
-                s_cx[cx_d + 1] = x[xt].sum16[sc_i + 1];
-                workgroup.barrier();
-
-                for (qpart in 0..4 as usize) {
-                    let sa_off = warp_r * 576 + qpart * 8;
-                    let sb_off = warp_c * 2304 + qpart * 8;
-                    let rs_off = qpart * 64 + warp_r * 16;
-                    let cv_off = qpart * 128 + warp_c * 64;
-
-                    let ta = tile[i8, 16, 32].load_packed(sa[..], sa_off, 36);
-
-                    let tb0 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off, 36);
-                    acc0 = acc0.add(subgroup.mma(ta, tb0, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cv_off));
-
-                    let tb1 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 576, 36);
-                    acc1 = acc1.add(subgroup.mma(ta, tb1, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cv_off + 16));
-
-                    let tb2 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 1152, 36);
-                    acc2 = acc2.add(subgroup.mma(ta, tb2, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cv_off + 32));
-
-                    let tb3 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 1728, 36);
-                    acc3 = acc3.add(subgroup.mma(ta, tb3, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cv_off + 48));
+                {
+                    let sub = sub0 + 1;
+                    let a0 = tile[i8, 16, 32].load_packed(sa[..], rA0 * 68 + sub * 8, 68);
+                    let a1 = tile[i8, 16, 32].load_packed(sa[..], rA1 * 68 + sub * 8, 68);
+                    let r00 = s_r[(rA0 + gid) * 8 + sub]; let r01 = s_r[(rA0 + gid + 8) * 8 + sub];
+                    let r10 = s_r[(rA1 + gid) * 8 + sub]; let r11 = s_r[(rA1 + gid + 8) * 8 + sub];
+                    acc00 = mg_imma_q4k_col16_f32(a0, acc00, r00, r01, sb_b + 32,   cs_b + 512);
+                    acc10 = mg_imma_q4k_col16_f32(a1, acc10, r10, r11, sb_b + 32,   cs_b + 512);
+                    acc01 = mg_imma_q4k_col16_f32(a0, acc01, r00, r01, sb_b + 2336, cs_b + 576);
+                    acc11 = mg_imma_q4k_col16_f32(a1, acc11, r10, r11, sb_b + 2336, cs_b + 576);
+                    acc02 = mg_imma_q4k_col16_f32(a0, acc02, r00, r01, sb_b + 4640, cs_b + 640);
+                    acc12 = mg_imma_q4k_col16_f32(a1, acc12, r10, r11, sb_b + 4640, cs_b + 640);
+                    acc03 = mg_imma_q4k_col16_f32(a0, acc03, r00, r01, sb_b + 6944, cs_b + 704);
+                    acc13 = mg_imma_q4k_col16_f32(a1, acc13, r10, r11, sb_b + 6944, cs_b + 704);
                 }
-
-                if (g2 == 1 && ((bi_rel & 1) == 1 || bi + 1 == bi_hi)) {
-                    if ((bi_rel & 1) == 0) {
-                        for (z in 8..16 as usize) {
-                            if (tid < 64) { s_rm[tid * 16 + z] = z16; }
-                            if (tid < 128) { s_cx[tid * 16 + z] = z16; }
+                {
+                    let sub = sub0 + 2;
+                    let a0 = tile[i8, 16, 32].load_packed(sa[..], rA0 * 68 + sub * 8, 68);
+                    let a1 = tile[i8, 16, 32].load_packed(sa[..], rA1 * 68 + sub * 8, 68);
+                    let r00 = s_r[(rA0 + gid) * 8 + sub]; let r01 = s_r[(rA0 + gid + 8) * 8 + sub];
+                    let r10 = s_r[(rA1 + gid) * 8 + sub]; let r11 = s_r[(rA1 + gid + 8) * 8 + sub];
+                    acc00 = mg_imma_q4k_col16_f32(a0, acc00, r00, r01, sb_b + 64,   cs_b + 1024);
+                    acc10 = mg_imma_q4k_col16_f32(a1, acc10, r10, r11, sb_b + 64,   cs_b + 1024);
+                    acc01 = mg_imma_q4k_col16_f32(a0, acc01, r00, r01, sb_b + 2368, cs_b + 1088);
+                    acc11 = mg_imma_q4k_col16_f32(a1, acc11, r10, r11, sb_b + 2368, cs_b + 1088);
+                    acc02 = mg_imma_q4k_col16_f32(a0, acc02, r00, r01, sb_b + 4672, cs_b + 1152);
+                    acc12 = mg_imma_q4k_col16_f32(a1, acc12, r10, r11, sb_b + 4672, cs_b + 1152);
+                    acc03 = mg_imma_q4k_col16_f32(a0, acc03, r00, r01, sb_b + 6976, cs_b + 1216);
+                    acc13 = mg_imma_q4k_col16_f32(a1, acc13, r10, r11, sb_b + 6976, cs_b + 1216);
+                }
+                {
+                    let sub = sub0 + 3;
+                    let a0 = tile[i8, 16, 32].load_packed(sa[..], rA0 * 68 + sub * 8, 68);
+                    let a1 = tile[i8, 16, 32].load_packed(sa[..], rA1 * 68 + sub * 8, 68);
+                    let r00 = s_r[(rA0 + gid) * 8 + sub]; let r01 = s_r[(rA0 + gid + 8) * 8 + sub];
+                    let r10 = s_r[(rA1 + gid) * 8 + sub]; let r11 = s_r[(rA1 + gid + 8) * 8 + sub];
+                    acc00 = mg_imma_q4k_col16_f32(a0, acc00, r00, r01, sb_b + 96,   cs_b + 1536);
+                    acc10 = mg_imma_q4k_col16_f32(a1, acc10, r10, r11, sb_b + 96,   cs_b + 1536);
+                    acc01 = mg_imma_q4k_col16_f32(a0, acc01, r00, r01, sb_b + 2400, cs_b + 1600);
+                    acc11 = mg_imma_q4k_col16_f32(a1, acc11, r10, r11, sb_b + 2400, cs_b + 1600);
+                    acc02 = mg_imma_q4k_col16_f32(a0, acc02, r00, r01, sb_b + 4704, cs_b + 1664);
+                    acc12 = mg_imma_q4k_col16_f32(a1, acc12, r10, r11, sb_b + 4704, cs_b + 1664);
+                    acc03 = mg_imma_q4k_col16_f32(a0, acc03, r00, r01, sb_b + 7008, cs_b + 1728);
+                    acc13 = mg_imma_q4k_col16_f32(a1, acc13, r10, r11, sb_b + 7008, cs_b + 1728);
+                }
+                if (g2 == 0) {
+                    mg_cp_async_wait0_bar();
+                } else {
+                    if ((bi_idx & 1) == 1 || bi + 1 == bi_hi) {
+                        if ((bi_idx & 1) == 0) {
+                            for (z in 8..16 as usize) {
+                                if (tid < 128) { s_rm[tid * 16 + z] = z16; }
+                                else { s_cx[(tid - 128) * 16 + z] = z16; }
+                            }
+                            workgroup.barrier();
                         }
-                        workgroup.barrier();
+                        let trm0 = tile[f16, 16, 16].load(s_rm[..], rA0 * 16, 16);
+                        let trm1 = tile[f16, 16, 16].load(s_rm[..], rA1 * 16, 16);
+                        let cx_base = warp_c * 1024;
+                        let tcx0 = tile[f16, 16, 16].load_t(s_cx[..], cx_base, 16);
+                        acc00 = subgroup.mma(trm0, tcx0, acc00); acc10 = subgroup.mma(trm1, tcx0, acc10);
+                        let tcx1 = tile[f16, 16, 16].load_t(s_cx[..], cx_base + 256, 16);
+                        acc01 = subgroup.mma(trm0, tcx1, acc01); acc11 = subgroup.mma(trm1, tcx1, acc11);
+                        let tcx2 = tile[f16, 16, 16].load_t(s_cx[..], cx_base + 512, 16);
+                        acc02 = subgroup.mma(trm0, tcx2, acc02); acc12 = subgroup.mma(trm1, tcx2, acc12);
+                        let tcx3 = tile[f16, 16, 16].load_t(s_cx[..], cx_base + 768, 16);
+                        acc03 = subgroup.mma(trm0, tcx3, acc03); acc13 = subgroup.mma(trm1, tcx3, acc13);
                     }
-                    let trm = tile[f16, 16, 16].load(s_rm[..], warp_r * 256, 16);
-                    let cx_base = warp_c * 1024;
-                    acc0 = subgroup.mma(trm, tile[f16, 16, 16].load_t(s_cx[..], cx_base, 16), acc0);
-                    acc1 = subgroup.mma(trm, tile[f16, 16, 16].load_t(s_cx[..], cx_base + 256, 16), acc1);
-                    acc2 = subgroup.mma(trm, tile[f16, 16, 16].load_t(s_cx[..], cx_base + 512, 16), acc2);
-                    acc3 = subgroup.mma(trm, tile[f16, 16, 16].load_t(s_cx[..], cx_base + 768, 16), acc3);
+                    workgroup.barrier();
                 }
-                workgroup.barrier();
             }
         }
 
-        if (active) {
-            if (bi_hi < nb) {
-                let f_base = cid * 8192;
-                let lr0 = warp_r * 16;
-                let lc0 = warp_c * 64;
-                acc0.store(mut sc[..], sc_base, 16); subgroup.barrier();
-                for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; fixup[f_base + (lc0 + cc) * 64 + lr0 + rr] = sc[sc_base + elem]; }
-                subgroup.barrier();
-                acc1.store(mut sc[..], sc_base, 16); subgroup.barrier();
-                for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; fixup[f_base + (lc0 + 16 + cc) * 64 + lr0 + rr] = sc[sc_base + elem]; }
-                subgroup.barrier();
-                acc2.store(mut sc[..], sc_base, 16); subgroup.barrier();
-                for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; fixup[f_base + (lc0 + 32 + cc) * 64 + lr0 + rr] = sc[sc_base + elem]; }
-                subgroup.barrier();
-                acc3.store(mut sc[..], sc_base, 16); subgroup.barrier();
-                for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; fixup[f_base + (lc0 + 48 + cc) * 64 + lr0 + rr] = sc[sc_base + elem]; }
-            } else {
-                acc0.store(mut sc[..], sc_base, 16); subgroup.barrier();
-                for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; let tok = col_base + cc; if (tok < n && row_base + rr < rows) { out_v[tok * rows + row_base + rr] = sc[sc_base + elem]; } }
-                subgroup.barrier();
-                acc1.store(mut sc[..], sc_base, 16); subgroup.barrier();
-                for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; let tok = col_base + 16 + cc; if (tok < n && row_base + rr < rows) { out_v[tok * rows + row_base + rr] = sc[sc_base + elem]; } }
-                subgroup.barrier();
-                acc2.store(mut sc[..], sc_base, 16); subgroup.barrier();
-                for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; let tok = col_base + 32 + cc; if (tok < n && row_base + rr < rows) { out_v[tok * rows + row_base + rr] = sc[sc_base + elem]; } }
-                subgroup.barrier();
-                acc3.store(mut sc[..], sc_base, 16); subgroup.barrier();
-                for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; let tok = col_base + 48 + cc; if (tok < n && row_base + rr < rows) { out_v[tok * rows + row_base + rr] = sc[sc_base + elem]; } }
+        // 2-pass epilogue using 4 KiB sc (warps 0..3 then warps 4..7).
+        for (ep in 0..2 as usize) {
+            if ((sg >> 2) == ep && col_base < n) {
+                if (bi_hi < nb) {
+                    let f_base = cid * 16384;
+                    let lc0 = warp_c * 64;
+                    if (row_base0 < rows) {
+                        acc00.store(mut sc[..], sc_base, 16); subgroup.barrier();
+                        for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; fixup[f_base + (lc0 + cc) * 128 + rA0 + rr] = sc[sc_base + elem]; }
+                        subgroup.barrier();
+                        acc01.store(mut sc[..], sc_base, 16); subgroup.barrier();
+                        for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; fixup[f_base + (lc0 + 16 + cc) * 128 + rA0 + rr] = sc[sc_base + elem]; }
+                        subgroup.barrier();
+                        acc02.store(mut sc[..], sc_base, 16); subgroup.barrier();
+                        for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; fixup[f_base + (lc0 + 32 + cc) * 128 + rA0 + rr] = sc[sc_base + elem]; }
+                        subgroup.barrier();
+                        acc03.store(mut sc[..], sc_base, 16); subgroup.barrier();
+                        for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; fixup[f_base + (lc0 + 48 + cc) * 128 + rA0 + rr] = sc[sc_base + elem]; }
+                        subgroup.barrier();
+                    }
+                    if (row_base1 < rows) {
+                        acc10.store(mut sc[..], sc_base, 16); subgroup.barrier();
+                        for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; fixup[f_base + (lc0 + cc) * 128 + rA1 + rr] = sc[sc_base + elem]; }
+                        subgroup.barrier();
+                        acc11.store(mut sc[..], sc_base, 16); subgroup.barrier();
+                        for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; fixup[f_base + (lc0 + 16 + cc) * 128 + rA1 + rr] = sc[sc_base + elem]; }
+                        subgroup.barrier();
+                        acc12.store(mut sc[..], sc_base, 16); subgroup.barrier();
+                        for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; fixup[f_base + (lc0 + 32 + cc) * 128 + rA1 + rr] = sc[sc_base + elem]; }
+                        subgroup.barrier();
+                        acc13.store(mut sc[..], sc_base, 16); subgroup.barrier();
+                        for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; fixup[f_base + (lc0 + 48 + cc) * 128 + rA1 + rr] = sc[sc_base + elem]; }
+                    }
+                } else {
+                    if (row_base0 < rows) {
+                        acc00.store(mut sc[..], sc_base, 16); subgroup.barrier();
+                        for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; let tok = col_base + cc; if (tok < n && row_base0 + rr < rows) { out_v[tok * rows + row_base0 + rr] = sc[sc_base + elem]; } }
+                        subgroup.barrier();
+                        acc01.store(mut sc[..], sc_base, 16); subgroup.barrier();
+                        for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; let tok = col_base + 16 + cc; if (tok < n && row_base0 + rr < rows) { out_v[tok * rows + row_base0 + rr] = sc[sc_base + elem]; } }
+                        subgroup.barrier();
+                        acc02.store(mut sc[..], sc_base, 16); subgroup.barrier();
+                        for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; let tok = col_base + 32 + cc; if (tok < n && row_base0 + rr < rows) { out_v[tok * rows + row_base0 + rr] = sc[sc_base + elem]; } }
+                        subgroup.barrier();
+                        acc03.store(mut sc[..], sc_base, 16); subgroup.barrier();
+                        for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; let tok = col_base + 48 + cc; if (tok < n && row_base0 + rr < rows) { out_v[tok * rows + row_base0 + rr] = sc[sc_base + elem]; } }
+                        subgroup.barrier();
+                    }
+                    if (row_base1 < rows) {
+                        acc10.store(mut sc[..], sc_base, 16); subgroup.barrier();
+                        for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; let tok = col_base + cc; if (tok < n && row_base1 + rr < rows) { out_v[tok * rows + row_base1 + rr] = sc[sc_base + elem]; } }
+                        subgroup.barrier();
+                        acc11.store(mut sc[..], sc_base, 16); subgroup.barrier();
+                        for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; let tok = col_base + 16 + cc; if (tok < n && row_base1 + rr < rows) { out_v[tok * rows + row_base1 + rr] = sc[sc_base + elem]; } }
+                        subgroup.barrier();
+                        acc12.store(mut sc[..], sc_base, 16); subgroup.barrier();
+                        for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; let tok = col_base + 32 + cc; if (tok < n && row_base1 + rr < rows) { out_v[tok * rows + row_base1 + rr] = sc[sc_base + elem]; } }
+                        subgroup.barrier();
+                        acc13.store(mut sc[..], sc_base, 16); subgroup.barrier();
+                        for (i in 0..8 as usize) { let elem = lane + i * 32; let rr = elem >> 4; let cc = elem & 15; let tok = col_base + 48 + cc; if (tok < n && row_base1 + rr < rows) { out_v[tok * rows + row_base1 + rr] = sc[sc_base + elem]; } }
+                    }
+                }
             }
+            workgroup.barrier();
         }
         cur_iter = next_iter;
-        if (cur_iter < iter_end) { workgroup.barrier(); }
     }
 }
 
-// Stream-K fixup: adds <= (n_ctas - 1) disjoint 64x128 partial tiles from `fixup` into `out_v`.
-// Grid: groups = (n_ctas, 1, 1), shape = (256, 1, 1).
+// Stream-K fixup: adds <= (n_ctas - 1) disjoint 128x128 partial tiles from `fixup` into `out_v`.
+// Grid: groups = (n_ctas, 4, 1), shape = (256, 1, 1). Each y-slice handles 32 columns (16 iters/thread).
 @workgroup_size(256, 4)
 kernel fn mg_streamk_fixup(
     fixup: []f32, out_v: []mut f32,
@@ -1511,31 +1646,33 @@ kernel fn mg_streamk_fixup(
     if (iter_end == 0 || (iter_end % nb) == 0) { return; }
 
     let tile_id = (iter_end - 1) / nb;
-    let tok_blk = tile_id / gy;
-    let row_blk = (tile_id - tok_blk * gy) * 64;
+    let row_tile = tile_id / gx;
+    let tok_blk = tile_id - row_tile * gx;
+    let row_blk = row_tile * 128;
     let tok_base = tok_blk * 128;
-    let f_base = cid * 8192;
+    let f_base = cid * 16384;
     let tid = workgroup.local_index();
 
-    let r = tid & 63;
-    let c0 = tid >> 6;
+    let r = tid & 127;
+    let c_lo = workgroup.id_y() * 32;
+    let c_hi = c_lo + 32;
     let wr = row_blk + r;
     if (wr >= rows) { return; }
-    var c = c0;
-    while (c < 128) {
+    var c = c_lo + (tid >> 7);
+    while (c < c_hi) {
         let tok = tok_base + c;
         if (tok < n) {
-            out_v[tok * rows + wr] += fixup[f_base + c * 64 + r];
+            out_v[tok * rows + wr] += fixup[f_base + c * 128 + r];
         }
-        c += 4;
+        c += 2;
     }
 }
 
 // Fused Q4_K Gate + Up + SwiGLU -> PackedQ8 INT8 Tensor Core IMMA GEMM (32 rows x 128 tokens, 8 warps, 44 KiB smem).
-// Warps 0..3 compute gate (32x128), warps 4..7 compute up (32x128), sharing sb/cs/s_cx (halves X loads)
-// and fusing SwiGLU + Q8 quantization in shared memory (eliminates gate/up DRAM traffic & mg_swiglu_q8).
-// Grid: groups = ((n + 127) / 128, (rows + 31) / 32, 1), shape = (256, 1, 1).
-@workgroup_size(256, 2)
+// Fused Gate+Up Q4_K IMMA GEMM + SwiGLU + FlatQ8Tile128 Quantization (128x128: 64 gate + 64 up rows x 128 cols).
+// PTX path: K=256 super-block, 2-stage cp.async.ca sb, LDG.128 s_dm, packed f16x2 s_ds, ntx=2 (gate+up share B & s_ds).
+// Grid: groups = ((n + 127) / 128, (rows + 63) / 64, 1), shape = (256, 1, 1).
+@workgroup_size(256, 1)
 kernel fn mg_q4_k_gu_swiglu_q8_imma(
     w_gu: []Q4KBlock, x: []FlatQ8Tile128, out_flat: []mut FlatQ8Tile128,
     nb: usize, rows: usize, n: usize, up_blk_off: usize
@@ -1544,252 +1681,398 @@ kernel fn mg_q4_k_gu_swiglu_q8_imma(
     let tok_base = tok_blk * 128;
     if (tok_base >= n) { return; }
     let n_tblks = (n + 127) >> 7;
-    let out_blk = workgroup.id_y();
-    let row_blk = out_blk * 32;
+    let out_blk0 = workgroup.id_y() * 2;
+    let row_blk = workgroup.id_y() * 64;
     let sg = subgroup.index() as usize;
-    let is_up = sg >> 2;         // 0 = gate, 1 = up
-    let warp_r = (sg >> 1) & 1;  // 0..1 (16 rows/warp -> 32 rows)
-    let warp_c = sg & 1;         // 0..1 (64 cols/warp -> 128 cols)
-    let row_slot = is_up * 2 + warp_r; // 0..3
-
-    @workgroup var sa: [2304]u32;   // 64 rows (32 gate + 32 up) x 36 u32 = 9 KiB
-    @workgroup var sb: [4608]u32;   // 128 toks x 36 u32 = 18 KiB
-    @workgroup var sc: [2048]f32;   // 8 warps x 256 f32 = 8 KiB
-    @workgroup var rs: [256]f32;    // 4 subblocks x 64 rows = 1 KiB
-    @workgroup var cs: [512]f32;    // 4 subblocks x 128 toks = 2 KiB
-    @workgroup var s_rm: [1024]f16; // 64 rows x 16 subblocks = 2 KiB
-    @workgroup var s_cx: [2048]f16; // 128 toks x 16 subblocks = 4 KiB (total = 44 KiB!)
-
-    let tid = workgroup.local_index();
     let lane = subgroup.lane() as usize;
-    let sc_base = sg * 256;
 
-    var acc0 = tile[f32, 16, 16].zero();
-    var acc1 = tile[f32, 16, 16].zero();
-    var acc2 = tile[f32, 16, 16].zero();
-    var acc3 = tile[f32, 16, 16].zero();
-    let z16: f16 = (0.0 as f32) as f16;
+    if (target.ptx_sm() >= 80) {
+        let warp_r = sg >> 1; // 0..3 (16 gate rows + 16 up rows per warp)
+        let warp_c = sg & 1;  // 0..1 (64 cols/warp)
+        let gid = lane >> 2;
+        let tid4 = lane & 3;
+        let is_up_ld = sg >> 2; // 0 = gate (warps 0..3), 1 = up (warps 4..7)
+        let ld_r0 = (sg & 3) * 16;
 
-    let w_t = tid & 3;
-    let w_r = tid >> 2;
-    let w_local_r = w_r & 31;
-    let w_wr = row_blk + w_local_r;
-    let w_row_clamped = if (w_wr < rows) w_wr else rows - 1;
-    let w_sa_dst = w_r * 36 + ((w_t >> 1) << 4) + ((w_t & 1) << 2);
-    let x_sdst0 = (tid >> 3) * 36 + ((tid & 7) << 2);
+        @workgroup var sa: [8704]u32;   // 128 rows (64 gate + 64 up) x 68 u32 = 34 KiB
+        @workgroup var s_r: [1024]f32;  // 128 rows x 8 sub-blocks f32 (d*sc) = 4 KiB
+        @workgroup var s_rm: [2048]f16; // 128 rows x 16 sub-blocks f16 (-dmin*m) = 4 KiB
+        @workgroup var sb: [9216]u32;   // 2 stages x 128 toks x 36 u32 = 36 KiB
+        @workgroup var cs: [1024]f32;   // 2 stages x 512 f32 = 4 KiB
+        @workgroup var s_cx: [2048]f16; // 128 toks x 16 sub-blocks f16 = 4 KiB
+        @workgroup var sc: [2048]f32;   // 4 warps x 256 f32 x 2 (gate+up) = 8 KiB (Total = 94 KiB <= 100 KiB)
 
-    let w_row_blk_base = (if (is_up == 0) (0 as usize) else up_blk_off) + w_row_clamped * nb;
-    for (bi in 0..nb) {
-        let rm_half = (bi & 1) << 3;
-        let at = w_row_blk_base + bi;
-        let d = w_gu[at].d as f32;
-        let dm = w_gu[at].dmin as f32;
-        let s0 = w_gu[at].scales[0];
-        let s1 = w_gu[at].scales[1];
-        let s2 = w_gu[at].scales[2];
-        for (g2 in 0..2 as usize) {
-            let sub_base = g2 << 2;
-            let q_off = (g2 << 4) + (w_t << 2);
+        let tid = workgroup.local_index();
+        let z16: f16 = (0.0 as f32) as f16;
+        let sa_blk = lane >> 3;
+        let sa_lo_off = (sa_blk << 4) + (lane & 7);
+        let sa_hi_off = sa_lo_off + 8;
+        let dm_r = sg * 16 + (lane >> 1);
+        let dm_sub0 = (lane & 1) << 2;
+        let rA0 = warp_r * 16;      // gate rows 0..63
+        let rA1 = 64 + warp_r * 16; // up rows 64..127
+        let sb_ptr0: u32 = mg_shared_ptr_u32(sb[..]);
+        let cs_ptr0: u32 = mg_shared_ptr_f32(cs[..]);
+        let cx_ptr0: u32 = mg_shared_ptr_f16(s_cx[..]);
+        let r_dst: u32 = mg_shared_ptr_f32(s_r[..]) + (((dm_r * 8 + dm_sub0) << 2) as u32);
+        let rm_dst0: u32 = mg_shared_ptr_f16(s_rm[..]) + (((dm_r * 16 + dm_sub0) << 1) as u32);
+        let sb_base: u32 = sb_ptr0 + (((warp_c * 2304 + gid * 36 + tid4) << 2) as u32);
+        let cs_base: u32 = cs_ptr0 + (((warp_c * 64 + (tid4 << 1)) << 2) as u32);
 
-            // 1. 1-pass parallel 128-bit load of 32 gate rows (warps 0..3) and 32 up rows (warps 4..7)!
-            let q0 = w_gu[at].qs[q_off];
-            let q1 = w_gu[at].qs[q_off + 1];
-            let q2 = w_gu[at].qs[q_off + 2];
-            let q3 = w_gu[at].qs[q_off + 3];
-            let lo0 = q0 & 0x0f0f0f0f; let lo1 = q1 & 0x0f0f0f0f; let lo2 = q2 & 0x0f0f0f0f; let lo3 = q3 & 0x0f0f0f0f;
-            sa[w_sa_dst] = lo0; sa[w_sa_dst + 1] = lo1; sa[w_sa_dst + 2] = lo2; sa[w_sa_dst + 3] = lo3;
-            let hi0 = (q0 >> 4) & 0x0f0f0f0f; let hi1 = (q1 >> 4) & 0x0f0f0f0f; let hi2 = (q2 >> 4) & 0x0f0f0f0f; let hi3 = (q3 >> 4) & 0x0f0f0f0f;
-            sa[w_sa_dst + 8] = hi0; sa[w_sa_dst + 9] = hi1; sa[w_sa_dst + 10] = hi2; sa[w_sa_dst + 11] = hi3;
-            let sub = sub_base + w_t;
-            rs[w_t * 64 + w_r] = d * (mg_q4k_sc(s0, s2, sub) as f32);
-            s_rm[w_r * 16 + rm_half + sub] = (-(dm * (mg_q4k_mm(s1, s2, sub) as f32))) as f16;
+        var acc00 = tile[f32, 16, 16].zero();
+        var acc01 = tile[f32, 16, 16].zero();
+        var acc02 = tile[f32, 16, 16].zero();
+        var acc03 = tile[f32, 16, 16].zero();
+        var acc10 = tile[f32, 16, 16].zero();
+        var acc11 = tile[f32, 16, 16].zero();
+        var acc12 = tile[f32, 16, 16].zero();
+        var acc13 = tile[f32, 16, 16].zero();
 
-            // 2. Flat 100% coalesced 128-bit X load (4x LDG.E.128 + 4x STS.128), amortized across BOTH gate and up!
-            let xt = ((bi << 1) + g2) * n_tblks + tok_blk;
-            for (c4 in 0..4 as usize) {
-                let s_off = c4 * 1024 + (tid << 2);
-                let d_off = c4 * 1152 + x_sdst0;
-                let xv0 = x[xt].quants[s_off];
-                let xv1 = x[xt].quants[s_off + 1];
-                let xv2 = x[xt].quants[s_off + 2];
-                let xv3 = x[xt].quants[s_off + 3];
-                sb[d_off] = xv0;
-                sb[d_off + 1] = xv1;
-                sb[d_off + 2] = xv2;
-                sb[d_off + 3] = xv3;
+        let w_part_off: usize = if (is_up_ld == 0) 0 else up_blk_off;
+        let full_tile = row_blk + 64 <= rows;
+        let w_sg0 = w_part_off + (row_blk + ld_r0) * nb;
+        let w_sg1 = w_part_off + (row_blk + ld_r0 + 8) * nb;
+        let sa_sg0 = sg * 16 * 68;
+        let sa_sg1 = (sg * 16 + 8) * 68;
+        let dm_gr = row_blk + (dm_r & 63);
+        let dm_w_base = w_part_off + (if (dm_gr < rows) dm_gr else rows - 1) * nb;
+
+        for (bi in 0..nb) {
+            let rm_half = (bi & 1) << 3;
+            let rm_off_b: u32 = (rm_half << 1) as u32;
+            let xt0 = (bi << 1) * n_tblks + tok_blk;
+            mg_load_x_sb_cs_cx(x[xt0].quants[..], sb_ptr0, cs_ptr0, cx_ptr0 + rm_off_b);
+
+            if (full_tile) {
+                mg_load_q4k_8rows_sa(w_gu[w_sg0 + bi].qs[..], nb, lane, mut sa[..], sa_sg0, sa_lo_off);
+                mg_load_q4k_8rows_sa(w_gu[w_sg1 + bi].qs[..], nb, lane, mut sa[..], sa_sg1, sa_lo_off);
+            } else {
+                for (ir in 0..16 as usize) {
+                    let lr = ld_r0 + ir;
+                    let gr = row_blk + lr;
+                    let grc = if (gr < rows) gr else rows - 1;
+                    let qs0 = w_gu[w_part_off + grc * nb + bi].qs[lane];
+                    let sr = sg * 16 + ir;
+                    sa[sr * 68 + sa_lo_off] = qs0 & 0x0f0f0f0f;
+                    sa[sr * 68 + sa_hi_off] = (qs0 >> 4) & 0x0f0f0f0f;
+                }
             }
-            let sc_i = tid << 1;
-            let sc0 = x[xt].scale[sc_i]; let sc1 = x[xt].scale[sc_i + 1];
-            cs[sc_i] = sc0; cs[sc_i + 1] = sc1;
-            let cx_d = (tid >> 1) * 16 + rm_half + sub_base + ((tid & 1) << 1);
-            s_cx[cx_d] = x[xt].sum16[sc_i];
-            s_cx[cx_d + 1] = x[xt].sum16[sc_i + 1];
-            workgroup.barrier();
+            mg_load_q4k_r_rm(w_gu[dm_w_base + bi].scales[..], r_dst, rm_dst0 + rm_off_b);
+            mg_cp_async_wait0_bar();
 
-            // 3. 4 sub-blocks x 4 MMA tiles = 16 Tensor Core INT8 MMAs per barrier.
-            for (qpart in 0..4 as usize) {
-                let sa_off = row_slot * 576 + qpart * 8;
-                let sb_off = warp_c * 2304 + qpart * 8;
-                let rs_off = qpart * 64 + row_slot * 16;
-                let cv_off = qpart * 128 + warp_c * 64;
+            mg_load_x_sb_cs_cx(x[xt0 + n_tblks].quants[..], sb_ptr0 + 18432, cs_ptr0 + 2048, cx_ptr0 + rm_off_b + 8);
 
-                let ta = tile[i8, 16, 32].load_packed(sa[..], sa_off, 36);
-
-                let tb0 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off, 36);
-                acc0 = acc0.add(subgroup.mma(ta, tb0, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cv_off));
-
-                let tb1 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 576, 36);
-                acc1 = acc1.add(subgroup.mma(ta, tb1, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cv_off + 16));
-
-                let tb2 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 1152, 36);
-                acc2 = acc2.add(subgroup.mma(ta, tb2, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cv_off + 32));
-
-                let tb3 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 1728, 36);
-                acc3 = acc3.add(subgroup.mma(ta, tb3, tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cv_off + 48));
-            }
-
-            // 4. Every 2 Q4KBlocks (16 sub-blocks), accumulate all 16 dmin*cx terms in 4 FP16 TC MMAs!
-            if (g2 == 1 && ((bi & 1) == 1 || bi + 1 == nb)) {
-                if ((bi & 1) == 0) {
-                    for (z in 8..16 as usize) {
-                        if (tid < 64) { s_rm[tid * 16 + z] = z16; }
-                        if (tid < 128) { s_cx[tid * 16 + z] = z16; }
+            for (g2 in 0..2 as usize) {
+                let sub0 = g2 << 2;
+                let sb_b = sb_base + ((g2 * 18432) as u32);
+                let cs_b = cs_base + ((g2 * 2048) as u32);
+                {
+                    let a0 = tile[i8, 16, 32].load_packed(sa[..], rA0 * 68 + sub0 * 8, 68);
+                    let a1 = tile[i8, 16, 32].load_packed(sa[..], rA1 * 68 + sub0 * 8, 68);
+                    let r00 = s_r[(rA0 + gid) * 8 + sub0]; let r01 = s_r[(rA0 + gid + 8) * 8 + sub0];
+                    let r10 = s_r[(rA1 + gid) * 8 + sub0]; let r11 = s_r[(rA1 + gid + 8) * 8 + sub0];
+                    acc00 = mg_imma_q4k_col16_f32(a0, acc00, r00, r01, sb_b,        cs_b);
+                    acc10 = mg_imma_q4k_col16_f32(a1, acc10, r10, r11, sb_b,        cs_b);
+                    acc01 = mg_imma_q4k_col16_f32(a0, acc01, r00, r01, sb_b + 2304, cs_b + 64);
+                    acc11 = mg_imma_q4k_col16_f32(a1, acc11, r10, r11, sb_b + 2304, cs_b + 64);
+                    acc02 = mg_imma_q4k_col16_f32(a0, acc02, r00, r01, sb_b + 4608, cs_b + 128);
+                    acc12 = mg_imma_q4k_col16_f32(a1, acc12, r10, r11, sb_b + 4608, cs_b + 128);
+                    acc03 = mg_imma_q4k_col16_f32(a0, acc03, r00, r01, sb_b + 6912, cs_b + 192);
+                    acc13 = mg_imma_q4k_col16_f32(a1, acc13, r10, r11, sb_b + 6912, cs_b + 192);
+                }
+                {
+                    let sub = sub0 + 1;
+                    let a0 = tile[i8, 16, 32].load_packed(sa[..], rA0 * 68 + sub * 8, 68);
+                    let a1 = tile[i8, 16, 32].load_packed(sa[..], rA1 * 68 + sub * 8, 68);
+                    let r00 = s_r[(rA0 + gid) * 8 + sub]; let r01 = s_r[(rA0 + gid + 8) * 8 + sub];
+                    let r10 = s_r[(rA1 + gid) * 8 + sub]; let r11 = s_r[(rA1 + gid + 8) * 8 + sub];
+                    acc00 = mg_imma_q4k_col16_f32(a0, acc00, r00, r01, sb_b + 32,   cs_b + 512);
+                    acc10 = mg_imma_q4k_col16_f32(a1, acc10, r10, r11, sb_b + 32,   cs_b + 512);
+                    acc01 = mg_imma_q4k_col16_f32(a0, acc01, r00, r01, sb_b + 2336, cs_b + 576);
+                    acc11 = mg_imma_q4k_col16_f32(a1, acc11, r10, r11, sb_b + 2336, cs_b + 576);
+                    acc02 = mg_imma_q4k_col16_f32(a0, acc02, r00, r01, sb_b + 4640, cs_b + 640);
+                    acc12 = mg_imma_q4k_col16_f32(a1, acc12, r10, r11, sb_b + 4640, cs_b + 640);
+                    acc03 = mg_imma_q4k_col16_f32(a0, acc03, r00, r01, sb_b + 6944, cs_b + 704);
+                    acc13 = mg_imma_q4k_col16_f32(a1, acc13, r10, r11, sb_b + 6944, cs_b + 704);
+                }
+                {
+                    let sub = sub0 + 2;
+                    let a0 = tile[i8, 16, 32].load_packed(sa[..], rA0 * 68 + sub * 8, 68);
+                    let a1 = tile[i8, 16, 32].load_packed(sa[..], rA1 * 68 + sub * 8, 68);
+                    let r00 = s_r[(rA0 + gid) * 8 + sub]; let r01 = s_r[(rA0 + gid + 8) * 8 + sub];
+                    let r10 = s_r[(rA1 + gid) * 8 + sub]; let r11 = s_r[(rA1 + gid + 8) * 8 + sub];
+                    acc00 = mg_imma_q4k_col16_f32(a0, acc00, r00, r01, sb_b + 64,   cs_b + 1024);
+                    acc10 = mg_imma_q4k_col16_f32(a1, acc10, r10, r11, sb_b + 64,   cs_b + 1024);
+                    acc01 = mg_imma_q4k_col16_f32(a0, acc01, r00, r01, sb_b + 2368, cs_b + 1088);
+                    acc11 = mg_imma_q4k_col16_f32(a1, acc11, r10, r11, sb_b + 2368, cs_b + 1088);
+                    acc02 = mg_imma_q4k_col16_f32(a0, acc02, r00, r01, sb_b + 4672, cs_b + 1152);
+                    acc12 = mg_imma_q4k_col16_f32(a1, acc12, r10, r11, sb_b + 4672, cs_b + 1152);
+                    acc03 = mg_imma_q4k_col16_f32(a0, acc03, r00, r01, sb_b + 6976, cs_b + 1216);
+                    acc13 = mg_imma_q4k_col16_f32(a1, acc13, r10, r11, sb_b + 6976, cs_b + 1216);
+                }
+                {
+                    let sub = sub0 + 3;
+                    let a0 = tile[i8, 16, 32].load_packed(sa[..], rA0 * 68 + sub * 8, 68);
+                    let a1 = tile[i8, 16, 32].load_packed(sa[..], rA1 * 68 + sub * 8, 68);
+                    let r00 = s_r[(rA0 + gid) * 8 + sub]; let r01 = s_r[(rA0 + gid + 8) * 8 + sub];
+                    let r10 = s_r[(rA1 + gid) * 8 + sub]; let r11 = s_r[(rA1 + gid + 8) * 8 + sub];
+                    acc00 = mg_imma_q4k_col16_f32(a0, acc00, r00, r01, sb_b + 96,   cs_b + 1536);
+                    acc10 = mg_imma_q4k_col16_f32(a1, acc10, r10, r11, sb_b + 96,   cs_b + 1536);
+                    acc01 = mg_imma_q4k_col16_f32(a0, acc01, r00, r01, sb_b + 2400, cs_b + 1600);
+                    acc11 = mg_imma_q4k_col16_f32(a1, acc11, r10, r11, sb_b + 2400, cs_b + 1600);
+                    acc02 = mg_imma_q4k_col16_f32(a0, acc02, r00, r01, sb_b + 4704, cs_b + 1664);
+                    acc12 = mg_imma_q4k_col16_f32(a1, acc12, r10, r11, sb_b + 4704, cs_b + 1664);
+                    acc03 = mg_imma_q4k_col16_f32(a0, acc03, r00, r01, sb_b + 7008, cs_b + 1728);
+                    acc13 = mg_imma_q4k_col16_f32(a1, acc13, r10, r11, sb_b + 7008, cs_b + 1728);
+                }
+                if (g2 == 0) {
+                    mg_cp_async_wait0_bar();
+                } else {
+                    if ((bi & 1) == 1 || bi + 1 == nb) {
+                        if ((bi & 1) == 0) {
+                            for (z in 8..16 as usize) {
+                                if (tid < 128) { s_rm[tid * 16 + z] = z16; }
+                                else { s_cx[(tid - 128) * 16 + z] = z16; }
+                            }
+                            workgroup.barrier();
+                        }
+                        let trm0 = tile[f16, 16, 16].load(s_rm[..], rA0 * 16, 16);
+                        let trm1 = tile[f16, 16, 16].load(s_rm[..], rA1 * 16, 16);
+                        let cx_base = warp_c * 1024;
+                        let tcx0 = tile[f16, 16, 16].load_t(s_cx[..], cx_base, 16);
+                        acc00 = subgroup.mma(trm0, tcx0, acc00); acc10 = subgroup.mma(trm1, tcx0, acc10);
+                        let tcx1 = tile[f16, 16, 16].load_t(s_cx[..], cx_base + 256, 16);
+                        acc01 = subgroup.mma(trm0, tcx1, acc01); acc11 = subgroup.mma(trm1, tcx1, acc11);
+                        let tcx2 = tile[f16, 16, 16].load_t(s_cx[..], cx_base + 512, 16);
+                        acc02 = subgroup.mma(trm0, tcx2, acc02); acc12 = subgroup.mma(trm1, tcx2, acc12);
+                        let tcx3 = tile[f16, 16, 16].load_t(s_cx[..], cx_base + 768, 16);
+                        acc03 = subgroup.mma(trm0, tcx3, acc03); acc13 = subgroup.mma(trm1, tcx3, acc13);
                     }
                     workgroup.barrier();
                 }
-                let trm = tile[f16, 16, 16].load(s_rm[..], row_slot * 256, 16);
-                let cx_base = warp_c * 1024;
-                acc0 = subgroup.mma(trm, tile[f16, 16, 16].load_t(s_cx[..], cx_base, 16), acc0);
-                acc1 = subgroup.mma(trm, tile[f16, 16, 16].load_t(s_cx[..], cx_base + 256, 16), acc1);
-                acc2 = subgroup.mma(trm, tile[f16, 16, 16].load_t(s_cx[..], cx_base + 512, 16), acc2);
-                acc3 = subgroup.mma(trm, tile[f16, 16, 16].load_t(s_cx[..], cx_base + 768, 16), acc3);
+            }
+        }
+
+        // 2-pass fused SwiGLU + FlatQ8Tile128 epilogue: pass 0 = rows 0..31 (warps 0..3), pass 1 = rows 32..63 (warps 4..7).
+        let l_grp = lane >> 3;
+        let l_sub = lane & 7;
+        let tok_i = sg * 4 + l_grp;
+        let half_c = tok_i >> 4;
+        let col = tok_i & 15;
+        let r_half = l_sub >> 2;
+        let r_in = (l_sub & 3) << 2;
+        let sc_idx0 = (r_half * 2 + half_c) * 256 + r_in * 16 + col;
+        let sc_s = (sg & 3) * 256;
+        for (pass in 0..2 as usize) {
+            let ob = out_blk0 + pass;
+            if (ob * 32 < rows) {
+                for (step in 0..4 as usize) {
+                    if ((sg >> 2) == pass) {
+                        if (step == 0) { acc00.store(mut sc[..], sc_s, 16); acc10.store(mut sc[..], 1024 + sc_s, 16); }
+                        else if (step == 1) { acc01.store(mut sc[..], sc_s, 16); acc11.store(mut sc[..], 1024 + sc_s, 16); }
+                        else if (step == 2) { acc02.store(mut sc[..], sc_s, 16); acc12.store(mut sc[..], 1024 + sc_s, 16); }
+                        else { acc03.store(mut sc[..], sc_s, 16); acc13.store(mut sc[..], 1024 + sc_s, 16); }
+                    }
+                    workgroup.barrier();
+
+                    let tok_in = half_c * 64 + step * 16 + col;
+                    let tok = tok_base + tok_in;
+                    if (tok < n) {
+                        let g0 = sc[sc_idx0];      let v0 = (g0 / (1.0 + math.exp[f32](-g0))) * sc[1024 + sc_idx0];
+                        let g1 = sc[sc_idx0 + 16]; let v1 = (g1 / (1.0 + math.exp[f32](-g1))) * sc[1024 + sc_idx0 + 16];
+                        let g2 = sc[sc_idx0 + 32]; let v2 = (g2 / (1.0 + math.exp[f32](-g2))) * sc[1024 + sc_idx0 + 32];
+                        let g3 = sc[sc_idx0 + 48]; let v3 = (g3 / (1.0 + math.exp[f32](-g3))) * sc[1024 + sc_idx0 + 48];
+                        mg_write_q8_flat128_4x8(v0, v1, v2, v3, mut out_flat, ob, tok, n_tblks, lane);
+                    }
+                    workgroup.barrier();
+                }
+            }
+        }
+        return;
+    }
+
+    // Portable Vulkan / Metal fallback (2 passes of 32 gate + 32 up = 64 rows per workgroup).
+    let is_up = sg >> 2;
+    let warp_r = (sg >> 1) & 1;
+    let warp_c = sg & 1;
+    let row_slot = is_up * 2 + warp_r;
+
+    @workgroup var sa: [2304]u32;
+    @workgroup var sb: [4608]u32;
+    @workgroup var sc: [2048]f32;
+    @workgroup var rs: [256]f32;
+    @workgroup var cs: [512]f32;
+    @workgroup var s_rm: [1024]f16;
+    @workgroup var s_cx: [2048]f16;
+
+    let tid = workgroup.local_index();
+    let sc_base = sg * 256;
+    let z16: f16 = (0.0 as f32) as f16;
+    let w_t = tid & 3;
+    let w_r = tid >> 2;
+    let w_local_r = w_r & 31;
+    let w_sa_dst = w_r * 36 + ((w_t >> 1) << 4) + ((w_t & 1) << 2);
+    let x_sdst0 = (tid >> 3) * 36 + ((tid & 7) << 2);
+
+    for (half_y in 0..2 as usize) {
+        let out_blk = out_blk0 + half_y;
+        let cur_row_blk = out_blk * 32;
+        if (cur_row_blk >= rows) { break; }
+        var acc0 = tile[f32, 16, 16].zero();
+        var acc1 = tile[f32, 16, 16].zero();
+        var acc2 = tile[f32, 16, 16].zero();
+        var acc3 = tile[f32, 16, 16].zero();
+        let w_wr = cur_row_blk + w_local_r;
+        let w_row_clamped = if (w_wr < rows) w_wr else rows - 1;
+        let w_row_blk_base = (if (is_up == 0) (0 as usize) else up_blk_off) + w_row_clamped * nb;
+        for (bi in 0..nb) {
+            let rm_half = (bi & 1) << 3;
+            let at = w_row_blk_base + bi;
+            let d = w_gu[at].d as f32;
+            let dm = w_gu[at].dmin as f32;
+            let s0 = w_gu[at].scales[0];
+            let s1 = w_gu[at].scales[1];
+            let s2 = w_gu[at].scales[2];
+            for (g2 in 0..2 as usize) {
+                let sub_base = g2 << 2;
+                let q_off = (g2 << 4) + (w_t << 2);
+                let q0 = w_gu[at].qs[q_off];
+                let q1 = w_gu[at].qs[q_off + 1];
+                let q2 = w_gu[at].qs[q_off + 2];
+                let q3 = w_gu[at].qs[q_off + 3];
+                sa[w_sa_dst] = q0 & 0x0f0f0f0f; sa[w_sa_dst + 1] = q1 & 0x0f0f0f0f;
+                sa[w_sa_dst + 2] = q2 & 0x0f0f0f0f; sa[w_sa_dst + 3] = q3 & 0x0f0f0f0f;
+                sa[w_sa_dst + 8] = (q0 >> 4) & 0x0f0f0f0f; sa[w_sa_dst + 9] = (q1 >> 4) & 0x0f0f0f0f;
+                sa[w_sa_dst + 10] = (q2 >> 4) & 0x0f0f0f0f; sa[w_sa_dst + 11] = (q3 >> 4) & 0x0f0f0f0f;
+                let sub = sub_base + w_t;
+                rs[w_t * 64 + w_r] = d * (mg_q4k_sc(s0, s2, sub) as f32);
+                s_rm[w_r * 16 + rm_half + sub] = (-(dm * (mg_q4k_mm(s1, s2, sub) as f32))) as f16;
+                let xt = ((bi << 1) + g2) * n_tblks + tok_blk;
+                for (c4 in 0..4 as usize) {
+                    let s_off = c4 * 1024 + (tid << 2);
+                    let d_off = c4 * 1152 + x_sdst0;
+                    sb[d_off] = x[xt].quants[s_off]; sb[d_off + 1] = x[xt].quants[s_off + 1];
+                    sb[d_off + 2] = x[xt].quants[s_off + 2]; sb[d_off + 3] = x[xt].quants[s_off + 3];
+                }
+                let sc_i = tid << 1;
+                cs[sc_i] = x[xt].scale[sc_i]; cs[sc_i + 1] = x[xt].scale[sc_i + 1];
+                let cx_d = (tid >> 1) * 16 + rm_half + sub_base + ((tid & 1) << 1);
+                s_cx[cx_d] = x[xt].sum16[sc_i]; s_cx[cx_d + 1] = x[xt].sum16[sc_i + 1];
+                workgroup.barrier();
+                for (qpart in 0..4 as usize) {
+                    let sa_off = row_slot * 576 + qpart * 8;
+                    let sb_off = warp_c * 2304 + qpart * 8;
+                    let rs_off = qpart * 64 + row_slot * 16;
+                    let cv_off = qpart * 128 + warp_c * 64;
+                    let ta = tile[i8, 16, 32].load_packed(sa[..], sa_off, 36);
+                    acc0 = acc0.add(subgroup.mma(ta, tile[i8, 32, 16].load_t_packed(sb[..], sb_off, 36), tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cv_off));
+                    acc1 = acc1.add(subgroup.mma(ta, tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 576, 36), tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cv_off + 16));
+                    acc2 = acc2.add(subgroup.mma(ta, tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 1152, 36), tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cv_off + 32));
+                    acc3 = acc3.add(subgroup.mma(ta, tile[i8, 32, 16].load_t_packed(sb[..], sb_off + 1728, 36), tile[i32, 16, 16].zero()).cast_f32().mul_rows_slice(rs[..], rs_off).mul_cols_slice(cs[..], cv_off + 48));
+                }
+                if (g2 == 1 && ((bi & 1) == 1 || bi + 1 == nb)) {
+                    if ((bi & 1) == 0) {
+                        for (z in 8..16 as usize) {
+                            if (tid < 64) { s_rm[tid * 16 + z] = z16; }
+                            if (tid < 128) { s_cx[tid * 16 + z] = z16; }
+                        }
+                        workgroup.barrier();
+                    }
+                    let trm = tile[f16, 16, 16].load(s_rm[..], row_slot * 256, 16);
+                    let cx_base = warp_c * 1024;
+                    acc0 = subgroup.mma(trm, tile[f16, 16, 16].load_t(s_cx[..], cx_base, 16), acc0);
+                    acc1 = subgroup.mma(trm, tile[f16, 16, 16].load_t(s_cx[..], cx_base + 256, 16), acc1);
+                    acc2 = subgroup.mma(trm, tile[f16, 16, 16].load_t(s_cx[..], cx_base + 512, 16), acc2);
+                    acc3 = subgroup.mma(trm, tile[f16, 16, 16].load_t(s_cx[..], cx_base + 768, 16), acc3);
+                }
+                workgroup.barrier();
+            }
+        }
+        let l_grp = lane >> 3;
+        let l_sub = lane & 7;
+        let tok_i = sg * 4 + l_grp;
+        let half_c = tok_i >> 4;
+        let col = tok_i & 15;
+        let r_half = l_sub >> 2;
+        let r_in = (l_sub & 3) << 2;
+        let sc_idx0 = (r_half * 2 + half_c) * 256 + r_in * 16 + col;
+        for (step in 0..4 as usize) {
+            if (step == 0) { acc0.store(mut sc[..], sc_base, 16); }
+            else if (step == 1) { acc1.store(mut sc[..], sc_base, 16); }
+            else if (step == 2) { acc2.store(mut sc[..], sc_base, 16); }
+            else { acc3.store(mut sc[..], sc_base, 16); }
+            workgroup.barrier();
+            let tok_in = half_c * 64 + step * 16 + col;
+            let tok = tok_base + tok_in;
+            if (tok < n) {
+                let g0 = sc[sc_idx0];      let v0 = (g0 / (1.0 + math.exp[f32](-g0))) * sc[1024 + sc_idx0];
+                let g1 = sc[sc_idx0 + 16]; let v1 = (g1 / (1.0 + math.exp[f32](-g1))) * sc[1024 + sc_idx0 + 16];
+                let g2 = sc[sc_idx0 + 32]; let v2 = (g2 / (1.0 + math.exp[f32](-g2))) * sc[1024 + sc_idx0 + 32];
+                let g3 = sc[sc_idx0 + 48]; let v3 = (g3 / (1.0 + math.exp[f32](-g3))) * sc[1024 + sc_idx0 + 48];
+                mg_write_q8_flat128_4x8(v0, v1, v2, v3, mut out_flat, out_blk, tok, n_tblks, lane);
             }
             workgroup.barrier();
         }
-    }
-
-    // Fused SwiGLU + FlatQ8Tile128 quantization epilogue (4 steps x 32 tokens, 4x8 parallel: 0 smem, 0 subgroup barriers!).
-    let l_grp = lane >> 3; // 0..3 -> 4 tokens in parallel per warp!
-    let l_sub = lane & 7;  // 0..7 -> 4 consecutive rows per lane (32 rows total)!
-    let tok_i = sg * 4 + l_grp;
-    let half_c = tok_i >> 4;
-    let col = tok_i & 15;
-    let r_half = l_sub >> 2;
-    let r_in = (l_sub & 3) << 2;
-    let sc_idx0 = (r_half * 2 + half_c) * 256 + r_in * 16 + col;
-    for (step in 0..4 as usize) {
-        if (step == 0) { acc0.store(mut sc[..], sc_base, 16); }
-        else if (step == 1) { acc1.store(mut sc[..], sc_base, 16); }
-        else if (step == 2) { acc2.store(mut sc[..], sc_base, 16); }
-        else { acc3.store(mut sc[..], sc_base, 16); }
-        workgroup.barrier();
-
-        let tok_in = half_c * 64 + step * 16 + col;
-        let tok = tok_base + tok_in;
-        if (tok < n) {
-            let g0 = sc[sc_idx0];      let v0 = (g0 / (1.0 + math.exp[f32](-g0))) * sc[1024 + sc_idx0];
-            let g1 = sc[sc_idx0 + 16]; let v1 = (g1 / (1.0 + math.exp[f32](-g1))) * sc[1024 + sc_idx0 + 16];
-            let g2 = sc[sc_idx0 + 32]; let v2 = (g2 / (1.0 + math.exp[f32](-g2))) * sc[1024 + sc_idx0 + 32];
-            let g3 = sc[sc_idx0 + 48]; let v3 = (g3 / (1.0 + math.exp[f32](-g3))) * sc[1024 + sc_idx0 + 48];
-            mg_write_q8_flat128_4x8(v0, v1, v2, v3, mut out_flat, out_blk, tok, n_tblks, lane);
-        }
-        workgroup.barrier();
     }
 }
 
 // Dense Q4_K INT8 Tensor Core IMMA GEMM for small batches (2 <= n <= 16): 64 rows x 16 tokens per workgroup.
 // Reads FlatQ8Tile128 (n_tblks == 1). Grid: groups = (1, (rows + 63) / 64, 1), shape = (128, 1, 1).
-@workgroup_size(128, 2)
+// Coalesced Register-Direct W + Tensor Core IMMA (m16n8k32) Q4_K GEMM for small batches (n <= 16).
+// PTX sm_80+: 4 warps (128 threads) = 32 rows/CTA x 2 K-halves, double-buffered sm_x (10 KiB), 0 sa smem.
+// Portable fallback: 4 warps (128 threads) = 32 rows/CTA (8 rows/warp).
+// Grid: groups = (1, (rows + 31) / 32, 1), shape = (128, 1, 1).
+@workgroup_size(128, 4)
 kernel fn mg_q4_k_dense_imma_16(
     w: []Q4KBlock, x: []FlatQ8Tile128, out_v: []mut f32,
     nb: usize, rows: usize, n: usize
 ) {
-    let sg = subgroup.index() as usize;
-    let row_tile = workgroup.id_y() * 4 + sg;
-    let active = (row_tile * 16) < rows;
-    let row_base = if (active) row_tile * 16 else 0 as usize;
-
-    @workgroup var sa: [768]u32;
-    @workgroup var sb: [384]u32;
-    @workgroup var sc: [1024]f32;
-    @workgroup var rs: [64]f32;
-    @workgroup var rm: [64]f32;
-    @workgroup var cs: [32]f32;
-    @workgroup var cx: [32]f32;
-
-    let tid = workgroup.local_index();
-    let lane = subgroup.lane() as usize;
-    let sa_base = sg * 192;
-    let sc_base = sg * 256;
-    let rs_base = sg * 16;
-
-    var acc0 = tile[f32, 16, 16].zero();
-    let ones = tile[f32, 16, 16].fill(1.0);
-
-    let r = lane >> 1;
-    let half = lane & 1;
-    let x_col = tid & 15;
-    let x_w = tid >> 4;
-    let sb_dst = x_col * 12 + x_w;
-    let r_clamped = if (row_base + r < rows) row_base + r else rows - 1;
-    let base_at = r_clamped * nb;
-    let a_dst = sa_base + r * 12 + (half << 2);
-    let x_tok_valid = x_col < n;
-    let x_tok = if (x_tok_valid) x_col else n - 1;
-
-    for (bi in 0..nb) {
-        let at = base_at + bi;
-        let d = w[at].d as f32;
-        let dmin = w[at].dmin as f32;
-        let s0 = w[at].scales[0];
-        let s1 = w[at].scales[1];
-        let s2 = w[at].scales[2];
-        for (g in 0..4 as usize) {
-            let q_base = (g << 3) + (half << 2);
-            let qs0 = w[at].qs[q_base];
-            let qs1 = w[at].qs[q_base + 1];
-            let qs2 = w[at].qs[q_base + 2];
-            let qs3 = w[at].qs[q_base + 3];
-            for (hi_i in 0..2 as usize) {
-                let sub = (g << 1) + hi_i;
-                let sb_off = hi_i * 192;
-                let cv_off = hi_i * 16;
-                let hi = hi_i != 0;
-                sa[a_dst] = mg_pack_q4k_nibbles(qs0, hi);
-                sa[a_dst + 1] = mg_pack_q4k_nibbles(qs1, hi);
-                sa[a_dst + 2] = mg_pack_q4k_nibbles(qs2, hi);
-                sa[a_dst + 3] = mg_pack_q4k_nibbles(qs3, hi);
-                if (half == 0) {
-                    rs[rs_base + r] = d * (mg_q4k_sc(s0, s2, sub) as f32);
-                    rm[rs_base + r] = -(dmin * (mg_q4k_mm(s1, s2, sub) as f32));
-                }
-                let xt = (bi << 1) + (sub >> 2);
-                let qp = sub & 3;
-                sb[sb_off + sb_dst] = x[xt].quants[(x_tok << 5) + (qp << 3) + x_w];
-                if (x_w == 0) {
-                    cs[cv_off + x_col] = if (x_tok_valid) x[xt].scale[(qp << 7) + x_tok] else 0.0;
-                    cx[cv_off + x_col] = if (x_tok_valid) (x[xt].sum16[(x_tok << 2) + qp] as f32) else 0.0;
-                }
-                workgroup.barrier();
-
-                let ta = tile[i8, 16, 32].load_packed(sa[..], sa_base, 12);
-                let tb0 = tile[i8, 32, 16].load_t_packed(sb[..], sb_off, 12);
-                let v0 = subgroup.mma(ta, tb0, tile[i32, 16, 16].zero());
-                let rm_t = ones.mul_rows_slice(rm[..], rs_base);
-                acc0 = acc0.add(v0.cast_f32().mul_rows_slice(rs[..], rs_base).mul_cols_slice(cs[..], cv_off));
-                acc0 = acc0.add(rm_t.mul_cols_slice(cx[..], cv_off));
-            }
-        }
+    if (target.ptx_sm() >= 80) {
+        @workgroup var sm_buf: [2560]u32;
+        let sm_p = mg_shared_ptr_u32(sm_buf[..]);
+        mg_q4k_imma16_body(w[0].scales[..], x[0].quants[..], mut out_v[..], sm_p, nb, rows, n);
+        return;
     }
 
-    if (!active) { return; }
-    acc0.store(mut sc[..], sc_base, 16);
-    subgroup.barrier();
-    for (i in 0..8 as usize) {
-        let elem = lane + i * 32;
-        let rr = elem >> 4;
-        let cc = elem & 15;
-        if (cc < n && row_base + rr < rows) { out_v[cc * rows + row_base + rr] = sc[sc_base + elem]; }
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane() as usize;
+    let row_base = workgroup.id_y() * 32 + sg * 8;
+    for (ri in 0..8 as usize) {
+        let row = row_base + ri;
+        if (row >= rows) { break; }
+        let base_at = row * nb;
+        let g = lane >> 3;
+        let w_k = lane & 7;
+        let is0 = g << 1;
+        let is1 = is0 + 1;
+        for (t in 0..n) {
+            var acc: f32 = 0.0;
+            for (bi in 0..nb) {
+                let at = base_at + bi;
+                let q = w[at].qs[lane];
+                let w0 = q & 0x0f0f0f0f;
+                let w1 = (q >> 4) & 0x0f0f0f0f;
+                let d = w[at].d as f32;
+                let dm = w[at].dmin as f32;
+                let s0 = w[at].scales[0];
+                let s1 = w[at].scales[1];
+                let s2 = w[at].scales[2];
+                let xt = (bi << 1) + (g >> 1);
+                let qp0 = (g & 1) << 1;
+                let qp1 = qp0 + 1;
+                let xq0 = x[xt].quants[(t << 5) + (qp0 << 3) + w_k];
+                let xq1 = x[xt].quants[(t << 5) + (qp1 << 3) + w_k];
+                let xs0 = x[xt].scale[(qp0 << 7) + t];
+                let xs1 = x[xt].scale[(qp1 << 7) + t];
+                let xm0 = if (w_k == 0) (x[xt].sum16[(t << 2) + qp0] as f32) else 0.0;
+                let xm1 = if (w_k == 0) (x[xt].sum16[(t << 2) + qp1] as f32) else 0.0;
+                acc += d * (mg_q4k_sc(s0, s2, is0) as f32) * (cm.dot_i8x4(w0, xq0) as f32) * xs0 - dm * (mg_q4k_mm(s1, s2, is0) as f32) * xm0
+                     + d * (mg_q4k_sc(s0, s2, is1) as f32) * (cm.dot_i8x4(w1, xq1) as f32) * xs1 - dm * (mg_q4k_mm(s1, s2, is1) as f32) * xm1;
+            }
+            let s = subgroup.sum(acc);
+            if (lane == 0) { out_v[t * rows + row] = s; }
+        }
     }
 }
 
@@ -2191,7 +2474,7 @@ kernel fn mg_gqa_decode_short_q8(
 // Grid: groups = (1, ((n + 3) / 4) * nkv, 1), shape = (128, 1, 1).
 @workgroup_size(128, 2)
 kernel fn mg_gqa_prefill_mma(
-    qkv: []f32, k_cache: []f16x2, v_cache: []f16x2, out_flat: []mut FlatQ8Tile128,
+    qkv: []f32, k_cache: []f16, v_cache: []f16, out_flat: []mut FlatQ8Tile128,
     nh: usize, nkv: usize, gqa_shift: usize, pos0: usize, n: usize,
     swa_window: usize, kv_cap: usize, qkv_stride: usize
 ) {
@@ -2200,7 +2483,7 @@ kernel fn mg_gqa_prefill_mma(
     let t_q_base = (bid / nkv) * 4;
     let kvh = bid % nkv;
     let h0 = kvh << gqa_shift;
-    let kv_p = nkv * 64;
+    let kv_p = nkv * 128;
     let scale: f32 = 0.08838834764831845;
 
     let tid = workgroup.local_index();
@@ -2272,43 +2555,67 @@ kernel fn mg_gqa_prefill_mma(
     let my_win_start: usize = if (swa_window > 0 && my_max_seq > swa_window) my_max_seq - swa_window else 0;
 
     let kv_r8 = tid >> 4;
-    let kv_c4 = (tid & 15) << 2;
-    let kv_col0 = kvh * 64 + kv_c4;
+    let kv_c8 = (tid & 15) << 3;
+    let kv_col0 = kvh * 128 + kv_c8;
 
     var kb = start_seq;
-    while (kb < max_seq_blk) {
-        // Load BOTH K[64, 128] and V[64, 128] together (1 barrier per 64 KV tokens!).
-        for (p8 in 0..8 as usize) {
-            let r = (p8 << 3) + kv_r8;
-            let t_kv = kb + r;
-            let dst = r * 136 + (kv_c4 << 1);
-            if (t_kv < max_seq_blk) {
-                let slot = if (is_swa) (t_kv & cap_mask) else t_kv;
-                let base_kv = slot * kv_p + kv_col0;
-                let kp0 = k_cache[base_kv];
-                let kp1 = k_cache[base_kv + 1];
-                let kp2 = k_cache[base_kv + 2];
-                let kp3 = k_cache[base_kv + 3];
-                smem_k[dst] = kp0.x; smem_k[dst + 1] = kp0.y;
-                smem_k[dst + 2] = kp1.x; smem_k[dst + 3] = kp1.y;
-                smem_k[dst + 4] = kp2.x; smem_k[dst + 5] = kp2.y;
-                smem_k[dst + 6] = kp3.x; smem_k[dst + 7] = kp3.y;
-                let vp0 = v_cache[base_kv];
-                let vp1 = v_cache[base_kv + 1];
-                let vp2 = v_cache[base_kv + 2];
-                let vp3 = v_cache[base_kv + 3];
-                smem_v[dst] = vp0.x; smem_v[dst + 1] = vp0.y;
-                smem_v[dst + 2] = vp1.x; smem_v[dst + 3] = vp1.y;
-                smem_v[dst + 4] = vp2.x; smem_v[dst + 5] = vp2.y;
-                smem_v[dst + 6] = vp3.x; smem_v[dst + 7] = vp3.y;
-            } else {
-                smem_k[dst] = z16; smem_k[dst + 1] = z16; smem_k[dst + 2] = z16; smem_k[dst + 3] = z16;
-                smem_k[dst + 4] = z16; smem_k[dst + 5] = z16; smem_k[dst + 6] = z16; smem_k[dst + 7] = z16;
-                smem_v[dst] = z16; smem_v[dst + 1] = z16; smem_v[dst + 2] = z16; smem_v[dst + 3] = z16;
-                smem_v[dst + 4] = z16; smem_v[dst + 5] = z16; smem_v[dst + 6] = z16; smem_v[dst + 7] = z16;
+    // On PTX SM80+: prologue cp.async prefetch of K[start_seq], then overlap V[kb] with QK^T+softmax and K[kb+64] with PV!
+    if (target.ptx_sm() >= 80) {
+        if (kb < max_seq_blk) {
+            for (p8 in 0..8 as usize) {
+                let r = (p8 << 3) + kv_r8;
+                let t_kv = kb + r;
+                let dst = r * 136 + kv_c8;
+                if (t_kv < max_seq_blk) {
+                    let slot = if (is_swa) (t_kv & cap_mask) else t_kv;
+                    mg_cp_async_16_f16(mut smem_k[..], dst, k_cache, slot * kv_p + kv_col0);
+                } else {
+                    smem_k[dst] = z16; smem_k[dst + 1] = z16; smem_k[dst + 2] = z16; smem_k[dst + 3] = z16;
+                    smem_k[dst + 4] = z16; smem_k[dst + 5] = z16; smem_k[dst + 6] = z16; smem_k[dst + 7] = z16;
+                }
             }
+            mg_cp_async_commit();
+            mg_cp_async_wait0_bar();
         }
-        workgroup.barrier();
+    }
+    while (kb < max_seq_blk) {
+        if (target.ptx_sm() >= 80) {
+            // Issue async V[kb] load BEFORE QK^T + softmax so DRAM->smem overlaps with 32 HMMAs + softmax!
+            for (p8 in 0..8 as usize) {
+                let r = (p8 << 3) + kv_r8;
+                let t_kv = kb + r;
+                let dst = r * 136 + kv_c8;
+                if (t_kv < max_seq_blk) {
+                    let slot = if (is_swa) (t_kv & cap_mask) else t_kv;
+                    mg_cp_async_16_f16(mut smem_v[..], dst, v_cache, slot * kv_p + kv_col0);
+                } else {
+                    smem_v[dst] = z16; smem_v[dst + 1] = z16; smem_v[dst + 2] = z16; smem_v[dst + 3] = z16;
+                    smem_v[dst + 4] = z16; smem_v[dst + 5] = z16; smem_v[dst + 6] = z16; smem_v[dst + 7] = z16;
+                }
+            }
+            mg_cp_async_commit();
+        } else {
+            // Portable fallback: load BOTH K[64, 128] and V[64, 128] together.
+            for (p8 in 0..8 as usize) {
+                let r = (p8 << 3) + kv_r8;
+                let t_kv = kb + r;
+                let dst = r * 136 + kv_c8;
+                if (t_kv < max_seq_blk) {
+                    let slot = if (is_swa) (t_kv & cap_mask) else t_kv;
+                    let base_kv = slot * kv_p + kv_col0;
+                    for (j in 0..8 as usize) {
+                        smem_k[dst + j] = k_cache[base_kv + j];
+                        smem_v[dst + j] = v_cache[base_kv + j];
+                    }
+                } else {
+                    smem_k[dst] = z16; smem_k[dst + 1] = z16; smem_k[dst + 2] = z16; smem_k[dst + 3] = z16;
+                    smem_k[dst + 4] = z16; smem_k[dst + 5] = z16; smem_k[dst + 6] = z16; smem_k[dst + 7] = z16;
+                    smem_v[dst] = z16; smem_v[dst + 1] = z16; smem_v[dst + 2] = z16; smem_v[dst + 3] = z16;
+                    smem_v[dst + 4] = z16; smem_v[dst + 5] = z16; smem_v[dst + 6] = z16; smem_v[dst + 7] = z16;
+                }
+            }
+            workgroup.barrier();
+        }
 
         var s_acc0 = tile[f32, 16, 16].zero();
         var s_acc1 = tile[f32, 16, 16].zero();
@@ -2411,6 +2718,26 @@ kernel fn mg_gqa_prefill_mma(
         let tp2 = pf2.cast_f16();
         let tp3 = pf3.cast_f16();
 
+        if (target.ptx_sm() >= 80) {
+            // Wait for V[kb] (all warps also done reading smem_k!), then prefetch K[kb+64] while PV runs!
+            mg_cp_async_wait0_bar();
+            if (kb + 64 < max_seq_blk) {
+                for (p8 in 0..8 as usize) {
+                    let r = (p8 << 3) + kv_r8;
+                    let t_kv = kb + 64 + r;
+                    let dst = r * 136 + kv_c8;
+                    if (t_kv < max_seq_blk) {
+                        let slot = if (is_swa) (t_kv & cap_mask) else t_kv;
+                        mg_cp_async_16_f16(mut smem_k[..], dst, k_cache, slot * kv_p + kv_col0);
+                    } else {
+                        smem_k[dst] = z16; smem_k[dst + 1] = z16; smem_k[dst + 2] = z16; smem_k[dst + 3] = z16;
+                        smem_k[dst + 4] = z16; smem_k[dst + 5] = z16; smem_k[dst + 6] = z16; smem_k[dst + 7] = z16;
+                    }
+                }
+                mg_cp_async_commit();
+            }
+        }
+
         o0 = subgroup.mma(tp3, tile[f16, 16, 16].load(smem_v[..], 48 * 136, 136), subgroup.mma(tp2, tile[f16, 16, 16].load(smem_v[..], 32 * 136, 136), subgroup.mma(tp1, tile[f16, 16, 16].load(smem_v[..], 16 * 136, 136), subgroup.mma(tp0, tile[f16, 16, 16].load(smem_v[..], 0, 136), o0.mul_rows(corr)))));
         o1 = subgroup.mma(tp3, tile[f16, 16, 16].load(smem_v[..], 48 * 136 + 16, 136), subgroup.mma(tp2, tile[f16, 16, 16].load(smem_v[..], 32 * 136 + 16, 136), subgroup.mma(tp1, tile[f16, 16, 16].load(smem_v[..], 16 * 136 + 16, 136), subgroup.mma(tp0, tile[f16, 16, 16].load(smem_v[..], 16, 136), o1.mul_rows(corr)))));
         o2 = subgroup.mma(tp3, tile[f16, 16, 16].load(smem_v[..], 48 * 136 + 32, 136), subgroup.mma(tp2, tile[f16, 16, 16].load(smem_v[..], 32 * 136 + 32, 136), subgroup.mma(tp1, tile[f16, 16, 16].load(smem_v[..], 16 * 136 + 32, 136), subgroup.mma(tp0, tile[f16, 16, 16].load(smem_v[..], 32, 136), o2.mul_rows(corr)))));
@@ -2419,7 +2746,11 @@ kernel fn mg_gqa_prefill_mma(
         o5 = subgroup.mma(tp3, tile[f16, 16, 16].load(smem_v[..], 48 * 136 + 80, 136), subgroup.mma(tp2, tile[f16, 16, 16].load(smem_v[..], 32 * 136 + 80, 136), subgroup.mma(tp1, tile[f16, 16, 16].load(smem_v[..], 16 * 136 + 80, 136), subgroup.mma(tp0, tile[f16, 16, 16].load(smem_v[..], 80, 136), o5.mul_rows(corr)))));
         o6 = subgroup.mma(tp3, tile[f16, 16, 16].load(smem_v[..], 48 * 136 + 96, 136), subgroup.mma(tp2, tile[f16, 16, 16].load(smem_v[..], 32 * 136 + 96, 136), subgroup.mma(tp1, tile[f16, 16, 16].load(smem_v[..], 16 * 136 + 96, 136), subgroup.mma(tp0, tile[f16, 16, 16].load(smem_v[..], 96, 136), o6.mul_rows(corr)))));
         o7 = subgroup.mma(tp3, tile[f16, 16, 16].load(smem_v[..], 48 * 136 + 112, 136), subgroup.mma(tp2, tile[f16, 16, 16].load(smem_v[..], 32 * 136 + 112, 136), subgroup.mma(tp1, tile[f16, 16, 16].load(smem_v[..], 16 * 136 + 112, 136), subgroup.mma(tp0, tile[f16, 16, 16].load(smem_v[..], 112, 136), o7.mul_rows(corr)))));
-        workgroup.barrier();
+        if (target.ptx_sm() >= 80) {
+            if (kb + 64 < max_seq_blk) { mg_cp_async_wait0_bar(); }
+        } else {
+            workgroup.barrier();
+        }
 
         kb += 64;
     }
