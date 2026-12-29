@@ -452,15 +452,18 @@ kernel fn transform(dst: []mut u32, x: u32, i: usize) {
 An `extern kernel fn` is a helper, not a launch entry. A direct call from a
 `kernel fn`, `kernel? fn` or kernel closure literal does not require `unsafe`.
 The declaration has no body and does not permit indirect C calls in kernels.
+PTX, Metal and Vulkan resolve providers only for reachable calls after folding
+`target.ptx_sm()` and `target.metal_version()` guards for each target. Both
+branches must still type-check. Runtime conditions require both providers.
 The signature is fixed (no variadics, `mut` or `move` parameter modes):
 
 - Values may be `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`,
   `usize`, `f16`, `bf16`, `f32`, `f64` or vectors of these scalar types.
   The result may also be void. Device support depends on the target.
-- `[]T` and `[]mut T` borrow scalar buffers for the duration of a call.
+- `[]T` and `[]mut T` borrow scalar or vector buffers for the duration of a call.
   Normal borrowing rules apply. A provider must not retain pointers, read
   outside the slice, write through a read-only borrow or race other lanes.
-  Slices cannot be returned. Counts are in **elements**, not bytes.
+  Slices cannot be returned. Counts are in **elements**, not bytes or vector lanes.
 - `@subgroup` helpers may also take or return cooperative tiles by value.
   The supported shapes are listed below. A tile represents a subgroup-wide
   matrix, not a per-thread array. Other signatures are `invalid-extern`.

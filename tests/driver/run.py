@@ -1038,6 +1038,31 @@ def case_extern_packed(compiler, tmp):
             raise Failure("missing Metal element counts")
 
 
+def case_extern_guard(compiler, tmp):
+    src = os.path.join(tmp, "guard")
+    shutil.copytree(os.path.join(ROOT, "tests", "driver", "extern-guard"), src)
+    exe = build(compiler, tmp, src, "staging", ["--opt=3"])
+    with open(exe, "rb") as f:
+        image = f.read()
+    ptx = embedded_ptx_module(image, "stage_kv")
+    if b"cp.async.cg.shared.global" not in ptx or b"metal_only" in ptx:
+        raise Failure("wrong SM80 staging path")
+    if b"= metal_only(" not in image or b"stage16(" in image or b"unavailable(" in image:
+        raise Failure("wrong Metal 3.1 staging path")
+    if shutil.which("ptxas"):
+        with open(os.path.join(tmp, "kv.ptx"), "wb") as f:
+            f.write(ptx)
+        status, _, err = tool_output(["ptxas", "-arch=sm_80", "kv.ptx", "-o", "kv.cubin"], tmp)
+        if status:
+            raise Failure(err)
+    # The same missing provider must be diagnosed when the guard becomes live.
+    with open(os.path.join(src, "bhop.manifest"), "w", encoding="utf-8") as f:
+        f.write("package guard 0.1.0\nkernel ptx:sm_90 stage_kv\n")
+    status, _, err = tool_output(compiler + ["build", src, "-o", "sm90"], tmp)
+    if not status or "unavailable.ptx" not in err:
+        raise Failure(f"expected missing live SM90 provider: {err}")
+
+
 def case_extern_mma_vulkan(compiler, tmp):
     if not all(shutil.which(t) for t in ("spirv-as", "spirv-link", "spirv-opt", "spirv-val")):
         raise Skip("SPIRV-Tools not installed")
@@ -4912,6 +4937,7 @@ CASES = [
     *((f"kernel-broadcast-{t}", kernel_oracle(t, "broadcast")) for t in ("c", "native", "metal", "ptx")),
     *((f"kernel-oracle-{t}", kernel_oracle(t)) for t in ("c", "native", "metal", "ptx")),
     ("extern-packed", case_extern_packed),
+    ("extern-guard", case_extern_guard),
     ("extern-mma-vulkan", case_extern_mma_vulkan),
     ("extern-mma", case_extern_mma),
     ("extern-fragment", case_extern_fragment),

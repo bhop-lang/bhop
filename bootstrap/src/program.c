@@ -4067,8 +4067,11 @@ static bool kernel_extern_value(Compiler *c, TypeId t, bool parameter)
         if (e == TY_I8) return m == 16 || m == 32;
         return m == 16 && (e == TY_F16 || e == TY_F32 || e == TY_I32);
     }
-    return kernel_extern_scalar(t) || ((k == TY_VECTOR || (parameter && k == TY_SLICE)) &&
-                                       kernel_extern_scalar(type_elem(c, t)));
+    if (parameter && k == TY_SLICE) {
+        t = type_elem(c, t);
+        k = type_kind(c, t);
+    }
+    return kernel_extern_scalar(t) || (k == TY_VECTOR && kernel_extern_scalar(type_elem(c, t)));
 }
 
 /* The signature of `extern fn` d (13.4), whose parameters are the last
