@@ -4714,14 +4714,21 @@ def case_coff_debug_vars(compiler, tmp):
     if r.returncode != 0:
         raise Failure(f"aarch64-windows emit-obj failed: rc={r.returncode} err={r.stderr!r}")
     data = obj.read_bytes()
+    if len(data) < 20 or data[:2] != b"\x64\xaa":
+        raise Failure("expected an ARM64 COFF object")
     if b".debug$S" not in data or b"bhopc\x00" not in data:
         raise Failure("COFF object missing .debug$S or S_COMPILE3 bhopc marker")
-    readobj = shutil.which("llvm-readobj")
+    try:
+        readobj = llvm_tool("llvm-readobj")
+    except Skip:
+        readobj = shutil.which("llvm-readobj")  # Windows .exe suffix
     if readobj:
-        r2 = subprocess.run([readobj, "--codeview", str(obj)], capture_output=True, text=True, timeout=30)
+        r2 = subprocess.run([readobj, "--codeview", "--relocs", str(obj)], capture_output=True, text=True, timeout=30)
         if r2.returncode != 0:
             raise Failure(f"llvm-readobj --codeview failed: rc={r2.returncode} err={r2.stderr!r}")
-        for needle in ("S_COMPILE3", "Machine: ARM64", "S_REGREL32", "Register: ARM64_FP", "VarName: a", "VarName: b", "S_END"):
+        for needle in ("S_COMPILE3", "Machine: ARM64", "S_REGREL32", "Register: ARM64_FP",
+                       "VarName: a", "VarName: b", "S_END", "IMAGE_REL_ARM64_SECREL",
+                       "IMAGE_REL_ARM64_SECTION", "FunctionLineTable", "win_dbg.bhop"):
             if needle not in r2.stdout:
                 raise Failure(f"llvm-readobj --codeview missing {needle!r}:\n{r2.stdout[:2000]}")
 

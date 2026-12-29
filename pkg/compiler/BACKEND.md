@@ -190,8 +190,10 @@ names in this section are relative to `bootstrap/src/`.
    feature probing distinct from lowering ARM SHA-256/512 and x86 SHA intrinsics.
 6. **Packaging** (`native.h`, `macho_emit.c`, `elf_emit.c`, `coff_emit.c`).
    Preserve symbol visibility, section offsets, relocations and debug ranges
-   until code layout is final. Bootstrap also has a C generator and COFF writer;
-   neither is an ng fallback. A future C path should consume semantic IR, not
+   until code layout is final. For `aarch64-windows` object output, ng writes
+   ARM64 COFF directly (`obj/obj_coff.bhop`) and emits CodeView C13 records
+   from final frame and line data (`dwarf/codeview.bhop`). Bootstrap is not
+   a fallback. A future C path should consume semantic IR, not
    reverse-engineer machine LIR.
 
 ### Devices
