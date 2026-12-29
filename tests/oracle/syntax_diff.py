@@ -101,7 +101,7 @@ class Grammar:
         for state in self.actions:
             for w in self.quoted:
                 a = state.get('"%s"' % w)
-                if a and state.get("IDENT", a) != a:
+                if w not in ("scoped", "once", "rank") and a and state.get("IDENT", a) != a:
                     sys.exit("syntax_diff: %s and IDENT can both appear "
                              "(contradicts A.1)" % w)
 
@@ -143,6 +143,14 @@ class Grammar:
             elif kind == "ident":
                 if text in self.reserved:
                     sym = '"%s"' % text
+                # A.1: these contextual keywords need one token of lookahead.
+                elif text == "rank" and '"rank"' in act and check.CLASS.get(toks[i + 1][0]) == "INT":
+                    sym = '"rank"'
+                elif (text == "scoped" and '"scoped"' in act and toks[i + 1][0] == "ident"
+                      and toks[i + 1][1] not in self.reserved):
+                    sym = '"scoped"'
+                elif text == "once" and '"once"' in act and toks[i + 1][1] == "fn":
+                    sym = '"once"'
                 elif text in self.quoted and "IDENT" not in act:
                     sym = '"%s"' % text     # a keyword only where IDENT cannot be
                 else:

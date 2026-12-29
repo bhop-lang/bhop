@@ -1145,7 +1145,7 @@ static uint16_t check_attributes_ex(Compiler *c, const Ast *ast, NodeId item, At
         } else if (strcmp(name, "device") == 0) {
             const Node *fn = ast_node(ast, it->b);
             FnRecord fr = ast_fn_record(ast, it->b);
-            bool ok_k = (fn->flags & NF_KERNEL) != 0 && (fn->flags & NF_KERNEL_POLY) == 0
+            bool ok_k = (fn->flags & NF_KERNEL) != 0 && (fn->flags & (NF_KERNEL_POLY | NF_EXTERN)) == 0
                         && ast_list_len(ast, fr.generics) == 0 && ast_list_len(ast, fr.receiver_generics) == 0;
             if (!ok_k) {
                 diag_at(c, ast, an, "misplaced-attribute",
@@ -1156,9 +1156,9 @@ static uint16_t check_attributes_ex(Compiler *c, const Ast *ast, NodeId item, At
                 const Node *arg = ast_node(ast, args[j]);
                 const char *tn = arg->kind == N_NAME ? sym_text(&c->names, arg->a) : "";
                 if (strcmp(tn, "metal") != 0 && strcmp(tn, "ptx") != 0
-                    && strcmp(tn, "d3d12") != 0 && strcmp(tn, "ane") != 0) {
+                    && strcmp(tn, "d3d12") != 0 && strcmp(tn, "ane") != 0 && strcmp(tn, "vulkan") != 0) {
                     diag_at(c, ast, args[j], "invalid-attribute-argument",
-                            "unknown device target in `@device` (expected `metal`, `ptx`, `d3d12`, or `ane`)");
+                            "unknown device target in `@device` (expected `metal`, `ptx`, `d3d12`, `ane`, or `vulkan`)");
                 }
             }
         }
@@ -4013,28 +4013,37 @@ static void resolve_fields(Compiler *c, DeclId d, uint32_t first, uint32_t count
 }
 
 /* The signature of `@export` function d (13.5), whose parameters are the
- * last ones in Program.params: C-compatible types, passed by value. A
- * method, a generic function and a `mut` or `move` parameter have no C
- * signature that the spec fixes. */
+ * last ones in Program.params: C-compatible types, passed by value. Exporting a
+ * method or generic function is not yet implemented. */
 static void check_export_signature(Compiler *c, DeclId d, const Ast *ast, FnRecord r, TypeId ret)
 {
     const Decl *dp = decl_get(c, d);
-    if (dp->owner || dp->ntparams) {
-        not_implemented(c, ast, dp->node, dp->owner ? "exporting a method" : "exporting a generic function");
-        return;
-    }
     uint32_t np = ast_list_len(ast, r.params);
     const Param *ps = c->prog->params.items + c->prog->params.len - np;
+    bool invalid_mode = false;
     for (uint32_t i = 0; i < np; i++) {
         if (ps[i].mode != PM_BORROW) {
-            not_implemented(c, ast, ps[i].node, "a `mut` or `move` parameter of an exported function");
-            continue;
+            diag_at(c, ast, ps[i].node, "invalid-extern", "C parameters are passed by value");
+            invalid_mode = true;
         }
+    }
+    if (dp->owner || dp->ntparams) {
+        if (!invalid_mode)
+            not_implemented(c, ast, dp->node, dp->owner ? "exporting a method" : "exporting a generic function");
+        return;
+    }
+    for (uint32_t i = 0; i < np; i++) {
+        if (ps[i].mode != PM_BORROW) continue;
         const Node *pn = ast_node(ast, ps[i].node);
         require_c_compatible(c, dp->file, ast, pn->b, ps[i].type, false, false);
     }
     if (r.return_type)
         require_c_compatible(c, dp->file, ast, r.return_type, ret, true, false);
+}
+
+static bool kernel_extern_scalar(TypeId t)
+{
+    return t == TY_U32 || t == TY_I32 || t == TY_F32 || t == TY_U64 || t == TY_I64 || t == TY_F64;
 }
 
 /* The signature of `extern fn` d (13.4), whose parameters are the last
@@ -4045,6 +4054,13 @@ static void check_extern_signature(Compiler *c, DeclId d, const Ast *ast, FnReco
     const Decl *dp = decl_get(c, d);
     uint32_t np = ast_list_len(ast, r.params);
     const Param *ps = c->prog->params.items + c->prog->params.len - np;
+
+    uint32_t flags = ast_node(ast, dp->node)->flags;
+    if (flags & NF_KERNEL) {
+        bool valid = !(flags & NF_VARIADIC) && kernel_extern_scalar(ret);
+        for (uint32_t i = 0; i < np; i++) valid &= kernel_extern_scalar(ps[i].type);
+        if (!valid) diag_at(c, ast, dp->node, "invalid-extern", "expected fixed 32/64-bit scalar arguments and result");
+    }
     for (uint32_t i = 0; i < np; i++) {
         if (ps[i].mode != PM_BORROW) {
             diag_at(c, ast, ps[i].node, "invalid-extern",

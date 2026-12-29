@@ -7,7 +7,7 @@
 /* Reserved words (2.5). Contextual keywords are IDENT tokens; the parser
  * checks their spelling where the grammar gives them a meaning. */
 #define BHOPC_KEYWORDS(X)                                                    \
-    X(AS, "as") X(ASSERT, "assert") X(BREAK, "break") X(CATCH, "catch")       \
+    X(AS, "as") X(ASM, "asm") X(ASSERT, "assert") X(BREAK, "break") X(CATCH, "catch")       \
     X(CONST, "const") X(CONTINUE, "continue") X(DEFER, "defer")               \
     X(DISTINCT, "distinct") X(DO, "do") X(DYN, "dyn") X(ELSE, "else")         \
     X(ENUM, "enum") X(ERRDEFER, "errdefer") X(EXTERN, "extern")               \
@@ -15,7 +15,7 @@
     X(HERMETIC, "hermetic") X(IF, "if") X(IMPORT, "import") X(IN, "in")       \
     X(INTERFACE, "interface") X(IS, "is") X(KERNEL, "kernel") X(LET, "let")   \
     X(MATCH, "match") X(MOVE, "move") X(MUT, "mut") X(NOT, "not") X(NULL, "null") \
-    X(PARALLEL, "parallel") X(PUB, "pub") X(PURE, "pure")                     \
+    X(OUT, "out") X(PARALLEL, "parallel") X(PUB, "pub") X(PURE, "pure")                     \
     X(RETURN, "return") X(SCOPE, "scope") X(SELECT, "select")                 \
     X(SELF, "self") X(SELF_TYPE, "Self") X(SHARED, "shared")                  \
     X(SPAWN, "spawn") X(STRUCT, "struct") X(TRUE, "true") X(TRY, "try")       \

@@ -8115,9 +8115,10 @@ static void emit_body(Cgen *g, const KirBody *b, const char *name, bool owned)
         const KirOperand *o = &b->operands.items[i];
         if (!hoisted_const(g, o))
             continue;
-        emit(g, "    static const ");
+        /* Qualify the constant itself, not the pointee of a pointer. */
+        emit(g, "    static ");
         emit_ctype(g, o->type);
-        emit(g, " bhop_c%u = ", i);
+        emit(g, " const bhop_c%u = ", i);
         emit_const_in(g, o->type, &b->consts.items[o->konst], true);
         emit(g, ";\n");
     }

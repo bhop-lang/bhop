@@ -86,7 +86,7 @@ static bool kernel_type(Compiler *c, TypeId t)
 bool decl_is_kernel(Compiler *c, DeclId d)
 {
     const Decl *dp = decl_get(c, d);
-    if (dp->kind != DK_FN || (dp->attrs & DA_EXTERN))
+    if (dp->kind != DK_FN)
         return false;
     const Ast *ast = file_ast(c, dp->file);
     return ast && (ast_node(ast, dp->node)->flags & NF_KERNEL) != 0;

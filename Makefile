@@ -119,10 +119,11 @@ test-host-target:
 	$(call run,$(HOST_BUILD)/host-target$(EXE))
 
 test-driver: bootstrap
-	$(PYTHON) tests/driver/run.py --pattern "$(PATTERN)" $(TEST_ARGS)
+	$(PYTHON) tests/driver/run.py --c-compiler ./bootstrap/build/bhopc$(EXE) --pattern "$(PATTERN)" $(TEST_ARGS)
 
 test-build: bootstrap
-	$(PYTHON) tests/build/run.py --jobs $(JOBS) --pattern "$(PATTERN)" $(TEST_ARGS)
+	# The separate-compilation scenarios exercise the bootstrap cache and --build-log.
+	$(PYTHON) tests/build/run.py --compiler ./bootstrap/build/bhopc$(EXE) --jobs $(JOBS) --pattern "$(PATTERN)" $(TEST_ARGS)
 
 .PHONY: refinement-conformance
 refinement-conformance: compiler

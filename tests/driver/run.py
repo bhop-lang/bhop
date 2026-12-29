@@ -260,10 +260,10 @@ def case_not_implemented(compiler, tmp):
     status, _, records = run_bhopc(
         compiler, ["check", name, "--diagnostics=json"], tmp)
     d = one_fatal(records, status, "not-implemented")
-    # The construct: the `mut` parameter of the exported function, line 7.
+    # The construct: exporting a generic function.
     got = (d.get("file"), d.get("line"))
-    if got != (name, 7) or type(d.get("col")) is not int:
-        raise Failure("fatal[not-implemented] should be located at %s line 7 "
+    if got != (name, 5) or type(d.get("col")) is not int:
+        raise Failure("fatal[not-implemented] should be located at %s line 5 "
                       "with a col, got file, line, col = %r"
                       % (name, got + (d.get("col"),)))
 
@@ -282,8 +282,15 @@ def need(*tools):
             raise Skip("%s is not installed" % tool)
 
 
+# Stage 0 owns C emission and separate compilation. Without --c-compiler,
+# run every case against the selected binary, as for single-driver testing.
+C_COMPILER = None
+
+
 def build(compiler, tmp, target, out, extra=()):
     """Builds `target` (relative to tmp) to tmp/out; fails unless it builds."""
+    if C_COMPILER and ("--backend=c" in extra or "--emit-c" in extra):
+        compiler = C_COMPILER
     args = ["build", target, "-o", out] + list(extra)
     status, _, err, timed_out = conf.run_process(compiler + args, TIMEOUT,
                                                  cwd=tmp)
@@ -1003,6 +1010,87 @@ def embedded_ptx_module(image, name):
     return image[start:end]
 
 
+def case_extern_kernel_cpu(compiler, tmp):
+    # The seed has no device backend. A host call only needs the C ABI symbol.
+    src = os.path.join(tmp, "routines")
+    os.mkdir(src)
+    for name in ("main.bhop", "host.c"):
+        shutil.copy(os.path.join(ROOT, "tests", "driver", "extern-kernel", name), src)
+    with open(os.path.join(src, "bhop.manifest"), "w", encoding="utf-8") as f:
+        f.write("package extern-kernel 0.1.0\nsrc host.c\n")
+    exe = build(compiler, tmp, src, "extern-host")
+    if tool_output([exe], tmp) != (0, "", ""):
+        raise Failure("CPU-only kernel failed to call the host symbol")
+
+
+def case_extern_kernel_vulkan(compiler, tmp):
+    if not all(shutil.which(tool) for tool in ("spirv-as", "spirv-link", "spirv-val")):
+        raise Skip("SPIRV-Tools not installed")
+    src = os.path.join(tmp, "routines")
+    shutil.copytree(os.path.join(ROOT, "tests", "driver", "extern-kernel"), src)
+    manifest = os.path.join(src, "bhop.manifest")
+    with open(manifest, encoding="utf-8") as f:
+        text = f.read().replace("kernel ptx", "kernel vulkan")
+    with open(manifest, "w", encoding="utf-8") as f:
+        f.write(text)
+    asm = os.path.join(src, "mix32.spvasm")
+    binary = os.path.join(src, "mix32.spv")
+    for suffix in ("spvasm", "spv"):
+        exe = build(compiler, tmp, src, "extern-" + suffix, ["--opt=3"])
+        with open(exe, "rb") as f:
+            image = f.read()
+        # OpFunctionCall (two arguments) and the linked OpBitwiseXor.
+        if image.count(bytes.fromhex("39000600")) < 2 or bytes.fromhex("c6000500") not in image:
+            raise Failure("missing external SPIR-V calls or function body")
+        if suffix == "spvasm":
+            if tool_output(["spirv-as", "--target-env", "spv1.3", asm, "-o", binary], tmp)[0]:
+                raise Failure("cannot assemble test library")
+            status, _, err = tool_output(compiler + ["build", src, "-o", "ambiguous"], tmp)
+            if status == 0 or "ambiguous external kernel" not in err:
+                raise Failure("ambiguous SPIR-V implementation not diagnosed")
+            os.remove(asm)
+    os.remove(binary)
+    status, _, err = tool_output(compiler + ["build", src, "-o", "missing"], tmp)
+    if status == 0 or "mix32" not in err:
+        raise Failure("missing SPIR-V implementation not diagnosed")
+    with open(os.path.join(ROOT, "tests", "driver", "extern-kernel", "mix32.spvasm"), encoding="utf-8") as f:
+        wrong = f.read().replace('"mix32"', '"other"')
+    with open(asm, "w", encoding="utf-8") as f:
+        f.write(wrong)
+    status, _, err = tool_output(compiler + ["build", src, "-o", "unresolved"], tmp)
+    if status == 0 or "spirv-link" not in err:
+        raise Failure("unresolved SPIR-V import not diagnosed")
+
+
+def case_extern_kernel(compiler, tmp):
+    src = os.path.join(tmp, "routines")
+    shutil.copytree(os.path.join(ROOT, "tests", "driver", "extern-kernel"), src)
+    manifest = os.path.join(src, "bhop.manifest")
+    for target, ext in (("ptx", "ptx"), ("metal", "metal")):
+        if target == "metal":
+            with open(manifest, encoding="utf-8") as f:
+                text = f.read().replace("kernel ptx", "kernel metal")
+            with open(manifest, "w", encoding="utf-8") as f:
+                f.write(text)
+        exe = build(compiler, tmp, src, "extern-" + target, ["--opt=3"])
+        if tool_output([exe], tmp) != (0, "", ""):
+            raise Failure("CPU call did not use the C implementation")
+        with open(exe, "rb") as f:
+            image = f.read()
+        if target == "ptx":
+            image = embedded_ptx_module(image, "transform")
+        routine = os.path.join(src, "mix32." + ext)
+        with open(routine, "rb") as f:
+            body = f.read()
+        call = b"call (ext_ret), mix32," if target == "ptx" else b"= mix32("
+        if image.count(body) != 1 or image.count(call) != 2:
+            raise Failure(f"expected one standalone {target} routine and two calls")
+        os.remove(routine)
+        status, _, err = tool_output(compiler + ["build", src, "-o", "missing"], tmp)
+        if status == 0 or "mix32." + ext not in err:
+            raise Failure(f"missing {target} implementation not diagnosed")
+
+
 def case_ptx_kernels(compiler, tmp):
     fixture = os.path.join(ROOT, "tests", "packages", "ptx", "dispatch")
     source = os.path.join(tmp, "kernels")
@@ -1023,7 +1111,7 @@ def case_ptx_kernels(compiler, tmp):
     os.remove(os.path.join(source, "bhop.manifest"))
     with open(os.path.join(source, "main.bhop"), "w", encoding="utf-8") as f:
         f.write('import "pkg/ptx";\n'
-                'kernel fn fill(out: []mut u32, i: usize) { out[i] = 1; }\n'
+                'kernel fn fill(dst: []mut u32, i: usize) { dst[i] = 1; }\n'
                 'pub fn main() { let found = ptx.has_kernel("fill"); assert(found); }\n')
     exe = build(compiler, tmp, source, "ptx-cli", ["--kernel-target=ptx"])
     if tool_output([exe], tmp) != (0, "", ""):
@@ -1034,7 +1122,7 @@ def case_ptx_kernels(compiler, tmp):
     if status == 0 or "manifest-kernel" not in err:
         raise Failure("explicitly selecting a non-kernel should fail")
     with open(os.path.join(source, "main.bhop"), "a", encoding="utf-8") as f:
-        f.write("kernel fn divide(out: []mut u32, i: usize) { out[i] = 4 / out[i]; }\n")
+        f.write("kernel fn divide(dst: []mut u32, i: usize) { dst[i] = 4 / dst[i]; }\n")
     with open(os.path.join(source, "bhop.manifest"), "w", encoding="utf-8") as f:
         f.write("kernel ptx divide\n")
     exe = build(compiler, tmp, source, "ptx-divide")
@@ -1047,7 +1135,7 @@ def case_ptx_kernels(compiler, tmp):
 
     # Narrow integer arithmetic is valid BunnyHopper, but currently unsupported by PTX.
     with open(os.path.join(source, "main.bhop"), "a", encoding="utf-8") as f:
-        f.write("kernel fn narrow_add(out: []mut u16, i: usize) { out[i] += 1; }\n")
+        f.write("kernel fn narrow_add(dst: []mut u16, i: usize) { dst[i] += 1; }\n")
     with open(os.path.join(source, "bhop.manifest"), "w", encoding="utf-8") as f:
         f.write("kernel ptx narrow_add\n")
     status, _, err = tool_output(compiler + ["build", source, "-o", "invalid"], tmp)
@@ -1062,9 +1150,9 @@ def case_ptx_target_versions(compiler, tmp):
         f.write(
             'import "std/math";\n'
             'import "pkg/ptx";\n'
-            'kernel fn base_fill(out: []mut f32, i: usize) { out[i] = 1.0; }\n'
-            'kernel fn fp8_decode(inp: []u32, out: []mut f16x2, i: usize) {\n'
-            '    out[i] = math.decode_e4m3x2(inp[i] & 0xffff);\n'
+            'kernel fn base_fill(dst: []mut f32, i: usize) { dst[i] = 1.0; }\n'
+            'kernel fn fp8_decode(inp: []u32, dst: []mut f16x2, i: usize) {\n'
+            '    dst[i] = math.decode_e4m3x2(inp[i] & 0xffff);\n'
             '}\n'
             'pub fn main() {\n'
             '    let found = ptx.has_kernel("base_fill");\n'
@@ -1131,12 +1219,12 @@ def case_ptx_target_versions(compiler, tmp):
             'import "std/math";\n'
             'import "std/target";\n'
             'import "pkg/ptx";\n'
-            'kernel fn flex_e4m3(inp: []u32, out: []mut f16x2, i: usize) {\n'
+            'kernel fn flex_e4m3(inp: []u32, dst: []mut f16x2, i: usize) {\n'
             '    if (target.ptx_sm() >= 89) {\n'
-            '        out[i] = math.decode_e4m3x2(inp[i] & 0xffff);\n'
+            '        dst[i] = math.decode_e4m3x2(inp[i] & 0xffff);\n'
             '    } else {\n'
             '        let z = 0.0 as f16;\n'
-            '        out[i] = f16x2{ z, z };\n'
+            '        dst[i] = f16x2{ z, z };\n'
             '    }\n'
             '}\n'
             'pub fn main() {\n'
@@ -1356,104 +1444,104 @@ def case_gpu_portable_kernels(compiler, tmp):
     #   5. RHS of binary expression with varying LHS inside divergent if
     div_cases = [
         ("div_distinct_barrier_sites.bhop",
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    if (grid == 0) { workgroup.barrier(); } else { workgroup.barrier(); }\n"
-         "    out[grid] = 1;\n}\npub fn main() {}\n"),
+         "    dst[grid] = 1;\n}\npub fn main() {}\n"),
         ("div_direct.bhop",
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    if (grid < 16) { workgroup.barrier(); }\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_helper_call.bhop",
          "kernel fn wg_helper(x: f32) f32 { return workgroup.sum(x); }\n"
-         "kernel fn k(src: []f32, out: []mut f32, grid: usize) {\n"
-         "    if (grid < 16) { out[grid] = wg_helper(src[grid]); }\n"
+         "kernel fn k(src: []f32, dst: []mut f32, grid: usize) {\n"
+         "    if (grid < 16) { dst[grid] = wg_helper(src[grid]); }\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_helper_param.bhop",
          "kernel fn gated(flag: bool) { if (flag) { workgroup.barrier(); } }\n"
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    gated(grid == 0);\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_early_return.bhop",
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    if (grid == 0) { return; }\n"
          "    workgroup.barrier();\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_binary_rhs.bhop",
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
-         "    if (grid == 0) { out[grid] = (grid as u32) + workgroup.sum(1 as u32); }\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
+         "    if (grid == 0) { dst[grid] = (grid as u32) + workgroup.sum(1 as u32); }\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_short_circuit_and.bhop",
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
-         "    if (grid == 0 && workgroup.sum(1 as u32) > 0) { out[grid] = 1; }\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
+         "    if (grid == 0 && workgroup.sum(1 as u32) > 0) { dst[grid] = 1; }\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_while_backedge.bhop",
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    var go = true;\n"
          "    while (go) {\n"
          "        workgroup.barrier();\n"
          "        go = (grid == 0);\n"
          "    }\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_zero_arg_helper_ret.bhop",
          "kernel fn my_lane() u32 { return subgroup.prefix_count(true); }\n"
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    if (my_lane() == 0) { workgroup.barrier(); }\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_struct_field.bhop",
          "struct Flag { yes: bool; }\n"
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    let flag = Flag{ yes = grid == 0 };\n"
          "    if (flag.yes) { workgroup.barrier(); }\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_private_array_index.bhop",
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    var flags = [2]u32{};\n"
          "    flags[grid & 1] = 1;\n"
          "    if (flags[0] == 1) { workgroup.barrier(); }\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_mut_param_out.bhop",
          "kernel fn set_flag(yes: mut bool, g: usize) { yes = g == 0; }\n"
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    var yes = false;\n"
          "    set_flag(mut yes, grid);\n"
          "    if (yes) { workgroup.barrier(); }\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_mut_self_method.bhop",
          "struct Flag { yes: bool; }\n"
          "kernel fn Flag.set(mut self, v: bool) { self.yes = v; }\n"
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    var flag = Flag{ yes = false };\n"
          "    flag.set(grid == 0);\n"
          "    if (flag.yes) { workgroup.barrier(); }\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_match_guard.bhop",
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    match (0 as u32) {\n"
          "        _ if (grid == 0) => {},\n"
          "        _ => { workgroup.barrier(); },\n"
          "    }\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_many_params_66.bhop",
@@ -1461,21 +1549,21 @@ def case_gpu_portable_kernels(compiler, tmp):
          "    dst = flag;\n"
          "    if (flag) { workgroup.barrier(); }\n"
          "}\n"
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    var yes = false;\n"
          "    gated66(" + ", ".join("0" for _ in range(64)) + ", mut yes, grid == 0);\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_many_params_mut65.bhop",
          "kernel fn write65(" + ", ".join(f"p{i}: u32" for i in range(64)) + ", dst: mut bool, flag: bool) {\n"
          "    dst = flag;\n"
          "}\n"
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    var yes = false;\n"
          "    write65(" + ", ".join("0" for _ in range(64)) + ", mut yes, grid == 0);\n"
          "    if (yes) { workgroup.barrier(); }\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_callback_wg.bhop",
@@ -1483,52 +1571,52 @@ def case_gpu_portable_kernels(compiler, tmp):
          "    if (cond) { return f(x); }\n"
          "    return 0;\n"
          "}\n"
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
-         "    out[grid] = apply(fn(x) => workgroup.sum(x), 1, grid == 0);\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
+         "    dst[grid] = apply(fn(x) => workgroup.sum(x), 1, grid == 0);\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_callback_ret_subgroup.bhop",
          "kernel fn invoke(f: fn() u32) u32 { return f(); }\n"
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    let r = invoke(fn() => subgroup.prefix_count(true));\n"
          "    if (r == 0) { workgroup.barrier(); }\n"
-         "    out[grid] = r;\n"
+         "    dst[grid] = r;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_mut_slice_out.bhop",
          "kernel fn write_slice(dst: []mut u32, g: usize) { dst[0] = g as u32; }\n"
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
-         "    write_slice(mut out, grid);\n"
-         "    if (out[0] == 0) { workgroup.barrier(); }\n"
-         "    out[grid] = 1;\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
+         "    write_slice(mut dst, grid);\n"
+         "    if (dst[0] == 0) { workgroup.barrier(); }\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_mut_param_cond_keep.bhop",
          "kernel fn maybe_set(v: mut bool, x: bool, c: bool) { if (c) { v = x; } }\n"
-         "kernel fn k(out: []mut u32, n: usize, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, n: usize, grid: usize) {\n"
          "    var flag = grid == 0;\n"
          "    maybe_set(mut flag, true, n == 0);\n"
          "    if (flag) { workgroup.barrier(); }\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_subgroup_lane.bhop",
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    if (subgroup.lane() == 0) { workgroup.barrier(); }\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_local_index.bhop",
-         "kernel fn k(out: []mut u32, cols: usize) {\n"
+         "kernel fn k(dst: []mut u32, cols: usize) {\n"
          "    if (workgroup.local_index() == 0) { workgroup.barrier(); }\n"
-         "    if (workgroup.local_index() < cols) { out[workgroup.local_index()] = 1; }\n"
+         "    if (workgroup.local_index() < cols) { dst[workgroup.local_index()] = 1; }\n"
          "}\n"
          "pub fn main() {}\n"),
         ("div_scalar_void_helper.bhop",
          "kernel fn h(n: u32, flag: usize) { if (flag == 0) { workgroup.barrier(); } }\n"
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    h(7, grid);\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
     ]
@@ -1548,56 +1636,56 @@ def case_gpu_portable_kernels(compiler, tmp):
     #   4. uniform helper mut output
     ok_cases = [
         ("ok_post_loop_barrier.bhop",
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    for (i in 0..8) {\n"
          "        if ((i as usize) == grid) { break; }\n"
          "    }\n"
          "    workgroup.barrier();\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("ok_struct_field.bhop",
          "struct Flag { yes: bool; }\n"
-         "kernel fn k(out: []mut u32, n: usize, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, n: usize, grid: usize) {\n"
          "    let flag = Flag{ yes = n == 0 };\n"
          "    if (flag.yes) { workgroup.barrier(); }\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("ok_private_array_index.bhop",
-         "kernel fn k(out: []mut u32, n: usize, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, n: usize, grid: usize) {\n"
          "    var flags = [2]u32{};\n"
          "    flags[n & 1] = 1;\n"
          "    if (flags[0] == 1) { workgroup.barrier(); }\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("ok_mut_param_out.bhop",
          "kernel fn set_flag(yes: mut bool, n: usize) { yes = n == 0; }\n"
-         "kernel fn k(out: []mut u32, n: usize, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, n: usize, grid: usize) {\n"
          "    var yes = false;\n"
          "    set_flag(mut yes, n);\n"
          "    if (yes) { workgroup.barrier(); }\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("ok_mut_self_method.bhop",
          "struct Flag { yes: bool; }\n"
          "kernel fn Flag.set(mut self, v: bool) { self.yes = v; }\n"
-         "kernel fn k(out: []mut u32, n: usize, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, n: usize, grid: usize) {\n"
          "    var flag = Flag{ yes = false };\n"
          "    flag.set(n == 0);\n"
          "    if (flag.yes) { workgroup.barrier(); }\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("ok_match_guard.bhop",
-         "kernel fn k(out: []mut u32, n: usize, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, n: usize, grid: usize) {\n"
          "    match (0 as u32) {\n"
          "        _ if (n == 0) => {},\n"
          "        _ => { workgroup.barrier(); },\n"
          "    }\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("ok_many_params_66.bhop",
@@ -1605,20 +1693,20 @@ def case_gpu_portable_kernels(compiler, tmp):
          "    dst = flag;\n"
          "    if (flag) { workgroup.barrier(); }\n"
          "}\n"
-         "kernel fn k(out: []mut u32, n: usize, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, n: usize, grid: usize) {\n"
          "    var yes = false;\n"
          "    gated66(" + ", ".join("0" for _ in range(64)) + ", mut yes, n == 0);\n"
          "    if (yes) { workgroup.barrier(); }\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("ok_reassign_kill.bhop",
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    var flag = grid == 0;\n"
          "    flag = true;\n"
          "    if (flag) { workgroup.barrier(); }\n"
          "    flag = grid == 1;\n"
-         "    out[grid] = if (flag) 1 else 0;\n"
+         "    dst[grid] = if (flag) 1 else 0;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("ok_callback_wg.bhop",
@@ -1626,53 +1714,53 @@ def case_gpu_portable_kernels(compiler, tmp):
          "    if (cond) { return f(x); }\n"
          "    return 0;\n"
          "}\n"
-         "kernel fn k(out: []mut u32, n: usize, grid: usize) {\n"
-         "    out[grid] = apply(fn(x) => workgroup.sum(x), 1, n == 0);\n"
+         "kernel fn k(dst: []mut u32, n: usize, grid: usize) {\n"
+         "    dst[grid] = apply(fn(x) => workgroup.sum(x), 1, n == 0);\n"
          "}\n"
          "pub fn main() {}\n"),
         ("ok_callback_ret_uniform.bhop",
          "kernel fn invoke(f: fn() u32) u32 { return f(); }\n"
-         "kernel fn k(out: []mut u32, n: usize, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, n: usize, grid: usize) {\n"
          "    let r = invoke(fn() => (n as u32));\n"
          "    if (r == 0) { workgroup.barrier(); }\n"
-         "    out[grid] = r;\n"
+         "    dst[grid] = r;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("ok_mut_slice_out.bhop",
          "kernel fn write_slice(dst: []mut u32, n: usize) { dst[0] = n as u32; }\n"
-         "kernel fn k(out: []mut u32, n: usize, grid: usize) {\n"
-         "    write_slice(mut out, n);\n"
-         "    if (out[0] == 0) { workgroup.barrier(); }\n"
-         "    out[grid] = 1;\n"
+         "kernel fn k(dst: []mut u32, n: usize, grid: usize) {\n"
+         "    write_slice(mut dst, n);\n"
+         "    if (dst[0] == 0) { workgroup.barrier(); }\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("ok_mut_param_kill.bhop",
          "kernel fn set_val(v: mut bool, x: bool) { v = x; }\n"
          "kernel fn outer_set(v: mut bool, x: bool) { set_val(mut v, x); }\n"
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    var flag = grid == 0;\n"
          "    set_val(mut flag, true);\n"
          "    if (flag) { workgroup.barrier(); }\n"
          "    flag = grid == 1;\n"
          "    outer_set(mut flag, true);\n"
          "    if (flag) { workgroup.barrier(); }\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("ok_scalar_void_helper.bhop",
          "kernel fn h(n: u32, flag: usize) { if (flag == 0) { workgroup.barrier(); } }\n"
-         "kernel fn k(out: []mut u32, grid: usize) {\n"
+         "kernel fn k(dst: []mut u32, grid: usize) {\n"
          "    h(7, 0);\n"
-         "    out[grid] = 1;\n"
+         "    dst[grid] = 1;\n"
          "}\n"
          "pub fn main() {}\n"),
         ("ok_workgroup_id.bhop",
-         "kernel fn k(out: []mut u32, cols: usize) {\n"
+         "kernel fn k(dst: []mut u32, cols: usize) {\n"
          "    if (workgroup.id_x() == 0 && workgroup.size_x() > 0 && subgroup.size() > 0 && cols > 0) {\n"
          "        workgroup.barrier();\n"
          "    }\n"
          "    let idx = workgroup.local_index();\n"
-         "    if (idx < cols) { out[idx] = 1; }\n"
+         "    if (idx < cols) { dst[idx] = 1; }\n"
          "}\n"
          "pub fn main() {}\n"),
     ]
@@ -1998,114 +2086,114 @@ def case_gpu_tile_kernels(compiler, tmp):
          "    let _ = t;\n"
          "}\npub fn main() {}\n"),
         ("tile_div_lane.bhop", "non-uniform-workgroup-op",
-         "kernel fn k(out: []mut f32) {\n"
+         "kernel fn k(dst: []mut f32) {\n"
          "    if (subgroup.lane() == 0) {\n"
          "        let t = tile[f32, 8, 8].fill(1.0);\n"
-         "        t.store(out, 0, 8);\n"
+         "        t.store(dst, 0, 8);\n"
          "    }\n"
          "}\npub fn main() {}\n"),
         ("tile_div_helper.bhop", "non-uniform-workgroup-op",
          "kernel fn h() f32 { return tile[f32, 8, 8].fill(2.0).row_sum()[0]; }\n"
-         "kernel fn k(out: []mut f32) {\n"
-         "    if (subgroup.lane() == 0) { out[0] = h(); }\n"
+         "kernel fn k(dst: []mut f32) {\n"
+         "    if (subgroup.lane() == 0) { dst[0] = h(); }\n"
          "}\npub fn main() {}\n"),
         ("tile_div_bcast_lane.bhop", "non-uniform-workgroup-op",
-         "kernel fn k(out: []mut f32) {\n"
+         "kernel fn k(dst: []mut f32) {\n"
          "    let lane = subgroup.lane();\n"
          "    if (subgroup.broadcast(lane, lane) == 0) {\n"
          "        let t = tile[f32, 8, 8].fill(1.0);\n"
-         "        t.store(out, 0, 8);\n"
+         "        t.store(dst, 0, 8);\n"
          "    }\n"
          "}\npub fn main() {}\n"),
         ("tile_div_fill_operand.bhop", "non-uniform-workgroup-op",
-         "kernel fn k(out: []mut f32) {\n"
-         "    tile[f32, 8, 8].fill(subgroup.lane() as f32).store(out, 0, 8);\n"
+         "kernel fn k(dst: []mut f32) {\n"
+         "    tile[f32, 8, 8].fill(subgroup.lane() as f32).store(dst, 0, 8);\n"
          "}\npub fn main() {}\n"),
         ("tile_div_load_offset.bhop", "non-uniform-workgroup-op",
-         "kernel fn k(src: []f32, out: []mut f32) {\n"
-         "    tile[f32, 8, 8].load(src, subgroup.lane() as usize, 8).store(out, 0, 8);\n"
+         "kernel fn k(src: []f32, dst: []mut f32) {\n"
+         "    tile[f32, 8, 8].load(src, subgroup.lane() as usize, 8).store(dst, 0, 8);\n"
          "}\npub fn main() {}\n"),
         ("tile_div_helper_operand.bhop", "non-uniform-workgroup-op",
          "kernel fn h(x: f32) f32 { return tile[f32, 8, 8].fill(x).row_sum()[0]; }\n"
-         "kernel fn k(out: []mut f32) {\n"
-         "    out[0] = h(subgroup.lane() as f32);\n"
+         "kernel fn k(dst: []mut f32) {\n"
+         "    dst[0] = h(subgroup.lane() as f32);\n"
          "}\npub fn main() {}\n"),
         ("tile_div_closure_operand.bhop", "non-uniform-workgroup-op",
          "kernel fn apply(f: fn(f32) f32, x: f32) f32 { return f(x); }\n"
-         "kernel fn k(out: []mut f32) {\n"
-         "    out[0] = apply(fn(x) => tile[f32, 8, 8].fill(x).row_sum()[0], subgroup.lane() as f32);\n"
+         "kernel fn k(dst: []mut f32) {\n"
+         "    dst[0] = apply(fn(x) => tile[f32, 8, 8].fill(x).row_sum()[0], subgroup.lane() as f32);\n"
          "}\npub fn main() {}\n"),
         ("tile_div_mut_param.bhop", "non-uniform-workgroup-op",
          "kernel fn set_lane(v: mut f32) { v = subgroup.lane() as f32; }\n"
-         "kernel fn k(out: []mut f32) {\n"
+         "kernel fn k(dst: []mut f32) {\n"
          "    var v: f32 = 1.0;\n"
          "    set_lane(mut v);\n"
-         "    tile[f32, 8, 8].fill(v).store(out, 0, 8);\n"
+         "    tile[f32, 8, 8].fill(v).store(dst, 0, 8);\n"
          "}\npub fn main() {}\n"),
         ("tile_div_early_ret.bhop", "non-uniform-workgroup-op",
-         "kernel fn k(out: []mut f32) {\n"
+         "kernel fn k(dst: []mut f32) {\n"
          "    if (subgroup.lane() == 0) { return; }\n"
-         "    tile[f32, 8, 8].fill(1.0).store(out, 0, 8);\n"
+         "    tile[f32, 8, 8].fill(1.0).store(dst, 0, 8);\n"
          "}\npub fn main() {}\n"),
         ("tile_div_row_vec.bhop", "non-uniform-workgroup-op",
-         "kernel fn k(out: []mut f32) {\n"
+         "kernel fn k(dst: []mut f32) {\n"
          "    var v = [8]f32{};\n"
          "    if (subgroup.lane() == 0) { v[0] = 1.0; }\n"
-         "    tile[f32, 8, 8].fill(1.0).sub_rows(v).store(out, 0, 8);\n"
+         "    tile[f32, 8, 8].fill(1.0).sub_rows(v).store(dst, 0, 8);\n"
          "}\npub fn main() {}\n"),
         ("tile_div_slice_desc.bhop", "non-uniform-workgroup-op",
-         "kernel fn k(src: []f32, out: []mut f32) {\n"
-         "    tile[f32, 8, 8].load(src[(subgroup.lane() as usize)..], 0, 8).store(out, 0, 8);\n"
+         "kernel fn k(src: []f32, dst: []mut f32) {\n"
+         "    tile[f32, 8, 8].load(src[(subgroup.lane() as usize)..], 0, 8).store(dst, 0, 8);\n"
          "}\npub fn main() {}\n"),
         ("tile_div_mutated_slice_read.bhop", "non-uniform-workgroup-op",
-         "kernel fn k(out: []mut f32) {\n"
+         "kernel fn k(dst: []mut f32) {\n"
          "    let i = workgroup.local_index();\n"
-         "    out[64 + i] = i as f32;\n"
-         "    let v = out[0];\n"
-         "    tile[f32, 8, 8].fill(v).store(out, 0, 8);\n"
+         "    dst[64 + i] = i as f32;\n"
+         "    let v = dst[0];\n"
+         "    tile[f32, 8, 8].fill(v).store(dst, 0, 8);\n"
          "}\npub fn main() {}\n"),
         ("tile_div_direct_array_read.bhop", "non-uniform-workgroup-op",
-         "kernel fn k(out: []mut f32) {\n"
+         "kernel fn k(dst: []mut f32) {\n"
          "    var v = [1]f32{};\n"
          "    v[0] = subgroup.lane() as f32;\n"
-         "    tile[f32, 8, 8].fill(v[0]).store(out, 0, 8);\n"
+         "    tile[f32, 8, 8].fill(v[0]).store(dst, 0, 8);\n"
          "}\npub fn main() {}\n"),
         ("tile_div_helper_slice_read.bhop", "non-uniform-workgroup-op",
          "kernel fn first(v: []f32) f32 { return v[0]; }\n"
-         "kernel fn k(out: []mut f32) {\n"
+         "kernel fn k(dst: []mut f32) {\n"
          "    var v = [1]f32{};\n"
          "    v[0] = subgroup.lane() as f32;\n"
-         "    tile[f32, 8, 8].fill(first(v[..])).store(out, 0, 8);\n"
+         "    tile[f32, 8, 8].fill(first(v[..])).store(dst, 0, 8);\n"
          "}\npub fn main() {}\n"),
         ("tile_div_closure_array_read.bhop", "non-uniform-workgroup-op",
          "kernel fn read(f: fn() f32) f32 { return f(); }\n"
-         "kernel fn k(out: []mut f32) {\n"
+         "kernel fn k(dst: []mut f32) {\n"
          "    var v = [1]f32{};\n"
          "    v[0] = subgroup.lane() as f32;\n"
-         "    tile[f32, 8, 8].fill(read(fn() => v[0])).store(out, 0, 8);\n"
+         "    tile[f32, 8, 8].fill(read(fn() => v[0])).store(dst, 0, 8);\n"
          "}\npub fn main() {}\n"),
         ("tile_div_closure_slice_read.bhop", "non-uniform-workgroup-op",
          "kernel fn read(f: fn() f32) f32 { return f(); }\n"
-         "kernel fn k(out: []mut f32) {\n"
+         "kernel fn k(dst: []mut f32) {\n"
          "    let i = workgroup.local_index();\n"
-         "    out[64 + i] = i as f32;\n"
-         "    tile[f32, 8, 8].fill(read(fn() => out[0])).store(out, 0, 8);\n"
+         "    dst[64 + i] = i as f32;\n"
+         "    tile[f32, 8, 8].fill(read(fn() => dst[0])).store(dst, 0, 8);\n"
          "}\npub fn main() {}\n"),
         ("tile_div_nested_closure_slice_read.bhop", "non-uniform-workgroup-op",
          "kernel fn read2(f: fn() f32) f32 { return f(); }\n"
          "kernel fn read1(f: fn() f32) f32 { return read2(f); }\n"
-         "kernel fn k(out: []mut f32) {\n"
+         "kernel fn k(dst: []mut f32) {\n"
          "    let i = workgroup.local_index();\n"
-         "    out[64 + i] = i as f32;\n"
-         "    tile[f32, 8, 8].fill(read1(fn() => out[0])).store(out, 0, 8);\n"
+         "    dst[64 + i] = i as f32;\n"
+         "    tile[f32, 8, 8].fill(read1(fn() => dst[0])).store(dst, 0, 8);\n"
          "}\npub fn main() {}\n"),
         ("tile_div_callback_tile_op.bhop", "non-uniform-workgroup-op",
          "kernel fn run_lane0(f: fn()) {\n"
          "    if (subgroup.lane() == 0) { f(); }\n"
          "}\n"
-         "kernel fn k(out: []mut f32) {\n"
+         "kernel fn k(dst: []mut f32) {\n"
          "    run_lane0(fn() {\n"
-         "        tile[f32, 8, 8].zero().store(out, 0, 8);\n"
+         "        tile[f32, 8, 8].zero().store(dst, 0, 8);\n"
          "    });\n"
          "}\npub fn main() {}\n"),
     ]
@@ -2122,33 +2210,33 @@ def case_gpu_tile_kernels(compiler, tmp):
     # tile kernel) is subgroup-uniform and must be accepted.
     for fname, body in (
         ("tile_ok_sg_idx.bhop",
-         "kernel fn k(out: []mut f32) {\n"
+         "kernel fn k(dst: []mut f32) {\n"
          "    if (subgroup.index() == 0) {\n"
          "        let t = tile[f32, 8, 8].fill(1.0);\n"
-         "        t.store(out, 0, 8);\n"
+         "        t.store(dst, 0, 8);\n"
          "    }\n"
          "}\npub fn main() {}\n"),
         ("tile_ok_trailing_scalar.bhop",
-         "kernel fn k(out: []mut f32, enabled: usize) {\n"
+         "kernel fn k(dst: []mut f32, enabled: usize) {\n"
          "    if (enabled == 1) {\n"
          "        let t = tile[f32, 8, 8].fill(1.0);\n"
-         "        t.store(out, 0, 8);\n"
+         "        t.store(dst, 0, 8);\n"
          "    }\n"
          "}\npub fn main() {}\n"),
         ("tile_ok_fill_sg_idx.bhop",
-         "kernel fn k(out: []mut f32) {\n"
-         "    tile[f32, 8, 8].fill(subgroup.index() as f32).store(out, 0, 8);\n"
+         "kernel fn k(dst: []mut f32) {\n"
+         "    tile[f32, 8, 8].fill(subgroup.index() as f32).store(dst, 0, 8);\n"
          "}\npub fn main() {}\n"),
         ("tile_ok_bcast_const.bhop",
-         "kernel fn k(out: []mut f32) {\n"
+         "kernel fn k(dst: []mut f32) {\n"
          "    let v = subgroup.broadcast(subgroup.lane() as f32, 0 as u32);\n"
-         "    tile[f32, 8, 8].fill(v).store(out, 0, 8);\n"
+         "    tile[f32, 8, 8].fill(v).store(dst, 0, 8);\n"
          "}\npub fn main() {}\n"),
         ("tile_ok_disjoint_slice_write.bhop",
-         "kernel fn k(out: []mut f32) {\n"
+         "kernel fn k(dst: []mut f32) {\n"
          "    let i = workgroup.local_index();\n"
-         "    out[64 + i] = i as f32;\n"
-         "    tile[f32, 8, 8].fill(1.0).store(out, 0, 8);\n"
+         "    dst[64 + i] = i as f32;\n"
+         "    tile[f32, 8, 8].fill(1.0).store(dst, 0, 8);\n"
          "}\npub fn main() {}\n"),
     ):
         p = os.path.join(tmp, fname)
@@ -2164,11 +2252,11 @@ def case_gpu_tile_kernels(compiler, tmp):
         f.write(
             "import \"std/io\";\n"
             "kernel fn scale_h(t: tile[f32, 8, 16], s: f32) tile[f32, 8, 16] { return t.scale(s); }\n"
-            "kernel fn run_tile(out: []mut f32) f32 {\n"
+            "kernel fn run_tile(dst: []mut f32) f32 {\n"
             "    let a = scale_h(tile[f32, 8, 16].fill(1.0), 0.5);\n"
             "    let b = tile[f32, 16, 8].fill(2.0);\n"
             "    let c = subgroup.mma(a, b, tile[f32, 8, 8].zero());\n"
-            "    c.store(out, 0, 8);\n"
+            "    c.store(dst, 0, 8);\n"
             "    return c.row_sum()[0];\n"
             "}\n"
             "kernel fn alias_mma(a_in: []f32, b_in: []f32, out_a: []mut f32, out_b: []mut f32) {\n"
@@ -2181,9 +2269,9 @@ def case_gpu_tile_kernels(compiler, tmp):
             "    tb2 = subgroup.mma(ta2, tb2, tile[f32, 8, 8].zero());\n"
             "    tb2.store(out_b, 0, 8);\n"
             "}\n"
-            "kernel fn empty_tile(src: []f32, out: []mut f32) f32 {\n"
+            "kernel fn empty_tile(src: []f32, dst: []mut f32) f32 {\n"
             "    let t = tile[f32, 8, 8].load_or(src, 0, 8, 0, 0, 5.0);\n"
-            "    t.store_bounds(out, 0, 8, 0, 0);\n"
+            "    t.store_bounds(dst, 0, 8, 0, 0);\n"
             "    return t.row_sum()[0];\n"
             "}\n"
             "pub fn main() {\n"
@@ -2215,10 +2303,10 @@ def case_gpu_tile_kernels(compiler, tmp):
     oob_src = os.path.join(tmp, "tile_oob.bhop")
     with open(oob_src, "w", encoding="utf-8") as f:
         f.write(
-            "kernel fn oob_store(out: []mut f32) {\n"
+            "kernel fn oob_store(dst: []mut f32) {\n"
             "    let t = tile[f32, 8, 8].fill(1.0);\n"
             "    let huge_str: usize = 0x8000000000000000;\n"
-            "    t.store_bounds(out, 0, huge_str, 3, 1);\n"
+            "    t.store_bounds(dst, 0, huge_str, 3, 1);\n"
             "}\n"
             "pub fn main() {\n"
             "    var small = [16]f32{};\n"
@@ -2241,7 +2329,7 @@ def case_check_kernel_maybe(compiler, tmp):
     with open(path, "w", encoding="utf-8") as f:
         f.write(
             "kernel? fn add_one(x: u32) u32 { return x + 1; }\n"
-            "kernel fn bump(out: []mut u32, i: usize) { out[i] = add_one(out[i]); }\n"
+            "kernel fn bump(dst: []mut u32, i: usize) { dst[i] = add_one(dst[i]); }\n"
             "pub fn main() {}\n"
         )
     status, _, records = run_bhopc(
@@ -3986,12 +4074,15 @@ def case_editor_config_nvim(compiler, tmp):
         env["XDG_STATE_HOME"] = str(root / "xdg_state")
         env["XDG_CACHE_HOME"] = str(root / "xdg_cache")
         init = root / "init.vim"
-        init.write_text("filetype plugin on\nsyntax enable\n", encoding="utf-8")
+        env["BHOP_TEST_COMPILER"] = compiler[0]
+        init.write_text("let g:bhop_compiler = $BHOP_TEST_COMPILER\nfiletype plugin on\nsyntax enable\n", encoding="utf-8")
         probe = root / "probe.bhop"
         probe.write_text("pub fn main() {}\n", encoding="utf-8")
         nv = subprocess.run(
             ["nvim", "--headless", "-u", str(init), "-i", "NONE", "-n", str(probe),
              "-c", "if &filetype !=# 'bhop' || &syntax !=# 'bhop' || get(g:, 'bhop_fmt_autosave', 0) != 1 | cquit 1 | endif",
+             # Do not tear down the temporary bundle while the LSP is starting.
+             "-c", "if has('nvim-0.8') | call wait(15000, {-> luaeval('next(vim.lsp.get_active_clients()) ~= nil')}) | endif",
              "-c", "qall!"],
             cwd=tmp, env=env, capture_output=True, text=True, timeout=60,
         )
@@ -4393,9 +4484,14 @@ def case_project_c_library(compiler, tmp):
     rpath = "@executable_path" if sys.platform == "darwin" else "$ORIGIN"
 
     for backend in ("c", "native"):
+        driver = C_COMPILER if backend == "c" and C_COMPILER else compiler
+        # Do not let a previous backend's artifacts satisfy these checks.
+        shlib = build_dir / ("geom.dll" if windows else f"libgeom.{ext}")
         hdr = build_dir / f"geom_{backend}.h"
+        for artifact in (static_lib, shlib, hdr):
+            artifact.unlink(missing_ok=True)
         r = subprocess.run(
-            compiler + ["build", f"--backend={backend}", "--emit-lib=static", "--emit-header", str(hdr)],
+            driver + ["build", f"--backend={backend}", "--emit-lib=static", "--emit-header", str(hdr)],
             cwd=str(work), capture_output=True, text=True, timeout=60,
         )
         if r.returncode != 0 or not hdr.exists() or not static_lib.exists():
@@ -4415,10 +4511,9 @@ def case_project_c_library(compiler, tmp):
             raise Failure(f"static C caller ({backend}) output mismatch: rc={out.returncode} out={out.stdout!r}")
 
         r = subprocess.run(
-            compiler + ["build", f"--backend={backend}", "--emit-lib=shared"],
+            driver + ["build", f"--backend={backend}", "--emit-lib=shared"],
             cwd=str(work), capture_output=True, text=True, timeout=60,
         )
-        shlib = build_dir / ("geom.dll" if windows else f"libgeom.{ext}")
         if r.returncode != 0 or not shlib.exists():
             raise Failure(f"shared lib build ({backend}) failed: rc={r.returncode} err={r.stderr!r}")
 
@@ -4619,14 +4714,21 @@ def case_coff_debug_vars(compiler, tmp):
     if r.returncode != 0:
         raise Failure(f"aarch64-windows emit-obj failed: rc={r.returncode} err={r.stderr!r}")
     data = obj.read_bytes()
+    if len(data) < 20 or data[:2] != b"\x64\xaa":
+        raise Failure("expected an ARM64 COFF object")
     if b".debug$S" not in data or b"bhopc\x00" not in data:
         raise Failure("COFF object missing .debug$S or S_COMPILE3 bhopc marker")
-    readobj = shutil.which("llvm-readobj")
+    try:
+        readobj = llvm_tool("llvm-readobj")
+    except Skip:
+        readobj = shutil.which("llvm-readobj")  # Windows .exe suffix
     if readobj:
-        r2 = subprocess.run([readobj, "--codeview", str(obj)], capture_output=True, text=True, timeout=30)
+        r2 = subprocess.run([readobj, "--codeview", "--relocs", str(obj)], capture_output=True, text=True, timeout=30)
         if r2.returncode != 0:
             raise Failure(f"llvm-readobj --codeview failed: rc={r2.returncode} err={r2.stderr!r}")
-        for needle in ("S_COMPILE3", "Machine: ARM64", "S_REGREL32", "Register: ARM64_FP", "VarName: a", "VarName: b", "S_END"):
+        for needle in ("S_COMPILE3", "Machine: ARM64", "S_REGREL32", "Register: ARM64_FP",
+                       "VarName: a", "VarName: b", "S_END", "IMAGE_REL_ARM64_SECREL",
+                       "IMAGE_REL_ARM64_SECTION", "FunctionLineTable", "win_dbg.bhop"):
             if needle not in r2.stdout:
                 raise Failure(f"llvm-readobj --codeview missing {needle!r}:\n{r2.stdout[:2000]}")
 
@@ -4709,6 +4811,9 @@ CASES = [
     ("opt-levels-behave", case_opt_levels_behave),
     *((f"kernel-broadcast-{t}", kernel_oracle(t, "broadcast")) for t in ("c", "native", "metal", "ptx")),
     *((f"kernel-oracle-{t}", kernel_oracle(t)) for t in ("c", "native", "metal", "ptx")),
+    ("extern-kernel-cpu", case_extern_kernel_cpu),
+    ("extern-kernel", case_extern_kernel),
+    ("extern-kernel-vulkan", case_extern_kernel_vulkan),
     ("ptx-kernels", case_ptx_kernels),
     ("ptx-target-versions", case_ptx_target_versions),
     ("target-cpu", case_target_cpu),
@@ -4781,7 +4886,9 @@ CASES = [
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--pattern", default="*", help="glob matching a driver case name")
+    global C_COMPILER
     ap.add_argument("--compiler", default=conf.DEFAULT_COMPILER)
+    ap.add_argument("--c-compiler", help="driver for C emission and separate compilation")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args(argv)
     cases = [(name, case) for name, case in CASES if conf.test_matches(name, args.pattern)]
@@ -4791,11 +4898,20 @@ def main(argv=None):
     if compiler is None:
         raise SystemExit("run.py: no compiler at %s (build it with "
                          "`make -C bootstrap`)" % args.compiler)
+    C_COMPILER = conf.compiler_command(args.c_compiler) if args.c_compiler else None
+    if args.c_compiler and not C_COMPILER:
+        ap.error("no C backend driver at %s" % args.c_compiler)
+    separate_compilation = {
+        "ranges-cached", "opt-debug-cached", "opt-levels-cached", "gcc-lto-names", "lto-modes",
+        "inline-across-modules", "inline-across-modules-extern", "extern-noop-rebuild",
+        "coptions-key", "csource-key", "parallel-compiles", "dsym-cached", "reachable-code",
+    }
     failed = skipped = 0
     for name, case in cases:
         with tempfile.TemporaryDirectory(prefix="bhop-driver-") as tmp:
             try:
-                case(compiler, tmp)
+                driver = C_COMPILER if C_COMPILER and name in separate_compilation else compiler
+                case(driver, tmp)
             except Failure as e:
                 failed += 1
                 print("FAIL  %s: %s" % (name, e))
