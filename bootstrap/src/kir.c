@@ -2311,6 +2311,16 @@ static bool ku_analyze_body(KuState *st, Arena *body_tmp, uint32_t si, bool summ
                         if (!rv->nops)
                             break;
                         const KirOperand *callee = &b->operands.items[rv->first_op];
+                        if (callee->kind == KO_FN && callee->decl) {
+                            uint16_t attrs = decl_get(c, callee->decl)->attrs;
+                            if (attrs & (DA_KERNEL_WG | DA_KERNEL_SG)) {
+                                bool wg = (attrs & DA_KERNEL_WG) != 0;
+                                if (summarize)
+                                    ku_bs_or(wg ? req_acc : req_sg_acc, bdiv, w);
+                                else if (report && ku_bs_test(bdiv, wg ? 0 : lane_bit))
+                                    ku_report(c, st_i->span, "external collective call must be uniform");
+                            }
+                        }
                         uint32_t nargs = rv->nops - 1;
                         uint64_t *arg_t = nargs ? arena_alloc(body_tmp, (size_t)nargs * w * sizeof *arg_t) : NULL;
                         uint64_t *arg_et = nargs ? arena_alloc(body_tmp, (size_t)nargs * w * sizeof *arg_et) : NULL;
@@ -2548,7 +2558,9 @@ static bool ku_analyze_body(KuState *st, Arena *body_tmp, uint32_t si, bool summ
                              * Unknown indirect calls may read lane-varying state. */
                             ku_op_taint_full(c, tmp, b, callee, cur, L, w);
                             ku_bs_or(tmp, tmp2, w);
-                            if (callee->kind != KO_FN) {
+                            if (callee->kind != KO_FN || (callee->decl && (decl_get(c, callee->decl)->attrs & DA_EXTERN) &&
+                                    decl_is_kernel(c, callee->decl) &&
+                                    type_kind(c, rv->type) != TY_TILE)) {
                                 ku_bs_set(tmp, 0);
                                 ku_bs_set(tmp, lane_bit);
                             }
@@ -2802,6 +2814,14 @@ void kir_check_uniformity(Compiler *c, KirProgram *kp)
             const KirBlock *blk = &b->blocks.items[bb];
             for (uint32_t k = 0; k < blk->stmts.len; k++) {
                 const KirStmt *st_i = &blk->stmts.items[k];
+                if (st_i->kind == KS_ASSIGN && st_i->rv.kind == KR_CALL && st_i->rv.nops) {
+                    const KirOperand *op = &b->operands.items[st_i->rv.first_op];
+                    if (op->kind == KO_FN && op->decl) {
+                        uint16_t attrs = decl_get(c, op->decl)->attrs;
+                        if (attrs & DA_KERNEL_WG) S.has_wg = true;
+                        if (attrs & DA_KERNEL_SG) S.has_tile = true;
+                    }
+                }
                 if (st_i->kind == KS_BARRIER ||
                     (st_i->kind == KS_ASSIGN && st_i->rv.kind == KR_GPU_OP && ku_is_wg_gpu_op(st_i->rv.op)))
                     S.has_wg = true;

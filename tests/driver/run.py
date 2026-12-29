@@ -1010,6 +1010,131 @@ def embedded_ptx_module(image, name):
     return image[start:end]
 
 
+def case_extern_packed(compiler, tmp):
+    src = os.path.join(tmp, "packed")
+    shutil.copytree(os.path.join(ROOT, "tests", "driver", "extern-packed"), src)
+    manifest = os.path.join(src, "bhop.manifest")
+    os.rename(os.path.join(src, "unpack_q4.ptx"), os.path.join(src, "quant.ptx"))
+    targets = ["cpu", "ptx", "metal"]
+    if all(shutil.which(t) for t in ("spirv-as", "spirv-link", "spirv-opt", "spirv-val")):
+        targets.append("vulkan")
+    for target in targets:
+        with open(manifest, "w", encoding="utf-8") as f:
+            f.write("package packed 0.1.0\nsrc host.c\n")
+            if target != "cpu":
+                f.write(f"kernel {target} expand\n")
+            if target == "ptx":
+                f.write("kernel-lib ptx fallback.ptx unpack_q4\n"
+                        "kernel-lib ptx:sm_80 quant.ptx unpack_q4\n"
+                        "kernel-lib ptx:sm_90 future.ptx unpack_q4\n")
+        exe = build(compiler, tmp, src, "packed-" + target, ["--opt=3"])
+        if tool_output([exe], tmp) != (0, "", ""):
+            raise Failure("Q4 unpack disagrees with signed nibble reference")
+        with open(exe, "rb") as f:
+            image = f.read()
+        if target == "ptx" and b"call unpack_q4," not in embedded_ptx_module(image, "expand"):
+            raise Failure("missing external void call")
+        if target == "metal" and b"unpack_q4(_1, _len_1, _2, _len_2," not in image:
+            raise Failure("missing Metal element counts")
+
+
+def case_extern_guard(compiler, tmp):
+    src = os.path.join(tmp, "guard")
+    shutil.copytree(os.path.join(ROOT, "tests", "driver", "extern-guard"), src)
+    exe = build(compiler, tmp, src, "staging", ["--opt=3"])
+    with open(exe, "rb") as f:
+        image = f.read()
+    ptx = embedded_ptx_module(image, "stage_kv")
+    if b"cp.async.cg.shared.global" not in ptx or b"metal_only" in ptx:
+        raise Failure("wrong SM80 staging path")
+    if b"= metal_only(" not in image or b"stage16(" in image or b"unavailable(" in image:
+        raise Failure("wrong Metal 3.1 staging path")
+    if shutil.which("ptxas"):
+        with open(os.path.join(tmp, "kv.ptx"), "wb") as f:
+            f.write(ptx)
+        status, _, err = tool_output(["ptxas", "-arch=sm_80", "kv.ptx", "-o", "kv.cubin"], tmp)
+        if status:
+            raise Failure(err)
+    # The same missing provider must be diagnosed when the guard becomes live.
+    with open(os.path.join(src, "bhop.manifest"), "w", encoding="utf-8") as f:
+        f.write("package guard 0.1.0\nkernel ptx:sm_90 stage_kv\n")
+    status, _, err = tool_output(compiler + ["build", src, "-o", "sm90"], tmp)
+    if not status or "unavailable.ptx" not in err:
+        raise Failure(f"expected missing live SM90 provider: {err}")
+
+
+def case_extern_mma_vulkan(compiler, tmp):
+    if not all(shutil.which(t) for t in ("spirv-as", "spirv-link", "spirv-opt", "spirv-val")):
+        raise Skip("SPIRV-Tools not installed")
+    src = os.path.join(tmp, "inference")
+    shutil.copytree(os.path.join(ROOT, "tests", "driver", "extern-mma"), src)
+    manifest = os.path.join(src, "bhop.manifest")
+    with open(manifest, encoding="utf-8") as f:
+        text = f.read().replace("kernel ptx", "kernel vulkan")
+    with open(manifest, "w", encoding="utf-8") as f:
+        f.write(text)
+    # Exercise binary and text libraries together in the projection kernel.
+    asm = os.path.join(src, "dequant.spvasm")
+    status, _, err = tool_output(["spirv-as", "--target-env", "spv1.3", asm, "-o", os.path.join(src, "dequant.spv")], tmp)
+    if status:
+        raise Failure(err)
+    os.remove(asm)
+    exe = build(compiler, tmp, src, "vk-mma", ["--opt=3"])
+    status, _, err = tool_output([exe], tmp)
+    if status:
+        raise Failure(f"Vulkan inference fragment check failed: {err}")
+    # A and B have identical element type and dimensions but distinct Use.
+    asm = os.path.join(src, "qk.spvasm")
+    with open(asm, encoding="utf-8") as f:
+        text = f.read().replace("%n %n %b", "%n %n %a")
+    with open(asm, "w", encoding="utf-8") as f:
+        f.write(text)
+    status, _, err = tool_output(compiler + ["build", src, "-o", "wrong-role"], tmp)
+    if not status or "spirv-link" not in err or "qk" not in err:
+        raise Failure(f"expected qk matrix role mismatch at link: {err}")
+
+
+def case_extern_mma(compiler, tmp):
+    src = os.path.join(ROOT, "tests", "driver", "extern-mma")
+    exe = build(compiler, tmp, src, "mma", ["--opt=3"])
+    with open(exe, "rb") as f:
+        image = f.read()
+    for name in ("attention", "native_attention", "packed_attention", "native_packed", "projection", "native_projection", "split_projection", "decode"):
+        module = embedded_ptx_module(image, name)
+        if b".shared" in module or b".local" in module:
+            raise Failure(f"{name} staged register fragments in memory")
+        if name == "split_projection":
+            if module.count(b"call (ext_ret), imma16,") != 2 or b"ext_ret[32]" not in module:
+                raise Failure("expected two K16 calls returning eight words")
+        elif b"call " in module:
+            raise Failure(f"unexpected out-of-line call in {name}")
+        elif name == "decode":
+            if module.count(b"dp4a.s32.s32") != 2:
+                raise Failure("expected two signed Q4/Q8 dot products")
+        elif module.count(b"mma.sync.aligned.") != 2:
+            raise Failure(f"expected two MMA panels in {name}")
+        if shutil.which("ptxas"):
+            with open(os.path.join(tmp, name + ".ptx"), "wb") as f:
+                f.write(module)
+            status, _, err = tool_output(["ptxas", "-arch=sm_80", name + ".ptx", "-o", name + ".cubin"], tmp)
+            if status:
+                raise Failure(f"{name}: {err}")
+    status, _, err = tool_output([exe], tmp)
+    if status:
+        raise Failure(f"CUDA inference fragment check failed: {err}")
+
+
+def case_extern_fragment(compiler, tmp):
+    src = os.path.join(ROOT, "tests", "driver", "extern-fragment")
+    exe = build(compiler, tmp, src, "fragment")
+    with open(exe, "rb") as f:
+        ptx = embedded_ptx_module(f.read(), "apply")
+    if b"max.f32 ext_r3, ext_v3" not in ptx or b"call " in ptx:
+        raise Failure("expected inlined four-register tile ReLU")
+    if tool_output([exe], tmp) != (0, "", ""):
+        raise Failure("CUDA tile ReLU disagrees with scalar reference")
+
+
 def case_extern_kernel_cpu(compiler, tmp):
     # The seed has no device backend. A host call only needs the C ABI symbol.
     src = os.path.join(tmp, "routines")
@@ -4811,6 +4936,11 @@ CASES = [
     ("opt-levels-behave", case_opt_levels_behave),
     *((f"kernel-broadcast-{t}", kernel_oracle(t, "broadcast")) for t in ("c", "native", "metal", "ptx")),
     *((f"kernel-oracle-{t}", kernel_oracle(t)) for t in ("c", "native", "metal", "ptx")),
+    ("extern-packed", case_extern_packed),
+    ("extern-guard", case_extern_guard),
+    ("extern-mma-vulkan", case_extern_mma_vulkan),
+    ("extern-mma", case_extern_mma),
+    ("extern-fragment", case_extern_fragment),
     ("extern-kernel-cpu", case_extern_kernel_cpu),
     ("extern-kernel", case_extern_kernel),
     ("extern-kernel-vulkan", case_extern_kernel_vulkan),
