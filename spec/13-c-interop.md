@@ -370,7 +370,12 @@ pub fn area(r: f32) f32 { return 3.14159 * r * r; }
 ```
 
 `@export` gives a function C linkage and the named symbol. Its signature must
-use only C-compatible types (`not-c-compatible`, 13.2). A panic in an exported function terminates the
+use only C-compatible types (`not-c-compatible`, 13.2). As for `extern fn`
+(13.4), parameters are passed by value. A `mut` or `move` parameter is
+`invalid-extern`, reported at that parameter. To let the function modify a
+caller's value, pass a mutable raw pointer (`*T`) by value.
+
+A panic in an exported function terminates the
 process (see [9.10](09-errors.md#910-panics)). A task that
 blocks inside an exported function called from C stays on its OS thread (see
 [11.1](11-concurrency.md#111-tasks)).

@@ -4013,23 +4013,27 @@ static void resolve_fields(Compiler *c, DeclId d, uint32_t first, uint32_t count
 }
 
 /* The signature of `@export` function d (13.5), whose parameters are the
- * last ones in Program.params: C-compatible types, passed by value. A
- * method, a generic function and a `mut` or `move` parameter have no C
- * signature that the spec fixes. */
+ * last ones in Program.params: C-compatible types, passed by value. Exporting a
+ * method or generic function is not yet implemented. */
 static void check_export_signature(Compiler *c, DeclId d, const Ast *ast, FnRecord r, TypeId ret)
 {
     const Decl *dp = decl_get(c, d);
-    if (dp->owner || dp->ntparams) {
-        not_implemented(c, ast, dp->node, dp->owner ? "exporting a method" : "exporting a generic function");
-        return;
-    }
     uint32_t np = ast_list_len(ast, r.params);
     const Param *ps = c->prog->params.items + c->prog->params.len - np;
+    bool invalid_mode = false;
     for (uint32_t i = 0; i < np; i++) {
         if (ps[i].mode != PM_BORROW) {
-            not_implemented(c, ast, ps[i].node, "a `mut` or `move` parameter of an exported function");
-            continue;
+            diag_at(c, ast, ps[i].node, "invalid-extern", "C parameters are passed by value");
+            invalid_mode = true;
         }
+    }
+    if (dp->owner || dp->ntparams) {
+        if (!invalid_mode)
+            not_implemented(c, ast, dp->node, dp->owner ? "exporting a method" : "exporting a generic function");
+        return;
+    }
+    for (uint32_t i = 0; i < np; i++) {
+        if (ps[i].mode != PM_BORROW) continue;
         const Node *pn = ast_node(ast, ps[i].node);
         require_c_compatible(c, dp->file, ast, pn->b, ps[i].type, false, false);
     }

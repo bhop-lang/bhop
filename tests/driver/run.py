@@ -260,10 +260,10 @@ def case_not_implemented(compiler, tmp):
     status, _, records = run_bhopc(
         compiler, ["check", name, "--diagnostics=json"], tmp)
     d = one_fatal(records, status, "not-implemented")
-    # The construct: the `mut` parameter of the exported function, line 7.
+    # The construct: exporting a generic function.
     got = (d.get("file"), d.get("line"))
-    if got != (name, 7) or type(d.get("col")) is not int:
-        raise Failure("fatal[not-implemented] should be located at %s line 7 "
+    if got != (name, 5) or type(d.get("col")) is not int:
+        raise Failure("fatal[not-implemented] should be located at %s line 5 "
                       "with a col, got file, line, col = %r"
                       % (name, got + (d.get("col"),)))
 
