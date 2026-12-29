@@ -4760,7 +4760,8 @@ static void call_effects(Checker *k, NodeId e, DeclId d)
     Decl *dp = decl_get(c, d);
     uint32_t fflags = ast_node(file_ast(c, dp->file), dp->node)->flags;
     purity_call(k, e, fflags);
-    if ((dp->attrs & DA_EXTERN) && k->unsafe_depth == 0)
+    if ((dp->attrs & DA_EXTERN) && k->unsafe_depth == 0
+        && !((fflags & NF_KERNEL) && (k->in_kernel_callback || (k->fn && decl_is_kernel(c, k->fn)))))
         kerr(k, e, "unsafe-required", "calling the C function `%s` requires `unsafe`", sym(k, dp->name));
     else if ((fflags & NF_UNSAFE) && k->unsafe_depth == 0)
         kerr(k, e, "unsafe-required", "calling the unsafe function `%s` requires `unsafe`", sym(k, dp->name));
@@ -5227,9 +5228,14 @@ TypeId check_call_to(Checker *k, NodeId e, const CallTo *ct)
         bool infer = ct->infer && type_has_var(k, pt);
         if (ct->infer && !infer)
             pt = zonk(k, pt, 0);
+        bool outer_callback = k->in_kernel_callback;
+        if (ct->d && decl_is_kernel(c, ct->d) && ast_node(k->ast, ast_unparen(k->ast, a))->kind == N_FN_LIT
+            && type_kind(c, pt) == TY_FN)
+            k->in_kernel_callback = true;
         check_arg(k, a, pt, mode, infer,
                   ct->d && decl_get(c, ct->d)->kind == DK_FN && i + off < decl_get(c, ct->d)->count
                       ? decl_param(c, ct->d, i + off)->type : 0);
+        k->in_kernel_callback = outer_callback;
         if (lexical && type_is_scoped(c, pt) && (mode == PM_MUT || mode == PM_BORROW)) {
             NodeId inner = ast_node(k->ast, a)->kind == N_MUT_ARG ? ast_node(k->ast, a)->a : a;
             while (ast_node(k->ast, inner)->kind == N_PAREN)

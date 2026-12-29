@@ -13,6 +13,8 @@ Covers:
     surrogate-pair JSON escapes, accented/CJK/combining marks, and CRLF.
   - `parallel` statements call the runtime thread pool.
   - kernels compiled to OpenGL ES shaders agree with the CPU.
+  - a constant whose value is not known at compile time is refused in another
+    file, not read as zero.
 """
 import argparse
 import json
@@ -839,11 +841,54 @@ def test_gles_kernels(compiler):
         assert proc.returncode == 0 and proc.stdout == "GLES kernels agree with the CPU\n", (proc.stdout, proc.stderr)
 
 
+def test_unevaluated_constant(compiler):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "values").mkdir()
+        (root / "values" / "values.bhop").write_text("pub const CHOSEN: f32 = if (1 < 2) 1.5 else 2.5;\n")
+        (root / "main.bhop").write_text(
+            'import "std/fmt";\nimport "std/io";\nimport "values";\n\n'
+            'pub fn main() {\n    io.print(fmt.str("{}\\n", values.CHOSEN));\n}\n'
+        )
+        exe = root / "main"
+        proc = subprocess.run(
+            [str(compiler), "build", "-o", str(exe), str(root)],
+            capture_output=True, text=True, timeout=60,
+        )
+        assert proc.returncode != 0 and not exe.exists(), (proc.returncode, proc.stdout, proc.stderr)
+        assert "main.bhop:6:30: error[unsupported-lowering]: this constant's initializer" in proc.stderr, proc.stderr
+
+
+def test_native_debug_scopes(compiler):
+    """Native DWARF must hide uninitialized, expired and sibling bindings."""
+    if not shutil.which("gdb"):
+        return
+    from run import build, copy_source, gdb, marker_line, section
+    for fixture, stops in [
+        ("locals.bhop", [("inner", "shadow", ["late"]), ("after-late", "late", ["k", "val"])]),
+        ("locals-names.bhop", [("linked", "node", ["text"]), ("label", "text", ["node", "hits"])]),
+    ]:
+        with tempfile.TemporaryDirectory() as tmp:
+            name = copy_source(fixture, tmp)
+            exe = build([str(compiler)], tmp, name, "locals", ["--opt=debug"])
+            commands = []
+            for i, (marker, _, _) in enumerate(stops):
+                commands += [f"tbreak {name}:{marker_line(Path(tmp) / name, marker)}",
+                             "continue" if i else "run", f"echo @@{marker}\\n",
+                             "info locals", f"echo @@end-{marker}\\n"]
+            out = gdb(exe, commands, tmp)
+            for marker, present, absent in stops:
+                listing = section(out, f"@@{marker}\n", f"@@end-{marker}\n")
+                names = set(re.findall(r"^(\w+) = ", listing, re.M))
+                assert present in names and names.isdisjoint(absent), (marker, listing)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", required=True)
     args = parser.parse_args()
     compiler = Path(args.compiler).resolve()
+    test_native_debug_scopes(compiler)
     test_package_defines(compiler)
     test_issue_66_multibin_options(compiler)
     test_issue_67_test_discovery(compiler)
@@ -856,6 +901,7 @@ def main():
     test_x64_packed_vectors(compiler)
     test_parallel_uses_thread_pool(compiler)
     test_gles_kernels(compiler)
+    test_unevaluated_constant(compiler)
     print("bhopc-ng-regressions: all passed")
 
 

@@ -21,7 +21,9 @@ kernel fn blur_at(img: []f32, w: usize, i: usize) f32 {
 `kernel fn` declares a function that obeys the kernel subset. A kernel function
 can be called from anywhere. Calls from kernel code may only go to kernel
 functions. Whether a function is a kernel is part of its signature, so the check
-is local to each function.
+is local to each function. An `extern kernel fn` declares a separately
+implemented helper, not a kernel body or a dispatch entry (see
+[12.5](#external-kernel-helpers)).
 
 ## 12.2 The kernel subset
 
@@ -45,7 +47,10 @@ Code in a `kernel fn`:
   `task_local var`, or `once let`; module-level `let` and `const` values can
   be read;
 - calls only kernel functions, directly or through `fn` closures
-  (see below), and never through function pointers (`extern fn`);
+  (see below), and never through function pointers (`extern fn`). A direct
+  call to an `extern kernel fn` is allowed; an ordinary `extern fn` is not;
+- does not contain inline `asm` (`asm-in-kernel`, 13.7). A call to an
+  external helper implemented in assembly is not an `asm` statement;
 - is not recursive, directly or through other kernel functions;
 - does not use `unsafe`, `defer`, `scope`, `spawn`, `select`, or a blocking
   operation (11.1);
@@ -328,7 +333,7 @@ kernel fn reduce_tile(src: []f32, out_v: []mut f32, grid: (usize, usize)) {
   - On CPU targets, `@workgroup_size` has no effect on execution.
 - **Explicit device compilation (`@device`)**: a non-generic `kernel fn`
   declaration may carry `@device` or `@device(metal, ptx, ...)` (listing one or
-  more of `metal`, `ptx`, `d3d12`, `ane`, `gles`) to explicitly opt into device code
+  more of `metal`, `ptx`, `d3d12`, `ane`, `gles`, `vulkan`) to explicitly opt into device code
   generation without duplicating the kernel name in `bhop.manifest`.
   - Bare `@device` selects the target OS's default GPU backend (`metal` on
     macOS, `ptx` on Linux, `d3d12` on Windows). A backend list compiles the
@@ -336,7 +341,7 @@ kernel fn reduce_tile(src: []f32, out_v: []mut f32, grid: (usize, usize)) {
     explicit `--kernel-target` flag; unlisted backends are not emitted.
   - A `kernel fn` without `@device` (and without a manifest `kernel` entry)
     compiles for CPU only.
-  - Placing `@device` on a non-kernel `fn`, a `kernel? fn`, or a generic
+  - Placing `@device` on an `extern kernel fn`, a non-kernel `fn`, a `kernel? fn`, or a generic
     `kernel fn` is rejected with `misplaced-attribute`; unknown target names
     are rejected with `invalid-attribute-argument`.
 - **Typed kernel dispatch (`dispatch`)**: the predeclared builtin
@@ -433,6 +438,126 @@ kernel fn reduce_tile(src: []f32, out_v: []mut f32, grid: (usize, usize)) {
 
 Using `@workgroup var`, `workgroup.*`, `subgroup.*`, or `tile[T, M, N]` operations
 outside a `kernel fn` is rejected with `kernel-only-operation`.
+
+### External kernel helpers
+
+```c
+extern kernel fn mix32(x: u32, mask: u32) u32;
+
+kernel fn transform(dst: []mut u32, x: u32, i: usize) {
+    dst[i] = mix32(x, 3);
+}
+```
+
+An `extern kernel fn` is a helper, not a launch entry. A direct call from a
+`kernel fn`, `kernel? fn` or kernel closure literal does not require `unsafe`.
+The declaration has no body and does not permit indirect C calls in kernels.
+PTX, Metal and Vulkan resolve providers only for reachable calls after folding
+`target.ptx_sm()` and `target.metal_version()` guards for each target. Both
+branches must still type-check. Runtime conditions require both providers.
+The signature is fixed (no variadics, `mut` or `move` parameter modes):
+
+- Values may be `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`,
+  `usize`, `f16`, `bf16`, `f32`, `f64` or vectors of these scalar types.
+  The result may also be void. Device support depends on the target.
+- `[]T` and `[]mut T` borrow scalar or vector buffers for the duration of a call.
+  Normal borrowing rules apply. A provider must not retain pointers, read
+  outside the slice, write through a read-only borrow or race other lanes.
+  Slices cannot be returned. Counts are in **elements**, not bytes or vector lanes.
+- `@subgroup` helpers may also take or return cooperative tiles by value.
+  The supported shapes are listed below. A tile represents a subgroup-wide
+  matrix, not a per-thread array. Other signatures are `invalid-extern`.
+
+```bhop
+extern kernel fn unpack_q4(src: []u8, dst: []mut i32, index: usize, zero: i32);
+@workgroup extern kernel fn gather(scratch: []f32, i: usize) f32;
+@inline(always) @subgroup
+extern kernel fn imma(a: tile[i8, 16, 32], b: tile[i8, 32, 16], acc: tile[i32, 16, 16]) tile[i32, 16, 16];
+```
+
+By default a provider executes independently per invocation. `@subgroup`
+or `@workgroup` (one, without arguments) requires uniform participation at
+that scope, including through kernel helpers. Divergent calls are
+`non-uniform-workgroup-op`. Scalar inputs need not agree across lanes.
+The declaration is a trust boundary: the provider guarantees equivalent
+results, termination, the declared synchronization scope and no undeclared
+memory effects. The compiler does not verify provider code.
+
+**Device libraries.** A declaring module's `bhop.manifest` may map several
+symbols to one provider file, relative to the manifest:
+
+```text
+kernel-lib ptx quant.ptx unpack_q4 dot_q4
+kernel-lib ptx:sm_90 quant90.ptx unpack_q4 dot_q4
+kernel-lib metal:3.1 quant.metal unpack_q4 dot_q4
+kernel-lib vulkan quant.spvasm unpack_q4 dot_q4
+```
+
+For each emitted architecture the highest compatible floor wins. An exact
+`sm_NNa` requires the same exact target and outranks its numeric floor.
+Ties are errors. The file is included once per entry. With no matching
+mapping, use the per-symbol files below in the declaring module directory.
+Missing required providers are build errors.
+
+**PTX.** `<name>.ptx` defines a same-named `.func` without a module header
+or entry point. Flatten parameters in order: scalar bits in `.param .b32`
+(or `.b64` for 64-bit values and `usize`), slices as generic address and
+count (two `.b64`s, including shared-memory conversion), `vec[f16, 2]`
+packed into one word, four-wide `f32`, `i32` or `u32` vectors as four words.
+Matrix fragments use the same per-lane register order as `subgroup.mma`:
+
+| Role | Element | Rows × columns | 32-bit words per lane |
+|---|---|---|---|
+| A | `f16` | 16×16 | 4 |
+| A | `i8` | 16×16, 16×32 | 2, 4 |
+| B | `f16` | 16×8, 16×16 | 2, 4 |
+| B | `i8` | 16×8, 16×16, 32×8, 32×16 | 1, 2, 2, 4 |
+| Accumulator | `f32`, `i32` | 16×8, 16×16 | 4, 8 |
+
+Narrow fragments require SM 80 or newer. For a narrow 16×16 parameter,
+use A if it is the first narrow tile argument, B otherwise. A narrow square
+result uses A. Other shapes determine their own role. B and accumulator
+words are ordered by successive eight-column panels. Conflicting roles for
+one register fragment are unsupported; use separate loads for A and B.
+Tile and four-word vector results use `.param .align 4 .b8` storage of
+four bytes per word. Void has no result parameter. For `@inline(always)` use a separate `<name>.ptxi`
+instead of a function library: the compiler inserts this scoped body at the
+call, with flattened registers `ext_v0`, `ext_v1`, … and output `ext_ret`
+or `ext_r0` through `ext_rN` for a tile or four-word vector (N is the
+word count minus one). The body must fall through. See the
+[FP16 and INT8 inference examples](../tests/driver/extern-mma/).
+
+**Metal.** `<name>.metal` defines a matching MSL function. Slices expand to
+a pointer in the actual `device` or `threadgroup` address space and a
+`ulong` count. The only external Metal tile is `bhop_tile_f32_16x8`. For
+`@inline(always)` supply a function-like macro named after the helper.
+
+**Vulkan.** Provide exactly one `<name>.spvasm` or `<name>.spv` SPIR-V 1.3
+library, using `OpCapability Linkage` and `LinkageAttributes "<name>" Export`.
+Match signedness and the entry's memory model (`Logical GLSL450` normally,
+`Logical Vulkan` for cooperative matrices). Storage slices expand to the
+descriptor block pointer, `u32` base element and `u64` count. Shared slices
+are not supported. See the [Q4 provider](../tests/driver/extern-packed/unpack_q4.spvasm).
+
+Pass tiles **by value** as `OpTypeCooperativeMatrixKHR` with subgroup scope,
+using the same shapes and A/B/accumulator roles as above, not flattened PTX
+registers. Use `u32` constants for scope, dimensions and Use (0/1/2).
+As with native Vulkan MMA, logical 16×16 INT8 operands use zero-padded
+16×32 A and 32×16 B matrices. Providers returning these operands must
+preserve the zero padding. The device must support the physical matrix
+combination. Changing Use may require staging; see the single-subgroup
+[FP16 conversion](../tests/driver/extern-mma/pack_query.spvasm) and the
+[INT8 multiply](../tests/driver/extern-mma/imma.spvasm).
+
+Build tools are `spirv-as` for text, `spirv-link`, and `spirv-val` for the
+final Vulkan 1.1 shader. Matrix imports additionally use `spirv-opt` to
+unify matrix type constants before symbol resolution. Slice calls and
+`@inline(always)` use it for inlining; forced inlining rejects residual calls.
+
+CPU execution uses a matching host C ABI symbol (13.4), for example from
+`src host.c` in the package manifest. Calling the extern directly outside
+kernel code still requires `unsafe`. No host definition is needed if no
+host code references it. Inline assembly remains forbidden in kernels.
 
 ## 12.6 Numeric semantics on devices
 

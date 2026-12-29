@@ -2202,7 +2202,7 @@ void check_stmt(Checker *k, NodeId s)
         check_parallel(k, s);
         break;
     case N_ASM: {
-        if (k->fn && decl_is_kernel(c, k->fn)) {
+        if (k->in_kernel_callback || (k->fn && decl_is_kernel(c, k->fn))) {
             kerr(k, s, "asm-in-kernel", "inline assembly is not allowed in a `kernel fn`");
             break;
         } else if (k->pure)

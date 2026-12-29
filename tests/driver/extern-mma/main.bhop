@@ -1,0 +1,171 @@
+import "pkg/compute";
+import "pkg/ptx";
+import "pkg/vulkan";
+
+// Register paths from llmserve's FP16 QK^T and packed INT8 MoE prefill.
+@inline(always) @subgroup
+extern kernel fn qk(q: tile[f16, 16, 16], k: tile[f16, 16, 16], acc: tile[f32, 16, 16]) tile[f32, 16, 16];
+@inline(always) @subgroup
+extern kernel fn imma(a: tile[i8, 16, 32], b: tile[i8, 32, 16], acc: tile[i32, 16, 16]) tile[i32, 16, 16];
+@inline(always) @subgroup
+extern kernel fn dequant(x: tile[i32, 16, 16], scale: f32) tile[f32, 16, 16];
+
+kernel fn attention(q: []f16, k: []f16, dst: []mut f32) {
+    let a = tile[f16, 16, 16].load(q, 0, 16);
+    let b = tile[f16, 16, 16].load_t(k, 0, 16);
+    let scores = qk(a, b, tile[f32, 16, 16].fill(1.0));
+    scores.store(mut dst, 0, 16);
+}
+
+kernel fn native_attention(q: []f16, k: []f16, dst: []mut f32) {
+    let a = tile[f16, 16, 16].load(q, 0, 16);
+    let b = tile[f16, 16, 16].load_t(k, 0, 16);
+    let scores = subgroup.mma(a, b, tile[f32, 16, 16].fill(1.0));
+    scores.store(mut dst, 0, 16);
+}
+
+kernel fn projection(x: []u32, w: []u32, dst: []mut f32) {
+    let a = tile[i8, 16, 32].load_packed(x, 0, 8);
+    let b = tile[i8, 32, 16].load_t_packed(w, 0, 8);
+    let dot = imma(a, b, tile[i32, 16, 16].zero());
+    dequant(dot, 0.25).store(mut dst, 0, 16);
+}
+
+// Two packed words per lane for each square K16 operand; exercise .func returns.
+@subgroup
+extern kernel fn imma16(a: tile[i8, 16, 16], b: tile[i8, 16, 16], acc: tile[i32, 16, 16]) tile[i32, 16, 16];
+
+kernel fn split_projection(x: []u32, w: []u32, dst: []mut f32) {
+    let a0 = tile[i8, 16, 16].load_packed(x, 0, 8);
+    let b0 = tile[i8, 16, 16].load_t_packed(w, 0, 8);
+    let acc = imma16(a0, b0, tile[i32, 16, 16].zero());
+    let a1 = tile[i8, 16, 16].load_packed(x, 4, 8);
+    let b1 = tile[i8, 16, 16].load_t_packed(w, 4, 8);
+    dequant(imma16(a1, b1, acc), 0.25).store(mut dst, 0, 16);
+}
+
+kernel fn native_projection(x: []u32, w: []u32, dst: []mut f32) {
+    let a = tile[i8, 16, 32].load_packed(x, 0, 8);
+    let b = tile[i8, 32, 16].load_t_packed(w, 0, 8);
+    let dot = subgroup.mma(a, b, tile[i32, 16, 16].zero());
+    dot.cast_f32().scale(0.25).store(mut dst, 0, 16);
+}
+
+pub fn main() {
+    if (vulkan.has_kernel("attention")) {
+        let dev = vulkan.Device.open() catch return;
+        if (!dev.has_cooperative_matrix() || dev.capabilities().subgroup_min != 32) { return; }
+        verify(null, move dev);
+    } else if (ptx.available()) {
+        let session = ptx.Session.open() catch panic("CUDA unavailable");
+        verify(move session, null);
+    }
+}
+
+fn verify(cuda: ?ptx.Session, vk: ?vulkan.Device) {
+    let cfg = compute.KernelConfig{ workgroup = [3]u32{ 32, 1, 1 }, required_subgroup_width = 32 };
+    var q = [256]f16{};
+    var q32 = [256]f32{};
+    var k = [256]f16{};
+    var x = [128]u32{};
+    var w = [128]u32{};
+    for (i in 0..q.len()) {
+        q[i] = (((i * 3 % 17) as i32 - 8) as f32) as f16;
+        q32[i] = q[i] as f32;
+        k[i] = (((i * 5 % 13) as i32 - 6) as f32) as f16;
+    }
+    for (i in 0..x.len()) {
+        x[i] = 0xfe030100 ^ (i as u32);
+        w[i] = 0x02fdff00 ^ ((i * 3 % 127) as u32);
+    }
+    var packed = [32]u32{};
+    var acts = [64]u32{};
+    var factors = [32]bf16{};
+    var expected: f32 = 0.0;
+    for (i in 0..packed.len()) {
+        let a = (i % 16) as u32;
+        let b = (i / 2) as u32;
+        packed[i] = 0xf0718200 | (b << 4) | a;
+        acts[2 * i] = 0x0102fd04;
+        acts[2 * i + 1] = 0x02fe01ff;
+        factors[i] = (if (i < 16) 0.25 else 0.5) as bf16;
+        // Low: 4a - 3*2 + 2*1. High: -b + 8 - 2*7 + 2*15.
+        expected += (4.0 * (a as f32) - (b as f32) + 20.0) * (factors[i] as f32);
+    }
+    var decoded = [1]f32{};
+    if let (dev = vk) {
+        let a = dev.upload[u32](packed[..]) catch panic("upload");
+        let b = dev.upload[u32](acts[..]) catch panic("upload");
+        let c = dev.upload[bf16](factors[..]) catch panic("upload");
+        let d = dev.zeros[f32](1) catch panic("output");
+        let kernel_v = dev.prepare("decode", cfg) catch panic("prepare decode");
+        kernel_v.dispatch_groups([_]vulkan.Slice{ a.slice(), b.slice(), c.slice(), d.slice() } [..], [0]u8{}, 1, 1, 1) catch panic("decode");
+        d.download(mut decoded[..]) catch panic("download");
+    } else if let (session = cuda) {
+        let result = ptx.output[f32](mut decoded[..]);
+        unsafe { session.launch_groups("decode", [4]ptx.Transfer{ ptx.input[u32](packed[..]), ptx.input[u32](acts[..]), ptx.input[bf16](factors[..]), move result }, [0]u8{}, [3]u32{ 1, 1, 1 }, cfg) catch panic("decode launch failed"); }
+    }
+    assert (decoded[0] == expected);
+    for (name in [_]str{ "attention", "native_attention", "packed_attention", "native_packed", "projection", "native_projection", "split_projection" }) {
+        let pack = name == "packed_attention" || name == "native_packed";
+        let fp = pack || name == "attention" || name == "native_attention";
+        var out_v = [256]f32{};
+        if let (dev = vk) {
+            let a = dev.upload[f16](q[..]) catch panic("upload");
+            let a32 = dev.upload[f32](q32[..]) catch panic("upload");
+            let b = dev.upload[f16](k[..]) catch panic("upload");
+            let ax = dev.upload[u32](x[..]) catch panic("upload");
+            let bw = dev.upload[u32](w[..]) catch panic("upload");
+            let d = dev.zeros[f32](256) catch panic("output");
+            let kernel_v = dev.prepare(name, cfg) catch panic("prepare MMA");
+            let lhs = if (pack) a32.slice() else if (fp) a.slice() else ax.slice();
+            let rhs = if (fp) b.slice() else bw.slice();
+            kernel_v.dispatch_groups([_]vulkan.Slice{ lhs, rhs, d.slice() } [..], [0]u8{}, 1, 1, 1) catch panic("MMA");
+            d.download(mut out_v[..]) catch panic("download");
+        } else if let (session = cuda) {
+            let lhs = if (pack) ptx.input[f32](q32[..]) else if (fp) ptx.input[f16](q[..]) else ptx.input[u32](x[..]);
+            let rhs = if (fp) ptx.input[f16](k[..]) else ptx.input[u32](w[..]);
+            let output = ptx.output[f32](mut out_v[..]);
+            unsafe { session.launch_groups(name, [3]ptx.Transfer{ move lhs, move rhs, move output }, [0]u8{}, [3]u32{ 1, 1, 1 }, cfg) catch panic("MMA launch failed"); }
+        }
+        for (i in 0..out_v.len()) {
+            let row = i / 16;
+            let col = i % 16;
+            var ref_v: f32 = if (fp) 1.0 else 0.0;
+            if (fp) {
+                for (j in 0..16 as usize) { ref_v += (q[row * 16 + j] as f32) * (k[col * 16 + j] as f32); }
+            } else {
+                // Constant upper bytes contribute 1*(-1) + 3*(-3) + (-2)*2.
+                for (j in 0..8 as usize) { ref_v += (((x[row * 8 + j] & 255) * (w[col * 8 + j] & 255)) as f32 - 14.0) * 0.25; }
+            }
+            assert (out_v[i] == ref_v);
+        }
+    }
+}
+
+// Eight Q4 weights and two signed Q8 words per lane, with a BF16 scale.
+@inline(always)
+extern kernel fn q4dot(q: u32, x0: u32, x1: u32, factor: bf16) f32;
+
+kernel fn decode(q: []u32, x: []u32, factors: []bf16, dst: []mut f32) {
+    let i = workgroup.local_index();
+    let v = q4dot(q[i], x[2 * i], x[2 * i + 1], factors[i]);
+    let total = subgroup.sum(v);
+    if (i == 0) { dst[0] = total; }
+}
+
+@inline(always) @subgroup
+extern kernel fn pack_query(q: tile[f32, 16, 16]) tile[f16, 16, 16];
+
+kernel fn packed_attention(q: []f32, k: []f16, dst: []mut f32) {
+    let a = pack_query(tile[f32, 16, 16].load(q, 0, 16));
+    let b = tile[f16, 16, 16].load_t(k, 0, 16);
+    subgroup.mma(a, b, tile[f32, 16, 16].fill(1.0)).store(mut dst, 0, 16);
+}
+
+// Native prefill casts must produce MatrixA, not a half accumulator.
+kernel fn native_packed(q: []f32, k: []f16, dst: []mut f32) {
+    let a = tile[f32, 16, 16].load(q, 0, 16).cast_f16();
+    let b = tile[f16, 16, 16].load_t(k, 0, 16);
+    subgroup.mma(a, b, tile[f32, 16, 16].fill(1.0)).store(mut dst, 0, 16);
+}

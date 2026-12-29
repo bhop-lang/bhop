@@ -1,0 +1,661 @@
+// Shared target-independent GPU KIR analyses and optimizations.
+// Used by PTX, Vulkan SPIR-V, and Metal (MSL) kernel emitters so CFG dominators,
+// unsigned interval bounds analysis, `for`-loop recognition, and bounds-check
+// elimination live in one place.
+
+const GPU_BB_NONE: u32 = 0xFFFFFFFF;
+const GPU_U64_MAX: u64 = 0xFFFFFFFFFFFFFFFF;
+
+struct GpuDomInfo {
+    idom: List[u32];
+    rpo: List[u32];
+    pred_cnt: List[u32];
+    sole_pred: List[u32];
+}
+
+fn gpu_term_succs(term: KirTerm) (u32, u32, u32) {
+    match (term) {
+        .Goto(g) => return (1, g.target, 0),
+        .Branch(br) => return (2, br.true_bb, br.false_bb),
+        .Call(cl) => return (1, cl.next_bb, 0),
+        _ => return (0, 0, 0),
+    }
+}
+
+fn gpu_dfs_rpo(b: KirBody, u: u32, vis: mut List[bool], post: mut List[u32]) {
+    if ((u as usize) >= b.blocks.len() || vis[u as usize]) { return; }
+    vis[u as usize] = true;
+    let (ns, s0, s1) = gpu_term_succs(b.blocks[u as usize].term);
+    if (ns >= 1) { gpu_dfs_rpo(b, s0, mut vis, mut post); }
+    if (ns >= 2) { gpu_dfs_rpo(b, s1, mut vis, mut post); }
+    post.push(u);
+}
+
+fn gpu_dom_intersect(idom: []u32, rpo_idx: []u32, a_in: u32, b_in: u32) u32 {
+    var a = a_in;
+    var bv = b_in;
+    while (a != bv) {
+        while (rpo_idx[a as usize] > rpo_idx[bv as usize]) { a = idom[a as usize]; }
+        while (rpo_idx[bv as usize] > rpo_idx[a as usize]) { bv = idom[bv as usize]; }
+    }
+    return a;
+}
+
+fn gpu_dominates(idom: []u32, a: u32, b_in: u32) bool {
+    var cur = b_in;
+    while (cur != a) {
+        if (cur == 0 || (cur as usize) >= idom.len() || idom[cur as usize] == GPU_BB_NONE || idom[cur as usize] == cur) {
+            return false;
+        }
+        cur = idom[cur as usize];
+    }
+    return true;
+}
+
+fn gpu_strictly_dom(idom: []u32, a: u32, b_bb: u32) bool {
+    return a != b_bb && gpu_dominates(idom, a, b_bb);
+}
+
+fn gpu_compute_dom(b: KirBody) GpuDomInfo {
+    let nb = b.blocks.len();
+    var vis = List[bool].with_capacity(nb);
+    var post = List[u32].with_capacity(nb);
+    var idom = List[u32].with_capacity(nb);
+    var rpo_idx = List[u32].with_capacity(nb);
+    var pred_cnt = List[u32].with_capacity(nb);
+    var sole_pred = List[u32].with_capacity(nb);
+    for (_ in 0..nb) {
+        vis.push(false);
+        idom.push(GPU_BB_NONE);
+        rpo_idx.push(GPU_BB_NONE);
+        pred_cnt.push(0);
+        sole_pred.push(GPU_BB_NONE);
+    }
+    if (nb > 0) { gpu_dfs_rpo(b, 0, mut vis, mut post); }
+    let npost = post.len();
+    var rpo = List[u32].with_capacity(npost);
+    for (i in 0..npost) {
+        let u = post[npost - 1 - i];
+        rpo.push(u);
+        rpo_idx[u as usize] = i as u32;
+    }
+    for (u in rpo) {
+        let (ns, s0, s1) = gpu_term_succs(b.blocks[u as usize].term);
+        if (ns >= 1 && (s0 as usize) < nb && vis[s0 as usize]) {
+            pred_cnt[s0 as usize] += 1;
+            sole_pred[s0 as usize] = u;
+        }
+        if (ns >= 2 && (s1 as usize) < nb && vis[s1 as usize]) {
+            pred_cnt[s1 as usize] += 1;
+            sole_pred[s1 as usize] = u;
+        }
+    }
+    if (npost > 0) { idom[0] = 0; }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (i in 1..npost) {
+            let u = rpo[i];
+            var new_idom = GPU_BB_NONE;
+            for (p_bb in rpo) {
+                let (ns, s0, s1) = gpu_term_succs(b.blocks[p_bb as usize].term);
+                let is_pred = (ns >= 1 && s0 == u) || (ns >= 2 && s1 == u);
+                if (!is_pred || idom[p_bb as usize] == GPU_BB_NONE) { continue; }
+                new_idom = if (new_idom == GPU_BB_NONE) p_bb else gpu_dom_intersect(idom[..], rpo_idx[..], p_bb, new_idom);
+            }
+            if (new_idom != GPU_BB_NONE && idom[u as usize] != new_idom) {
+                idom[u as usize] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    return GpuDomInfo{ idom = move idom, rpo = move rpo, pred_cnt = move pred_cnt, sole_pred = move sole_pred };
+}
+
+// --- Shared unsigned interval bounds analysis & KIR CheckBounds elimination ---
+
+struct GpuBoundsInfo {
+    ssa_writes: List[u32];
+    min_u64: List[u64];
+    max_u64: List[u64];
+    copy_of: List[u32];
+    len_of: List[u32];
+    shared_len: List[u64];
+}
+
+fn gpu_is_unsigned_int(types: TypeStore, t: TypeId) bool {
+    let u = types.underlying(t);
+    return u == TY_U8 || u == TY_U16 || u == TY_U32 || u == TY_U64 || u == TY_USIZE;
+}
+
+fn gpu_int_width(types: TypeStore, t: TypeId) u32 {
+    let u = types.underlying(t);
+    if (u == TY_U8 || u == TY_I8) { return 8; }
+    if (u == TY_U16 || u == TY_I16) { return 16; }
+    if (u == TY_U32 || u == TY_I32) { return 32; }
+    if (u == TY_U64 || u == TY_I64 || u == TY_USIZE || u == TY_ISIZE) { return 64; }
+    return 0;
+}
+
+fn gpu_op_bare_local(op: KirOperand) ?u32 {
+    let pl = match (op) { .Copy(c) => c.place, .Move(m) => m.place, _ => return null };
+    if (pl.base_kind == .Local && pl.nproj == 0) { return pl.base; }
+    return null;
+}
+
+fn gpu_op_min(cur_min: []u64, op: KirOperand) u64 {
+    match (op) {
+        .ConstInt(ci) => return if (ci.val >= 0) (ci.val as u64) else 0,
+        _ => {
+            if let (l = gpu_op_bare_local(op)) {
+                if ((l as usize) < cur_min.len()) { return cur_min[l as usize]; }
+            }
+            return 0;
+        },
+    }
+}
+
+fn gpu_op_max(cur_max: []u64, op: KirOperand) u64 {
+    match (op) {
+        .ConstInt(ci) => return if (ci.val >= 0) (ci.val as u64) else GPU_U64_MAX,
+        _ => {
+            if let (l = gpu_op_bare_local(op)) {
+                if ((l as usize) < cur_max.len()) { return cur_max[l as usize]; }
+            }
+            return GPU_U64_MAX;
+        },
+    }
+}
+
+fn gpu_op_const(cur_min: []u64, cur_max: []u64, op: KirOperand) ?u64 {
+    match (op) {
+        .ConstInt(ci) => { if (ci.val >= 0) { return ci.val as u64; } return null; },
+        _ => {
+            let lo = gpu_op_min(cur_min, op);
+            let hi = gpu_op_max(cur_max, op);
+            if (lo == hi && hi != GPU_U64_MAX) { return hi; }
+            return null;
+        },
+    }
+}
+
+fn gpu_eval_rvalue_range(
+    types: TypeStore, cur_min: []u64, cur_max: []u64, shared_len: []u64,
+    max_tid: u64, max_sg: u64, max_lane: u64, dst_ty: TypeId, rv: KirRvalue
+) (u64, u64) {
+    match (rv) {
+        .Use(u) => return (gpu_op_min(cur_min, u.op), gpu_op_max(cur_max, u.op)),
+        .Len(l) => {
+            let oty = types.underlying(l.op.value_type());
+            let oti = types.items[oty as usize];
+            if (oti.kind == .Array || oti.kind == .Vector) {
+                return (oti.n, oti.n);
+            }
+            if (oti.kind == .Slice) {
+                if let (loc = gpu_op_bare_local(l.op)) {
+                    if ((loc as usize) < shared_len.len() && shared_len[loc as usize] != 0) {
+                        let n = shared_len[loc as usize];
+                        return (n, n);
+                    }
+                }
+            }
+            return (0, GPU_U64_MAX);
+        },
+        .Cast(c) => {
+            let ft = types.underlying(c.src);
+            let tt = types.underlying(dst_ty);
+            if (tt == TY_U32 || tt == TY_U64 || tt == TY_USIZE) {
+                if let (.ConstInt(ci) = c.val) {
+                    if (ci.val >= 0) {
+                        let v = ci.val as u64;
+                        return (v, v);
+                    }
+                }
+                if (gpu_is_unsigned_int(types, ft)) {
+                    let lo = gpu_op_min(cur_min, c.val);
+                    let hi = gpu_op_max(cur_max, c.val);
+                    let fw = gpu_int_width(types, ft);
+                    let tw = gpu_int_width(types, tt);
+                    if (tw >= fw) { return (lo, hi); }
+                    let tmax: u64 = if (tw == 32) 0xFFFFFFFF else if (tw == 16) 0xFFFF else 0xFF;
+                    if (hi <= tmax) { return (lo, hi); }
+                }
+            }
+            return (0, GPU_U64_MAX);
+        },
+        .GpuOp(go) => {
+            if (go.args_len == 0) {
+                if (go.op == .SgLane) { return (0, max_lane); }
+                if (go.op == .SgIndex) { return (0, max_sg); }
+                if (go.op == .WgLocalIndex) { return (0, max_tid); }
+            }
+            return (0, GPU_U64_MAX);
+        },
+        .Binary(bin) => {
+            let dt = types.underlying(dst_ty);
+            if (dt != TY_U32 && dt != TY_U64 && dt != TY_USIZE) { return (0, GPU_U64_MAX); }
+            let lo_a = gpu_op_min(cur_min, bin.lhs);
+            let hi_a = gpu_op_max(cur_max, bin.lhs);
+            let lo_b = gpu_op_min(cur_min, bin.rhs);
+            let hi_b = gpu_op_max(cur_max, bin.rhs);
+            if (bin.op == .Amp) {
+                if (lo_a == hi_a && lo_b == hi_b && hi_a != GPU_U64_MAX && hi_b != GPU_U64_MAX) {
+                    let v = hi_a & hi_b;
+                    return (v, v);
+                }
+                return (0, if (hi_a < hi_b) hi_a else hi_b);
+            }
+            if (bin.op == .Pipe) {
+                if (lo_a == hi_a && lo_b == hi_b && hi_a != GPU_U64_MAX && hi_b != GPU_U64_MAX) {
+                    let v = hi_a | hi_b;
+                    return (v, v);
+                }
+                if (hi_a != GPU_U64_MAX && hi_b != GPU_U64_MAX && hi_a <= GPU_U64_MAX - hi_b) {
+                    return (if (lo_a > lo_b) lo_a else lo_b, hi_a + hi_b);
+                }
+                return (0, GPU_U64_MAX);
+            }
+            if (bin.op == .Caret) {
+                if (lo_a == hi_a && lo_b == hi_b && hi_a != GPU_U64_MAX && hi_b != GPU_U64_MAX) {
+                    let v = hi_a ^ hi_b;
+                    return (v, v);
+                }
+                if (hi_a != GPU_U64_MAX && hi_b != GPU_U64_MAX && hi_a <= GPU_U64_MAX - hi_b) {
+                    return (0, hi_a + hi_b);
+                }
+                return (0, GPU_U64_MAX);
+            }
+            if (bin.op == .Shr) {
+                if let (kc = gpu_op_const(cur_min, cur_max, bin.rhs)) {
+                    if (kc < 64) {
+                        let hi = if (hi_a != GPU_U64_MAX) (hi_a >> kc) else (GPU_U64_MAX >> kc);
+                        return (lo_a >> kc, hi);
+                    }
+                }
+                return (0, GPU_U64_MAX);
+            }
+            if (bin.op == .Shl) {
+                if let (kc = gpu_op_const(cur_min, cur_max, bin.rhs)) {
+                    if (kc < 64 && hi_a != GPU_U64_MAX && hi_a <= (GPU_U64_MAX >> kc)) {
+                        return (lo_a << kc, hi_a << kc);
+                    }
+                }
+                return (0, GPU_U64_MAX);
+            }
+            if (bin.op == .Slash) {
+                if let (kc = gpu_op_const(cur_min, cur_max, bin.rhs)) {
+                    if (kc > 0 && hi_a != GPU_U64_MAX) {
+                        return (lo_a / kc, hi_a / kc);
+                    }
+                }
+                return (0, GPU_U64_MAX);
+            }
+            if (bin.op == .Percent) {
+                if let (kc = gpu_op_const(cur_min, cur_max, bin.rhs)) {
+                    if (kc > 0) {
+                        if (lo_a == hi_a && hi_a != GPU_U64_MAX) {
+                            let v = hi_a % kc;
+                            return (v, v);
+                        }
+                        if (hi_a < kc) { return (lo_a, hi_a); }
+                        return (0, kc - 1);
+                    }
+                }
+                return (0, GPU_U64_MAX);
+            }
+            if (bin.op == .Plus || bin.op == .PlusPct) {
+                if (hi_a != GPU_U64_MAX && hi_b != GPU_U64_MAX && hi_a <= GPU_U64_MAX - hi_b) {
+                    return (lo_a + lo_b, hi_a + hi_b);
+                }
+                return (0, GPU_U64_MAX);
+            }
+            if (bin.op == .Minus || bin.op == .MinusPct) {
+                if (hi_a != GPU_U64_MAX && hi_b != GPU_U64_MAX && lo_a >= hi_b) {
+                    return (lo_a - hi_b, hi_a - lo_b);
+                }
+                if (bin.op == .Minus && hi_a != GPU_U64_MAX) {
+                    return (0, hi_a);
+                }
+                return (0, GPU_U64_MAX);
+            }
+            if (bin.op == .Star || bin.op == .StarPct) {
+                if (hi_a != GPU_U64_MAX && hi_b != GPU_U64_MAX && (hi_a == 0 || hi_b <= GPU_U64_MAX / hi_a)) {
+                    return (lo_a * lo_b, hi_a * hi_b);
+                }
+                return (0, GPU_U64_MAX);
+            }
+            return (0, GPU_U64_MAX);
+        },
+        _ => return (0, GPU_U64_MAX),
+    }
+}
+
+/// Sound unsigned interval & identity analysis for any GPU `KirBody`.
+/// `min_sg_size` is the minimum subgroup width for the target (32 for PTX, 8 for portable SPIR-V/MSL).
+fn gpu_analyze_bounds(types: TypeStore, b: KirBody, min_sg_size: u64, max_lane: u64) GpuBoundsInfo {
+    let empty = List[u64].new();
+    return gpu_analyze_bounds_with_params(types, b, min_sg_size, max_lane, empty[..]);
+}
+
+fn gpu_analyze_bounds_with_params(types: TypeStore, b: KirBody, min_sg_size: u64, max_lane: u64, param_max: []u64) GpuBoundsInfo {
+    let nl = b.locals.len();
+    var info = GpuBoundsInfo{
+        ssa_writes = List[u32].with_capacity(nl),
+        min_u64 = List[u64].with_capacity(nl),
+        max_u64 = List[u64].with_capacity(nl),
+        copy_of = List[u32].with_capacity(nl),
+        len_of = List[u32].with_capacity(nl),
+        shared_len = List[u64].with_capacity(nl),
+    };
+    for (i in 0..nl) {
+        info.ssa_writes.push(0);
+        info.min_u64.push(0);
+        info.max_u64.push(GPU_U64_MAX);
+        info.copy_of.push(i as u32);
+        info.len_of.push(0);
+        info.shared_len.push(0);
+    }
+    let np = b.num_params as usize;
+    for (i in 1..(np + 1)) {
+        if (i < nl) {
+            info.ssa_writes[i] = 1;
+            if ((i - 1) < param_max.len() && param_max[i - 1] != GPU_U64_MAX) {
+                info.max_u64[i] = param_max[i - 1];
+            }
+        }
+    }
+    for (blk in b.blocks) {
+        for (st in blk.stmts) {
+            if let (.Assign(a) = st.kind) {
+                if (a.dst.base_kind == .Local && a.dst.nproj == 0 && (a.dst.base as usize) < nl) {
+                    info.ssa_writes[a.dst.base as usize] += 1;
+                }
+            }
+        }
+        if let (.Call(cl) = blk.term) {
+            if (cl.dst.base_kind == .Local && cl.dst.nproj == 0 && (cl.dst.base as usize) < nl) {
+                info.ssa_writes[cl.dst.base as usize] += 1;
+            }
+        }
+    }
+
+    let wg_max = b.wg_max_threads as u64;
+    let max_tid: u64 = if (wg_max > 0) (wg_max - 1) else 1023;
+    let sg_div: u64 = if (min_sg_size > 0) min_sg_size else 8;
+    let max_sg: u64 = if (wg_max > 0) ((wg_max + sg_div - 1) / sg_div - 1) else (1024 / sg_div - 1);
+
+    // 6-pass fixpoint over SSA copies, Len identities, @workgroup slice lengths, and ranges.
+    for (_ in 0..6 as usize) {
+        var changed = false;
+        for (blk in b.blocks) {
+            for (st in blk.stmts) {
+                if let (.Assign(a) = st.kind) {
+                    if (a.dst.base_kind != .Local || a.dst.nproj != 0 || (a.dst.base as usize) >= nl) { continue; }
+                    let d = a.dst.base as usize;
+                    if (info.ssa_writes[d] != 1) { continue; }
+                    match (a.rvalue) {
+                        .Use(u) => {
+                            if let (sl_u32 = gpu_op_bare_local(u.op)) {
+                                let sl = sl_u32 as usize;
+                                if (sl < nl && info.ssa_writes[sl] == 1) {
+                                    let r = info.copy_of[sl];
+                                    if (info.copy_of[d] != r) { info.copy_of[d] = r; changed = true; }
+                                    if (info.len_of[sl] != 0 && info.len_of[d] != info.len_of[sl]) { info.len_of[d] = info.len_of[sl]; changed = true; }
+                                    if (info.shared_len[sl] != 0 && info.shared_len[d] != info.shared_len[sl]) { info.shared_len[d] = info.shared_len[sl]; changed = true; }
+                                }
+                            }
+                        },
+                        .Len(l) => {
+                            if let (sl_u32 = gpu_op_bare_local(l.op)) {
+                                let sl = sl_u32 as usize;
+                                if (sl < nl && info.ssa_writes[sl] == 1) {
+                                    let lid = info.copy_of[sl] + 1;
+                                    if (info.len_of[d] != lid) { info.len_of[d] = lid; changed = true; }
+                                }
+                            }
+                        },
+                        .Slice(sl) => {
+                            if (sl.place.base_kind == .Local && sl.place.nproj == 0 &&
+                                (sl.place.base as usize) < nl && b.locals[sl.place.base as usize].is_workgroup) {
+                                let pt = types.items[types.underlying(sl.place.ty) as usize];
+                                if (pt.kind == .Array) {
+                                    let alen = pt.n;
+                                    var lo_opt: ?u64 = 0;
+                                    if let (lo_op = sl.lo) { lo_opt = gpu_op_const(info.min_u64[..], info.max_u64[..], lo_op); }
+                                    var hi_opt: ?u64 = alen;
+                                    if let (hi_op = sl.hi) { hi_opt = gpu_op_const(info.min_u64[..], info.max_u64[..], hi_op); }
+                                    if let (lo = lo_opt) {
+                                        if let (hi_raw = hi_opt) {
+                                            let hi = if (sl.inclusive && sl.hi != null) (hi_raw + 1) else hi_raw;
+                                            if (lo <= hi && hi <= alen) {
+                                                let nl_len = hi - lo;
+                                                if (info.shared_len[d] != nl_len) { info.shared_len[d] = nl_len; changed = true; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                    let (nmin, nmax) = gpu_eval_rvalue_range(
+                        types, info.min_u64[..], info.max_u64[..], info.shared_len[..],
+                        max_tid, max_sg, max_lane, a.dst.ty, a.rvalue);
+                    if (nmin > info.min_u64[d] && nmin <= info.max_u64[d]) { info.min_u64[d] = nmin; changed = true; }
+                    if (nmax < info.max_u64[d] && nmax >= info.min_u64[d]) { info.max_u64[d] = nmax; changed = true; }
+                }
+            }
+        }
+        // Also propagate `for (i in lo..hi)` induction variable bounds (const lo / const last)
+        let dom = gpu_compute_dom(b);
+        for (h_bb in dom.rpo) {
+            let hi_bb = h_bb as usize;
+            var p_bb: u32 = GPU_BB_NONE;
+            var l_bb: u32 = GPU_BB_NONE;
+            var n_nb: u32 = 0; var n_b: u32 = 0;
+            for (u in dom.rpo) {
+                let (ns, s0, s1) = gpu_term_succs(b.blocks[u as usize].term);
+                if (!((ns >= 1 && s0 == h_bb) || (ns >= 2 && s1 == h_bb))) { continue; }
+                if (gpu_dominates(dom.idom[..], h_bb, u)) { n_b += 1; l_bb = u; }
+                else { n_nb += 1; p_bb = u; }
+            }
+            if (n_b != 1 || n_nb != 1 || p_bb == GPU_BB_NONE || l_bb == GPU_BB_NONE) { continue; }
+            if (dom.pred_cnt[l_bb as usize] != 1 || (dom.sole_pred[l_bb as usize] as usize) >= b.blocks.len()) { continue; }
+            let t_bb = dom.sole_pred[l_bb as usize];
+            let br_cond = match (b.blocks[t_bb as usize].term) {
+                .Branch(br) => if (br.false_bb == l_bb) br.cond else continue,
+                _ => continue,
+            };
+            let cl_opt = gpu_op_bare_local(br_cond);
+            if (cl_opt == null) { continue; }
+            var si = b.blocks[t_bb as usize].stmts.len();
+            while (si > 0) {
+                si -= 1;
+                if let (.Assign(a) = b.blocks[t_bb as usize].stmts[si].kind) {
+                    if (a.dst.base_kind == .Local && a.dst.nproj == 0 && a.dst.base == cl_opt!) {
+                        if let (.Binary(bn) = a.rvalue) {
+                            if (bn.op == .EqEq) {
+                                if let (iv = gpu_op_bare_local(bn.lhs)) {
+                                    if let (ll = gpu_op_bare_local(bn.rhs)) {
+                                        // Check `sole_pred[P]: last = hi_const; P: last = last - 1`
+                                        let pi_bb = p_bb as usize;
+                                        if (dom.pred_cnt[pi_bb] == 1 && (dom.sole_pred[pi_bb] as usize) < b.blocks.len()) {
+                                            let spi = dom.sole_pred[pi_bb] as usize;
+                                            var dec1 = false;
+                                            for (st in b.blocks[pi_bb].stmts) {
+                                                if let (.Assign(ap) = st.kind) {
+                                                    if (ap.dst.base_kind == .Local && ap.dst.nproj == 0 && ap.dst.base == ll) {
+                                                        if let (.Binary(bnp) = ap.rvalue) {
+                                                            if ((bnp.op == .Minus || bnp.op == .MinusPct) &&
+                                                                gpu_op_bare_local(bnp.lhs) == ll &&
+                                                                gpu_op_const(info.min_u64[..], info.max_u64[..], bnp.rhs) == 1) {
+                                                                dec1 = true;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (dec1) {
+                                                var ssi = b.blocks[spi].stmts.len();
+                                                while (ssi > 0) {
+                                                    ssi -= 1;
+                                                    if let (.Assign(asp) = b.blocks[spi].stmts[ssi].kind) {
+                                                        if (asp.dst.base_kind == .Local && asp.dst.nproj == 0 && asp.dst.base == ll) {
+                                                            if let (.Use(usp) = asp.rvalue) {
+                                                                if let (hi_k = gpu_op_const(info.min_u64[..], info.max_u64[..], usp.op)) {
+                                                                    if (hi_k > 0 && (iv as usize) < nl && hi_k - 1 < info.max_u64[iv as usize]) {
+                                                                        info.max_u64[iv as usize] = hi_k - 1;
+                                                                        changed = true;
+                                                                    }
+                                                                }
+                                                            }
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (!changed) { break; }
+    }
+    return move info;
+}
+
+/// Returns the constant trip count `hi - lo` if `h_bb` is a canonical `for (i in lo..hi)`
+/// loop header with constant `lo = 0` and `hi > 0`, or 0 otherwise.
+fn gpu_loop_const_trip(b: KirBody, dom: GpuDomInfo, info: GpuBoundsInfo, h_bb: u32) u64 {
+    var p_bb: u32 = GPU_BB_NONE;
+    var l_bb: u32 = GPU_BB_NONE;
+    var n_nb: u32 = 0; var n_b: u32 = 0;
+    for (u in dom.rpo) {
+        let (ns, s0, s1) = gpu_term_succs(b.blocks[u as usize].term);
+        if (!((ns >= 1 && s0 == h_bb) || (ns >= 2 && s1 == h_bb))) { continue; }
+        if (gpu_dominates(dom.idom[..], h_bb, u)) { n_b += 1; l_bb = u; }
+        else { n_nb += 1; p_bb = u; }
+    }
+    if (n_b != 1 || n_nb != 1 || p_bb == GPU_BB_NONE || l_bb == GPU_BB_NONE) { return 0; }
+    if (dom.pred_cnt[l_bb as usize] != 1 || (dom.sole_pred[l_bb as usize] as usize) >= b.blocks.len()) { return 0; }
+    let t_bb = dom.sole_pred[l_bb as usize];
+    let br_cond = match (b.blocks[t_bb as usize].term) {
+        .Branch(br) => if (br.false_bb == l_bb) br.cond else return 0,
+        _ => return 0,
+    };
+    let cl_opt = gpu_op_bare_local(br_cond);
+    if (cl_opt == null) { return 0; }
+    var si = b.blocks[t_bb as usize].stmts.len();
+    while (si > 0) {
+        si -= 1;
+        if let (.Assign(a) = b.blocks[t_bb as usize].stmts[si].kind) {
+            if (a.dst.base_kind == .Local && a.dst.nproj == 0 && a.dst.base == cl_opt!) {
+                if let (.Binary(bn) = a.rvalue) {
+                    if (bn.op == .EqEq) {
+                        if let (ll = gpu_op_bare_local(bn.rhs)) {
+                            let pi_bb = p_bb as usize;
+                            if (dom.pred_cnt[pi_bb] == 1 && (dom.sole_pred[pi_bb] as usize) < b.blocks.len()) {
+                                let spi = dom.sole_pred[pi_bb] as usize;
+                                var dec1 = false;
+                                for (st in b.blocks[pi_bb].stmts) {
+                                    if let (.Assign(ap) = st.kind) {
+                                        if (ap.dst.base_kind == .Local && ap.dst.nproj == 0 && ap.dst.base == ll) {
+                                            if let (.Binary(bnp) = ap.rvalue) {
+                                                if ((bnp.op == .Minus || bnp.op == .MinusPct) &&
+                                                    gpu_op_bare_local(bnp.lhs) == ll &&
+                                                    gpu_op_const(info.min_u64[..], info.max_u64[..], bnp.rhs) == 1) {
+                                                    dec1 = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (dec1) {
+                                    var ssi = b.blocks[spi].stmts.len();
+                                    while (ssi > 0) {
+                                        ssi -= 1;
+                                        if let (.Assign(asp) = b.blocks[spi].stmts[ssi].kind) {
+                                            if (asp.dst.base_kind == .Local && asp.dst.nproj == 0 && asp.dst.base == ll) {
+                                                if let (.Use(usp) = asp.rvalue) {
+                                                    if let (hi_k = gpu_op_const(info.min_u64[..], info.max_u64[..], usp.op)) {
+                                                        return hi_k;
+                                                    }
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return 0;
+}
+
+/// Target-independent KIR-level bounds-check elimination for GPU kernels.
+/// Removes provably-safe `.CheckBounds` statements directly from `kir.bodies[fn_idx]`
+/// using sound unsigned interval bounds (`min_sg_size = 8`, `max_lane = 63` — valid on
+/// all Vulkan/Metal/CUDA hardware) and dominating-check deduplication.
+fn gpu_elim_bounds_checks(kir: mut KirModule, fn_idx: u32) {
+    let fi = fn_idx as usize;
+    if (fi >= kir.bodies.len()) { return; }
+    let info = gpu_analyze_bounds(kir.types, kir.bodies[fi], 8, 63);
+    let dom = gpu_compute_dom(kir.bodies[fi]);
+    let nb = kir.bodies[fi].blocks.len();
+    var dom_checks = List[List[u64]].with_capacity(nb);
+    for (_ in 0..nb) { dom_checks.push(List[u64].new()); }
+
+    for (bi_u32 in dom.rpo) {
+        let bi = bi_u32 as usize;
+        var cur_checks = List[u64].new();
+        let id = dom.idom[bi];
+        if (bi > 0 && id != GPU_BB_NONE && (id as usize) != bi) {
+            for (ck in dom_checks[id as usize]) { cur_checks.push(ck); }
+        }
+        var kept = List[KirStmt].with_capacity(kir.bodies[fi].blocks[bi].stmts.len());
+        for (st in kir.bodies[fi].blocks[bi].stmts) {
+            if let (.CheckBounds(cb) = st.kind) {
+                let imax = gpu_op_max(info.max_u64[..], cb.index);
+                let lmin = gpu_op_min(info.min_u64[..], cb.len);
+                if (imax < lmin) { continue; }
+                // Deduplicate identical SSA (idx_root, len_root) checks along dominator chain
+                if let (il = gpu_op_bare_local(cb.index)) {
+                    if let (ll = gpu_op_bare_local(cb.len)) {
+                        if ((il as usize) < info.ssa_writes.len() && (ll as usize) < info.ssa_writes.len() &&
+                            info.ssa_writes[il as usize] == 1 && info.ssa_writes[ll as usize] == 1) {
+                            let ir = info.copy_of[il as usize];
+                            let lr = if (info.len_of[ll as usize] != 0) (0x80000000 | info.len_of[ll as usize]) else info.copy_of[ll as usize];
+                            let key = ((ir as u64) << 32) | (lr as u64);
+                            var dup = false;
+                            for (ck in cur_checks) { if (ck == key) { dup = true; break; } }
+                            if (dup) { continue; }
+                            if (cur_checks.len() < 64) { cur_checks.push(key); }
+                        }
+                    }
+                }
+            }
+            kept.push(st);
+        }
+        kir.bodies[fi].blocks[bi].stmts = move kept;
+        dom_checks[bi] = move cur_checks;
+    }
+}
+
+/// Run shared GPU KIR optimizations on all kernel bodies in `kir` before target-specific emission.
+fn gpu_opt_kernels(kir: mut KirModule) {
+    for (fi in 0..kir.bodies.len()) {
+        if (kir.bodies[fi].is_kernel) {
+            gpu_elim_bounds_checks(mut kir, fi as u32);
+        }
+    }
+}

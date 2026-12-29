@@ -1,0 +1,597 @@
+// DFlash-2 GGUF speculative drafter for Muse Glimmer 1.5 (`dflash-Muse-Glimmer-1.5-30B-*.gguf`).
+// Runs on the head GPU alongside `MuseGlimmerEngine`, sharing `token_embd` and `output.weight`.
+
+import "std/fmt";
+import "std/math";
+
+import "pkg/gguf";
+@when(target.OS == .Macos)
+import "pkg/metal" as gpu;
+@when(target.OS != .Macos)
+import "pkg/ptx" as gpu;
+import "pkg/llmserve/common" as cm;
+
+pub const MG_DF2_MAX_TAPS: usize = 8;
+pub const MG_DF2_MAX_DRAFT: usize = 16;
+const MG_DF2_TOP_K: usize = 16;
+
+// Dedicated workspace IDs for DFlash-2 (separate batch from target forward pass).
+const DF_W_RES: cm.GpuView = cm.GpuView{ id = 20 };         // [b * d] f32
+const DF_W_NORM: cm.GpuView = cm.GpuView{ id = 21 };        // [b * d] f32
+const DF_W_CONV: cm.GpuView = cm.GpuView{ id = 22 };        // [b * d] f32
+const DF_W_COEFFS: cm.GpuView = cm.GpuView{ id = 23 };      // [b * 4 * g_cnt] f32
+const DF_W_Q8: cm.GpuView = cm.GpuView{ id = 24 };          // [max(b * d, n_inj * 5 * d) / 32] PackedQ8
+const DF_W_Q: cm.GpuView = cm.GpuView{ id = 25 };           // [b * q_dim] f32
+const DF_W_K: cm.GpuView = cm.GpuView{ id = 26 };           // [max(b, n_inj) * kv_dim] f32
+const DF_W_V: cm.GpuView = cm.GpuView{ id = 27 };           // [max(b, n_inj) * kv_dim] f32
+const DF_W_ATTN: cm.GpuView = cm.GpuView{ id = 28 };        // [b * q_dim] f32
+const DF_W_ATTN_Q8: cm.GpuView = cm.GpuView{ id = 29 };     // [b * (q_dim / 32)] PackedQ8
+const DF_W_PROJ: cm.GpuView = cm.GpuView{ id = 30 };        // [b * d] f32
+const DF_W_FF_G: cm.GpuView = cm.GpuView{ id = 31 };        // [b * d_ff] f32
+const DF_W_FF_U: cm.GpuView = cm.GpuView{ id = 32 };        // [b * d_ff] f32
+const DF_W_FF_Q8: cm.GpuView = cm.GpuView{ id = 33 };       // [b * (d_ff / 32)] PackedQ8
+const DF_W_LOGITS: cm.GpuView = cm.GpuView{ id = 34 };      // [n_pred * vocab] f32
+const DF_W_TOPK_TV: cm.GpuView = cm.GpuView{ id = 35 };     // [n_pred * 256 * 16] f32
+const DF_W_TOPK_TI: cm.GpuView = cm.GpuView{ id = 36 };     // [n_pred * 256 * 16] u32
+const DF_W_CAND_V: cm.GpuView = cm.GpuView{ id = 37 };      // [n_pred * 16] f32
+const DF_W_CAND_I: cm.GpuView = cm.GpuView{ id = 38 };      // [n_pred * 16] u32
+const DF_W_HPROJ: cm.GpuView = cm.GpuView{ id = 39 };       // [n_pred * rank] f32
+const DF_W_SCORES: cm.GpuView = cm.GpuView{ id = 40 };      // [n_pred * 16 * 16] f32
+const DF_W_CTX_RAW: cm.GpuView = cm.GpuView{ id = 41 };     // [n_inj * d] f32
+const DF_W_CTX_H: cm.GpuView = cm.GpuView{ id = 42 };       // [n_inj * d] f32
+
+pub struct MgDFlash2Config {
+    pub n_layer: usize;
+    pub d_model: usize;
+    pub d_ff: usize;
+    pub n_heads: usize;
+    pub n_heads_kv: usize;
+    pub head_dim: usize;
+    pub rope_freq_base: f32;
+    pub rms_eps: f32;
+    pub block_size: usize;
+    pub mask_token_id: u32;
+    pub conv_group_size: usize;
+    pub selector_rank: usize;
+    pub selector_top_k: usize;
+    pub sliding_window: usize;
+    pub num_target_layers: usize;
+    pub target_layer_ids: [MG_DF2_MAX_TAPS]usize;
+}
+
+pub pure fn MgDFlash2Config.tap_slot_for(self, global_layer: usize) ?usize {
+    for (ti in 0..self.num_target_layers) {
+        if (self.target_layer_ids[ti] == global_layer) { return ti; }
+    }
+    return null;
+}
+
+struct MgDf2GpuLayer {
+    attn_norm: cm.GpuSliceRef;
+    attn_conv_base: cm.GpuSliceRef;
+    attn_conv_proj: cm.GpuSliceRef;
+    wq: cm.GpuSliceRef;
+    wk: cm.GpuSliceRef;
+    wv: cm.GpuSliceRef;
+    wo: cm.GpuSliceRef;
+    attn_q_norm: cm.GpuSliceRef;
+    attn_k_norm: cm.GpuSliceRef;
+    ffn_norm: cm.GpuSliceRef;
+    ffn_conv_base: cm.GpuSliceRef;
+    ffn_conv_proj: cm.GpuSliceRef;
+    ffn_gate: cm.GpuSliceRef;
+    ffn_up: cm.GpuSliceRef;
+    ffn_down: cm.GpuSliceRef;
+}
+
+pub struct MgDFlash2Model {
+    pub cfg: MgDFlash2Config;
+    blob: gpu.StaticBuffer;
+    fc: cm.GpuSliceRef;
+    enc_norm: cm.GpuSliceRef;
+    output_norm: cm.GpuSliceRef;
+    sel_hidden: cm.GpuSliceRef;
+    sel_pred: cm.GpuSliceRef;
+    sel_succ: cm.GpuSliceRef;
+    layers: List[MgDf2GpuLayer];
+}
+
+pub struct MgDFlash2State {
+    pub k_ring: List[gpu.DeviceBuffer];
+    pub v_ring: List[gpu.DeviceBuffer];
+    pub tap_buf: gpu.DeviceBuffer;
+    pub tap_cap: usize;
+    pub kv_len: usize;
+}
+
+pub fn MgDFlash2State.reset(mut self) {
+    self.kv_len = 0;
+}
+
+pub struct MgDraftOut {
+    pub draft_tokens: [MG_DF2_MAX_DRAFT]u32;
+    pub n_draft: usize;
+    pub q_dists: List[cm.SampleDist];
+}
+
+pub fn MgDFlash2Model.open(
+    gguf_path: str,
+    stage: MgGpuStage,
+    target_m: MuseGlimmerModel
+) MgDFlash2Model ! cm.InklingError {
+    let f = gguf.GgufFile.open(gguf_path) catch (e) { fail .Gguf(e); };
+    let arch = f.get_str("general.architecture") catch (e) { fail .Gguf(e); };
+    if (arch != "dflash") { fail .InvalidModel; }
+
+    let n_layer = (f.get_u32("dflash.block_count") catch (e) { fail .Gguf(e); }) as usize;
+    let d_model = (f.get_u32("dflash.embedding_length") catch (e) { fail .Gguf(e); }) as usize;
+    let d_ff = (f.get_u32("dflash.feed_forward_length") catch (e) { fail .Gguf(e); }) as usize;
+    let n_heads = (f.get_u32("dflash.attention.head_count") catch (e) { fail .Gguf(e); }) as usize;
+    let n_heads_kv = (f.get_u32("dflash.attention.head_count_kv") catch (e) { fail .Gguf(e); }) as usize;
+    let head_dim = (f.get_u32("dflash.attention.key_length") catch (_) 128) as usize;
+    let rope_freq_base = f.get_f32("dflash.rope.freq_base") catch (_) 500000.0;
+    let rms_eps = f.get_f32("dflash.attention.layer_norm_rms_epsilon") catch (_) 1.0e-5;
+    let block_size = (f.get_u32("dflash.block_size") catch (_) 16) as usize;
+    let conv_group_size = (f.get_u32("dflash.conv_group_size") catch (_) 16) as usize;
+    let selector_rank = (f.get_u32("dflash.selector_rank") catch (_) 256) as usize;
+    let selector_top_k = (f.get_u32("dflash.selector_top_k") catch (_) 16) as usize;
+    let sliding_window = (f.get_u32("dflash.attention.sliding_window") catch (_) 2048) as usize;
+    let mask_token_id = f.get_u32("tokenizer.ggml.mask_token_id") catch (_) 201818;
+
+    if (d_model != target_m.cfg.d_model || block_size < 2 || block_size > MG_DF2_MAX_DRAFT || selector_top_k != MG_DF2_TOP_K) {
+        fail .InvalidModel;
+    }
+
+    let t_arr = f.get_i32_array("dflash.target_layers") catch (e) { fail .Gguf(e); };
+    if (t_arr.len() == 0 || t_arr.len() > MG_DF2_MAX_TAPS) { fail .InvalidModel; }
+    var target_ids = [MG_DF2_MAX_TAPS]usize{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    for (ti in 0..t_arr.len()) {
+        let lid = t_arr[ti] as usize;
+        if (lid < stage.layer_start || lid >= stage.layer_end) { fail .InvalidModel; }
+        target_ids[ti] = lid;
+    }
+
+    let cfg = MgDFlash2Config{
+        n_layer = n_layer,
+        d_model = d_model,
+        d_ff = d_ff,
+        n_heads = n_heads,
+        n_heads_kv = n_heads_kv,
+        head_dim = head_dim,
+        rope_freq_base = rope_freq_base,
+        rms_eps = rms_eps,
+        block_size = block_size,
+        mask_token_id = mask_token_id,
+        conv_group_size = conv_group_size,
+        selector_rank = selector_rank,
+        selector_top_k = selector_top_k,
+        sliding_window = sliding_window,
+        num_target_layers = t_arr.len(),
+        target_layer_ids = target_ids,
+    };
+
+    var buf = List[u8].with_capacity(256 * 1024 * 1024);
+    let fc = cm.pack_weight_raw(f, try cm.req_weight(f, "fc.weight"), mut buf);
+    let enc_norm = cm.pack_weight_raw(f, try cm.req_weight(f, "enc.output_norm.weight"), mut buf);
+    let output_norm = cm.pack_weight_raw(f, try cm.req_weight(f, "output_norm.weight"), mut buf);
+    let sel_hidden = cm.pack_weight_raw(f, try cm.req_weight(f, "selector_hidden.weight"), mut buf);
+    let sel_pred = cm.pack_weight_raw(f, try cm.req_weight(f, "selector_predecessor.weight"), mut buf);
+    let sel_succ = cm.pack_weight_raw(f, try cm.req_weight(f, "selector_successor.weight"), mut buf);
+
+    var layers = List[MgDf2GpuLayer].with_capacity(n_layer);
+    for (li in 0..n_layer) {
+        let p = fmt.str("blk.{}", li);
+        layers.push(MgDf2GpuLayer{
+            attn_norm = cm.pack_weight_raw(f, try cm.req_weight(f, fmt.str("{}.attn_norm.weight", p)), mut buf),
+            attn_conv_base = cm.pack_weight_raw(f, try cm.req_weight(f, fmt.str("{}.attn_conv_base", p)), mut buf),
+            attn_conv_proj = cm.pack_weight_raw(f, try cm.req_weight(f, fmt.str("{}.attn_conv_proj.weight", p)), mut buf),
+            wq = cm.pack_weight_raw(f, try cm.req_weight(f, fmt.str("{}.attn_q.weight", p)), mut buf),
+            wk = cm.pack_weight_raw(f, try cm.req_weight(f, fmt.str("{}.attn_k.weight", p)), mut buf),
+            wv = cm.pack_weight_raw(f, try cm.req_weight(f, fmt.str("{}.attn_v.weight", p)), mut buf),
+            wo = cm.pack_weight_raw(f, try cm.req_weight(f, fmt.str("{}.attn_output.weight", p)), mut buf),
+            attn_q_norm = cm.pack_weight_raw(f, try cm.req_weight(f, fmt.str("{}.attn_q_norm.weight", p)), mut buf),
+            attn_k_norm = cm.pack_weight_raw(f, try cm.req_weight(f, fmt.str("{}.attn_k_norm.weight", p)), mut buf),
+            ffn_norm = cm.pack_weight_raw(f, try cm.req_weight(f, fmt.str("{}.ffn_norm.weight", p)), mut buf),
+            ffn_conv_base = cm.pack_weight_raw(f, try cm.req_weight(f, fmt.str("{}.ffn_conv_base", p)), mut buf),
+            ffn_conv_proj = cm.pack_weight_raw(f, try cm.req_weight(f, fmt.str("{}.ffn_conv_proj.weight", p)), mut buf),
+            ffn_gate = cm.pack_weight_raw(f, try cm.req_weight(f, fmt.str("{}.ffn_gate.weight", p)), mut buf),
+            ffn_up = cm.pack_weight_raw(f, try cm.req_weight(f, fmt.str("{}.ffn_up.weight", p)), mut buf),
+            ffn_down = cm.pack_weight_raw(f, try cm.req_weight(f, fmt.str("{}.ffn_down.weight", p)), mut buf),
+        });
+    }
+
+    let blob = stage.session.upload_static[u8](buf[..]) catch (e) { fail .Ptx(e); };
+    return MgDFlash2Model{
+        cfg = cfg,
+        blob = move blob,
+        fc = fc,
+        enc_norm = enc_norm,
+        output_norm = output_norm,
+        sel_hidden = sel_hidden,
+        sel_pred = sel_pred,
+        sel_succ = sel_succ,
+        layers = move layers,
+    };
+}
+
+pub fn MgDFlash2Model.new_state(self, stage: MgGpuStage) MgDFlash2State ! cm.InklingError {
+    let kv_dim = self.cfg.n_heads_kv * self.cfg.head_dim;
+    let ring_bytes = self.cfg.sliding_window * kv_dim * 4; // F32 ring
+    var k_ring = List[gpu.DeviceBuffer].with_capacity(self.cfg.n_layer);
+    var v_ring = List[gpu.DeviceBuffer].with_capacity(self.cfg.n_layer);
+    for (_ in 0..self.cfg.n_layer) {
+        let kb = stage.session.zeros(ring_bytes) catch (e) { fail .Ptx(e); };
+        let vb = stage.session.zeros(ring_bytes) catch (e) { fail .Ptx(e); };
+        k_ring.push(move kb);
+        v_ring.push(move vb);
+    }
+    let tap_cap: usize = 512;
+    let tap_bytes = tap_cap * self.cfg.num_target_layers * self.cfg.d_model * 4;
+    let tap_buf = stage.session.zeros(tap_bytes) catch (e) { fail .Ptx(e); };
+    return MgDFlash2State{
+        k_ring = move k_ring,
+        v_ring = move v_ring,
+        tap_buf = move tap_buf,
+        tap_cap = tap_cap,
+        kv_len = 0,
+    };
+}
+
+/// Injects `n_toks` captured target-layer tap vectors from `dst.tap_buf[0..n_toks]`
+/// into DFlash-2's sliding-window KV rings starting at `pos0`.
+pub fn MgDFlash2Model.inject_taps(
+    self,
+    stage: MgGpuStage,
+    dst: mut MgDFlash2State,
+    n_toks: usize,
+    pos0: usize
+) void ! cm.InklingError {
+    if (n_toks == 0) { return; }
+    let d = self.cfg.d_model;
+    let n_taps = self.cfg.num_target_layers;
+    let tap_dim = n_taps * d;
+    let kv_dim = self.cfg.n_heads_kv * self.cfg.head_dim;
+    let swa = self.cfg.sliding_window;
+
+    var b = gpu.Batch.new();
+
+    // 1. Quantize tap_buf[0..n_toks, tap_dim] -> Q8 -> fc -> enc_norm -> ctx_h[n_toks, d]
+    let tap_nblk = tap_dim >> 5;
+    let tap_blks = n_toks * tap_nblk;
+    let tap_q8_f32 = mg_q8_f32_len(tap_dim, n_toks);
+    let tap_q8_k = if (n_toks == 1) "mg_quantize_q8" else "mg_quantize_q8_flat128";
+    let tap_t = dst.tap_buf.slice(0, n_toks * tap_dim * 4) catch (e) { fail .Ptx(e); };
+    cm.record_wg(mut b, tap_q8_k, [2]gpu.Transfer{
+        move tap_t, DF_W_Q8.buf(tap_q8_f32)
+    } [..], [2]usize{ tap_nblk, n_toks } [..], [0]f32{} [..],
+    cm.dims((tap_blks + 3) / 4, 1, 1), cm.dims(128, 1, 1));
+
+    record_q4k_proj(mut b, try mg_gslice(self.blob, self.fc), DF_W_Q8, DF_W_CTX_RAW, d, tap_dim, n_toks);
+
+    let en_t = try mg_gslice(self.blob, self.enc_norm);
+    cm.record_wg(mut b, "mg_df2_rms_norm_f32", [3]gpu.Transfer{
+        DF_W_CTX_RAW.buf(n_toks * d), move en_t, DF_W_CTX_H.buf(n_toks * d)
+    } [..], [1]usize{ d } [..], [1]f32{ self.cfg.rms_eps } [..],
+    cm.dims(n_toks, 1, 1), cm.dims(128, 1, 1));
+
+    // Quantize ctx_h -> Q8 for per-layer wk/wv projections
+    let ctx_nblk = d >> 5;
+    let ctx_blks = n_toks * ctx_nblk;
+    let ctx_q8_f32 = mg_q8_f32_len(d, n_toks);
+    cm.record_wg(mut b, tap_q8_k, [2]gpu.Transfer{
+        DF_W_CTX_H.buf(n_toks * d), DF_W_Q8.buf(ctx_q8_f32)
+    } [..], [2]usize{ ctx_nblk, n_toks } [..], [0]f32{} [..],
+    cm.dims((ctx_blks + 3) / 4, 1, 1), cm.dims(128, 1, 1));
+
+    // 2. Project K, V for each draft layer, apply k_norm + NeoX RoPE, and store into ring
+    for (li in 0..self.cfg.n_layer) {
+        let gl = self.layers[li];
+        record_q4k_proj(mut b, try mg_gslice(self.blob, gl.wk), DF_W_Q8, DF_W_K, kv_dim, d, n_toks);
+        record_q4k_proj(mut b, try mg_gslice(self.blob, gl.wv), DF_W_Q8, DF_W_V, kv_dim, d, n_toks);
+
+        let kn_t = try mg_gslice(self.blob, gl.attn_k_norm);
+        cm.record_wg(mut b, "mg_df2_qk_norm_rope", [2]gpu.Transfer{
+            DF_W_K.buf(n_toks * kv_dim), move kn_t
+        } [..], [2]usize{ self.cfg.n_heads_kv, pos0 } [..], [2]f32{ self.cfg.rms_eps, self.cfg.rope_freq_base } [..],
+        cm.dims(n_toks * self.cfg.n_heads_kv, 1, 1), cm.dims(32, 1, 1));
+
+        let kr_t = try mg_dev_bind(dst.k_ring[li]);
+        let vr_t = try mg_dev_bind(dst.v_ring[li]);
+        cm.record(mut b, "mg_df2_kv_store_ring", [4]gpu.Transfer{
+            DF_W_K.buf(n_toks * kv_dim), DF_W_V.buf(n_toks * kv_dim), move kr_t, move vr_t
+        } [..], [3]usize{ kv_dim, pos0, swa } [..], [0]f32{} [..], cm.dims(kv_dim, n_toks, 1));
+    }
+
+    unsafe { b.run(stage.session) catch (e) { fail .Ptx(e); }; }
+    dst.kv_len = pos0 + n_toks;
+}
+
+/// Runs one DFlash-2 parallel draft pass from `anchor_tok` at position `pos0`,
+/// producing up to `max_draft` (clamped to `block_size - 1`) draft tokens.
+pub fn MgDFlash2Model.draft_block(
+    self,
+    stage: MgGpuStage,
+    target_m: MuseGlimmerModel,
+    dst: MgDFlash2State,
+    anchor_tok: u32,
+    pos0: usize,
+    max_draft: usize,
+    greedy: bool,
+    temp: f32,
+    sampler: mut cm.Sampler
+) MgDraftOut ! cm.InklingError {
+    let bs = self.cfg.block_size;
+    let n_pred = bs - 1;
+    let d = self.cfg.d_model;
+    let d_ff = self.cfg.d_ff;
+    let nh = self.cfg.n_heads;
+    let nkv = self.cfg.n_heads_kv;
+    let hd = self.cfg.head_dim;
+    let q_dim = nh * hd;
+    let kv_dim = nkv * hd;
+    let vocab = target_m.cfg.vocab_size;
+    let g_size = self.cfg.conv_group_size;
+    let g_cnt = d / g_size;
+    let coeff_dim = 4 * g_cnt;
+    let rank = self.cfg.selector_rank;
+
+    var blk_toks = [MG_DF2_MAX_DRAFT]u32{};
+    blk_toks[0] = anchor_tok;
+    for (i in 1..bs) { blk_toks[i] = self.cfg.mask_token_id; }
+
+    var b = gpu.Batch.new();
+
+    // 1. Raw embedding lookup from target's token_embd (no unweighted RMSNorm)
+    if let (te = stage.tok_embd) {
+        let te_t = te.slice(0, target_m.tok_embd.byte_len) catch (e) { fail .Ptx(e); };
+        cm.record_wg(mut b, "mg_embed_q4_k_raw", [3]gpu.Transfer{
+            move te_t, gpu.input[u32](blk_toks[0..bs]), DF_W_RES.buf(bs * d)
+        } [..], [1]usize{ d } [..], [0]f32{} [..],
+        cm.dims(bs, 1, 1), cm.dims(128, 1, 1));
+    } else {
+        fail .InvalidModel;
+    }
+
+    let x_blks = bs * (d >> 5);
+    let x_q8_f32 = mg_q8_f32_len(d, bs);
+    let attn_blks = bs * (q_dim >> 5);
+    let attn_q8_f32 = mg_q8_f32_len(q_dim, bs);
+    let ff_blks = bs * (d_ff >> 5);
+    let ff_q8_f32 = mg_q8_f32_len(d_ff, bs);
+
+    // 2. 5 DFlash-2 decoder layers
+    for (li in 0..self.cfg.n_layer) {
+        let gl = self.layers[li];
+
+        // Pre-attn RMSNorm -> attn_conv_proj (BF16) -> conv_prepare -> PackedQ8
+        let an_t = try mg_gslice(self.blob, gl.attn_norm);
+        cm.record_wg(mut b, "mg_df2_rms_norm_f32", [3]gpu.Transfer{
+            DF_W_RES.buf(bs * d), move an_t, DF_W_NORM.buf(bs * d)
+        } [..], [1]usize{ d } [..], [1]f32{ self.cfg.rms_eps } [..],
+        cm.dims(bs, 1, 1), cm.dims(128, 1, 1));
+
+        let acp_t = try mg_gslice(self.blob, gl.attn_conv_proj);
+        cm.record_wg(mut b, "mg_df2_bf16_gemm", [3]gpu.Transfer{
+            move acp_t, DF_W_NORM.buf(bs * d), DF_W_COEFFS.buf(bs * coeff_dim)
+        } [..], [3]usize{ coeff_dim, d, bs } [..], [0]f32{} [..],
+        cm.dims((coeff_dim + 3) / 4, 1, 1), cm.dims(128, 1, 1));
+
+        let acb_t = try mg_gslice(self.blob, gl.attn_conv_base);
+        cm.record(mut b, "mg_df2_conv_prepare", [4]gpu.Transfer{
+            DF_W_COEFFS.buf(bs * coeff_dim), DF_W_NORM.buf(bs * d), move acb_t, DF_W_CONV.buf(bs * d)
+        } [..], [4]usize{ d, g_cnt, g_size, bs } [..], [0]f32{} [..], cm.dims(d, bs, 1));
+
+        cm.record_wg(mut b, "mg_quantize_q8_flat128", [2]gpu.Transfer{
+            DF_W_CONV.buf(bs * d), DF_W_Q8.buf(x_q8_f32)
+        } [..], [2]usize{ d >> 5, bs } [..], [0]f32{} [..],
+        cm.dims((x_blks + 3) / 4, 1, 1), cm.dims(128, 1, 1));
+
+        // Q, K, V (Q4_K IMMA since bs == 16!)
+        record_q4k_proj(mut b, try mg_gslice(self.blob, gl.wq), DF_W_Q8, DF_W_Q, q_dim, d, bs);
+        record_q4k_proj(mut b, try mg_gslice(self.blob, gl.wk), DF_W_Q8, DF_W_K, kv_dim, d, bs);
+        record_q4k_proj(mut b, try mg_gslice(self.blob, gl.wv), DF_W_Q8, DF_W_V, kv_dim, d, bs);
+
+        // QK-Norm + NeoX RoPE
+        let qn_t = try mg_gslice(self.blob, gl.attn_q_norm);
+        cm.record_wg(mut b, "mg_df2_qk_norm_rope", [2]gpu.Transfer{
+            DF_W_Q.buf(bs * q_dim), move qn_t
+        } [..], [2]usize{ nh, pos0 } [..], [2]f32{ self.cfg.rms_eps, self.cfg.rope_freq_base } [..],
+        cm.dims(bs * nh, 1, 1), cm.dims(32, 1, 1));
+
+        let kn_t = try mg_gslice(self.blob, gl.attn_k_norm);
+        cm.record_wg(mut b, "mg_df2_qk_norm_rope", [2]gpu.Transfer{
+            DF_W_K.buf(bs * kv_dim), move kn_t
+        } [..], [2]usize{ nkv, pos0 } [..], [2]f32{ self.cfg.rms_eps, self.cfg.rope_freq_base } [..],
+        cm.dims(bs * nkv, 1, 1), cm.dims(32, 1, 1));
+
+        // Non-causal SWA attention over [k_ring (FP16), k_blk (FP32)]
+        let kr_t = try mg_dev_bind(dst.k_ring[li]);
+        let vr_t = try mg_dev_bind(dst.v_ring[li]);
+        cm.record_wg(mut b, "mg_df2_swa_attn", [6]gpu.Transfer{
+            DF_W_Q.buf(bs * q_dim), DF_W_K.buf(bs * kv_dim), DF_W_V.buf(bs * kv_dim),
+            move kr_t, move vr_t, DF_W_ATTN.buf(bs * q_dim)
+        } [..], [5]usize{ nh, nkv, bs, pos0, self.cfg.sliding_window } [..], [0]f32{} [..],
+        cm.dims(bs * nh, 1, 1), cm.dims(32, 1, 1));
+
+        // Quantize -> wo (Q4_K IMMA) -> conv_finish_add (residual)
+        cm.record_wg(mut b, "mg_quantize_q8_flat128", [2]gpu.Transfer{
+            DF_W_ATTN.buf(bs * q_dim), DF_W_ATTN_Q8.buf(attn_q8_f32)
+        } [..], [2]usize{ q_dim >> 5, bs } [..], [0]f32{} [..],
+        cm.dims((attn_blks + 3) / 4, 1, 1), cm.dims(128, 1, 1));
+
+        record_q4k_proj(mut b, try mg_gslice(self.blob, gl.wo), DF_W_ATTN_Q8, DF_W_PROJ, d, q_dim, bs);
+
+        let acb_t2 = try mg_gslice(self.blob, gl.attn_conv_base);
+        cm.record(mut b, "mg_df2_conv_finish_add", [4]gpu.Transfer{
+            DF_W_PROJ.buf(bs * d), DF_W_COEFFS.buf(bs * coeff_dim), move acb_t2, DF_W_RES.buf(bs * d)
+        } [..], [4]usize{ d, g_cnt, g_size, bs } [..], [0]f32{} [..], cm.dims(d, bs, 1));
+
+        // Pre-FFN RMSNorm -> ffn_conv_proj (BF16) -> conv_prepare -> PackedQ8
+        let fn_t = try mg_gslice(self.blob, gl.ffn_norm);
+        cm.record_wg(mut b, "mg_df2_rms_norm_f32", [3]gpu.Transfer{
+            DF_W_RES.buf(bs * d), move fn_t, DF_W_NORM.buf(bs * d)
+        } [..], [1]usize{ d } [..], [1]f32{ self.cfg.rms_eps } [..],
+        cm.dims(bs, 1, 1), cm.dims(128, 1, 1));
+
+        let fcp_t = try mg_gslice(self.blob, gl.ffn_conv_proj);
+        cm.record_wg(mut b, "mg_df2_bf16_gemm", [3]gpu.Transfer{
+            move fcp_t, DF_W_NORM.buf(bs * d), DF_W_COEFFS.buf(bs * coeff_dim)
+        } [..], [3]usize{ coeff_dim, d, bs } [..], [0]f32{} [..],
+        cm.dims((coeff_dim + 3) / 4, 1, 1), cm.dims(128, 1, 1));
+
+        let fcb_t = try mg_gslice(self.blob, gl.ffn_conv_base);
+        cm.record(mut b, "mg_df2_conv_prepare", [4]gpu.Transfer{
+            DF_W_COEFFS.buf(bs * coeff_dim), DF_W_NORM.buf(bs * d), move fcb_t, DF_W_CONV.buf(bs * d)
+        } [..], [4]usize{ d, g_cnt, g_size, bs } [..], [0]f32{} [..], cm.dims(d, bs, 1));
+
+        cm.record_wg(mut b, "mg_quantize_q8_flat128", [2]gpu.Transfer{
+            DF_W_CONV.buf(bs * d), DF_W_Q8.buf(x_q8_f32)
+        } [..], [2]usize{ d >> 5, bs } [..], [0]f32{} [..],
+        cm.dims((x_blks + 3) / 4, 1, 1), cm.dims(128, 1, 1));
+
+        // SwiGLU FFN (Q4_K IMMA) -> conv_finish_add (residual)
+        record_q4k_proj(mut b, try mg_gslice(self.blob, gl.ffn_gate), DF_W_Q8, DF_W_FF_G, d_ff, d, bs);
+        record_q4k_proj(mut b, try mg_gslice(self.blob, gl.ffn_up), DF_W_Q8, DF_W_FF_U, d_ff, d, bs);
+        cm.record_wg(mut b, "mg_swiglu_q8", [3]gpu.Transfer{
+            DF_W_FF_G.buf(bs * d_ff), DF_W_FF_U.buf(bs * d_ff), DF_W_FF_Q8.buf(ff_q8_f32)
+        } [..], [2]usize{ d_ff >> 5, bs } [..], [0]f32{} [..],
+        cm.dims((ff_blks + 3) / 4, 1, 1), cm.dims(128, 1, 1));
+
+        record_q4k_proj(mut b, try mg_gslice(self.blob, gl.ffn_down), DF_W_FF_Q8, DF_W_PROJ, d, d_ff, bs);
+
+        let fcb_t2 = try mg_gslice(self.blob, gl.ffn_conv_base);
+        cm.record(mut b, "mg_df2_conv_finish_add", [4]gpu.Transfer{
+            DF_W_PROJ.buf(bs * d), DF_W_COEFFS.buf(bs * coeff_dim), move fcb_t2, DF_W_RES.buf(bs * d)
+        } [..], [4]usize{ d, g_cnt, g_size, bs } [..], [0]f32{} [..], cm.dims(d, bs, 1));
+    }
+
+    // 3. Final output_norm on draft slots 1..bs-1 (n_pred = bs - 1 slots)
+    let pred_res = DF_W_RES.at(d);
+    let on_t = try mg_gslice(self.blob, self.output_norm);
+    cm.record_wg(mut b, "mg_df2_rms_norm_f32", [3]gpu.Transfer{
+        pred_res.buf(n_pred * d), move on_t, DF_W_NORM.buf(n_pred * d)
+    } [..], [1]usize{ d } [..], [1]f32{ self.cfg.rms_eps } [..],
+    cm.dims(n_pred, 1, 1), cm.dims(128, 1, 1));
+
+    // 4. Shared target lm_head (output.weight) on n_pred slots -> logits[n_pred, vocab]
+    // Use IMMA by quantizing all bs slots (or n_pred=15 -> use IMMA with n=n_pred=15? record_q4k_proj uses small for n<16;
+    // for vocab=202048, IMMA is WAY faster than small! Launch mg_q4_k_dense_imma directly for n_pred slots!)
+    let pred_blks = n_pred * (d >> 5);
+    let pred_q8_f32 = mg_q8_f32_len(d, n_pred);
+    cm.record_wg(mut b, "mg_quantize_q8_flat128", [2]gpu.Transfer{
+        DF_W_NORM.buf(n_pred * d), DF_W_Q8.buf(pred_q8_f32)
+    } [..], [2]usize{ d >> 5, n_pred } [..], [0]f32{} [..],
+    cm.dims((pred_blks + 3) / 4, 1, 1), cm.dims(128, 1, 1));
+
+    if let (ow = stage.output) {
+        let ow_t = ow.slice(0, target_m.output.byte_len) catch (e) { fail .Ptx(e); };
+        record_q4k_proj(mut b, move ow_t, DF_W_Q8, DF_W_LOGITS, vocab, d, n_pred);
+    } else {
+        fail .InvalidModel;
+    }
+
+    // 5. Top-16 candidates per slot + selector_hidden + selector_lattice
+    cm.record_wg(mut b, "mg_df2_topk16_stage1", [3]gpu.Transfer{
+        DF_W_LOGITS.buf(n_pred * vocab),
+        DF_W_TOPK_TV.buf(n_pred * 256 * 16), DF_W_TOPK_TI.buf(n_pred * 256 * 16)
+    } [..], [1]usize{ vocab } [..], [0]f32{} [..],
+    cm.dims(256, n_pred, 1), cm.dims(256, 1, 1));
+
+    cm.record_wg(mut b, "mg_df2_topk16_stage2", [4]gpu.Transfer{
+        DF_W_TOPK_TV.buf(n_pred * 256 * 16), DF_W_TOPK_TI.buf(n_pred * 256 * 16),
+        DF_W_CAND_V.buf(n_pred * 16), DF_W_CAND_I.buf(n_pred * 16)
+    } [..], [0]usize{} [..], [0]f32{} [..],
+    cm.dims(1, n_pred, 1), cm.dims(256, 1, 1));
+
+    let sh_t = try mg_gslice(self.blob, self.sel_hidden);
+    cm.record_wg(mut b, "mg_df2_bf16_gemm", [3]gpu.Transfer{
+        move sh_t, DF_W_NORM.buf(n_pred * d), DF_W_HPROJ.buf(n_pred * rank)
+    } [..], [3]usize{ rank, d, n_pred } [..], [0]f32{} [..],
+    cm.dims((rank + 3) / 4, 1, 1), cm.dims(128, 1, 1));
+
+    let sp_t = try mg_gslice(self.blob, self.sel_pred);
+    let ss_t = try mg_gslice(self.blob, self.sel_succ);
+    cm.record_wg(mut b, "mg_df2_selector_lattice", [6]gpu.Transfer{
+        DF_W_CAND_I.buf(n_pred * 16), DF_W_CAND_V.buf(n_pred * 16), DF_W_HPROJ.buf(n_pred * rank),
+        move sp_t, move ss_t, DF_W_SCORES.buf(n_pred * 256)
+    } [..], [3]usize{ n_pred, rank, anchor_tok as usize } [..], [0]f32{} [..],
+    cm.dims(n_pred * 16, 1, 1), cm.dims(128, 1, 1));
+
+    // Read back tiny cand_ids [n_pred * 16] and scores_lattice [n_pred * 256]
+    var cand_ids_host = List[u32].with_capacity(n_pred * 16);
+    for (_ in 0..(n_pred * 16)) { cand_ids_host.push(0); }
+    var scores_host = mg_zeros(n_pred * 256);
+
+    cm.record(mut b, "inkling_copy", [2]gpu.Transfer{
+        DF_W_CAND_I.buf(n_pred * 16), gpu.output[u32](mut cand_ids_host[..])
+    } [..], [2]usize{ n_pred * 16, n_pred * 16 } [..], [0]f32{} [..], cm.dims(n_pred * 16, 1, 1));
+
+    cm.record(mut b, "inkling_copy", [2]gpu.Transfer{
+        DF_W_SCORES.buf(n_pred * 256), gpu.output[f32](mut scores_host[..])
+    } [..], [2]usize{ n_pred * 256, n_pred * 256 } [..], [0]f32{} [..], cm.dims(n_pred * 256, 1, 1));
+
+    unsafe { b.run(stage.session) catch (e) { fail .Ptx(e); }; }
+
+    // 6. Host-side Markov walk over [n_pred, 16, 16] lattice
+    let limit = if (max_draft > 0 && max_draft < n_pred) max_draft else n_pred;
+    var draft_tokens = [MG_DF2_MAX_DRAFT]u32{};
+    var q_dists = List[cm.SampleDist].with_capacity(limit);
+    var prev_idx: usize = 0;
+    let inv_t: f32 = if (!greedy && temp > 0.0) (1.0 / temp) else 1.0;
+
+    for (e in 0..limit) {
+        let row_off = (e * 16 + (if (e == 0) 0 else prev_idx)) * 16;
+        var ids = List[u32].with_capacity(16);
+        var probs = List[f32].with_capacity(16);
+        var chosen: usize = 0;
+
+        if (greedy || temp <= 0.0) {
+            var best_v = scores_host[row_off];
+            for (c in 0..16 as usize) {
+                if (scores_host[row_off + c] > best_v) {
+                    best_v = scores_host[row_off + c];
+                    chosen = c;
+                }
+            }
+            for (c in 0..16 as usize) {
+                ids.push(cand_ids_host[e * 16 + c]);
+                probs.push(if (c == chosen) 1.0 else 0.0);
+            }
+        } else {
+            var max_s = scores_host[row_off] * inv_t;
+            for (c in 1..16 as usize) {
+                let s = scores_host[row_off + c] * inv_t;
+                if (s > max_s) { max_s = s; }
+            }
+            var sum_e: f32 = 0.0;
+            for (c in 0..16 as usize) {
+                let ev = math.exp[f32](scores_host[row_off + c] * inv_t - max_s);
+                probs.push(ev);
+                sum_e += ev;
+                ids.push(cand_ids_host[e * 16 + c]);
+            }
+            if (sum_e > 0.0) {
+                for (c in 0..16 as usize) { probs[c] = probs[c] / sum_e; }
+            }
+            let dist = cm.SampleDist{ ids = move ids, probs = move probs };
+            let (tok_c, _) = sampler.sample_dist(dist);
+            for (c in 0..16 as usize) {
+                if (cand_ids_host[e * 16 + c] == tok_c) { chosen = c; break; }
+            }
+            q_dists.push(move dist);
+            draft_tokens[e] = cand_ids_host[e * 16 + chosen];
+            prev_idx = chosen;
+            continue;
+        }
+
+        draft_tokens[e] = cand_ids_host[e * 16 + chosen];
+        prev_idx = chosen;
+        q_dists.push(cm.SampleDist{ ids = move ids, probs = move probs });
+    }
+
+    return MgDraftOut{
+        draft_tokens = draft_tokens,
+        n_draft = limit,
+        q_dists = move q_dists,
+    };
+}

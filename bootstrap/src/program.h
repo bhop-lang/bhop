@@ -98,6 +98,8 @@ enum {
     DA_TRACK_CALLER = 1u << 11,     /* `@track_caller` function: each direct call
                                        records its site, where `builtin.caller_panic`
                                        reports a panic (std.md "reported at the call") */
+    DA_KERNEL_WG = 1u << 13,
+    DA_KERNEL_SG = 1u << 14,
     DA_INLINE_ALWAYS = 1u << 12,    /* `@inline(always)` function */
 };
 

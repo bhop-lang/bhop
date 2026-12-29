@@ -251,6 +251,11 @@ absolute directory paths:
 A program calls C functions it declares with `extern fn` (spec 13.4);
 `bhopc` needs no C parser for that.
 
+Stage 0 also accepts `extern kernel fn` (spec 12.5). It only compiles CPU
+kernels: a CPU call links to the matching C ABI symbol. No device file or
+SPIRV-Tools installation is needed for that build. Use the self-hosted
+compiler for device targets.
+
 See [C interoperability](../spec/13-c-interop.md) for the language rules.
 The compiler accepts `-L` and `-l` options for library paths and libraries,
 passed to the final link, and a path ending in `.c` for a C source file
@@ -266,7 +271,7 @@ Once the example above works, these are the main options for everyday use:
 |---|---|
 | `--opt=1`, `--opt=2`, `--opt=3` | Select the C optimization level for a built program; `1` is the default. |
 | `--opt=debug` | Build without optimization, keeping variables available for debugging. |
-| `--kernel-target=ptx` | Embed eligible NVIDIA kernels for explicit dispatch. See [the PTX kernel guide](../pkg/ptx/README.md). |
+| `--kernel-target=ptx` | Embed eligible NVIDIA kernels (`build/bhopc` only) for explicit dispatch. See [the PTX kernel guide](../pkg/ptx/README.md). |
 | `--kernel-target=gles` | Embed eligible kernels as OpenGL ES 3.1 compute shaders (`build/bhopc` only). See [the OpenGL ES kernel guide](../pkg/gles/README.md). |
 | `--lto` | Optimize across modules at link time with Clang or GCC. |
 | `--lto-incremental` | Enable LTO and cache its link-time work. Uses `--cache=DIR`, or `.bhop-cache` by default. |
@@ -425,7 +430,7 @@ managed types, generics and interfaces, ownership and borrowing, errors,
 modules and cached builds, tasks, and bounded private-result parallel algorithms. It is still an
 implementation in progress, not a complete implementation of the draft.
 
-On Apple Silicon macOS, the compiler can emit Metal GPU code and Core ML
+On Apple Silicon macOS, the self-hosted compiler can emit Metal GPU code and Core ML
 tensor graphs for supported `kernel fn` functions. The `pkg/metal` and
 `pkg/ane` packages provide the execution APIs. The combined test shows how
 to select individual kernels in `bhop.manifest`.

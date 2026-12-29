@@ -902,6 +902,8 @@ static const struct { const char *name; uint32_t targets; } attr_table[] = {
     { "bytes", ATB(AT_FIELD) | ATB(AT_PAYLOAD_FIELD) },
     { "proof", ATB(AT_FN) },
     { "track_caller", ATB(AT_FN) },
+    { "workgroup", ATB(AT_FN) },
+    { "subgroup", ATB(AT_FN) },
     { "workgroup_size", ATB(AT_FN) },
     { "target_feature", ATB(AT_FN) },
     { "device", ATB(AT_FN) },
@@ -1105,6 +1107,13 @@ static uint16_t check_attributes_ex(Compiler *c, const Ast *ast, NodeId item, At
         } else if (strcmp(name, "track_caller") == 0) {
             /* A panic in the body is reported at the call (4.7). */
             flags |= DA_TRACK_CALLER;
+        } else if (!strcmp(name, "workgroup") || !strcmp(name, "subgroup")) {
+            if ((ast_node(ast, it->b)->flags & (NF_KERNEL | NF_EXTERN)) != (NF_KERNEL | NF_EXTERN))
+                diag_at(c, ast, an, "misplaced-attribute", "collective participation requires an extern kernel fn");
+            else if (nargs || (flags & (DA_KERNEL_WG | DA_KERNEL_SG)))
+                diag_at(c, ast, an, "invalid-attribute-argument", "use one argument-free participation attribute");
+            else
+                flags |= !strcmp(name, "workgroup") ? DA_KERNEL_WG : DA_KERNEL_SG;
         } else if (strcmp(name, "workgroup_size") == 0) {
             if ((ast_node(ast, it->b)->flags & NF_KERNEL) == 0) {
                 diag_at(c, ast, an, "misplaced-attribute",
@@ -1145,7 +1154,7 @@ static uint16_t check_attributes_ex(Compiler *c, const Ast *ast, NodeId item, At
         } else if (strcmp(name, "device") == 0) {
             const Node *fn = ast_node(ast, it->b);
             FnRecord fr = ast_fn_record(ast, it->b);
-            bool ok_k = (fn->flags & NF_KERNEL) != 0 && (fn->flags & NF_KERNEL_POLY) == 0
+            bool ok_k = (fn->flags & NF_KERNEL) != 0 && (fn->flags & (NF_KERNEL_POLY | NF_EXTERN)) == 0
                         && ast_list_len(ast, fr.generics) == 0 && ast_list_len(ast, fr.receiver_generics) == 0;
             if (!ok_k) {
                 diag_at(c, ast, an, "misplaced-attribute",
@@ -1156,9 +1165,9 @@ static uint16_t check_attributes_ex(Compiler *c, const Ast *ast, NodeId item, At
                 const Node *arg = ast_node(ast, args[j]);
                 const char *tn = arg->kind == N_NAME ? sym_text(&c->names, arg->a) : "";
                 if (strcmp(tn, "metal") != 0 && strcmp(tn, "ptx") != 0
-                    && strcmp(tn, "d3d12") != 0 && strcmp(tn, "ane") != 0) {
+                    && strcmp(tn, "d3d12") != 0 && strcmp(tn, "ane") != 0 && strcmp(tn, "vulkan") != 0) {
                     diag_at(c, ast, args[j], "invalid-attribute-argument",
-                            "unknown device target in `@device` (expected `metal`, `ptx`, `d3d12`, or `ane`)");
+                            "unknown device target in `@device` (expected `metal`, `ptx`, `d3d12`, `ane`, or `vulkan`)");
                 }
             }
         }
@@ -4013,28 +4022,56 @@ static void resolve_fields(Compiler *c, DeclId d, uint32_t first, uint32_t count
 }
 
 /* The signature of `@export` function d (13.5), whose parameters are the
- * last ones in Program.params: C-compatible types, passed by value. A
- * method, a generic function and a `mut` or `move` parameter have no C
- * signature that the spec fixes. */
+ * last ones in Program.params: C-compatible types, passed by value. Exporting a
+ * method or generic function is not yet implemented. */
 static void check_export_signature(Compiler *c, DeclId d, const Ast *ast, FnRecord r, TypeId ret)
 {
     const Decl *dp = decl_get(c, d);
-    if (dp->owner || dp->ntparams) {
-        not_implemented(c, ast, dp->node, dp->owner ? "exporting a method" : "exporting a generic function");
-        return;
-    }
     uint32_t np = ast_list_len(ast, r.params);
     const Param *ps = c->prog->params.items + c->prog->params.len - np;
+    bool invalid_mode = false;
     for (uint32_t i = 0; i < np; i++) {
         if (ps[i].mode != PM_BORROW) {
-            not_implemented(c, ast, ps[i].node, "a `mut` or `move` parameter of an exported function");
-            continue;
+            diag_at(c, ast, ps[i].node, "invalid-extern", "C parameters are passed by value");
+            invalid_mode = true;
         }
+    }
+    if (dp->owner || dp->ntparams) {
+        if (!invalid_mode)
+            not_implemented(c, ast, dp->node, dp->owner ? "exporting a method" : "exporting a generic function");
+        return;
+    }
+    for (uint32_t i = 0; i < np; i++) {
+        if (ps[i].mode != PM_BORROW) continue;
         const Node *pn = ast_node(ast, ps[i].node);
         require_c_compatible(c, dp->file, ast, pn->b, ps[i].type, false, false);
     }
     if (r.return_type)
         require_c_compatible(c, dp->file, ast, r.return_type, ret, true, false);
+}
+
+static bool kernel_extern_scalar(TypeId t)
+{
+    return t == TY_I8 || t == TY_U8 || t == TY_I16 || t == TY_U16 || t == TY_F16 || t == TY_BF16 ||
+           t == TY_U32 || t == TY_I32 || t == TY_F32 || t == TY_U64 || t == TY_I64 || t == TY_F64 || t == TY_USIZE;
+}
+
+static bool kernel_extern_value(Compiler *c, TypeId t, bool parameter)
+{
+    TypeKind k = type_kind(c, t);
+    if (k == TY_TILE) {
+        TypeId e = type_elem(c, t);
+        uint32_t m = type_tile_rows(c, t), n = type_tile_cols(c, t);
+        if (e == TY_I8 && m == 16 && n == 32) return true;
+        if (n != 8 && n != 16) return false;
+        if (e == TY_I8) return m == 16 || m == 32;
+        return m == 16 && (e == TY_F16 || e == TY_F32 || e == TY_I32);
+    }
+    if (parameter && k == TY_SLICE) {
+        t = type_elem(c, t);
+        k = type_kind(c, t);
+    }
+    return kernel_extern_scalar(t) || (k == TY_VECTOR && kernel_extern_scalar(type_elem(c, t)));
 }
 
 /* The signature of `extern fn` d (13.4), whose parameters are the last
@@ -4045,6 +4082,19 @@ static void check_extern_signature(Compiler *c, DeclId d, const Ast *ast, FnReco
     const Decl *dp = decl_get(c, d);
     uint32_t np = ast_list_len(ast, r.params);
     const Param *ps = c->prog->params.items + c->prog->params.len - np;
+
+    uint32_t flags = ast_node(ast, dp->node)->flags;
+    if (flags & NF_KERNEL) {
+        bool valid = !(flags & NF_VARIADIC) && (ret == TY_VOID || kernel_extern_value(c, ret, false));
+        bool tile_sig = type_kind(c, ret) == TY_TILE;
+        for (uint32_t i = 0; i < np; i++) {
+            valid &= ps[i].mode == PM_BORROW && kernel_extern_value(c, ps[i].type, true);
+            tile_sig |= type_kind(c, ps[i].type) == TY_TILE;
+        }
+        if (tile_sig && !(dp->attrs & DA_KERNEL_SG)) valid = false;
+        if (!valid) diag_at(c, ast, dp->node, "invalid-extern", "expected fixed numeric or vector values, borrowed slice arguments or void result; tiles require @subgroup and a supported matrix fragment shape");
+        return;
+    }
     for (uint32_t i = 0; i < np; i++) {
         if (ps[i].mode != PM_BORROW) {
             diag_at(c, ast, ps[i].node, "invalid-extern",

@@ -308,6 +308,7 @@ typedef struct Checker {
     uint32_t next_scope;
     Vec(LoopCtx) loops;
     uint32_t unsafe_depth;
+    bool in_kernel_callback; /* literal passed directly to a kernel closure parameter */
     /* A callee that is not public, whose `not-public` waits for its call
      * to fit (diagnostics.md): a call with another number of arguments
      * reports no `not-public`. callee_path: the callee whose path

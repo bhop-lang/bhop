@@ -1,0 +1,556 @@
+// Portable GPU kernels for Muse Glimmer 1.5 DFlash-2 GGUF drafter.
+// Supports F32 norms/conv_base, BF16 conv_proj/selector, and Q4_K linear projections
+// (reusing `mg_q4_k_dense_imma` / `mg_gemm_q4_k_small` from `kernels.bhop`).
+
+import "std/math";
+import "std/target";
+
+import "pkg/llmserve/common" as cm;
+
+@inline(always) extern kernel fn mg_df2_bf16_gemm_body(
+    w: []bf16, x: []f32, out_v: []mut f32,
+    rows: usize, cols: usize, n: usize
+);
+
+// Copy [n, d] hidden states into tap_buf[t * (n_taps * d) + tap_slot * d .. + d].
+kernel fn mg_df2_tap_copy(
+    src: []f32, tap_buf: []mut f32,
+    d: usize, n_taps: usize, tap_slot: usize, grid: (usize, usize)
+) {
+    let c = grid.0;
+    let t = grid.1;
+    if (c >= d) { return; }
+    tap_buf[(t * n_taps + tap_slot) * d + c] = src[t * d + c];
+}
+
+// Raw Q4_K embedding lookup (NO unweighted RMSNorm — used by DFlash-2 draft input).
+// Grid: groups = (n, 1, 1), shape = (128, 1, 1).
+@workgroup_size(128, 4)
+kernel fn mg_embed_q4_k_raw(
+    w: []Q4KBlock, tok_ids: []u32, dst: []mut f32,
+    d_model: usize
+) {
+    let t = workgroup.id_x();
+    let tid = workgroup.local_index();
+    let tok = tok_ids[t] as usize;
+    let nb = d_model >> 8;
+    let row_base = tok * nb;
+    let out_base = t * d_model;
+
+    let g = tid >> 5;
+    let loc = tid & 31;
+    let is0 = g << 1;
+    let is1 = is0 + 1;
+    let q_idx = (g << 3) + (loc >> 2);
+    let byte_shift: u32 = ((loc & 3) as u32) << 3;
+    let e0_off = (g << 6) + loc;
+    let e1_off = e0_off + 32;
+
+    for (bi in 0..nb) {
+        let idx = row_base + bi;
+        let d = w[idx].d as f32;
+        let dmin = w[idx].dmin as f32;
+        let s0 = w[idx].scales[0]; let s1 = w[idx].scales[1]; let s2 = w[idx].scales[2];
+        let sc0 = mg_q4k_sc(s0, s2, is0);
+        let mm0 = mg_q4k_mm(s1, s2, is0);
+        let sc1 = mg_q4k_sc(s0, s2, is1);
+        let mm1 = mg_q4k_mm(s1, s2, is1);
+        let qbyte = (w[idx].qs[q_idx] >> byte_shift) & 255;
+        let v0 = d * (sc0 as f32) * ((qbyte & 15) as f32) - dmin * (mm0 as f32);
+        let v1 = d * (sc1 as f32) * ((qbyte >> 4) as f32) - dmin * (mm1 as f32);
+        let b_off = out_base + (bi << 8);
+        dst[b_off + e0_off] = v0;
+        dst[b_off + e1_off] = v1;
+    }
+}
+
+// RMSNorm over [n, d] FP32 rows with F32 weight [d].
+// Grid: groups = (n, 1, 1), shape = (128, 1, 1).
+@workgroup_size(128, 4)
+kernel fn mg_df2_rms_norm_f32(
+    src: []f32, w: []f32, dst: []mut f32,
+    d: usize, eps: f32
+) {
+    let t = workgroup.id_x();
+    let tid = workgroup.local_index();
+    let base = t * d;
+    var ss: f32 = 0.0;
+    var i = tid;
+    while (i < d) {
+        let v = src[base + i];
+        ss += v * v;
+        i += 128;
+    }
+    let inv = 1.0 / math.sqrt[f32](workgroup.sum(ss) / (d as f32) + eps);
+    var j = tid;
+    while (j < d) {
+        dst[base + j] = src[base + j] * inv * w[j];
+        j += 128;
+    }
+}
+
+// BF16 GEMM for small/medium n (n <= 16, e.g., n = 15 or 16, rows = 256 or 1664, cols = 6656).
+// 1 warp per row; reads BF16 weight ONCE and reuses it across all n tokens!
+// Grid: groups = ((rows + 3) / 4, 1, 1), shape = (128, 1, 1).
+@workgroup_size(128, 4)
+kernel fn mg_df2_bf16_gemm(
+    w: []bf16, x: []f32, out_v: []mut f32,
+    rows: usize, cols: usize, n: usize
+) {
+    if (target.ptx_sm() >= 80) {
+        if ((cols & 127) == 0 && n >= 15 && n <= 16) {
+            mg_df2_bf16_gemm_body(w[..], x[..], mut out_v[..], rows, cols, n);
+            return;
+        }
+    }
+    let tid = workgroup.local_index();
+    let sg = subgroup.index() as usize;
+    let lane = subgroup.lane() as usize;
+    let row = workgroup.id_x() * 4 + sg;
+    let row_valid = row < rows;
+    let row_c = if (row_valid) row else rows - 1;
+    let w_base = row_c * cols;
+
+    var a0: f32 = 0.0; var a1: f32 = 0.0; var a2: f32 = 0.0; var a3: f32 = 0.0;
+    var a4: f32 = 0.0; var a5: f32 = 0.0; var a6: f32 = 0.0; var a7: f32 = 0.0;
+    var a8: f32 = 0.0; var a9: f32 = 0.0; var a10: f32 = 0.0; var a11: f32 = 0.0;
+    var a12: f32 = 0.0; var a13: f32 = 0.0; var a14: f32 = 0.0; var a15: f32 = 0.0;
+
+    if ((cols & 127) == 0 && n >= 15 && n <= 16) {
+        // Cooperative shared-memory tile for X [16 toks x 128 cols] (8 KiB):
+        // all 4 warps share X loads (4x less global X traffic + 4x unrolled inner loop!).
+        @workgroup var sx: [2048]f32;
+        let has15 = n == 16;
+        let x_tok_off = sg * 4;
+        var j0: usize = 0;
+        while (j0 < cols) {
+            // 128 threads load 16 x 128 f32s = 16 coalesced loads/thread (4 warps x 4 toks/warp).
+            for (t4 in 0..4 as usize) {
+                let tok = x_tok_off + t4;
+                if (tok < n) {
+                    let g_off = tok * cols + j0;
+                    let s_off = tok * 128;
+                    sx[s_off + lane] = x[g_off + lane];
+                    sx[s_off + lane + 32] = x[g_off + lane + 32];
+                    sx[s_off + lane + 64] = x[g_off + lane + 64];
+                    sx[s_off + lane + 96] = x[g_off + lane + 96];
+                }
+            }
+            workgroup.barrier();
+            if (row_valid) {
+                for (u in 0..4 as usize) {
+                    let off = u * 32 + lane;
+                    let wv = w[w_base + j0 + off] as f32;
+                    a0 += wv * sx[off];
+                    a1 += wv * sx[128 + off];
+                    a2 += wv * sx[256 + off];
+                    a3 += wv * sx[384 + off];
+                    a4 += wv * sx[512 + off];
+                    a5 += wv * sx[640 + off];
+                    a6 += wv * sx[768 + off];
+                    a7 += wv * sx[896 + off];
+                    a8 += wv * sx[1024 + off];
+                    a9 += wv * sx[1152 + off];
+                    a10 += wv * sx[1280 + off];
+                    a11 += wv * sx[1408 + off];
+                    a12 += wv * sx[1536 + off];
+                    a13 += wv * sx[1664 + off];
+                    a14 += wv * sx[1792 + off];
+                    if (has15) { a15 += wv * sx[1920 + off]; }
+                }
+            }
+            workgroup.barrier();
+            j0 += 128;
+        }
+        if (!row_valid) { return; }
+    } else {
+        if (!row_valid) { return; }
+        var j = lane;
+        while (j < cols) {
+            let wv = w[w_base + j] as f32;
+            if (0 < n) { a0 += wv * x[j]; }
+            if (1 < n) { a1 += wv * x[cols + j]; }
+            if (2 < n) { a2 += wv * x[2 * cols + j]; }
+            if (3 < n) { a3 += wv * x[3 * cols + j]; }
+            if (4 < n) { a4 += wv * x[4 * cols + j]; }
+            if (5 < n) { a5 += wv * x[5 * cols + j]; }
+            if (6 < n) { a6 += wv * x[6 * cols + j]; }
+            if (7 < n) { a7 += wv * x[7 * cols + j]; }
+            if (8 < n) { a8 += wv * x[8 * cols + j]; }
+            if (9 < n) { a9 += wv * x[9 * cols + j]; }
+            if (10 < n) { a10 += wv * x[10 * cols + j]; }
+            if (11 < n) { a11 += wv * x[11 * cols + j]; }
+            if (12 < n) { a12 += wv * x[12 * cols + j]; }
+            if (13 < n) { a13 += wv * x[13 * cols + j]; }
+            if (14 < n) { a14 += wv * x[14 * cols + j]; }
+            if (15 < n) { a15 += wv * x[15 * cols + j]; }
+            j += 32;
+        }
+    }
+
+    let r0 = subgroup.sum(a0); if (lane == 0 && 0 < n) { out_v[row] = r0; }
+    let r1 = subgroup.sum(a1); if (lane == 0 && 1 < n) { out_v[rows + row] = r1; }
+    let r2 = subgroup.sum(a2); if (lane == 0 && 2 < n) { out_v[2 * rows + row] = r2; }
+    let r3 = subgroup.sum(a3); if (lane == 0 && 3 < n) { out_v[3 * rows + row] = r3; }
+    let r4 = subgroup.sum(a4); if (lane == 0 && 4 < n) { out_v[4 * rows + row] = r4; }
+    let r5 = subgroup.sum(a5); if (lane == 0 && 5 < n) { out_v[5 * rows + row] = r5; }
+    let r6 = subgroup.sum(a6); if (lane == 0 && 6 < n) { out_v[6 * rows + row] = r6; }
+    let r7 = subgroup.sum(a7); if (lane == 0 && 7 < n) { out_v[7 * rows + row] = r7; }
+    let r8 = subgroup.sum(a8); if (lane == 0 && 8 < n) { out_v[8 * rows + row] = r8; }
+    let r9 = subgroup.sum(a9); if (lane == 0 && 9 < n) { out_v[9 * rows + row] = r9; }
+    let r10 = subgroup.sum(a10); if (lane == 0 && 10 < n) { out_v[10 * rows + row] = r10; }
+    let r11 = subgroup.sum(a11); if (lane == 0 && 11 < n) { out_v[11 * rows + row] = r11; }
+    let r12 = subgroup.sum(a12); if (lane == 0 && 12 < n) { out_v[12 * rows + row] = r12; }
+    let r13 = subgroup.sum(a13); if (lane == 0 && 13 < n) { out_v[13 * rows + row] = r13; }
+    let r14 = subgroup.sum(a14); if (lane == 0 && 14 < n) { out_v[14 * rows + row] = r14; }
+    let r15 = subgroup.sum(a15); if (lane == 0 && 15 < n) { out_v[15 * rows + row] = r15; }
+}
+
+// DFlash2 side-0 two-tap grouped dynamic causal convolution with F32 base [2, 2, d].
+kernel fn mg_df2_conv_prepare(
+    coeffs: []f32, x: []f32, base: []f32, y: []mut f32,
+    d: usize, g_cnt: usize, g_size: usize, block_size: usize, grid: (usize, usize)
+) {
+    let c = grid.0;
+    let t = grid.1;
+    if (c >= d) { return; }
+    let pos = t % block_size;
+    let g = c / g_size;
+    let cbase = t * 4 * g_cnt;
+    let w0 = base[c] + coeffs[cbase + g];
+    var acc = w0 * x[t * d + c];
+    if (pos >= 1) {
+        let w1 = base[d + c] + coeffs[cbase + g_cnt + g];
+        acc += w1 * x[(t - 1) * d + c];
+    }
+    y[t * d + c] = acc;
+}
+
+// DFlash2 side-1 two-tap grouped dynamic causal convolution + residual add (F32 base [2, 2, d]).
+kernel fn mg_df2_conv_finish_add(
+    x: []f32, coeffs: []f32, base: []f32, res: []mut f32,
+    d: usize, g_cnt: usize, g_size: usize, block_size: usize, grid: (usize, usize)
+) {
+    let c = grid.0;
+    let t = grid.1;
+    if (c >= d) { return; }
+    let pos = t % block_size;
+    let g = c / g_size;
+    let cbase = t * 4 * g_cnt;
+    let w0 = base[2 * d + c] + coeffs[cbase + 2 * g_cnt + g];
+    var acc = w0 * x[t * d + c];
+    if (pos >= 1) {
+        let w1 = base[3 * d + c] + coeffs[cbase + 3 * g_cnt + g];
+        acc += w1 * x[(t - 1) * d + c];
+    }
+    res[t * d + c] = res[t * d + c] + acc;
+}
+
+// Per-head RMSNorm (F32 weight) + NeoX RoPE in-place on [n, n_heads * hd] (hd == 128).
+// Grid: groups = (n * n_heads, 1, 1), shape = (32, 1, 1).
+@workgroup_size(32, 8)
+kernel fn mg_df2_qk_norm_rope(
+    qk: []mut f32, nw: []f32,
+    n_heads: usize, pos0: usize, eps: f32, freq_base: f32
+) {
+    let bid = workgroup.id_x();
+    let t = bid / n_heads;
+    let h = bid % n_heads;
+    let lane = subgroup.lane() as usize;
+    let base = (t * n_heads + h) * 128;
+
+    let i0 = lane;
+    let i1 = lane + 32;
+    let i2 = lane + 64;
+    let i3 = lane + 96;
+
+    let v0 = qk[base + i0];
+    let v1 = qk[base + i1];
+    let v2 = qk[base + i2];
+    let v3 = qk[base + i3];
+
+    let ss = subgroup.sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
+    let inv = 1.0 / math.sqrt[f32](ss / 128.0 + eps);
+
+    let x0 = v0 * inv * nw[i0];
+    let x1 = v1 * inv * nw[i1];
+    let x2 = v2 * inv * nw[i2];
+    let x3 = v3 * inv * nw[i3];
+
+    let p = (pos0 + t) as f32;
+    // NeoX pairs: (i0, i2) = (lane, lane + 64), (i1, i3) = (lane + 32, lane + 96).
+    let a0 = p * math.pow[f32](freq_base, -((2 * i0) as f32) / 128.0);
+    let c0 = math.cos[f32](a0);
+    let s0 = math.sin[f32](a0);
+    qk[base + i0] = x0 * c0 - x2 * s0;
+    qk[base + i2] = x0 * s0 + x2 * c0;
+
+    let a1 = p * math.pow[f32](freq_base, -((2 * i1) as f32) / 128.0);
+    let c1 = math.cos[f32](a1);
+    let s1 = math.sin[f32](a1);
+    qk[base + i1] = x1 * c1 - x3 * s1;
+    qk[base + i3] = x1 * s1 + x3 * c1;
+}
+
+// Appends [n, kv_dim] K and V into sliding-window ring buffers [swa, kv_dim].
+kernel fn mg_df2_kv_store_ring(
+    k_in: []f32, v_in: []f32, k_ring: []mut f32, v_ring: []mut f32,
+    kv_dim: usize, pos0: usize, swa: usize, grid: (usize, usize)
+) {
+    let c = grid.0;
+    let t = grid.1;
+    if (c >= kv_dim) { return; }
+    let slot = (pos0 + t) % swa;
+    k_ring[slot * kv_dim + c] = k_in[t * kv_dim + c];
+    v_ring[slot * kv_dim + c] = v_in[t * kv_dim + c];
+}
+
+// Sliding-window non-causal GQA over [k_ring(valid window), k_blk(0..n-1)] for hd == 128.
+// Grid: groups = (n * nh, 1, 1), shape = (32, 1, 1).
+@workgroup_size(32, 4)
+kernel fn mg_df2_swa_attn(
+    q: []f32, k_blk: []f32, v_blk: []f32, k_ring: []f32, v_ring: []f32, out_v: []mut f32,
+    nh: usize, nkv: usize, n: usize, p0: usize, swa: usize
+) {
+    let bid = workgroup.id_x();
+    let t = bid / nh;
+    let h = bid % nh;
+    let lane = subgroup.lane() as usize;
+    let kv_h = h / (nh / nkv);
+    let scale: f32 = 0.08838834764831845; // 1.0 / sqrt(128.0)
+
+    let qb = (t * nh + h) * 128 + (lane << 2);
+    let q0 = q[qb]; let q1 = q[qb + 1]; let q2 = q[qb + 2]; let q3 = q[qb + 3];
+    var m_cur: f32 = -1.0e30;
+    var l_cur: f32 = 0.0;
+    var o0: f32 = 0.0;
+    var o1: f32 = 0.0;
+    var o2: f32 = 0.0;
+    var o3: f32 = 0.0;
+
+    // 1. Attend to context KV ring [win_start .. p0).
+    let p0_u = p0 as u32;
+    let swa_u = swa as u32;
+    let swa_mask = swa_u - 1;
+    let is_pow2 = (swa_u & swa_mask) == 0;
+    let q_pos = p0_u + (t as u32);
+    var win_start: u32 = 0;
+    if (q_pos + 1 > swa_u) { win_start = q_pos + 1 - swa_u; }
+    var cpos = win_start;
+    while (cpos + 1 < p0_u) {
+        let slot0 = (if (is_pow2) (cpos & swa_mask) else (cpos % swa_u)) as usize;
+        let slot1 = (if (is_pow2) ((cpos + 1) & swa_mask) else ((cpos + 1) % swa_u)) as usize;
+        let kb0 = (slot0 * nkv + kv_h) * 128 + (lane << 2);
+        let kb1 = (slot1 * nkv + kv_h) * 128 + (lane << 2);
+        let dota = subgroup.sum(q0 * k_ring[kb0] + q1 * k_ring[kb0 + 1] + q2 * k_ring[kb0 + 2] + q3 * k_ring[kb0 + 3]) * scale;
+        let dotb = subgroup.sum(q0 * k_ring[kb1] + q1 * k_ring[kb1 + 1] + q2 * k_ring[kb1 + 2] + q3 * k_ring[kb1 + 3]) * scale;
+        let m_ab = if (dota > dotb) dota else dotb;
+        let m_new = if (m_ab > m_cur) m_ab else m_cur;
+        let alpha = math.exp[f32](m_cur - m_new);
+        let pa = math.exp[f32](dota - m_new);
+        let pb = math.exp[f32](dotb - m_new);
+        o0 = o0 * alpha + pa * v_ring[kb0] + pb * v_ring[kb1];
+        o1 = o1 * alpha + pa * v_ring[kb0 + 1] + pb * v_ring[kb1 + 1];
+        o2 = o2 * alpha + pa * v_ring[kb0 + 2] + pb * v_ring[kb1 + 2];
+        o3 = o3 * alpha + pa * v_ring[kb0 + 3] + pb * v_ring[kb1 + 3];
+        l_cur = l_cur * alpha + pa + pb;
+        m_cur = m_new;
+        cpos += 2;
+    }
+    if (cpos < p0_u) {
+        let slot = (if (is_pow2) (cpos & swa_mask) else (cpos % swa_u)) as usize;
+        let kb = (slot * nkv + kv_h) * 128 + (lane << 2);
+        let dot = subgroup.sum(q0 * k_ring[kb] + q1 * k_ring[kb + 1] + q2 * k_ring[kb + 2] + q3 * k_ring[kb + 3]) * scale;
+        let m_new = if (dot > m_cur) dot else m_cur;
+        let alpha = math.exp[f32](m_cur - m_new);
+        let p = math.exp[f32](dot - m_new);
+        o0 = o0 * alpha + p * v_ring[kb];
+        o1 = o1 * alpha + p * v_ring[kb + 1];
+        o2 = o2 * alpha + p * v_ring[kb + 2];
+        o3 = o3 * alpha + p * v_ring[kb + 3];
+        l_cur = l_cur * alpha + p;
+        m_cur = m_new;
+    }
+
+    // 2. Attend non-causally to all n tokens in the current draft block.
+    for (j in 0..n) {
+        let kb = (j * nkv + kv_h) * 128 + (lane << 2);
+        let dot = subgroup.sum(q0 * k_blk[kb] + q1 * k_blk[kb + 1] + q2 * k_blk[kb + 2] + q3 * k_blk[kb + 3]) * scale;
+        let m_new = if (dot > m_cur) dot else m_cur;
+        let alpha = math.exp[f32](m_cur - m_new);
+        let p = math.exp[f32](dot - m_new);
+        o0 = o0 * alpha + p * v_blk[kb];
+        o1 = o1 * alpha + p * v_blk[kb + 1];
+        o2 = o2 * alpha + p * v_blk[kb + 2];
+        o3 = o3 * alpha + p * v_blk[kb + 3];
+        l_cur = l_cur * alpha + p;
+        m_cur = m_new;
+    }
+
+    let inv_l = if (l_cur > 0.0) 1.0 / l_cur else 0.0;
+    let out_base = (t * nh + h) * 128 + (lane << 2);
+    out_v[out_base] = o0 * inv_l;
+    out_v[out_base + 1] = o1 * inv_l;
+    out_v[out_base + 2] = o2 * inv_l;
+    out_v[out_base + 3] = o3 * inv_l;
+}
+
+// Top-16 stage 1: reduces each of 256 chunks of vocab per slot into 16 (val, id) pairs.
+// Grid: groups = (256, n_slots, 1), shape = (256, 1, 1).
+@workgroup_size(256, 1)
+kernel fn mg_df2_topk16_stage1(
+    logits: []f32, tmp_vals: []mut f32, tmp_ids: []mut u32,
+    vocab: usize
+) {
+    let chunk = workgroup.id_x();
+    let slot = workgroup.id_y();
+    let tid = workgroup.local_index();
+    let per = (vocab + 255) / 256;
+    let s0 = chunk * per;
+    let s1 = if (s0 + per < vocab) s0 + per else vocab;
+    let row_base = slot * vocab;
+
+    @workgroup var sh_val: [256]f32;
+    @workgroup var sh_id: [256]u32;
+    @workgroup var chosen: [16]u32;
+
+    let out_base = (slot * 256 + chunk) * 16;
+    for (k in 0..16 as usize) {
+        var best_v: f32 = -1.0e30;
+        var best_i: u32 = 0;
+        var idx = s0 + tid;
+        while (idx < s1) {
+            let v = logits[row_base + idx];
+            if (v > best_v) {
+                var dup = false;
+                for (p in 0..k) {
+                    if (chosen[p] == idx as u32) { dup = true; }
+                }
+                if (!dup) {
+                    best_v = v;
+                    best_i = idx as u32;
+                }
+            }
+            idx += 256;
+        }
+        sh_val[tid] = best_v;
+        sh_id[tid] = best_i;
+        workgroup.barrier();
+
+        var step: usize = 128;
+        while (step > 0) {
+            if (tid < step) {
+                if (sh_val[tid + step] > sh_val[tid]) {
+                    sh_val[tid] = sh_val[tid + step];
+                    sh_id[tid] = sh_id[tid + step];
+                }
+            }
+            workgroup.barrier();
+            step >>= 1;
+        }
+        if (tid == 0) {
+            chosen[k] = sh_id[0];
+            tmp_vals[out_base + k] = sh_val[0];
+            tmp_ids[out_base + k] = sh_id[0];
+        }
+        workgroup.barrier();
+    }
+}
+
+// Top-16 stage 2: merges 256 x 16 = 4096 candidates per slot into final top-16.
+// Grid: groups = (1, n_slots, 1), shape = (256, 1, 1).
+@workgroup_size(256, 1)
+kernel fn mg_df2_topk16_stage2(
+    tmp_vals: []f32, tmp_ids: []u32, out_vals: []mut f32, out_ids: []mut u32
+) {
+    let slot = workgroup.id_y();
+    let tid = workgroup.local_index();
+    let in_base = slot * 4096;
+    let out_base = slot * 16;
+
+    @workgroup var sh_val: [256]f32;
+    @workgroup var sh_id: [256]u32;
+    @workgroup var chosen: [16]u32;
+
+    for (k in 0..16 as usize) {
+        var best_v: f32 = -1.0e30;
+        var best_i: u32 = 0;
+        var idx = tid;
+        while (idx < 4096) {
+            let v = tmp_vals[in_base + idx];
+            let id = tmp_ids[in_base + idx];
+            if (v > best_v) {
+                var dup = false;
+                for (p in 0..k) {
+                    if (chosen[p] == id) { dup = true; }
+                }
+                if (!dup) {
+                    best_v = v;
+                    best_i = id;
+                }
+            }
+            idx += 256;
+        }
+        sh_val[tid] = best_v;
+        sh_id[tid] = best_i;
+        workgroup.barrier();
+
+        var step: usize = 128;
+        while (step > 0) {
+            if (tid < step) {
+                if (sh_val[tid + step] > sh_val[tid]) {
+                    sh_val[tid] = sh_val[tid + step];
+                    sh_id[tid] = sh_id[tid + step];
+                }
+            }
+            workgroup.barrier();
+            step >>= 1;
+        }
+        if (tid == 0) {
+            chosen[k] = sh_id[0];
+            out_vals[out_base + k] = sh_val[0];
+            out_ids[out_base + k] = sh_id[0];
+        }
+        workgroup.barrier();
+    }
+}
+
+// Computes [n_slots, 16, 16] pairwise transition score lattice:
+// score[e, p, c] = cand_vals[e, c] + dot(pred_cb[pred] * h_proj[e], succ_cb[cand_ids[e, c]]).
+// Grid: groups = (n_slots * 16, 1, 1), shape = (128, 1, 1).
+@workgroup_size(128, 2)
+kernel fn mg_df2_selector_lattice(
+    cand_ids: []u32, cand_vals: []f32, h_proj: []f32,
+    pred_cb: []bf16, succ_cb: []bf16, scores_out: []mut f32,
+    n_slots: usize, rank: usize, anchor_id: usize
+) {
+    let ep = workgroup.id_x();
+    let e = ep / 16;
+    let p = ep % 16;
+    if (e >= n_slots) { return; }
+    if (e == 0 && p > 0) { return; }
+    let tid = workgroup.local_index();
+
+    let pred_tok = if (e == 0) anchor_id else (cand_ids[(e - 1) * 16 + p] as usize);
+    let hbase = e * rank;
+    let pbase = pred_tok * rank;
+
+    let ah0 = (pred_cb[pbase + tid] as f32) * h_proj[hbase + tid];
+    let ah1 = if (tid + 128 < rank)((pred_cb[pbase + tid + 128] as f32) * h_proj[hbase + tid + 128]) else 0.0;
+
+    let out_base = (e * 16 + p) * 16;
+    var c: usize = 0;
+    while (c < 16) {
+        let succ_tok = cand_ids[e * 16 + c] as usize;
+        let sbase = succ_tok * rank;
+        var part = ah0 * (succ_cb[sbase + tid] as f32);
+        if (tid + 128 < rank) {
+            part += ah1 * (succ_cb[sbase + tid + 128] as f32);
+        }
+        let dot = workgroup.sum(part);
+        if (tid == 0) {
+            scores_out[out_base + c] = cand_vals[e * 16 + c] + dot;
+        }
+        c += 1;
+    }
+}

@@ -42,9 +42,15 @@ pub struct RegAllocResult {
     pub remat_const: List[?i64]; // single-def ConstI64 values rematerialized on demand
     pub remat_slot: List[?LirSlotRemat]; // single-def SlotAddr values rematerialized on demand
     pub remat_slot_off: List[?i64]; // resolved frame offset (filled by AOT emitter)
+    pub remat_lit: List[?i64] = List[?i64].new(); // single-def LiteralAddr indices rematerialized on x86-64
+    pub remat_sym: List[?i64] = List[?i64].new(); // single-def direct StaticAddr indices rematerialized on x86-64
     pub num_spill_slots: u32;
     pub used_callee_saved: List[u8]; // subset of callee_saved actually assigned
     pub resident_vregs: List[u32]; // all vregs assigned a physical reg (for CallHelper spill/reload)
+    pub call_save_bi: List[u32] = List[u32].new();
+    pub call_save_ii: List[u32] = List[u32].new();
+    pub call_save_mask: List[u16] = List[u16].new();
+    pub used_caller_saved_mask: u16 = 0;
 }
 
 fn note_vreg_pos(
@@ -77,6 +83,49 @@ fn note_vreg_pos(
 /// `caller_saved` physical register pools. When `unique_regs_only` is true,
 /// each allocated vreg receives a dedicated physical register without reuse
 /// (used when opaque runtime helper calls may access arbitrary frame slots).
+fn x64_inst_clobbers_rdx_rcx(f: LirFunc, inst: LirInst) bool {
+    let op = inst.op;
+    if (op == .SDiv || op == .SRem || op == .OrderedLoad || op == .OrderedStore || op == .CallIndirect) { return true; }
+    if (op == .Memzero && inst.imm > 64) { return true; }
+    if (op == .Memcpy && inst.imm > 0 && (inst.imm > 64 || (inst.imm & 3) != 0)) { return true; }
+    let ar = scalar_arithmetic_mode(inst);
+    if (ar != 0) {
+        let a_op = (ar >> 16) as u8;
+        let a_w = (ar & 255) as u32;
+        let is_small_ubit = (a_w == 8 || a_w == 16) && (ar & 256) != 0 &&
+            (a_op == b'&' || a_op == b'|' || a_op == b'^');
+        if (a_op == b'/' || a_op == b'%' || a_op == b'n' || a_op == b'<' || a_op == b'>' ||
+            (a_op == b'*' && (ar & 256) != 0 && (ar & 512) == 0) ||
+            (a_w != 32 && a_w != 64 && !is_small_ubit)) {
+            return true;
+        }
+    }
+    if (op == .CallExternal && (inst.imm as usize) < f.extern_names.len()) {
+        let cn = f.extern_names[inst.imm as usize];
+        if (cn == "__bhop_rol32" || cn == "__bhop_ror32" || cn == "__bhop_rol64" || cn == "__bhop_ror64" || cn == "bhop_bswap_fn") {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn reg_avail_for(pr: u8, cur_vreg: u32, reg_busy: []u32, active: []usize, intervals: []LiveInterval, preg: []u8, use_blk_bits: bool, vreg_blk_bits: []u64, nb_words: usize, crosses_rdx_rcx: []bool) bool {
+    if ((pr == 1 || pr == 2) && (cur_vreg as usize) < crosses_rdx_rcx.len() && crosses_rdx_rcx[cur_vreg as usize]) { return false; }
+    if (reg_busy[pr as usize] == 0) { return true; }
+    if (!use_blk_bits) { return false; }
+    let uo = (cur_vreg as usize) * nb_words;
+    for (ai in active) {
+        let av = intervals[ai].vreg as usize;
+        if (preg[av] == pr) {
+            let vo = av * nb_words;
+            for (w in 0..nb_words) {
+                if ((vreg_blk_bits[uo + w] & vreg_blk_bits[vo + w]) != 0) { return false; }
+            }
+        }
+    }
+    return true;
+}
+
 pub fn allocate_regs(
     f: LirFunc,
     callee_saved: []u8,
@@ -524,6 +573,7 @@ fn allocate_regs_with_fp(
             if (inst.op == .CallExternal && (inst.imm as usize) < f.extern_names.len()) {
                 let cn = f.extern_names[inst.imm as usize];
                 if (cn == "bhop_popcnt64_fn" || cn == "bhop_clz64_fn" || cn == "bhop_ctz64_fn" || cn == "bhop_bswap_fn" || cn == "sqrt" || (arm64 && is_runtime_fma(inst, cn)) ||
+                    (!arm64 && cn == "bhop_ref_retain" && inst.extra_b == 1 && inst.c_abi_start == VREG_NONE) ||
                     cn.starts_with("__bhop_a64_") || cn.starts_with("__bhop_simd_") || cn == "__bhop_rol32" || cn == "__bhop_ror32" || cn == "__bhop_rol64" || cn == "__bhop_ror64") {
                     is_inline_ext = true;
                 }
@@ -532,6 +582,8 @@ fn allocate_regs_with_fp(
                 inst.op == .Assembly);
             if (is_call) {
                 call_positions.push(pos);
+                blk_has_real_call[bi] = true;
+            } else if (!arm64 && !unique_regs_only && x64_inst_clobbers_rdx_rcx(f, inst)) {
                 blk_has_real_call[bi] = true;
             }
             if (lir_op_is_call(inst.op)) {
@@ -583,7 +635,7 @@ fn allocate_regs_with_fp(
             if (inst.dst != VREG_NONE && (inst.dst as usize) < nv) {
                 // Use-slot (`pos`) vs def-slot (`pos + 1`) splitting: ops that read all inputs
                 // before writing `dst` allow `dst` to reuse a dying operand's physical register.
-                let read_before_write = (arm64 && direct_gpr_call(inst)) || inst.op == .Add || inst.op == .Sub || inst.op == .Mul ||
+                let read_before_write = direct_gpr_call(inst) || inst.op == .Add || inst.op == .Sub || inst.op == .Mul ||
                     inst.op == .BitAnd || inst.op == .BitOr || inst.op == .BitXor ||
                     inst.op == .ShiftLeft || inst.op == .ShiftRight ||
                     inst.op == .Load || inst.op == .Copy || inst.op == .Select ||
@@ -671,6 +723,23 @@ fn allocate_regs_with_fp(
 
     // Per-variable backward BFS liveness (O(nb + E) memory, zero nb*cwords dense bitset matrices).
     // Computes exact live-in / live-out intervals and records live-out vregs at call-containing blocks.
+    // Also records per-vreg live-block bitsets so linear scan can share registers across disjoint CFG
+    // blocks (e.g. live-range holes created when cold panic/error blocks are outlined to function end).
+    let nb_words: usize = (nb + 63) / 64;
+    let use_blk_bits = !unique_regs_only && nb > 1 && nb_words > 0 && nv * nb_words <= 131072;
+    var vreg_blk_bits = List[u64].with_capacity(if (use_blk_bits) nv * nb_words else 0);
+    if (use_blk_bits) {
+        for (_ in 0..(nv * nb_words)) { vreg_blk_bits.push(0); }
+        for (r in 0..nv) {
+            if (!v_cross[r] && v_blk[r] >= 0) {
+                let b = v_blk[r] as usize;
+                vreg_blk_bits[r * nb_words + (b >> 6)] |= (1 as u64) << ((b & 63) as u64);
+            }
+            if (r > 0 && r <= (f.num_params as usize)) {
+                vreg_blk_bits[r * nb_words] |= 1 as u64;
+            }
+        }
+    }
     var call_out_head = List[i32].with_capacity(nb);
     for (_ in 0..nb) { call_out_head.push(-1); }
     var call_out_vreg = List[u32].new();
@@ -738,18 +807,21 @@ fn allocate_regs_with_fp(
         var vgen: u32 = 0;
         for (rv in cross_vregs) {
             let r = rv as usize;
-            if (use_head[r] < 0) { continue; }
             vgen += 1;
             var dnode = def_head[r];
             while (dnode >= 0) {
-                def_stamp[def_blk[dnode as usize] as usize] = vgen;
+                let db = def_blk[dnode as usize] as usize;
+                def_stamp[db] = vgen;
+                if (use_blk_bits) { vreg_blk_bits[r * nb_words + (db >> 6)] |= (1 as u64) << ((db & 63) as u64); }
                 dnode = def_next[dnode as usize];
             }
+            if (use_head[r] < 0) { continue; }
             var qh: usize = 0;
             var qt: usize = 0;
             var unode = use_head[r];
             while (unode >= 0) {
                 let b = use_blk[unode as usize] as usize;
+                if (use_blk_bits) { vreg_blk_bits[r * nb_words + (b >> 6)] |= (1 as u64) << ((b & 63) as u64); }
                 if (in_stamp[b] != vgen) {
                     in_stamp[b] = vgen;
                     q[qt] = b as u32;
@@ -772,6 +844,7 @@ fn allocate_regs_with_fp(
                     let p = preds[pi] as usize;
                     if (out_stamp[p] != vgen) {
                         out_stamp[p] = vgen;
+                        if (use_blk_bits) { vreg_blk_bits[r * nb_words + (p >> 6)] |= (1 as u64) << ((p & 63) as u64); }
                         let be = blk_end[p];
                         if (!seen[r]) { seen[r] = true; starts[r] = be; ends[r] = be; }
                         else {
@@ -800,8 +873,54 @@ fn allocate_regs_with_fp(
     }
 
     // Exact per-vreg `crosses_call` from backward liveness inside blocks that contain real calls.
+    // On x86-64 (`!arm64`), also track per-vreg call-crossing cost and per-call-site live vregs
+    // so hot call-crossing vregs can use caller-saved GPRs with save/restore around rare calls
+    // instead of spilling on every loop use.
+    let enable_caller_save = !arm64 && !unique_regs_only && f.asm_sites.len() == 0;
     var exact_crosses_call = List[bool].with_capacity(nv);
-    for (_ in 0..nv) { exact_crosses_call.push(false); }
+    var crosses_rdx_rcx = List[bool].with_capacity(if (!arm64 && !unique_regs_only) nv else 0);
+    var call_cross_weight = List[u32].with_capacity(if (enable_caller_save) nv else 0);
+    for (_ in 0..nv) {
+        exact_crosses_call.push(false);
+        if (!arm64 && !unique_regs_only) { crosses_rdx_rcx.push(false); }
+        if (enable_caller_save) { call_cross_weight.push(0); }
+    }
+    var csite_bi = List[u32].new();
+    var csite_ii = List[u32].new();
+    var csite_off = List[u32].new();
+    var csite_live = List[u32].new();
+    // Detect cold call-skip diamond arms (`if (rare) { slow_call(); }` where a block has
+    // 1 predecessor `p` whose other branch target is this block's single `Br` successor).
+    var blk_is_call_skip = List[bool].with_capacity(nb);
+    for (_ in 0..nb) { blk_is_call_skip.push(false); }
+    if (enable_caller_save && nb > 2) {
+        var pred_cnt = List[u32].with_capacity(nb);
+        var pred_one = List[usize].with_capacity(nb);
+        for (_ in 0..nb) { pred_cnt.push(0); pred_one.push(0); }
+        for (pi in 0..nb) {
+            let e = successors(f.blocks[pi].term);
+            for (k in 0..e.count) {
+                let t = e.targets[k];
+                if (t < nb) { pred_cnt[t] += 1; pred_one[t] = pi; }
+            }
+        }
+        for (bi in 0..nb) {
+            if (!blk_has_real_call[bi] || pred_cnt[bi] != 1) { continue; }
+            let p = pred_one[bi];
+            let pe = successors(f.blocks[p].term);
+            if (pe.count != 2) { continue; }
+            let fast = if (pe.targets[0] == bi) pe.targets[1] else if (pe.targets[1] == bi) pe.targets[0] else nb;
+            if (fast >= nb || blk_has_real_call[fast]) { continue; }
+            let be = successors(f.blocks[bi].term);
+            var reaches_fast = false;
+            for (k in 0..be.count) {
+                if (be.targets[k] == fast) { reaches_fast = true; break; }
+            }
+            if (reaches_fast || be.count == 0) {
+                blk_is_call_skip[bi] = true;
+            }
+        }
+    }
     var local_mark = List[u32].with_capacity(nv);
     for (_ in 0..nv) { local_mark.push(0); }
     var local_live = List[u32].new();
@@ -857,16 +976,43 @@ fn allocate_regs_with_fp(
                 local_mark[inst.dst as usize] = 0;
             }
             var is_inline_ext = false;
+            var is_cold_call = false;
             if (inst.op == .CallExternal && (inst.imm as usize) < f.extern_names.len()) {
                 let cn = f.extern_names[inst.imm as usize];
                 if (cn == "bhop_popcnt64_fn" || cn == "bhop_clz64_fn" || cn == "bhop_ctz64_fn" || cn == "bhop_bswap_fn" || cn == "sqrt" || (arm64 && is_runtime_fma(inst, cn)) ||
+                    (!arm64 && cn == "bhop_ref_retain" && inst.extra_b == 1 && inst.c_abi_start == VREG_NONE) ||
                     cn.starts_with("__bhop_a64_") || cn.starts_with("__bhop_simd_") || cn == "__bhop_rol32" || cn == "__bhop_ror32" || cn == "__bhop_rol64" || cn == "__bhop_ror64") {
                     is_inline_ext = true;
+                } else if (lir_is_cold_callee(cn)) {
+                    is_cold_call = true;
                 }
             }
             if ((lir_op_is_call(inst.op) && !is_inline_ext) || inst.op == .Assembly) {
+                let d_cap: u32 = if (blk_depth[bi] > 3) 3 else blk_depth[bi];
+                let cw: u32 = if (blk_is_call_skip[bi] || is_cold_call) 2 else ((1 as u32) << (d_cap * 4)) * 2;
+                let rec_site = enable_caller_save && lir_op_is_call(inst.op) && !is_inline_ext;
+                if (rec_site) {
+                    csite_bi.push(bi as u32);
+                    csite_ii.push(ii as u32);
+                    csite_off.push(csite_live.len() as u32);
+                }
                 for (lr in local_live) {
-                    if (local_mark[lr as usize] == gen) { exact_crosses_call[lr as usize] = true; }
+                    if (local_mark[lr as usize] == gen) {
+                        exact_crosses_call[lr as usize] = true;
+                        if (rec_site) {
+                            call_cross_weight[lr as usize] += cw;
+                            csite_live.push(lr);
+                        }
+                    }
+                }
+            } else if (!arm64 && !unique_regs_only && x64_inst_clobbers_rdx_rcx(f, inst)) {
+                for (lr in local_live) {
+                    if (local_mark[lr as usize] == gen) {
+                        crosses_rdx_rcx[lr as usize] = true;
+                    }
+                }
+                if (inst.op == .Memcpy && inst.imm > 0 && (inst.imm & 3) != 0 && inst.b != VREG_NONE && (inst.b as usize) < nv) {
+                    crosses_rdx_rcx[inst.b as usize] = true;
                 }
             }
             if (lir_op_is_call(inst.op)) {
@@ -895,18 +1041,21 @@ fn allocate_regs_with_fp(
             }
         }
     }
+    if (enable_caller_save) { csite_off.push(csite_live.len() as u32); }
     // Single-def ConstI64 and SlotAddr vregs can be rematerialized cheaply at use sites
     // (or folded into immediates) when `!unique_regs_only`, freeing GPRs and spill slots
     // for real loop variables (mirrors `bootstrap/src/arm64_regalloc.c`).
     var remat_const = List[?i64].with_capacity(nv);
     var remat_slot = List[?LirSlotRemat].with_capacity(nv);
     var remat_slot_off = List[?i64].with_capacity(nv);
+    var remat_lit = List[?i64].with_capacity(nv);
+    var remat_sym = List[?i64].with_capacity(nv);
     var fp_candidate = List[bool].with_capacity(nv);
     var fp_arg_regs_free = f.asm_sites.len() == 0;
     for (_ in 0..nv) { fp_candidate.push(false); }
     if (!unique_regs_only) {
         var dc = List[u8].with_capacity(nv);
-        for (_ in 0..nv) { dc.push(0); remat_const.push(null); remat_slot.push(null); remat_slot_off.push(null); }
+        for (_ in 0..nv) { dc.push(0); remat_const.push(null); remat_slot.push(null); remat_slot_off.push(null); remat_lit.push(null); remat_sym.push(null); }
         for (p in 0..max_p) { if (p < nv) { dc[p] = 2; } }
         for (blk in f.blocks) {
             for (inst in blk.insts) {
@@ -919,13 +1068,23 @@ fn allocate_regs_with_fp(
                     }
                     if (inst.op == .ConstI64 && dc[d] == 1) {
                         remat_const[d] = inst.imm;
-                        remat_slot[d] = null;
+                        remat_slot[d] = null; remat_lit[d] = null; remat_sym[d] = null;
+                    } else if (inst.op == .ConstI64 && remat_const[d] != null && remat_const[d]! == inst.imm) {
+                        // Multiple defs of the exact same constant remain rematerializable.
                     } else if (inst.op == .SlotAddr && dc[d] == 1 && (inst.extra_a as usize) < f.slots.len()) {
                         remat_slot[d] = LirSlotRemat{ slot = inst.extra_a, imm = inst.imm };
-                        remat_const[d] = null;
+                        remat_const[d] = null; remat_lit[d] = null; remat_sym[d] = null;
+                    } else if (!arm64 && inst.op == .LiteralAddr && dc[d] == 1 && (inst.imm as usize) < f.literals.len()) {
+                        remat_lit[d] = inst.imm;
+                        remat_const[d] = null; remat_slot[d] = null; remat_sym[d] = null;
+                    } else if (!arm64 && inst.op == .StaticAddr && dc[d] == 1 && (inst.imm as usize) < f.extern_names.len()) {
+                        remat_sym[d] = if (inst.extra_a == 1) -(inst.imm + 1) else inst.imm;
+                        remat_const[d] = null; remat_slot[d] = null; remat_lit[d] = null;
                     } else {
                         remat_const[d] = null;
                         remat_slot[d] = null;
+                        remat_lit[d] = null;
+                        remat_sym[d] = null;
                     }
                 }
             }
@@ -990,7 +1149,7 @@ fn allocate_regs_with_fp(
             }
         }
     } else {
-        for (_ in 0..nv) { remat_const.push(null); remat_slot.push(null); remat_slot_off.push(null); }
+        for (_ in 0..nv) { remat_const.push(null); remat_slot.push(null); remat_slot_off.push(null); remat_lit.push(null); remat_sym.push(null); }
     }
 
     // Re-weight each vreg by loop depth (1 / 16 / 256 / 4096, matching `bootstrap/src/arm64_regalloc.c`).
@@ -1040,30 +1199,78 @@ fn allocate_regs_with_fp(
         }
     }
 
-    // A large array can push its neighbors beyond ADD's 12-bit immediate.
-    // Allocate hot array bases rather than rebuilding them on each access.
+    // Save promoted rematerializable candidates so that if linear scan spills
+    // them under high register pressure, we fall back to rematerialization
+    // instead of allocating a stack spill slot.
+    var saved_remat_const = List[?i64].with_capacity(nv);
+    var saved_remat_slot = List[?LirSlotRemat].with_capacity(nv);
+    for (_ in 0..nv) { saved_remat_const.push(null); saved_remat_slot.push(null); }
+
     if (arm64) {
+        // Estimate frame offsets for LirSlots to detect SlotAddr remats that
+        // cannot be encoded in ARM64's 12-bit ADD immediate (0..4095).
+        var est_slot_off = List[u64].with_capacity(f.slots.len());
+        var est_cursor: u64 = 0;
+        for (sl in f.slots) {
+            let align: u64 = if (sl.align > 1) sl.align as u64 else 1;
+            est_cursor = (est_cursor + align - 1) & ~(align - 1);
+            est_slot_off.push(est_cursor);
+            est_cursor += sl.size as u64;
+        }
         for (r in 0..nv) {
-            if (weights[r] < 256) { continue; } // one depth-two use
+            if (weights[r] < 256) { continue; }
             if let (sr = remat_slot[r]) {
-                if (f.slots[sr.slot as usize].size >= 4096) { remat_slot[r] = null; }
+                let si = sr.slot as usize;
+                let off = (est_slot_off[si] as i64) + sr.imm;
+                if (off < 0 || off >= 4096) {
+                    saved_remat_slot[r] = sr;
+                    remat_slot[r] = null;
+                }
             }
         }
-        // Four stores in an unrolled inner loop can share a constant byte.
-        for (bi, blk in f.blocks) {
-            if (blk_depth[bi] < 2 || blk.insts.len() < 4) { continue; }
-            // Only the unrolled fill latch, not repeated fields of a struct
-            // initializer in a nested loop.
-            if let (.BrCond(b) = blk.term) {
-                if (b.true_bb != bi as u32 || (b.cond != .Ult && b.cond != .Ule)) { continue; }
-            } else { continue; }
-            var value = VREG_NONE;
-            var stores: usize = 0;
-            for (x in blk.insts) {
-                if (x.op != .Store || x.width != .Byte) { continue; }
-                if (x.b != value) { value = x.b; stores = 0; }
-                stores += 1;
-                if (stores == 4 && value < f.num_vregs) { remat_const[value as usize] = null; }
+        // Cost-model constant rematerialization: promote hot non-zero constants
+        // whose loop-weighted register-only uses (stores, multiplies, selects,
+        // or out-of-range immediates) justify holding a register. If linear scan
+        // spills them, they fall back to rematerialization below.
+        var non_imm_weight = List[u32].with_capacity(nv);
+        for (_ in 0..nv) { non_imm_weight.push(0); }
+        for (bi in 0..nb) {
+            if (f.blocks[bi].term is .Unreachable) { continue; }
+            let d_cap: u32 = if (blk_depth[bi] > 3) 3 else blk_depth[bi];
+            let w: u32 = (1 as u32) << (d_cap * 4);
+            for (x in f.blocks[bi].insts) {
+                if (x.op == .Store && x.b != VREG_NONE && (x.b as usize) < nv) {
+                    if let (cv = remat_const[x.b as usize]) {
+                        if (cv != 0) { non_imm_weight[x.b as usize] += w; }
+                    }
+                } else if (x.op == .Mul || x.op == .MulOvf || x.op == .SDiv || x.op == .SRem) {
+                    if (x.a != VREG_NONE && (x.a as usize) < nv && remat_const[x.a as usize] != null) { non_imm_weight[x.a as usize] += w; }
+                    if (x.b != VREG_NONE && (x.b as usize) < nv && remat_const[x.b as usize] != null) { non_imm_weight[x.b as usize] += w; }
+                } else if (x.op == .Add || x.op == .Sub || x.op == .AddOvf || x.op == .SubOvf || x.op == .ICmp) {
+                    if (x.b != VREG_NONE && (x.b as usize) < nv) {
+                        if let (cv = remat_const[x.b as usize]) {
+                            if (cv < 0 || cv >= 4096) { non_imm_weight[x.b as usize] += w; }
+                        }
+                    }
+                } else if (x.op == .Select) {
+                    if (x.extra_a != VREG_NONE && (x.extra_a as usize) < nv) {
+                        if let (cv = remat_const[x.extra_a as usize]) {
+                            if (cv != 0) { non_imm_weight[x.extra_a as usize] += w; }
+                        }
+                    }
+                    if (x.extra_b != VREG_NONE && (x.extra_b as usize) < nv) {
+                        if let (cv = remat_const[x.extra_b as usize]) {
+                            if (cv != 0) { non_imm_weight[x.extra_b as usize] += w; }
+                        }
+                    }
+                }
+            }
+        }
+        for (r in 0..nv) {
+            if (non_imm_weight[r] >= 1024 && remat_const[r] != null) {
+                saved_remat_const[r] = remat_const[r];
+                remat_const[r] = null;
+                weights[r] = non_imm_weight[r];
             }
         }
     }
@@ -1073,7 +1280,7 @@ fn allocate_regs_with_fp(
     // so the hottest inner-loop variables win callee-saved registers.
     var intervals = List[LiveInterval].new();
     for (r in 0..nv) {
-        if (!seen[r] || remat_const[r] != null || remat_slot[r] != null) { continue; }
+        if (!seen[r] || remat_const[r] != null || remat_slot[r] != null || remat_lit[r] != null || remat_sym[r] != null) { continue; }
         let crosses = exact_crosses_call[r];
         intervals.push(LiveInterval{
             vreg = r as u32,
@@ -1166,17 +1373,27 @@ fn allocate_regs_with_fp(
     for (_ in 0..nv) { hint_src.push(VREG_NONE); abi_hint.push(REG_SPILLED); }
     for (blk in f.blocks) {
         for (inst in blk.insts) {
-            // Native direct calls stage integer arguments in x0..x7 and
-            // produce the scalar result in x0. Prefer the producer's result
-            // register if the value is subsequently passed to another call.
-            if (arm64 && direct_gpr_call(inst)) {
-                for (ai in 0..inst.extra_b) {
-                    if (ai == 8) { break; }
-                    let v = f.call_args[(inst.extra_a + ai) as usize] as usize;
-                    if (v < nv && abi_hint[v] == REG_SPILLED) { abi_hint[v] = ai as u8; }
-                }
-                if ((inst.dst as usize) < nv) {
-                    abi_hint[inst.dst as usize] = 0;
+            // Native direct calls stage integer arguments in ABI arg regs
+            // (x0..x7 on ARM64, rdi/rsi/rdx/rcx/r8/r9 on x86-64) and produce
+            // the scalar result in x0/rax. Prefer the producer's result register
+            // if the value is subsequently passed to another call.
+            if (direct_gpr_call(inst)) {
+                if (arm64) {
+                    for (ai in 0..inst.extra_b) {
+                        if (ai == 8) { break; }
+                        let v = f.call_args[(inst.extra_a + ai) as usize] as usize;
+                        if (v < nv && abi_hint[v] == REG_SPILLED) { abi_hint[v] = ai as u8; }
+                    }
+                    if ((inst.dst as usize) < nv) {
+                        abi_hint[inst.dst as usize] = 0;
+                    }
+                } else {
+                    for (ai in 0..inst.extra_b) {
+                        if (ai == 6) { break; }
+                        let v = f.call_args[(inst.extra_a + ai) as usize] as usize;
+                        let arg_r: u8 = if (ai == 0) 7 else if (ai == 1) 6 else if (ai == 2) 2 else if (ai == 3) 1 else if (ai == 4) 8 else 9;
+                        if (v < nv && abi_hint[v] == REG_SPILLED) { abi_hint[v] = arg_r; }
+                    }
                 }
             }
             if (inst.dst != VREG_NONE && (inst.dst as usize) < nv) {
@@ -1222,9 +1439,9 @@ fn allocate_regs_with_fp(
     var preg = List[u8].with_capacity(nv);
     for (_ in 0..nv) { preg.push(REG_SPILLED); }
 
-    // Track free status of physical registers (0..31).
-    var reg_busy = List[bool].with_capacity(32);
-    for (_ in 0..32) { reg_busy.push(false); }
+    // Track active holder count of physical registers (0..31).
+    var reg_busy = List[u32].with_capacity(32);
+    for (_ in 0..32) { reg_busy.push(0); }
 
     // Active intervals (indices into `intervals` that currently hold a physical reg).
     var active = List[usize].new();
@@ -1267,7 +1484,7 @@ fn allocate_regs_with_fp(
             for (ai in active) {
                 if (intervals[ai].end < cur.start) {
                     let pr = preg[intervals[ai].vreg as usize];
-                    if (pr != REG_SPILLED) { reg_busy[pr as usize] = false; }
+                    if (pr != REG_SPILLED) { reg_busy[pr as usize] -= 1; }
                 } else {
                     kept_active.push(ai);
                 }
@@ -1287,27 +1504,26 @@ fn allocate_regs_with_fp(
                 let first_arg: u32 = if (f.sret_x8) 2 else 1;
                 if (cur.vreg >= first_arg && cur.vreg < first_arg + 8) {
                     let arg = (cur.vreg - first_arg) as u8;
-                    if (!reg_busy[arg as usize] && !(has_ret_pair && arg <= 1)) {
+                    if (reg_avail_for(arg, cur.vreg, reg_busy[..], active[..], intervals[..], preg[..], use_blk_bits, vreg_blk_bits[..], nb_words, crosses_rdx_rcx[..]) && !(has_ret_pair && arg <= 1)) {
                         for (r in caller_saved) { if (r == arg) { chosen = arg; break; } }
                     }
                 }
             } else if (!arm64 && f.param_c_abi.len() == 0 && !f.sret_x8 && !cur.crosses_call && cur.vreg > 0 && cur.vreg <= f.num_params && cur.vreg <= 6) {
                 let idx = (cur.vreg - 1) as usize;
                 let arg: u8 = if (idx == 0) 7 else if (idx == 1) 6 else if (idx == 2) 2 else if (idx == 3) 1 else if (idx == 4) 8 else 9;
-                if (!reg_busy[arg as usize]) {
+                if (reg_avail_for(arg, cur.vreg, reg_busy[..], active[..], intervals[..], preg[..], use_blk_bits, vreg_blk_bits[..], nb_words, crosses_rdx_rcx[..])) {
                     for (r in caller_saved) { if (r == arg) { chosen = arg; break; } }
                 }
             }
             let ret = abi_hint[cur.vreg as usize];
-            if (chosen == REG_SPILLED && !cur.crosses_call && arm64 && ret != REG_SPILLED && !reg_busy[ret as usize]) {
-                // ARM64 starts with x14/x15 and omits the argument bank for
-                // special calls. Never assume a return register is available.
+            if (chosen == REG_SPILLED && !cur.crosses_call && ret != REG_SPILLED && reg_avail_for(ret, cur.vreg, reg_busy[..], active[..], intervals[..], preg[..], use_blk_bits, vreg_blk_bits[..], nb_words, crosses_rdx_rcx[..])) {
+                // Only use an ABI hint if the register is actually in `caller_saved`.
                 for (r in caller_saved) { if (r == ret) { chosen = ret; break; } }
             }
             let hs = hint_src[cur.vreg as usize];
             if (chosen == REG_SPILLED && hs != VREG_NONE && (hs as usize) < nv) {
                 let hr = preg[hs as usize];
-                if (hr != REG_SPILLED && !reg_busy[hr as usize]) {
+                if (hr != REG_SPILLED && reg_avail_for(hr, cur.vreg, reg_busy[..], active[..], intervals[..], preg[..], use_blk_bits, vreg_blk_bits[..], nb_words, crosses_rdx_rcx[..])) {
                     var ok_hr = false;
                     if (!cur.crosses_call) {
                         for (r in caller_saved) { if (r == hr) { ok_hr = true; break; } }
@@ -1319,19 +1535,30 @@ fn allocate_regs_with_fp(
                 }
             }
             if (!arm64 && chosen == REG_SPILLED && !cur.crosses_call && ret == 0 &&
-                caller_saved.len() > 0 && caller_saved[0] == 0 && !reg_busy[0]) { chosen = 0; }
+                caller_saved.len() > 0 && caller_saved[0] == 0 && reg_avail_for(0, cur.vreg, reg_busy[..], active[..], intervals[..], preg[..], use_blk_bits, vreg_blk_bits[..], nb_words, crosses_rdx_rcx[..])) { chosen = 0; }
         }
         if (chosen == REG_SPILLED && !cur.crosses_call && !unique_regs_only) {
             for (r in caller_saved) {
-                if (!reg_busy[r as usize]) {
+                if (reg_avail_for(r, cur.vreg, reg_busy[..], active[..], intervals[..], preg[..], use_blk_bits, vreg_blk_bits[..], nb_words, crosses_rdx_rcx[..])) {
                     chosen = r;
                     break;
                 }
             }
         }
+        // Exact memory-op cost model: keeping a call-crossing vreg in a caller-saved register
+        // saves `cur.weight` stack ops and costs `call_cross_weight` save/restore ops around calls.
+        let allow_caller_save = enable_caller_save && cur.crosses_call && cur.weight > call_cross_weight[cur.vreg as usize];
         if (chosen == REG_SPILLED) {
             for (r in callee_saved) {
-                if (!reg_busy[r as usize]) {
+                if (reg_avail_for(r, cur.vreg, reg_busy[..], active[..], intervals[..], preg[..], use_blk_bits, vreg_blk_bits[..], nb_words, crosses_rdx_rcx[..])) {
+                    chosen = r;
+                    break;
+                }
+            }
+        }
+        if (chosen == REG_SPILLED && allow_caller_save) {
+            for (r in caller_saved) {
+                if (reg_avail_for(r, cur.vreg, reg_busy[..], active[..], intervals[..], preg[..], use_blk_bits, vreg_blk_bits[..], nb_words, crosses_rdx_rcx[..])) {
                     chosen = r;
                     break;
                 }
@@ -1340,47 +1567,49 @@ fn allocate_regs_with_fp(
 
         if (chosen != REG_SPILLED) {
             preg[cur.vreg as usize] = chosen;
-            reg_busy[chosen as usize] = true;
+            reg_busy[chosen as usize] += 1;
             active.push(ii);
         } else {
-            // 3. Loop-depth-stratified spill-cost density heuristic:
+            // 3. Loop-depth-stratified total spill-cost heuristic:
             //    Never evict a deeper-loop interval for a shallower-loop one; within the
-            //    same maximum loop depth, compare `weight / remaining_len` using exact
-            //    64-bit cross-multiplication and break ties by farthest end.
+            //    same maximum loop depth, never evict a higher-cost interval for a lower-cost
+            //    one (avoiding evicting hot long-lived parameters for short 2-use temps), and
+            //    break equal-cost ties by farthest end (Belady).
             var victim_pos: i64 = -1;
             var best_depth: u32 = cur.max_depth;
-            var best_len: u64 = if (cur.end >= cur.start) (cur.end - cur.start + 1) as u64 else 1;
             var best_w: u64 = if (cur.vreg <= f.num_params) (cur.weight as u64) * 2 else cur.weight as u64;
             var farthest_end = cur.end;
             for (ak, ai in active) {
                 let pr = preg[intervals[ai].vreg as usize];
-                // If `cur` crosses a call, we can only steal a callee-saved register.
+                if (reg_busy[pr as usize] != 1) { continue; }
+                if ((pr == 1 || pr == 2) && (cur.vreg as usize) < crosses_rdx_rcx.len() && crosses_rdx_rcx[cur.vreg as usize]) { continue; }
                 var eligible = true;
-                if (cur.crosses_call) {
-                    eligible = false;
-                    for (cs in callee_saved) {
-                        if (cs == pr) { eligible = true; break; }
-                    }
+                var is_cs_reg = false;
+                for (cs in callee_saved) {
+                    if (cs == pr) { is_cs_reg = true; break; }
+                }
+                if (cur.crosses_call && !is_cs_reg) {
+                    eligible = allow_caller_save;
                 }
                 if (eligible) {
                     let ad = intervals[ai].max_depth;
                     let ae = intervals[ai].end;
-                    let rem_len: u64 = if (ae >= cur.start) (ae - cur.start + 1) as u64 else 1;
-                    let aw: u64 = if (intervals[ai].vreg <= f.num_params) (intervals[ai].weight as u64) * 2 else intervals[ai].weight as u64;
+                    let raw_aw: u64 = if (intervals[ai].vreg <= f.num_params) (intervals[ai].weight as u64) * 2 else intervals[ai].weight as u64;
+                    let aw: u64 = if (enable_caller_save && !is_cs_reg && intervals[ai].crosses_call && raw_aw > (call_cross_weight[intervals[ai].vreg as usize] as u64))
+                        raw_aw - (call_cross_weight[intervals[ai].vreg as usize] as u64)
+                        else raw_aw;
+                    let cur_w_eff: u64 = if (cur.crosses_call && !is_cs_reg) (cur.weight - call_cross_weight[cur.vreg as usize]) as u64 else best_w;
                     var better_victim = false;
                     if (ad < best_depth) {
                         better_victim = true;
                     } else if (ad == best_depth) {
-                        let lhs = aw * best_len;
-                        let rhs = best_w * rem_len;
-                        if (lhs < rhs || (lhs == rhs && ae > farthest_end)) {
+                        if (aw < cur_w_eff || (aw == cur_w_eff && ae > farthest_end)) {
                             better_victim = true;
                         }
                     }
                     if (better_victim) {
                         best_depth = ad;
                         best_w = aw;
-                        best_len = rem_len;
                         farthest_end = ae;
                         victim_pos = ak as i64;
                     }
@@ -1419,6 +1648,15 @@ fn allocate_regs_with_fp(
     var slot_end = List[usize].new();
     for (cur in intervals) {
         if (preg[cur.vreg as usize] != REG_SPILLED || freg[cur.vreg as usize] != REG_SPILLED) { continue; }
+        let vi = cur.vreg as usize;
+        if (saved_remat_const[vi] != null) {
+            remat_const[vi] = saved_remat_const[vi];
+            continue;
+        }
+        if (saved_remat_slot[vi] != null) {
+            remat_slot[vi] = saved_remat_slot[vi];
+            continue;
+        }
         var found: i64 = -1;
         for (si in 0..slot_end.len()) {
             if (slot_end[si] < cur.start) {
@@ -1435,6 +1673,33 @@ fn allocate_regs_with_fp(
         }
     }
 
+    var call_save_bi = List[u32].new();
+    var call_save_ii = List[u32].new();
+    var call_save_mask = List[u16].new();
+    var used_caller_saved_mask: u16 = 0;
+    if (enable_caller_save && csite_bi.len() > 0) {
+        var caller_mask: u16 = 0;
+        for (r in caller_saved) { if (r < 16) { caller_mask |= (1 as u16) << r; } }
+        for (ci in 0..csite_bi.len()) {
+            var m: u16 = 0;
+            var k = csite_off[ci] as usize;
+            let ke = csite_off[ci + 1] as usize;
+            while (k < ke) {
+                let pr = preg[csite_live[k] as usize];
+                if (pr != REG_SPILLED && pr < 16 && (caller_mask & ((1 as u16) << pr)) != 0) {
+                    m |= (1 as u16) << pr;
+                }
+                k += 1;
+            }
+            if (m != 0) {
+                call_save_bi.push(csite_bi[ci]);
+                call_save_ii.push(csite_ii[ci]);
+                call_save_mask.push(m);
+                used_caller_saved_mask |= m;
+            }
+        }
+    }
+
     return RegAllocResult{
         xmm_spans = move xmm_spans, block_first = move blk_start,
         freg = move freg,
@@ -1443,8 +1708,14 @@ fn allocate_regs_with_fp(
         remat_const = move remat_const,
         remat_slot = move remat_slot,
         remat_slot_off = move remat_slot_off,
+        remat_lit = move remat_lit,
+        remat_sym = move remat_sym,
         num_spill_slots = slot_end.len() as u32,
         used_callee_saved = move used_cs,
         resident_vregs = move resident,
+        call_save_bi = move call_save_bi,
+        call_save_ii = move call_save_ii,
+        call_save_mask = move call_save_mask,
+        used_caller_saved_mask = used_caller_saved_mask,
     };
 }
