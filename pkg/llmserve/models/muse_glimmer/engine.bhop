@@ -145,11 +145,28 @@ pub struct MuseGlimmerEngine {
     stage0: MgGpuStage;
     stage1: ?MgGpuStage;
     dflash2: ?MgDFlash2Model;
+    vision: ?MgVisionModel;
     gqa_shift: usize;
 }
 
 pub fn MuseGlimmerEngine.has_dflash2(self) bool {
     return self.dflash2 != null;
+}
+
+pub fn MuseGlimmerEngine.has_vision(self) bool {
+    return self.vision != null;
+}
+
+pub fn MuseGlimmerEngine.encode_image_rgb(
+    self,
+    rgb: []u8,
+    width: usize,
+    height: usize
+) MgEncodedImage ! cm.InklingError {
+    if let (vis = self.vision) {
+        return vis.encode_rgb(self.stage0, rgb, width, height);
+    }
+    fail .InvalidModel;
 }
 
 fn upload_raw_buf(session: gpu.Session, store: cm.WeightStore, w: cm.WeightRef) gpu.StaticBuffer ! cm.InklingError {
@@ -178,6 +195,17 @@ pub fn MuseGlimmerEngine.open_with_draft(
     gpu1: u32,
     split_layer: usize,
     draft_path: str
+) MuseGlimmerEngine ! cm.InklingError {
+    return MuseGlimmerEngine.open_full(m, gpu0, gpu1, split_layer, draft_path, "");
+}
+
+pub fn MuseGlimmerEngine.open_full(
+    m: MuseGlimmerModel,
+    gpu0: u32,
+    gpu1: u32,
+    split_layer: usize,
+    draft_path: str,
+    mmproj_path: str
 ) MuseGlimmerEngine ! cm.InklingError {
     let n_layer = m.cfg.n_layer;
     let two_gpu = split_layer > 0 && split_layer < n_layer && gpu0 != gpu1;
@@ -242,10 +270,16 @@ pub fn MuseGlimmerEngine.open_with_draft(
         }
     }
 
+    var vision: ?MgVisionModel = null;
+    if (mmproj_path.byte_len() > 0) {
+        vision = try MgVisionModel.open(mmproj_path, stage0);
+    }
+
     return MuseGlimmerEngine{
         stage0 = move stage0,
         stage1 = move stage1,
         dflash2 = move dflash2,
+        vision = move vision,
         gqa_shift = gqa_shift_for(m.cfg.n_heads, m.cfg.n_heads_kv),
     };
 }
@@ -407,8 +441,8 @@ fn run_mg_stage(
     logits_out: []mut f32,
     argmax_out: []mut u32
 ) void ! cm.InklingError {
-    let n = toks.len();
     let d = m.cfg.d_model;
+    let n = if (toks.len() > 0) toks.len() else (mid_in.len() / d);
     let d_ff = m.cfg.d_ff;
     let nh = m.cfg.n_heads;
     let nkv = m.cfg.n_heads_kv;
@@ -420,12 +454,24 @@ fn run_mg_stage(
     var b = gpu.Batch.new();
 
     if (stage.has_embed) {
-        if let (te = stage.tok_embd) {
-            let te_t = te.slice(0, m.tok_embd.byte_len) catch (e) { fail .Ptx(e); };
-            cm.record_wg(mut b, "mg_embed_q4_k_norm", [3]gpu.Transfer{
-                move te_t, gpu.input[u32](toks), MG_W_X.buf(n * d)
+        if (toks.len() > 0) {
+            if let (te = stage.tok_embd) {
+                let te_t = te.slice(0, m.tok_embd.byte_len) catch (e) { fail .Ptx(e); };
+                cm.record_wg(mut b, "mg_embed_q4_k_norm", [3]gpu.Transfer{
+                    move te_t, gpu.input[u32](toks), MG_W_X.buf(n * d)
+                } [..], [1]usize{ d } [..], [1]f32{ m.cfg.rms_eps } [..],
+                cm.dims(n, 1, 1), cm.dims(128, 1, 1));
+            }
+        } else {
+            // Pre-computed embeddings (e.g. projected vision tokens) + unweighted RMSNorm before layer 0.
+            let copy_n = n * d;
+            cm.record(mut b, "inkling_copy", [2]gpu.Transfer{
+                gpu.input[f32](mid_in[0..copy_n]), MG_W_X.buf(copy_n)
+            } [..], [2]usize{ d, d } [..], [0]f32{} [..], cm.dims(d, n, 1));
+            cm.record_wg(mut b, "mg_vis_rms_norm_inplace", [1]gpu.Transfer{
+                MG_W_X.buf(copy_n)
             } [..], [1]usize{ d } [..], [1]f32{ m.cfg.rms_eps } [..],
-            cm.dims(n, 1, 1), cm.dims(128, 1, 1));
+            cm.dims(n, 1, 1), cm.dims(256, 1, 1));
         }
     } else {
         // Stage 1 receives residual stream from Stage 0 via host staging buffer.
@@ -743,6 +789,62 @@ pub fn MuseGlimmerEngine.forward_batch(
                 }
             }
         }
+    }
+}
+
+/// Prefills pre-computed float embeddings `[n_tok, d_model]` (e.g. projected image tokens)
+/// in chunks of up to `chunk_size` (clamped to 512), applying Muse Glimmer's embedding RMSNorm.
+pub fn MuseGlimmerEngine.prefill_embeds(
+    self,
+    m: MuseGlimmerModel,
+    st: mut MuseGlimmerState,
+    embeds: []f32,
+    n_tok: usize,
+    chunk_size: usize,
+    want_logits: bool,
+    out_logits: []mut f32
+) void ! cm.InklingError {
+    if (n_tok == 0) { return; }
+    if (st.pos + n_tok > st.max_ctx) { fail .ContextFull; }
+    let d = m.cfg.d_model;
+    let csz = if (chunk_size == 0 || chunk_size > 512) 512 else chunk_size;
+    var swa_keep: usize = 0;
+    if let (df = self.dflash2) { swa_keep = df.cfg.sliding_window; }
+    let empty_toks = [0]u32{};
+    var off: usize = 0;
+    while (off < n_tok) {
+        let end = if (off + csz < n_tok) off + csz else n_tok;
+        let cn = end - off;
+        let is_last = end == n_tok;
+        let need_tap = swa_keep > 0 && (n_tok - off <= swa_keep + csz);
+        let pos0 = st.pos;
+        var dummy_am = [1]u32{ 0 };
+        if let (s1 = self.stage1) {
+            if let (sst1 = st.st1) {
+                var empty_am = [1]u32{ 0 };
+                try run_mg_stage(self.stage0, st.st0, m, self.gqa_shift, empty_toks[..], pos0, false, false, false, false, null, null, embeds[(off * d)..(end * d)], mut st.mid_buf[..], mut out_logits, mut empty_am[..]);
+                var empty_out = [1]f32{ 0.0 };
+                try run_mg_stage(s1, sst1, m, self.gqa_shift, empty_toks[..], pos0, want_logits && is_last, false, false, need_tap, self.dflash2, st.dflash2, st.mid_buf[0..(cn * d)], mut empty_out[..], mut out_logits, mut dummy_am[..]);
+            } else {
+                fail .InvalidModel;
+            }
+        } else {
+            var empty_out = [1]f32{ 0.0 };
+            try run_mg_stage(self.stage0, st.st0, m, self.gqa_shift, empty_toks[..], pos0, want_logits && is_last, false, false, need_tap, self.dflash2, st.dflash2, embeds[(off * d)..(end * d)], mut empty_out[..], mut out_logits, mut dummy_am[..]);
+        }
+        st.pos += cn;
+        if (need_tap) {
+            if let (df = self.dflash2) {
+                if let (dst = mut st.dflash2) {
+                    if let (s1 = self.stage1) {
+                        try df.inject_taps(s1, mut dst, cn, pos0);
+                    } else {
+                        try df.inject_taps(self.stage0, mut dst, cn, pos0);
+                    }
+                }
+            }
+        }
+        off = end;
     }
 }
 
