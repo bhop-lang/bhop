@@ -2777,6 +2777,7 @@ fn SpvCtx.emit_inline_call(mut self, kir: KirModule, checked: CheckedProgram, pr
     let hb_min_sg: u64 = if (self.need_coop_mat) 32 else 8;
     let hb_max_lane: u64 = if (self.need_coop_mat) 31 else 63;
     let (hb_lmax, hb_lexact, hb_lhas) = spv_compute_bounds_with_params(kir.types, kir.bodies[hb_idx], hb_min_sg, hb_max_lane, arg_pmax[..]);
+    let helper_uses = spv_tile_uses(kir.types, kir.bodies[hb_idx]) ?? return false;
     let saved_lvars = replace(mut self.local_vars, List[u32].with_capacity(hb_nloc));
     let saved_lssa = replace(mut self.local_ssa, List[u32].with_capacity(hb_nloc));
     let saved_lmax = replace(mut self.local_max, move hb_lmax);
@@ -2787,7 +2788,7 @@ fn SpvCtx.emit_inline_call(mut self, kir: KirModule, checked: CheckedProgram, pr
     let saved_larr_ty = replace(mut self.local_arr_ty, List[u32].with_capacity(hb_nloc));
     let saved_lptr = replace(mut self.local_arr_elem_ptr, List[u32].with_capacity(hb_nloc));
     let saved_ltile = replace(mut self.local_tile_ty, List[u32].with_capacity(hb_nloc));
-    let saved_ltuse = replace(mut self.local_tile_use, List[u32].with_capacity(hb_nloc));
+    let saved_ltuse = replace(mut self.local_tile_use, move helper_uses);
     let saved_lslice = replace(mut self.local_slice_idx, List[i32].with_capacity(hb_nloc));
     let saved_lwga = replace(mut self.local_wg_alias, List[u32].with_capacity(hb_nloc));
     let saved_lwgae = replace(mut self.local_wg_alias_elem, List[TypeId].with_capacity(hb_nloc));
@@ -2814,7 +2815,6 @@ fn SpvCtx.emit_inline_call(mut self, kir: KirModule, checked: CheckedProgram, pr
         self.local_arr_ty.push(0);
         self.local_arr_elem_ptr.push(0);
         self.local_tile_ty.push(0);
-        self.local_tile_use.push(2);
         self.local_slice_idx.push(-1);
         self.local_wg_alias.push(0);
         self.local_wg_alias_elem.push(TY_VOID);
@@ -3357,6 +3357,84 @@ pub fn emit_spirv_kernel(job: KernelJob, kir: KirModule, checked: CheckedProgram
     return try emit_spirv_body(kir, checked, prog, kir.bodies[fi]);
 }
 
+const SPV_TILE_UNKNOWN: u32 = 3;
+
+// The matrix Use is part of the SPIR-V type. Infer it before allocating
+// locals, including temporaries copied to/from external calls. A conflict
+// must not oscillate indefinitely while propagating roles along copies.
+fn spv_tile_uses(types: TypeStore, b: KirBody) ?List[u32] {
+    var roles = List[u32].with_capacity(b.locals.len());
+    var has_tiles = false;
+    for (l in b.locals) {
+        roles.push(SPV_TILE_UNKNOWN);
+        if (types.items[l.ty as usize].kind == .Tile) { has_tiles = true; }
+    }
+    if (!has_tiles) { return move roles; }
+    for (blk in b.blocks) {
+        for (st in blk.stmts) {
+            if let (.Assign(a) = st.kind) {
+                if let (.GpuOp(go) = a.rvalue) {
+                    if (go.op != .TileMma || go.args_len != 3) { continue; }
+                    for (i in 0..2 as u32) {
+                        let op = b.call_args[(go.args_start + i) as usize];
+                        let pl = match (op) { .Copy(cp) => cp.place, .Move(mv) => mv.place, _ => return null };
+                        if (!spv_set_tile_use(mut roles, pl, i)) { return null; }
+                    }
+                }
+            }
+        }
+        if let (.Call(cl) = blk.term) {
+            if (cl.device_sym == SYM_NONE) { continue; }
+            var narrow: usize = 0;
+            for (i in 0..cl.args_len) {
+                let op = b.call_args[(cl.args_start + i) as usize];
+                let t = op.value_type();
+                if (types.items[t as usize].kind != .Tile) { continue; }
+                let role = kernel_extern_tile_use(types, t, narrow);
+                if (role != KERNEL_TILE_ACC) { narrow += 1; }
+                let pl = match (op) { .Copy(cp) => cp.place, .Move(mv) => mv.place, _ => return null };
+                if (!spv_set_tile_use(mut roles, pl, role)) { return null; }
+            }
+            if (types.items[cl.dst.ty as usize].kind == .Tile &&
+                !spv_set_tile_use(mut roles, cl.dst, kernel_extern_tile_use(types, cl.dst.ty, 0))) { return null; }
+        }
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (blk in b.blocks) {
+            for (st in blk.stmts) {
+                if let (.Assign(a) = st.kind) {
+                    if (types.items[a.dst.ty as usize].kind != .Tile) { continue; }
+                    if let (.Use(u) = a.rvalue) {
+                        let src = match (u.op) { .Copy(cp) => cp.place, .Move(mv) => mv.place, _ => continue };
+                        if (src.base_kind != .Local || a.dst.base_kind != .Local) { continue; }
+                        let s = roles[src.base as usize];
+                        let d = roles[a.dst.base as usize];
+                        if (s == d) { continue; }
+                        if (s == SPV_TILE_UNKNOWN) { roles[src.base as usize] = d; }
+                        else if (d == SPV_TILE_UNKNOWN) { roles[a.dst.base as usize] = s; }
+                        else { return null; }
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    for (i in 0..roles.len()) {
+        if (roles[i] == SPV_TILE_UNKNOWN) { roles[i] = KERNEL_TILE_ACC; }
+    }
+    return move roles;
+}
+
+fn spv_set_tile_use(roles: mut List[u32], pl: KirPlace, role: u32) bool {
+    if (pl.base_kind != .Local || pl.nproj != 0 || (pl.base as usize) >= roles.len()) { return false; }
+    let prev = roles[pl.base as usize];
+    if (prev != SPV_TILE_UNKNOWN && prev != role) { return false; }
+    roles[pl.base as usize] = role;
+    return true;
+}
+
 fn emit_spirv_body(kir: KirModule, checked: CheckedProgram, prog: Program, b: KirBody) KernelPayload ! KernelFailure {
     if (kir.types.underlying(b.ret_ty) != TY_VOID) {
         fail .Unsupported("vulkan kernel entry must return void");
@@ -3517,10 +3595,7 @@ fn emit_spirv_body(kir: KirModule, checked: CheckedProgram, prog: Program, b: Ki
         }
     }
 
-    // Pre-pass: infer SPV_KHR_cooperative_matrix Use (0=MatrixA, 1=MatrixB, 2=MatrixAccumulator)
-    // for every Tile local from TileMma operand positions & copy chains.
-    var tile_use = List[u32].with_capacity(b.locals.len());
-    for (_ in 0..b.locals.len()) { tile_use.push(2); } // default Accumulator
+    let tile_use = spv_tile_uses(kir.types, b) ?? fail .Unsupported("conflicting Vulkan matrix A/B roles; use separate loads");
     var need_coop_rc_map = false;
     var need_coop_i8_mask = false;
     if (need_coop_mat) {
@@ -3542,39 +3617,6 @@ fn emit_spirv_body(kir: KirModule, checked: CheckedProgram, prog: Program, b: Ki
                                 let dtt = kir.types.items[kir.types.underlying(b.locals[a.dst.base as usize].ty) as usize];
                                 if (dtt.kind == .Tile && kir.types.underlying(dtt.a) == TY_I8 && dtt.b == 16 && dtt.n == 16) {
                                     need_coop_i8_mask = true;
-                                }
-                            }
-                        }
-                    }
-                    if let (.GpuOp(go) = a.rvalue) {
-                        if (go.op == .TileMma && go.args_len == 3) {
-                            let oa = b.call_args[go.args_start as usize];
-                            let ob = b.call_args[(go.args_start as usize) + 1];
-                            let pa = match (oa) { .Copy(cp) => cp.place.base, .Move(mv) => mv.place.base, _ => 0xFFFFFFFF };
-                            let pb = match (ob) { .Copy(cp) => cp.place.base, .Move(mv) => mv.place.base, _ => 0xFFFFFFFF };
-                            if ((pa as usize) < tile_use.len()) { tile_use[pa as usize] = 0; }
-                            if ((pb as usize) < tile_use.len()) { tile_use[pb as usize] = 1; }
-                        }
-                    }
-                }
-            }
-        }
-        // Propagate Use backwards through simple tile copies (`dst = Use(src)`).
-        var prop = true;
-        while (prop) {
-            prop = false;
-            for (blk in b.blocks) {
-                for (st in blk.stmts) {
-                    if let (.Assign(a) = st.kind) {
-                        if (a.dst.base_kind == .Local && a.dst.nproj == 0 && (a.dst.base as usize) < tile_use.len()) {
-                            let du = tile_use[a.dst.base as usize];
-                            if (du != 2) {
-                                if let (.Use(u) = a.rvalue) {
-                                    let sb = match (u.op) { .Copy(cp) => cp.place.base, .Move(mv) => mv.place.base, _ => 0xFFFFFFFF };
-                                    if ((sb as usize) < tile_use.len() && tile_use[sb as usize] != du) {
-                                        tile_use[sb as usize] = du;
-                                        prop = true;
-                                    }
                                 }
                             }
                         }

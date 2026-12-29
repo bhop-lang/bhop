@@ -531,13 +531,25 @@ a pointer in the actual `device` or `threadgroup` address space and a
 
 **Vulkan.** Provide exactly one `<name>.spvasm` or `<name>.spv` SPIR-V 1.3
 library, using `OpCapability Linkage` and `LinkageAttributes "<name>" Export`.
-Match signedness and memory model (`Logical GLSL450`). Storage slices expand
-to the descriptor block pointer, `u32` base element and `u64` count. Shared
-slices and external tiles are not supported on this path.
-See the [Q4 provider](../tests/driver/extern-packed/unpack_q4.spvasm).
+Match signedness and the entry's memory model (`Logical GLSL450` normally,
+`Logical Vulkan` for cooperative matrices). Storage slices expand to the
+descriptor block pointer, `u32` base element and `u64` count. Shared slices
+are not supported. See the [Q4 provider](../tests/driver/extern-packed/unpack_q4.spvasm).
+
+Pass tiles **by value** as `OpTypeCooperativeMatrixKHR` with subgroup scope,
+using the same shapes and A/B/accumulator roles as above, not flattened PTX
+registers. Use `u32` constants for scope, dimensions and Use (0/1/2).
+As with native Vulkan MMA, logical 16×16 INT8 operands use zero-padded
+16×32 A and 32×16 B matrices. Providers returning these operands must
+preserve the zero padding. The device must support the physical matrix
+combination. Changing Use may require staging; see the single-subgroup
+[FP16 conversion](../tests/driver/extern-mma/pack_query.spvasm) and the
+[INT8 multiply](../tests/driver/extern-mma/imma.spvasm).
+
 Build tools are `spirv-as` for text, `spirv-link`, and `spirv-val` for the
-final Vulkan 1.1 shader. Slice calls and `@inline(always)` additionally use
-`spirv-opt` before validation; forced inlining rejects residual calls.
+final Vulkan 1.1 shader. Matrix imports additionally use `spirv-opt` to
+unify matrix type constants before symbol resolution. Slice calls and
+`@inline(always)` use it for inlining; forced inlining rejects residual calls.
 
 CPU execution uses a matching host C ABI symbol (13.4), for example from
 `src host.c` in the package manifest. Calling the extern directly outside

@@ -1038,6 +1038,37 @@ def case_extern_packed(compiler, tmp):
             raise Failure("missing Metal element counts")
 
 
+def case_extern_mma_vulkan(compiler, tmp):
+    if not all(shutil.which(t) for t in ("spirv-as", "spirv-link", "spirv-opt", "spirv-val")):
+        raise Skip("SPIRV-Tools not installed")
+    src = os.path.join(tmp, "inference")
+    shutil.copytree(os.path.join(ROOT, "tests", "driver", "extern-mma"), src)
+    manifest = os.path.join(src, "bhop.manifest")
+    with open(manifest, encoding="utf-8") as f:
+        text = f.read().replace("kernel ptx", "kernel vulkan")
+    with open(manifest, "w", encoding="utf-8") as f:
+        f.write(text)
+    # Exercise binary and text libraries together in the projection kernel.
+    asm = os.path.join(src, "dequant.spvasm")
+    status, _, err = tool_output(["spirv-as", "--target-env", "spv1.3", asm, "-o", os.path.join(src, "dequant.spv")], tmp)
+    if status:
+        raise Failure(err)
+    os.remove(asm)
+    exe = build(compiler, tmp, src, "vk-mma", ["--opt=3"])
+    status, _, err = tool_output([exe], tmp)
+    if status:
+        raise Failure(f"Vulkan inference fragment check failed: {err}")
+    # A and B have identical element type and dimensions but distinct Use.
+    asm = os.path.join(src, "qk.spvasm")
+    with open(asm, encoding="utf-8") as f:
+        text = f.read().replace("%n %n %b", "%n %n %a")
+    with open(asm, "w", encoding="utf-8") as f:
+        f.write(text)
+    status, _, err = tool_output(compiler + ["build", src, "-o", "wrong-role"], tmp)
+    if not status or "spirv-link" not in err or "qk" not in err:
+        raise Failure(f"expected qk matrix role mismatch at link: {err}")
+
+
 def case_extern_mma(compiler, tmp):
     src = os.path.join(ROOT, "tests", "driver", "extern-mma")
     exe = build(compiler, tmp, src, "mma", ["--opt=3"])
@@ -4881,6 +4912,7 @@ CASES = [
     *((f"kernel-broadcast-{t}", kernel_oracle(t, "broadcast")) for t in ("c", "native", "metal", "ptx")),
     *((f"kernel-oracle-{t}", kernel_oracle(t)) for t in ("c", "native", "metal", "ptx")),
     ("extern-packed", case_extern_packed),
+    ("extern-mma-vulkan", case_extern_mma_vulkan),
     ("extern-mma", case_extern_mma),
     ("extern-fragment", case_extern_fragment),
     ("extern-kernel-cpu", case_extern_kernel_cpu),
