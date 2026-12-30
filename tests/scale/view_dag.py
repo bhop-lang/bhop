@@ -25,7 +25,7 @@ def generate(n):
         f"fn idv(x: {t}) {t} {{ return x; }}",
         f"fn setv(o: mut @carries(x) {t}, x: {t}) @carries(x) {t} {{ o = x; return x; }}",
         f"fn call(g: fn({t}) {t}, x: {t}) @carries(g, x) {t} {{ return g(x); }}",
-        f"fn use(x: {t}, y: {t}) usize {{",
+        f"fn use(x: {t}, y: {t}) i64 {{",
         "    var a = x;",
         "    let b = setv(mut a, y);",
         "    let c = call(idv, b);",

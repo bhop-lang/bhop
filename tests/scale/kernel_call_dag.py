@@ -28,7 +28,7 @@ def generate(n):
             a = f"k{layer + 1}_{j}"
             b = f"k{layer + 1}_{(j + 1) % WIDTH}"
             out.append(f"kernel fn k{layer}_{j}(x: f32) f32 {{ return {a}(x) + {b}(x * 0.5); }}")
-    out += ["", "kernel fn run(xs: []f32, ys: []mut f32, n: usize) {",
+    out += ["", "kernel fn run(xs: []f32, ys: []mut f32, n: i64) {",
             "    for (i in 0..n) {"]
     for j in range(WIDTH):
         out.append(f"        ys[i] = ys[i] + k0_{j}(xs[i]);")

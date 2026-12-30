@@ -26,7 +26,7 @@ def generate(n):
         "",
         "struct H { items: List[R]; n: i64; }",
         "",
-        "fn work() usize {",
+        "fn work() i64 {",
         "\n".join(s),
         "}",
         "",
