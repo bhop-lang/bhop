@@ -22,7 +22,7 @@ Scripts are compiled through the real `pkg/compiler` frontend (`parse` -> `Sandb
 ## String offsets
 
 `s.len()` and `s.slice(start, end)` count Unicode scalars, not grapheme clusters.
-For byte parsers, use `s.byte_len()`, `s.bytes()[i]` and `s.slice_bytes(start, end)`.
+For byte parsers, use `s.byte_len()`, `s.byte_at(i)` / `s.as_bytes()[i]` and `s.slice_bytes(start, end)`.
 Both slices are half-open. Invalid ranges and byte endpoints inside a scalar
 trap with `IndexOutOfBounds`. Memory limits still count bytes.
 

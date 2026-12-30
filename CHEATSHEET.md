@@ -91,7 +91,7 @@ fn parse_header(line: str) ?(str, str) {
   `s.slice_bytes(i, j)` panics (`not-char-boundary`) if `i` or `j` splits a multi-byte UTF-8 sequence — only pass known char boundaries (e.g. from `find_bytes`).
 - **Search and split**: `cut`, `split`, `lines`, `fields`, `trim`, `starts_with`, `ends_with`, `contains`, `replace`
   all preserve UTF-8 boundaries (`bhopc info str`).
-- **Build strings**: there is no `+` on `str`. Use `StringBuilder` (`push`, `push_char`, `push_utf8`, `finish`)
+- **Build strings**: there is no `+` on `str`. Use `StringBuilder` (`push_str`, `push_byte`, `push_char`, `push_utf8`, `to_str`)
   for loops/assembly (`bhopc info StringBuilder`), or `fmt.str("{}-{}", a, b)` for one-shot formatting.
 - **Validate raw bytes**: `str.from_utf8(b)` / `str.from_utf8_owned(move list)` return `str ! Utf8Error`.
 

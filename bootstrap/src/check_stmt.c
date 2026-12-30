@@ -1431,7 +1431,7 @@ static void check_for(Checker *k, NodeId s)
                           && align_of(c, elem) > 1 && expr_place_align(k, n->a) < align_of(c, elem);
         } else if (type_kind(c, t) == TY_STR) {
             /* Not a sequence and not an iterator (6.5). */
-            kerr(k, n->a, "not-iterable", "`str` cannot be iterated: use `.chars()` or `.bytes()`");
+            kerr(k, n->a, "not-iterable", "`str` cannot be iterated: use `.chars()` or `.as_bytes()`");
             err = true;
         } else if (sc.loop == SL_RANGE) {
             /* Any expression of range type, or of a distinct type over

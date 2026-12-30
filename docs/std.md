@@ -301,7 +301,8 @@ are sliced read-only as those of a `List[u8]` are, `sb[..]` (spec 3.6).
 | Method | Result |
 |---|---|
 | `StringBuilder.new() StringBuilder` | an empty builder, which is also its zero value (spec 4.1) |
-| `push(mut self, s: str)` | copies `s` into the builder |
+| `push_str(mut self, s: str)` | copies `s` into the builder |
+| `push_byte(mut self, b: u8)` | appends an ASCII byte (`b < 0x80`); panics on non-ASCII bytes |
 | `push_parts(mut self, first: str, middle: str, last: str)` | appends the three strings in order, reserving space for them together |
 | `push_byte_range(mut self, s: str, start: usize, end: usize)` | copies the byte range `[start, end)` of `s`, without creating a string handle |
 | `push_ascii(mut self, b: []u8)` | checks that every byte is ASCII, then copies the bytes |
@@ -311,10 +312,10 @@ are sliced read-only as those of a `List[u8]` are, `sb[..]` (spec 3.6).
 | `push_char(mut self, c: char)` | appends `c`, encoded as UTF-8 |
 | `print(mut self, fmt: str, args: ..dyn Format)` | appends the formatted text (5) |
 | `len(self) usize` | the length in bytes, as `str.byte_len()` |
-| `finish(move self) str` | consumes and adopts the backing bytes without copying or UTF-8 revalidation; nonempty output allocates a shared owner |
+| `to_str(move self) str` | consumes and adopts the backing bytes without copying or UTF-8 revalidation; nonempty output allocates a shared owner |
 | `into_bytes(move self) List[u8]` | transfers the backing byte list without a copy |
 
-`push`, `push_parts`, `push_byte_range`, `push_ascii`, `push_char` and `print` return nothing.
+`push_str`, `push_byte`, `push_parts`, `push_byte_range`, `push_ascii`, `push_char` and `print` return nothing.
 A builder that cannot grow panics, as any allocation does (spec 5.10).
 `sb.push_byte_range(s, start, end)` is the bulk form of `sb.push_str(s.slice_bytes(start, end))`:
 it copies the range directly without creating an intermediate `str`.
@@ -501,7 +502,8 @@ lookup, and moved in only by `insert` and `upsert`:
 | `Map[K, V].with_hasher(h: Hasher) Map[K, V]` | an empty map that hashes with `h` |
 | `len(self) usize` | the number of entries |
 | `hasher(self) Hasher` | the hasher the map was made with |
-| `contains(self, key: K) bool` | whether `key` has an entry |
+| `contains_key(self, key: K) bool` | whether `key` has an entry |
+| `get(self, key: K) ?V` | returns a copy of the value of `key`, or `null`; requires a copyable `V` (plain, `str`, `shared`, or aggregates of them) — for owned `V` use `get_ref` or `with` |
 | `get_ref(self, key: K) ?&V`, `get_mut(mut self, key: K) ?&mut V` | returns a lexically scoped read or mutable reference to the value of `key`, or `null` |
 | `with(self, key: K, body: do(V))` | runs `body` once on the value of `key`, in place, if `key` has an entry |
 | `update(mut self, key: K, body: do(mut V))` | runs `body` once on the value of `key`, as a mutable place, if `key` has an entry |
@@ -1036,7 +1038,7 @@ conversion validates the complete buffer.
 | `StringWriter.with_builder(sb: move StringBuilder) StringWriter` | takes the builder's backing bytes as its initial prefix |
 | `into_bytes(move self) List[u8]` | transfers all bytes, including invalid UTF-8, without validation or a copy |
 | `into_builder(move self) StringBuilder ! Utf8Error` | validates all bytes and returns a valid text builder |
-| `finish(move self) str ! Utf8Error` | validates all bytes and returns valid UTF-8 text |
+| `to_str(move self) str ! Utf8Error` | validates all bytes and returns valid UTF-8 text |
 
 A failed text conversion consumes the writer, as a successful one does.
 Its `Utf8Error.valid_up_to` is relative to the complete byte buffer,
@@ -1738,6 +1740,11 @@ io.print("{} {}\n", out_v.status.code() ?? -1, out_v.stdout.len());   // 3 6
     inherited. A program that is not found fails with `NotFound`, and one
     that may not be executed with `PermissionDenied`, both with op
     `.Spawn`.
+  - `status(mut self) ExitStatus ! IoError` starts the child with inherited
+    streams (unless set), waits for it to finish, and returns its
+    `ExitStatus` (killing and reaping on cancellation). Piped `stdout` or
+    `stderr` fails with `InvalidInput` before launching; use `output()` or
+    `start()` when capturing pipes.
   - `output(mut self) Output ! IoError` starts the child, with standard
     input `Null` and standard output and error `Pipe` unless set, collects
     the output and waits for it: `pub struct Output { pub status:
@@ -2907,7 +2914,7 @@ fn examples(text: str, w: mut dyn io.Write, r: mut dyn io.Read, users: List[User
 | `json.encode_value(value: Value, o: Options) str ! EncodeError` | write a dynamic JSON document to a new string |
 | `json.write[T: Encode](w: mut dyn io.Write, v: T, o: Options) void ! EncodeError` | encode to a writer |
 | `json.Decoder` | a `Decoder` that owns its input: `Decoder.new(text: str) Decoder` (default options), `Decoder.with_options(text: str, o: Options) Decoder`, `Decoder.from_bytes(b: move List[u8], o: Options) Decoder ! Utf8Error` (checked consuming ingress); `finish(mut self) void ! DecodeError` fails on anything but whitespace after the value |
-| `json.Encoder` | an `Encoder` that owns its output: `Encoder.new(o: Options) Encoder`; `finish(move self) str ! EncodeError` gives one complete value |
+| `json.Encoder` | an `Encoder` that owns its output: `Encoder.new(o: Options) Encoder`; `to_str(move self) str ! EncodeError` gives one complete value |
 | `Decoder.int_seq(mut self) List[i64] ! DecodeError` | read a signed 64-bit integer array at the current value, with the same errors as decoding the sequence element by element |
 | `Encoder.int_seq(mut self, items: []i64) void ! EncodeError` | write a whole integer array with a direct loop in compact mode; same output and depth limit as `encoding.encode_seq` |
 | `json.Tokens` | pull parser: `peek_kind`, `next`, `skip`, `path`; no allocation per scalar token |
@@ -3113,7 +3120,7 @@ is private; custom format-independent codecs use `encoding.Decoder.error`.
 `json.Emitter.new(o: Options) Emitter` owns a string-output buffer. Its methods
 `none`, `bool(v: bool)`, `number(text: str)`, `string(v: str)`, `name(v: str)`,
 `begin_array`, `end_array`, `begin_object`, `end_object`, and `raw(text: str)`
-return `void ! EncodeError`. `finish(move self) str ! EncodeError` returns
+return `void ! EncodeError`. `to_str(move self) str ! EncodeError` returns
 exactly one complete value without a trailing newline. `name` precedes each
 object value; number and raw text are validated. Layout and escaping follow
 the rules above; `max_bytes` does not apply and depth is capped as above.
