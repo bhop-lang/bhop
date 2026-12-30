@@ -248,12 +248,10 @@ parallel_bind   = "mut" IDENT "in" expr ;
 
 asm_stmt        = "asm" IDENT? "(" STRING ( "," asm_clause )* ","? ")" ";" ;
 asm_clause      = "in" "(" asm_reg ")" expr
-                | "out" "(" asm_reg ")" asm_operand
                 | "const" expr
                 | IDENT "=" asm_named_rhs
                 | IDENT "(" asm_reg ")" asm_operand? ;
 asm_named_rhs   = "in" "(" asm_reg ")" expr
-                | "out" "(" asm_reg ")" asm_operand
                 | "const" expr
                 | IDENT "(" asm_reg ")" asm_operand ;
 asm_operand     = "mut" expr

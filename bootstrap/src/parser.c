@@ -1939,7 +1939,9 @@ static NodeId parse_stmt(Parser *P, NodeId *final)
             }
         }
         expect(P, T_LPAREN);
-        NodeId tmpl = parse_expr(P);
+        if (!at(P, T_STRING))
+            fail(P, "an asm template string");
+        NodeId tmpl = parse_primary(P);
         uint32_t am = mark(P);
         while (accept(P, T_COMMA)) {
             if (at(P, T_RPAREN))
@@ -2003,7 +2005,10 @@ static NodeId parse_stmt(Parser *P, NodeId *final)
                                 out_e = parse_expr(P);
                             }
                         }
-                    } else {
+                    } else if (dir == 0) {
+                        in_e = parse_expr(P);
+                    } else if (bname || (!at(P, T_COMMA) && !at(P, T_RPAREN))) {
+                        if (accept(P, T_MUT)) oflags |= NF_MUT;
                         in_e = parse_expr(P);
                     }
                 }
