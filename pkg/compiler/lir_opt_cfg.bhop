@@ -215,6 +215,138 @@ fn opt_fold_copy_latches(f: mut LirFunc) {
     }
 }
 
+// Resolve `v` to a `(slot_id, extra_off_vreg)` if it is `SlotAddr(s, 0)` or `Add(SlotAddr(s, 0), off)`
+// or `Add(Add(SlotAddr(s, 0), off0), off1)` using definitions in `arm_bi` / `bi` / entry.
+fn if_conv_find_def(f: LirFunc, bi: usize, arm_bi: usize, v: u32) ?LirInst {
+    for (ci in f.blocks[arm_bi].insts) {
+        if (ci.dst == v) { return ci; }
+    }
+    for (ci in f.blocks[bi].insts) {
+        if (ci.dst == v) { return ci; }
+    }
+    for (bk in f.blocks) {
+        for (ci in bk.insts) {
+            if (ci.dst == v && (ci.op == .SlotAddr || ci.op == .Add)) { return ci; }
+        }
+    }
+    return null;
+}
+
+fn if_conv_same_slot_addr(f: LirFunc, bi: usize, arm_bi: usize, a: u32, b: u32, depth: u32) bool {
+    if (a == VREG_NONE || b == VREG_NONE) { return false; }
+    if (a == b) {
+        // Still require `a` to be rooted at a local `SlotAddr` so speculative store is thread-local.
+        let da = if_conv_find_def(f, bi, arm_bi, a) ?? return false;
+        if (da.op == .SlotAddr) { return true; }
+        if (depth == 0) { return false; }
+        if (da.op == .Copy) { return if_conv_same_slot_addr(f, bi, arm_bi, da.a, da.a, depth - 1); }
+        if (da.op == .Add) {
+            return if_conv_same_slot_addr(f, bi, arm_bi, da.a, da.a, depth - 1) ||
+                   if_conv_same_slot_addr(f, bi, arm_bi, da.b, da.b, depth - 1);
+        }
+        return false;
+    }
+    if (depth == 0) { return false; }
+    let da = if_conv_find_def(f, bi, arm_bi, a) ?? return false;
+    let db = if_conv_find_def(f, bi, arm_bi, b) ?? return false;
+    if (da.op == .SlotAddr && db.op == .SlotAddr) {
+        return da.extra_a == db.extra_a && da.imm == db.imm;
+    }
+    if (da.op == .Copy) { return if_conv_same_slot_addr(f, bi, arm_bi, da.a, b, depth - 1); }
+    if (db.op == .Copy) { return if_conv_same_slot_addr(f, bi, arm_bi, a, db.a, depth - 1); }
+    if (da.op == .Add && db.op == .Add) {
+        if (da.b == db.b && if_conv_same_slot_addr(f, bi, arm_bi, da.a, db.a, depth - 1)) { return true; }
+        if (da.a == db.a && if_conv_same_slot_addr(f, bi, arm_bi, da.b, db.b, depth - 1)) { return true; }
+        if (da.a == db.b && if_conv_same_slot_addr(f, bi, arm_bi, da.b, db.a, depth - 1)) { return true; }
+        if (da.b == db.a && if_conv_same_slot_addr(f, bi, arm_bi, da.a, db.b, depth - 1)) { return true; }
+        // Handle equivalent scaled index expressions (e.g. `ShlImm(j, 2)` recomputed in `arm_bi`).
+        let d_ab = if_conv_find_def(f, bi, arm_bi, da.b);
+        let d_bb = if_conv_find_def(f, bi, arm_bi, db.b);
+        if (d_ab != null && d_bb != null && d_ab!.op == .ShlImm && d_bb!.op == .ShlImm &&
+            d_ab!.a == d_bb!.a && d_ab!.imm == d_bb!.imm &&
+            if_conv_same_slot_addr(f, bi, arm_bi, da.a, db.a, depth - 1)) { return true; }
+    }
+    return false;
+}
+
+// Case C: Convert `old = Load(slot_addr); if (c) { Store(slot_addr, val); }` on a local stack slot
+// into `Store(slot_addr, Select(c, val, old))`, eliminating unpredictable branches and enabling
+// downstream SIMD min/max vectorization (`enterprise` floyd-warshall / knapsack).
+fn if_conv_try_cond_store(f: mut LirFunc, bi: usize, arm_bi: usize, join_bi: usize, cond: LirCond, bc_a: u32, bc_b: u32, on_true: bool) bool {
+    let arm_n = f.blocks[arm_bi].insts.len();
+    if (arm_n == 0 || arm_n > 8) { return false; }
+    var st_i: i64 = -1;
+    for (ii in 0..arm_n) {
+        let ci = f.blocks[arm_bi].insts[ii];
+        if (ci.op == .Store) {
+            if (st_i >= 0 || ci.imm != 0) { return false; }
+            st_i = ii as i64;
+        } else if (!lir_inst_is_pure(ci)) {
+            return false;
+        }
+    }
+    if (st_i < 0) { return false; }
+    let st = f.blocks[arm_bi].insts[st_i as usize];
+    // Ensure no instruction in `arm_bi` defines a vreg read outside `arm_bi` (e.g. a loop-carried var).
+    var arm_defs = List[u32].new();
+    for (ci in f.blocks[arm_bi].insts) {
+        if (ci.dst != VREG_NONE) { arm_defs.push(ci.dst); }
+    }
+    var reads = List[u32].new();
+    for (ki, bk in f.blocks) {
+        if (ki == arm_bi) { continue; }
+        for (ci in bk.insts) {
+            ci.inputs(f.call_args[..], mut reads);
+            for (rv in reads) {
+                for (dv in arm_defs) { if (rv == dv) { return false; } }
+            }
+        }
+        bk.term.inputs(mut reads);
+        for (rv in reads) {
+            for (dv in arm_defs) { if (rv == dv) { return false; } }
+        }
+    }
+    // Find a matching `Load` in `bi` from the same local stack slot address with no intervening writes.
+    var ld_i: i64 = -1;
+    var kk = f.blocks[bi].insts.len();
+    while (kk > 0) {
+        kk -= 1;
+        let ci = f.blocks[bi].insts[kk];
+        if (ci.op == .Store || ci.op == .Memcpy || ci.op == .Memzero || lir_op_is_call(ci.op) || ci.op == .Assembly) {
+            break;
+        }
+        if (ci.op == .Load && ci.width == st.width && ci.imm == 0) {
+            if (if_conv_same_slot_addr(f, bi, arm_bi, ci.a, st.a, 4)) {
+                ld_i = kk as i64;
+                break;
+            }
+        }
+    }
+    if (ld_i < 0) { return false; }
+    let ld = f.blocks[bi].insts[ld_i as usize];
+
+    // Hoist pure value computation from `arm_bi`, then emit `Select` + `Store(ld.a, sel)`.
+    for (ii in 0..arm_n) {
+        if ((ii as i64) == st_i) { continue; }
+        f.blocks[bi].insts.push(f.blocks[arm_bi].insts[ii]);
+    }
+    let sel_v = f.num_vregs;
+    f.num_vregs += 1;
+    var sel = LirInst.make(.Select, sel_v, bc_a, bc_b, 0);
+    sel.cond = cond;
+    sel.extra_a = if (on_true) st.b else ld.dst;
+    sel.extra_b = if (on_true) ld.dst else st.b;
+    f.blocks[bi].insts.push(sel);
+    var nst = st;
+    nst.a = ld.a;
+    nst.b = sel_v;
+    f.blocks[bi].insts.push(nst);
+    f.blocks[bi].term = .Br{ target = join_bi as u32 };
+    f.blocks[arm_bi].insts.clear();
+    f.blocks[arm_bi].term = .Unreachable;
+    return true;
+}
+
 fn opt_if_convert(f: mut LirFunc) {
     if ((f.codegen_flags & CG_BRANCHES) != 0) { return; }
     var miss = f.select_miss;
@@ -293,6 +425,10 @@ fn opt_if_convert(f: mut LirFunc) {
                         preds[tb] = 0;
                         continue;
                     }
+                    if (if_conv_try_cond_store(mut f, bi, tb, eb, bc.cond, bc.a, bc.b, true)) {
+                        preds[tb] = 0;
+                        continue;
+                    }
                 }
             }
             if (eb != 0 && preds[eb] == 1) {
@@ -311,6 +447,10 @@ fn opt_if_convert(f: mut LirFunc) {
                         f.blocks[bi].term = .Br{ target = tb as u32 };
                         f.blocks[eb].insts.clear();
                         f.blocks[eb].term = .Unreachable;
+                        preds[eb] = 0;
+                        continue;
+                    }
+                    if (if_conv_try_cond_store(mut f, bi, eb, tb, bc.cond, bc.a, bc.b, false)) {
                         preds[eb] = 0;
                         continue;
                     }
