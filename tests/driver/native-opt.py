@@ -445,7 +445,7 @@ fn main() {
     with_spawn.write_text(base_body + """
 fn worker(x: u64) u64 { return x +% 1; }
 fn controller() u64 {
-    scope {
+    task_scope {
         let t = spawn worker(41);
         return t.join();
     }

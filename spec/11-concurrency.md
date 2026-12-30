@@ -86,7 +86,7 @@ ordinary task. Destructors tied to thread exit run when the OS thread exits.
 ## 11.2 Scopes and spawn
 
 ```c
-scope {
+task_scope {
     let a = spawn compress(chunk_a);
     let b = spawn compress(chunk_b);
     let h = spawn checksum(data);       // h: Task[u64]
@@ -212,7 +212,7 @@ the spawn and after the scope do not conflict.
 
 ```c
 fn checksums(chunks: List[List[u8]], out_v: mut List[u64]) {
-    scope {
+    task_scope {
         let a = spawn checksum(chunks[0]);
         let b = spawn checksum(chunks[1]);
         out_v.push(a.join());
@@ -242,7 +242,7 @@ A panic in any task terminates the process (see [9.10](09-errors.md#910-panics))
 
 ```c
 fn serve(listener: mut Listener) void ! IoError {
-    scope (s) {
+    task_scope (s) {
         while (true) {
             let conn = try listener.accept();
             spawn (s) handle(conn);           // handle(conn: move Conn)
@@ -297,7 +297,7 @@ spawn without `pinned` does not return an admission error: exhaustion of thread 
 ## 11.3 Cancellation and deadlines
 
 ```c
-scope (s, timeout = 5 * time.SECOND) {
+task_scope (s, timeout = 5 * time.SECOND) {
     let a = spawn fetch(url_a);
     let b = spawn fetch(url_b);
     ...
@@ -405,7 +405,7 @@ blocking operation could otherwise wait for forever:
 ```c
 fn close_session() void ! runtime.Cancelled {
     defer {
-        scope (timeout = 100 * time.MILLISECOND) {
+        task_scope (timeout = 100 * time.MILLISECOND) {
             _ = time.sleep(1 * time.SECOND);   // this domain bounds cleanup
         }
     }
@@ -643,7 +643,7 @@ Data that a task hands to another is owned data, moved:
 struct Document { title: str; blocks: List[Block]; links: Map[str, u32]; }
 
 let doc: Document = try parse(text);
-scope {
+task_scope {
     let h = spawn render(doc);         // doc is moved: constant time, no checks
     ...
 }

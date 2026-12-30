@@ -41,7 +41,7 @@ fn empty() {{}}
 
 fn joined() i64 {{
     let t0 = time.now();
-    scope {{
+    task_scope {{
         for (_ in 0..N) {{
             let h = spawn empty();
             h.join();
@@ -53,7 +53,7 @@ fn joined() i64 {{
 fn batch() i64 {{
     let t0 = time.now();
     for (_ in 0..N / 100) {{
-        scope {{
+        task_scope {{
             for (_ in 0..100) {{
                 spawn empty();
             }}
@@ -65,7 +65,7 @@ fn batch() i64 {{
 fn scoped() i64 {{
     let t0 = time.now();
     for (_ in 0..N) {{
-        scope {{
+        task_scope {{
             let h = spawn empty();
             h.join();
         }}
@@ -81,7 +81,7 @@ fn run(which: i64) i64 {{
 
 fn in_task(which: i64) i64 {{
     var t: i64 = 0;
-    scope {{
+    task_scope {{
         let h = spawn run(which);
         t = h.join();
     }}

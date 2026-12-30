@@ -104,7 +104,7 @@ params          = param ( "," param )* ;
 param           = ( "mut" | "move" )? "self"
                 | IDENT ":" mode? type
                 | IDENT ":" ".." "dyn" type ;
-mode            = "mut" | "move" | "out" ;
+mode            = "mut" | "move" | "uninit" ;
 
 extern_function = "extern" "kernel"? "fn" IDENT
                   "(" ( param ( "," param )* ( "," ".." )? | ".." )? ")"
@@ -239,7 +239,7 @@ select_arms     = ( select_head arm_expr "," | select_head value_block ","? )*
                   ( select_head arm_expr )? ;
 select_head     = ( IDENT "=" )? expr "=>" ;
 
-scope_stmt      = "scope" options? block ;
+scope_stmt      = "task_scope" options? block ;
 options         = "(" option ( "," option )* ")" ;
 option          = IDENT ( "=" expr )? ;
 
@@ -248,12 +248,10 @@ parallel_bind   = "mut" IDENT "in" expr ;
 
 asm_stmt        = "asm" IDENT? "(" STRING ( "," asm_clause )* ","? ")" ";" ;
 asm_clause      = "in" "(" asm_reg ")" expr
-                | "out" "(" asm_reg ")" asm_operand
                 | "const" expr
                 | IDENT "=" asm_named_rhs
                 | IDENT "(" asm_reg ")" asm_operand? ;
 asm_named_rhs   = "in" "(" asm_reg ")" expr
-                | "out" "(" asm_reg ")" asm_operand
                 | "const" expr
                 | IDENT "(" asm_reg ")" asm_operand ;
 asm_operand     = "mut" expr
@@ -323,7 +321,7 @@ postfix_op      = postfix "." IDENT
                 | primary ;
 tuple_expr      = "(" index_arg "," index_arg ( "," index_arg )* ")" ;
 
-argument        = ( "mut" | "out" ) expr
+argument        = ( "mut" | "uninit" ) expr
                 | ".." bit_or
                 | index_arg \ ".." ;
 index_arg       = expr | type_only ;

@@ -740,6 +740,34 @@ def main():
         print("note: reserved words not used by the grammar: %s"
               % ", ".join(sorted(unused)))
 
+    # Keep spec/02-lexical.md, bootstrap/src/token.h, and pkg/compiler/syntax/token.bhop
+    # reserved keyword sets strictly synchronized.
+    token_h = Path(ROOT) / "bootstrap" / "src" / "token.h"
+    if token_h.exists():
+        th_src = token_h.read_text(encoding="utf-8")
+        m_kw = re.search(r"#define\s+BHOPC_KEYWORDS\(X\)(.*?)(?:\n\n|\Z)", th_src, re.S)
+        if m_kw:
+            c_kws = set(re.findall(r'X\([A-Z0-9_]+,\s*"([^"]+)"\)', m_kw.group(1)))
+            if c_kws != reserved:
+                failed = True
+                print("\nbootstrap/src/token.h reserved keywords diverge from spec/02-lexical.md:")
+                if c_kws - reserved:
+                    print("  extra in token.h: %s" % ", ".join(sorted(c_kws - reserved)))
+                if reserved - c_kws:
+                    print("  missing in token.h: %s" % ", ".join(sorted(reserved - c_kws)))
+
+    token_bhop = Path(ROOT) / "pkg" / "compiler" / "syntax" / "token.bhop"
+    if token_bhop.exists():
+        tb_src = token_bhop.read_text(encoding="utf-8")
+        bhop_kws = set(re.findall(r'if\s*\(\s*s\s*==\s*"([^"]+)"\s*\)\s*\{\s*return\s+\.Kw[A-Za-z0-9_]+;\s*\}', tb_src))
+        if bhop_kws != reserved:
+            failed = True
+            print("\npkg/compiler/syntax/token.bhop reserved keywords diverge from spec/02-lexical.md:")
+            if bhop_kws - reserved:
+                print("  extra in token.bhop: %s" % ", ".join(sorted(bhop_kws - reserved)))
+            if reserved - bhop_kws:
+                print("  missing in token.bhop: %s" % ", ".join(sorted(reserved - bhop_kws)))
+
     total = bad = 0
     for name, block in spec_examples():
         total += 1

@@ -297,7 +297,7 @@ static NodeId parse_argument(Parser *P)
         NodeId e = parse_expr(P);
         return mk(P, N_MUT_ARG, 0, 0, e, 0, 0, from);
     }
-    if (at(P, T_OUT)) {
+    if (at(P, T_UNINIT)) {
         Span from = here(P);
         P->pos++;
         NodeId e = parse_expr(P);
@@ -1251,7 +1251,7 @@ static ListId parse_fn_params(Parser *P)
                 name = ident(P);
                 P->pos++;
             }
-            uint32_t flags = accept(P, T_MUT) ? NF_MUT : accept(P, T_MOVE) ? NF_MOVE : accept(P, T_OUT) ? NF_OUT : 0;
+            uint32_t flags = accept(P, T_MUT) ? NF_MUT : accept(P, T_MOVE) ? NF_MOVE : accept(P, T_UNINIT) ? NF_OUT : 0;
             NodeId type = parse_type(P);
             push(P, mk(P, N_FN_PARAM, 0, flags, name, type, 0, from));
         } while (accept(P, T_COMMA));
@@ -1840,7 +1840,7 @@ static NodeId parse_stmt(Parser *P, NodeId *final)
         }
         s = parse_select(P);
         break;
-    case T_SCOPE: {
+    case T_TASK_SCOPE: {
         P->pos++;
         ListId opts = 0;
         uint32_t flags = 0;
@@ -1939,7 +1939,9 @@ static NodeId parse_stmt(Parser *P, NodeId *final)
             }
         }
         expect(P, T_LPAREN);
-        NodeId tmpl = parse_expr(P);
+        if (!at(P, T_STRING))
+            fail(P, "an asm template string");
+        NodeId tmpl = parse_primary(P);
         uint32_t am = mark(P);
         while (accept(P, T_COMMA)) {
             if (at(P, T_RPAREN))
@@ -1961,11 +1963,11 @@ static NodeId parse_stmt(Parser *P, NodeId *final)
             } else {
                 Sym kw = 0;
                 if (at(P, T_IN)) { P->pos++; dir = 0; }
-                else if (accept(P, T_OUT)) dir = 1;
                 else if (at(P, T_IDENT)) {
                     kw = ident(P);
                     const char *ks = sym_text(&P->c->names, kw);
-                    if (!strcmp(ks, "lateout")) dir = 2;
+                    if (!strcmp(ks, "out")) dir = 1;
+                    else if (!strcmp(ks, "lateout")) dir = 2;
                     else if (!strcmp(ks, "inout")) dir = 3;
                     else if (!strcmp(ks, "clobber")) dir = 5;
                 } else {
@@ -2003,7 +2005,10 @@ static NodeId parse_stmt(Parser *P, NodeId *final)
                                 out_e = parse_expr(P);
                             }
                         }
-                    } else {
+                    } else if (dir == 0) {
+                        in_e = parse_expr(P);
+                    } else if (bname || (!at(P, T_COMMA) && !at(P, T_RPAREN))) {
+                        if (accept(P, T_MUT)) oflags |= NF_MUT;
                         in_e = parse_expr(P);
                     }
                 }
@@ -2121,7 +2126,7 @@ static NodeId parse_param(Parser *P)
         flags = NF_MUT;
     else if (accept(P, T_MOVE))
         flags = NF_MOVE;
-    else if (accept(P, T_OUT))
+    else if (accept(P, T_UNINIT))
         flags = NF_OUT;
     NodeId type = parse_type(P);
     NodeId pred = 0;
@@ -2144,15 +2149,17 @@ static NodeId parse_function(Parser *P, Span from)
 {
     uint32_t flags = 0;
     for (;;) {
-        switch (peek(P)) {
-        case T_UNSAFE: flags |= NF_UNSAFE; break;
-        case T_KERNEL:
+        if (at_word(P, "kernel")) {
             flags |= NF_KERNEL;
             if (P->pos + 1 < P->ntoks && P->toks[P->pos + 1].kind == T_QUEST) {
                 flags |= NF_KERNEL_POLY;
                 P->pos++;
             }
-            break;
+            P->pos++;
+            continue;
+        }
+        switch (peek(P)) {
+        case T_UNSAFE: flags |= NF_UNSAFE; break;
         case T_PURE: case T_HERMETIC:
             /* At most one of `pure` and `hermetic`, once (14.1). */
             if (flags & (NF_PURE | NF_HERMETIC))
@@ -2215,7 +2222,8 @@ name:
 static NodeId parse_extern_function(Parser *P, Span from)
 {
     expect(P, T_EXTERN);
-    bool kernel = accept(P, T_KERNEL);
+    bool kernel = at_word(P, "kernel");
+    if (kernel) P->pos++;
     expect(P, T_FN);
     Sym name = ident(P);
     expect(P, T_LPAREN);
@@ -2405,8 +2413,10 @@ static NodeId parse_struct(Parser *P, Span from)
 static NodeId parse_declaration(Parser *P)
 {
     Span from = here(P);
+    if (at_word(P, "kernel"))
+        return parse_function(P, from);
     switch (peek(P)) {
-    case T_UNSAFE: case T_KERNEL: case T_PURE: case T_HERMETIC: case T_FN:
+    case T_UNSAFE: case T_PURE: case T_HERMETIC: case T_FN:
         return parse_function(P, from);
     case T_EXTERN:
         if (peek2(P) == T_VAR || peek2(P) == T_CONST) {
