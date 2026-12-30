@@ -1,0 +1,631 @@
+// SSA range-aware multi-step jump threading.
+//
+// Runs at the end of `prove_ranges` using per-predecessor exit `SignedRange`s.
+// For any join block `B1` ending in `BrCond`/`BrZero`, evaluates each incoming
+// edge `p -> B1 -> ... -> Bk -> T` under `p`'s exit ranges (refined by `p`'s
+// branch condition) and `B1..Bk`'s phis and pure instructions. When the chain
+// resolves to a known target `T`, redirects `p`'s edge directly to `T` (splitting
+// only when instructions must be cloned or `p` already targets `T`), preserves
+// SSA dominance by inserting phis in `T` for any `B1..Bk` values used in blocks
+// dominated by `T`, and leaves dead blocks/phis for `cleanup_ssa` + `RefreshBranches`.
+
+fn jt_is_loop_header(preds: []List[usize], idom: []i32, bi: usize) bool {
+    for (p in preds[bi]) {
+        if (ssa_dominates(idom, bi, p)) { return true; }
+    }
+    return false;
+}
+
+fn jt_inst_threadable(inst: LirInst) bool {
+    if (inst.dst == VREG_NONE || !lir_inst_is_pure(inst)) { return false; }
+    if (lir_op_is_call(inst.op)) { return false; }
+    return inst.op != .Load && inst.op != .LoadOff && inst.op != .LoadByteIdx;
+}
+
+fn jt_block_threadable(s: LirSsa, preds: []List[usize], idom: []i32, bi: usize) bool {
+    if (bi == 0 || bi >= s.blocks.len()) { return false; }
+    if (jt_is_loop_header(preds, idom, bi)) { return false; }
+    if (s.blocks[bi].insts.len() > 8) { return false; }
+    for (inst in s.blocks[bi].insts) {
+        if (!jt_inst_threadable(inst)) { return false; }
+    }
+    return true;
+}
+
+fn jt_lookup_range(rmap_v: []u32, rmap_r: []SignedRange, base_exits: []SignedRange, v: u32) SignedRange {
+    var i = rmap_v.len();
+    while (i > 0) {
+        i -= 1;
+        if (rmap_v[i] == v) { return rmap_r[i]; }
+    }
+    if ((v as usize) < base_exits.len()) { return base_exits[v as usize]; }
+    return SignedRange{};
+}
+
+fn jt_resolve_val(vfrom: []u32, vto: []u32, v: u32) u32 {
+    var cur = v;
+    for (_ in 0..8) {
+        var found = false;
+        var i = vfrom.len();
+        while (i > 0) {
+            i -= 1;
+            if (vfrom[i] == cur) {
+                cur = vto[i];
+                found = true;
+                break;
+            }
+        }
+        if (!found) { break; }
+    }
+    return cur;
+}
+
+fn jt_eval_inst_range(
+    inst: LirInst,
+    rmap_v: []u32,
+    rmap_r: []SignedRange,
+    base_exits: []SignedRange,
+    value_bounds: []IntegerInterval
+) SignedRange {
+    var res = SignedRange{};
+    let op = inst.op;
+    if (op == .ConstI64) {
+        res = SignedRange.point(inst.imm);
+    } else if (op == .Copy) {
+        res = jt_lookup_range(rmap_v, rmap_r, base_exits, inst.a);
+    } else if (op == .NotBool) {
+        let ra = jt_lookup_range(rmap_v, rmap_r, base_exits, inst.a);
+        if (ra.lo == 0 && ra.hi == 0) { res = SignedRange.point(1); }
+        else if (ra.lo > 0 || ra.hi < 0 || ra.u_lo > 0) { res = SignedRange.point(0); }
+        else { res = SignedRange{ lo = 0, hi = 1 }; }
+    } else if (op == .ICmp) {
+        let ra = jt_lookup_range(rmap_v, rmap_r, base_exits, inst.a);
+        let rb = jt_lookup_range(rmap_v, rmap_r, base_exits, inst.b);
+        if let (v = range_compare(inst.cond, ra, rb)) {
+            res = SignedRange.point(if (v) 1 else 0);
+        } else {
+            res = SignedRange{ lo = 0, hi = 1 };
+        }
+    } else if (op == .BitAnd) {
+        let ra = jt_lookup_range(rmap_v, rmap_r, base_exits, inst.a);
+        let rb = jt_lookup_range(rmap_v, rmap_r, base_exits, inst.b);
+        if (ra.lo == ra.hi && rb.lo == rb.hi) {
+            res = SignedRange.point(ra.lo & rb.lo);
+        } else if (ra.lo >= 0 && rb.lo >= 0) {
+            let hi = if (ra.hi < rb.hi) ra.hi else rb.hi;
+            res = SignedRange{ lo = 0, hi = hi };
+        }
+    } else if (op == .BitOr) {
+        let ra = jt_lookup_range(rmap_v, rmap_r, base_exits, inst.a);
+        let rb = jt_lookup_range(rmap_v, rmap_r, base_exits, inst.b);
+        if (ra.lo == ra.hi && rb.lo == rb.hi) {
+            res = SignedRange.point(ra.lo | rb.lo);
+        } else if (ra.lo >= 0 && rb.lo >= 0 && ra.hi < i64.MAX && rb.hi < i64.MAX) {
+            let lo = if (ra.lo > rb.lo) ra.lo else rb.lo;
+            res = SignedRange{ lo = lo, hi = range_bit_ceil_mask(ra.hi | rb.hi), u_lo = lo };
+        }
+    } else if (op == .BitXor) {
+        let ra = jt_lookup_range(rmap_v, rmap_r, base_exits, inst.a);
+        let rb = jt_lookup_range(rmap_v, rmap_r, base_exits, inst.b);
+        if (ra.lo == ra.hi && rb.lo == rb.hi) {
+            res = SignedRange.point(ra.lo ^ rb.lo);
+        }
+    } else if (op == .Add || op == .Sub || op == .Mul) {
+        if (inst.imm == 0 || inst.imm == 64) {
+            let ra = jt_lookup_range(rmap_v, rmap_r, base_exits, inst.a);
+            let rb = jt_lookup_range(rmap_v, rmap_r, base_exits, inst.b);
+            let ck: LirOp = if (op == .Add) .AddOvf else if (op == .Sub) .SubOvf else .MulOvf;
+            if let (p = arithmetic_range(ck, ra, rb)) { res = p; }
+        } else if (inst.imm == 32 || inst.imm == 544) {
+            let ra = jt_lookup_range(rmap_v, rmap_r, base_exits, inst.a);
+            let rb = jt_lookup_range(rmap_v, rmap_r, base_exits, inst.b);
+            let ck: LirOp = if (op == .Add) .AddOvf else if (op == .Sub) .SubOvf else .MulOvf;
+            if let (p = arithmetic_range(ck, ra, rb)) {
+                if (p.lo >= -2147483648 && p.hi <= 2147483647) { res = p; }
+            }
+        }
+    } else if (op == .Select) {
+        let ra = jt_lookup_range(rmap_v, rmap_r, base_exits, inst.a);
+        let rb = jt_lookup_range(rmap_v, rmap_r, base_exits, inst.b);
+        let ta = jt_lookup_range(rmap_v, rmap_r, base_exits, inst.extra_a);
+        let tb = jt_lookup_range(rmap_v, rmap_r, base_exits, inst.extra_b);
+        if let (v = range_compare(inst.cond, ra, rb)) {
+            res = if (v) ta else tb;
+        } else {
+            res = ta.union_with(tb);
+        }
+    }
+    if (inst.range_idx != 0 && (inst.range_idx as usize) <= value_bounds.len()) {
+        let vb = interval_to_signed_range(value_bounds[(inst.range_idx - 1) as usize]);
+        if (vb.lo > res.lo) { res.lo = vb.lo; }
+        if (vb.hi < res.hi) { res.hi = vb.hi; }
+        if (vb.u_lo > res.u_lo) { res.u_lo = vb.u_lo; }
+    }
+    return res;
+}
+
+fn jt_eval_term(term: LirTerm, rmap_v: []u32, rmap_r: []SignedRange, base_exits: []SignedRange) ?usize {
+    match (term) {
+        .Br(b) => return b.target as usize,
+        .BrCond(bc) => {
+            let ra = jt_lookup_range(rmap_v, rmap_r, base_exits, bc.a);
+            let rb = jt_lookup_range(rmap_v, rmap_r, base_exits, bc.b);
+            if let (v = range_compare(bc.cond, ra, rb)) {
+                return if (v) bc.true_bb as usize else bc.false_bb as usize;
+            }
+            return null;
+        },
+        .BrZero(bz) => {
+            let ra = jt_lookup_range(rmap_v, rmap_r, base_exits, bz.a);
+            if (ra.lo == 0 && ra.hi == 0) { return bz.zero_bb as usize; }
+            if (ra.lo > 0 || ra.hi < 0 || ra.u_lo > 0) { return bz.nonzero_bb as usize; }
+            return null;
+        },
+        _ => return null,
+    }
+}
+
+fn jt_has_u32(list: []u32, v: u32) bool {
+    for (x in list) { if (x == v) { return true; } }
+    return false;
+}
+
+fn jt_has_usize(list: []usize, v: usize) bool {
+    for (x in list) { if (x == v) { return true; } }
+    return false;
+}
+
+fn jt_redirect_term(term: LirTerm, old_bb: u32, new_bb: u32) LirTerm {
+    match (term) {
+        .Br(_) => return .Br{ target = new_bb },
+        .BrCond(bc) => return .BrCond{
+            cond = bc.cond, a = bc.a, b = bc.b,
+            true_bb = if (bc.true_bb == old_bb) new_bb else bc.true_bb,
+            false_bb = if (bc.false_bb == old_bb) new_bb else bc.false_bb,
+        },
+        .BrZero(bz) => return .BrZero{
+            a = bz.a,
+            zero_bb = if (bz.zero_bb == old_bb) new_bb else bz.zero_bb,
+            nonzero_bb = if (bz.nonzero_bb == old_bb) new_bb else bz.nonzero_bb,
+        },
+        _ => return term,
+    }
+}
+
+fn jt_replace_inst_operand(inst: mut LirInst, args: mut List[u32], old_v: u32, new_v: u32) {
+    if (lir_op_is_call(inst.op)) {
+        if (inst.op == .CallIndirect || (inst.op == .CallExternal && inst.a != VREG_NONE)) {
+            if (inst.a == old_v) { inst.a = new_v; }
+        }
+        if (inst.op == .CallIndirect && inst.b == old_v) { inst.b = new_v; }
+        let start = inst.extra_a as usize;
+        for (i in 0..(inst.extra_b as usize)) {
+            if (args[start + i] == old_v) { args[start + i] = new_v; }
+        }
+        return;
+    }
+    let n = inst.op.register_arity();
+    if (n > 0 && inst.a == old_v) { inst.a = new_v; }
+    if (n > 1 && inst.b == old_v) { inst.b = new_v; }
+    if (n > 2 && inst.extra_a == old_v) { inst.extra_a = new_v; }
+    if (n > 3 && inst.extra_b == old_v) { inst.extra_b = new_v; }
+}
+
+fn jt_replace_term_operand(term: LirTerm, old_v: u32, new_v: u32) LirTerm {
+    match (term) {
+        .BrCond(bc) => return .BrCond{
+            cond = bc.cond,
+            a = if (bc.a == old_v) new_v else bc.a,
+            b = if (bc.b == old_v) new_v else bc.b,
+            true_bb = bc.true_bb, false_bb = bc.false_bb,
+        },
+        .BrZero(bz) => return .BrZero{
+            a = if (bz.a == old_v) new_v else bz.a,
+            zero_bb = bz.zero_bb, nonzero_bb = bz.nonzero_bb,
+        },
+        .Ret(rt) => return .Ret{ val = if (rt.val == old_v) new_v else rt.val },
+        .RetPair(rp) => return .RetPair{
+            val0 = if (rp.val0 == old_v) new_v else rp.val0,
+            val1 = if (rp.val1 == old_v) new_v else rp.val1,
+        },
+        _ => return term,
+    }
+}
+
+fn jt_remove_phi_pred(phis: mut List[LirPhi], pi: usize) {
+    for (mut phi in phis) {
+        var next = List[u32].with_capacity(phi.incoming.len() - 1);
+        for (i, v in phi.incoming) {
+            if (i != pi) { next.push(v); }
+        }
+        phi.incoming = move next;
+    }
+}
+
+fn jt_insert_phi_incoming(phi: mut LirPhi, ins: usize, val: u32) {
+    var next = List[u32].with_capacity(phi.incoming.len() + 1);
+    for (i in 0..ins) { next.push(phi.incoming[i]); }
+    next.push(val);
+    for (i in ins..phi.incoming.len()) { next.push(phi.incoming[i]); }
+    phi.incoming = move next;
+}
+
+fn jt_remap_cloned_inst(inst: LirInst, vfrom: []u32, vto: []u32) LirInst {
+    var res = inst;
+    let n = res.op.register_arity();
+    if (n > 0 && res.a != VREG_NONE) { res.a = jt_resolve_val(vfrom, vto, res.a); }
+    if (n > 1 && res.b != VREG_NONE) { res.b = jt_resolve_val(vfrom, vto, res.b); }
+    if (n > 2 && res.extra_a != VREG_NONE) { res.extra_a = jt_resolve_val(vfrom, vto, res.extra_a); }
+    if (n > 3 && res.extra_b != VREG_NONE) { res.extra_b = jt_resolve_val(vfrom, vto, res.extra_b); }
+    return res;
+}
+
+fn jt_remove_pred(pl: mut List[usize], pi: usize) {
+    var next = List[usize].with_capacity(pl.len() - 1);
+    for (i, v in pl) {
+        if (i != pi) { next.push(v); }
+    }
+    pl = move next;
+}
+
+fn jt_insert_pred(pl: mut List[usize], ins: usize, val: usize) {
+    var next = List[usize].with_capacity(pl.len() + 1);
+    for (i in 0..ins) { next.push(pl[i]); }
+    next.push(val);
+    for (i in ins..pl.len()) { next.push(pl[i]); }
+    pl = move next;
+}
+
+fn jt_term_has_succ(term: LirTerm, target: usize) bool {
+    let e = successors(term);
+    for (i in 0..e.count) {
+        if (e.targets[i] == target) { return true; }
+    }
+    return false;
+}
+
+fn jump_thread_ssa(
+    s: mut LirSsa,
+    preds: mut List[List[usize]],
+    idom: mut List[i32],
+    index: SsaIndex,
+    exits: []List[SignedRange],
+    value_bounds: []IntegerInterval
+) usize {
+    let orig_nb = s.blocks.len();
+    if (orig_nb < 3) { return 0; }
+
+    var threaded: usize = 0;
+    let max_threads: usize = 16;
+    var reads = List[u32].new();
+
+    for (b1 in 1..orig_nb) {
+        if (threaded >= max_threads) { break; }
+        if (preds[b1].len() < 2) { continue; }
+        if (!(s.blocks[b1].term is .BrCond || s.blocks[b1].term is .BrZero)) { continue; }
+        if (!jt_block_threadable(s, preds[..], idom[..], b1)) { continue; }
+
+        // Snapshot candidate predecessors so mutating `preds[b1]` mid-loop is safe.
+        var cand_preds = List[usize].with_capacity(preds[b1].len());
+        for (p in preds[b1]) { cand_preds.push(p); }
+
+        for (p in cand_preds) {
+            if (threaded >= max_threads) { break; }
+            if (preds[b1].len() < 2) { break; }
+            if (p >= exits.len() || exits[p].len() == 0) { continue; }
+            if (!jt_term_has_succ(s.blocks[p].term, b1)) { continue; }
+            // Skip duplicate edges from `p` to `b1` (e.g. degenerate BrCond(b1, b1)).
+            var edge_cnt: usize = 0;
+            var pi_in_b1: usize = 0;
+            for (idx, q in preds[b1]) {
+                if (q == p) { edge_cnt += 1; pi_in_b1 = idx; }
+            }
+            if (edge_cnt != 1) { continue; }
+
+            // Initialize per-edge range and value overlays.
+            var vfrom = List[u32].new();
+            var vto = List[u32].new();
+            var rmap_v = List[u32].new();
+            var rmap_r = List[SignedRange].new();
+
+            // Refine vregs directly tested by `p`'s terminator on edge `p -> b1`.
+            match (s.blocks[p].term) {
+                .BrCond(pbc) => {
+                    rmap_v.push(pbc.a);
+                    rmap_r.push(phi_edge_range(s, index, p, b1, pbc.a, exits[p][..]));
+                    rmap_v.push(pbc.b);
+                    rmap_r.push(phi_edge_range(s, index, p, b1, pbc.b, exits[p][..]));
+                },
+                .BrZero(pbz) => {
+                    rmap_v.push(pbz.a);
+                    rmap_r.push(phi_edge_range(s, index, p, b1, pbz.a, exits[p][..]));
+                },
+                _ => {},
+            }
+            for (phi in s.phis[b1]) {
+                let inc = phi.incoming[pi_in_b1];
+                vfrom.push(phi.dst);
+                vto.push(inc);
+                rmap_v.push(phi.dst);
+                rmap_r.push(phi_edge_range(s, index, p, b1, inc, exits[p][..]));
+            }
+
+            // Multi-step abstract evaluation along `p -> b1 -> ... -> bk -> target`.
+            var chain = List[usize].new();
+            var cur = b1;
+            var total_insts: usize = 0;
+            for (hop in 0..4) {
+                if (cur == 0 || cur == p || jt_has_usize(chain[..], cur)) { break; }
+                if (!jt_block_threadable(s, preds[..], idom[..], cur)) { break; }
+                if (total_insts + s.blocks[cur].insts.len() > 8) { break; }
+                for (inst in s.blocks[cur].insts) {
+                    let r = jt_eval_inst_range(inst, rmap_v[..], rmap_r[..], exits[p][..], value_bounds);
+                    rmap_v.push(inst.dst);
+                    rmap_r.push(r);
+                }
+                let nxt = jt_eval_term(s.blocks[cur].term, rmap_v[..], rmap_r[..], exits[p][..]) ?? break;
+                if (nxt == cur || nxt == p || nxt == 0 || nxt >= s.blocks.len()) { break; }
+                if (jt_has_usize(chain[..], nxt)) { break; }
+                total_insts += s.blocks[cur].insts.len();
+                chain.push(cur);
+                // Propagate phis of `nxt` along edge `cur -> nxt`.
+                var nxt_pi: usize = preds[nxt].len();
+                for (qi, q in preds[nxt]) {
+                    if (q == cur) { nxt_pi = qi; break; }
+                }
+                if (nxt_pi == preds[nxt].len()) { break; }
+                for (phi in s.phis[nxt]) {
+                    let inc = phi.incoming[nxt_pi];
+                    let mapped = jt_resolve_val(vfrom[..], vto[..], inc);
+                    let r = jt_lookup_range(rmap_v[..], rmap_r[..], exits[p][..], inc);
+                    vfrom.push(phi.dst);
+                    vto.push(mapped);
+                    rmap_v.push(phi.dst);
+                    rmap_r.push(r);
+                }
+                cur = nxt;
+                // Stop if `cur` is a terminal/non-branching block unless it's a pure `Br`.
+                if (hop == 3) { break; }
+            }
+            if (chain.len() == 0 || cur == b1) { continue; }
+            let target = cur;
+            let bk = chain[chain.len() - 1];
+
+            // Verify `bk -> target` has a unique predecessor entry in `preds[target]`.
+            var bk_pi: usize = preds[target].len();
+            var bk_cnt: usize = 0;
+            for (qi, q in preds[target]) {
+                if (q == bk) { bk_pi = qi; bk_cnt += 1; }
+            }
+            if (bk_cnt != 1) { continue; }
+
+            // Collect all SSA values defined in `chain` (`b1..bk`).
+            var chain_defs = List[u32].new();
+            for (cb in chain) {
+                for (phi in s.phis[cb]) { chain_defs.push(phi.dst); }
+                for (inst in s.blocks[cb].insts) { chain_defs.push(inst.dst); }
+            }
+
+            // Compute blocks reachable from `target` in `preds` (the exact graph used by
+            // `compute_idoms` and `index_ssa`, including any edges folded earlier by `prove_ranges`
+            // that `.Sccp` has not pruned yet) and verify SSA dominance for any `chain_defs`.
+            let cur_nb = s.blocks.len();
+            var adj = List[List[usize]].with_capacity(cur_nb);
+            for (_ in 0..cur_nb) { adj.push(List[usize].new()); }
+            for (dst_b in 0..cur_nb) {
+                for (src_b in preds[dst_b]) {
+                    if (src_b < cur_nb) { adj[src_b].push(dst_b); }
+                }
+            }
+            var reach_t = List[bool].with_capacity(cur_nb);
+            for (_ in 0..cur_nb) { reach_t.push(false); }
+            var stk = List[usize].new();
+            reach_t[target] = true;
+            stk.push(target);
+            var safe = true;
+            while (stk.len() > 0) {
+                let u = stk.pop()!;
+                if (jt_has_usize(chain[..], u)) { safe = false; break; }
+                for (w in adj[u]) {
+                    if (w < cur_nb && !reach_t[w]) {
+                        reach_t[w] = true;
+                        stk.push(w);
+                    }
+                }
+            }
+            if (!safe) { continue; }
+
+            var need_phi_t = List[u32].new();
+            for (u in 0..cur_nb) {
+                if (!reach_t[u]) { continue; }
+                let u_dom = ssa_dominates(idom[..], target, u);
+                for (inst in s.blocks[u].insts) {
+                    reads.clear();
+                    inst.inputs(s.args[..], mut reads);
+                    for (rv in reads) {
+                        if (jt_has_u32(chain_defs[..], rv)) {
+                            if (!u_dom) { safe = false; break; }
+                            if (!jt_has_u32(need_phi_t[..], rv)) { need_phi_t.push(rv); }
+                        }
+                    }
+                    if (!safe) { break; }
+                }
+                if (!safe) { break; }
+                reads.clear();
+                s.blocks[u].term.inputs(mut reads);
+                for (rv in reads) {
+                    if (jt_has_u32(chain_defs[..], rv)) {
+                        if (!u_dom) { safe = false; break; }
+                        if (!jt_has_u32(need_phi_t[..], rv)) { need_phi_t.push(rv); }
+                    }
+                }
+                if (!safe) { break; }
+                if (u != target) {
+                    for (phi in s.phis[u]) {
+                        for (qi, q in preds[u]) {
+                            if (q < cur_nb && reach_t[q]) {
+                                let rv = phi.incoming[qi];
+                                if (jt_has_u32(chain_defs[..], rv)) {
+                                    if (!ssa_dominates(idom[..], target, q)) { safe = false; break; }
+                                    if (!jt_has_u32(need_phi_t[..], rv)) { need_phi_t.push(rv); }
+                                }
+                            }
+                        }
+                        if (!safe) { break; }
+                    }
+                } else {
+                    for (phi in s.phis[target]) {
+                        for (qi, q in preds[target]) {
+                            if (qi == bk_pi) { continue; }
+                            if (q < cur_nb && reach_t[q]) {
+                                let rv = phi.incoming[qi];
+                                if (jt_has_u32(chain_defs[..], rv)) {
+                                    if (!ssa_dominates(idom[..], target, q)) { safe = false; break; }
+                                    if (!jt_has_u32(need_phi_t[..], rv)) { need_phi_t.push(rv); }
+                                }
+                            }
+                        }
+                        if (!safe) { break; }
+                    }
+                }
+                if (!safe) { break; }
+            }
+            if (!safe) { continue; }
+
+            // Compute minimal set of chain instructions needed on the threaded edge.
+            var chain_insts = List[LirInst].new();
+            for (cb in chain) {
+                for (inst in s.blocks[cb].insts) { chain_insts.push(inst); }
+            }
+            var inst_needed = List[bool].with_capacity(chain_insts.len());
+            for (_ in chain_insts) { inst_needed.push(false); }
+            var need_vals = List[u32].new();
+            for (phi in s.phis[target]) {
+                need_vals.push(jt_resolve_val(vfrom[..], vto[..], phi.incoming[bk_pi]));
+            }
+            for (v in need_phi_t) {
+                need_vals.push(jt_resolve_val(vfrom[..], vto[..], v));
+            }
+            var ni_idx = chain_insts.len();
+            while (ni_idx > 0) {
+                ni_idx -= 1;
+                let ci = chain_insts[ni_idx];
+                if (jt_has_u32(need_vals[..], ci.dst)) {
+                    inst_needed[ni_idx] = true;
+                    reads.clear();
+                    ci.inputs(s.args[..], mut reads);
+                    for (rv in reads) {
+                        let mapped = jt_resolve_val(vfrom[..], vto[..], rv);
+                        if (!jt_has_u32(need_vals[..], mapped)) { need_vals.push(mapped); }
+                    }
+                }
+            }
+            var needed_cnt: usize = 0;
+            for (fl in inst_needed) { if (fl) { needed_cnt += 1; } }
+
+            // Determine whether we need a fresh split block `E`.
+            var p_already_to_t = false;
+            let p_edges = successors(s.blocks[p].term);
+            for (ei in 0..p_edges.count) {
+                if (p_edges.targets[ei] == target) { p_already_to_t = true; break; }
+            }
+            var new_pred = p;
+            if (needed_cnt > 0 || p_already_to_t) {
+                let split_id = s.blocks.len();
+                var split = LirBlock.new(split_id as u32);
+                for (ci_i, ci in chain_insts) {
+                    if (!inst_needed[ci_i]) { continue; }
+                    var cloned = jt_remap_cloned_inst(ci, vfrom[..], vto[..]);
+                    let old_dst = cloned.dst;
+                    cloned.dst = s.next;
+                    s.next += 1;
+                    vfrom.push(old_dst);
+                    vto.push(cloned.dst);
+                    split.insts.push(cloned);
+                }
+                split.term = .Br{ target = target as u32 };
+                s.blocks.push(move split);
+                s.phis.push(List[LirPhi].new());
+                s.blocks[p].term = jt_redirect_term(s.blocks[p].term, b1 as u32, split_id as u32);
+                new_pred = split_id;
+            } else {
+                s.blocks[p].term = jt_redirect_term(s.blocks[p].term, b1 as u32, target as u32);
+            }
+
+            // Update `b1`'s phis (remove `p`'s incoming edge).
+            jt_remove_phi_pred(mut s.phis[b1], pi_in_b1);
+
+            // Compute sorted insertion index of `new_pred` into `preds[target]`.
+            var ins: usize = 0;
+            while (ins < preds[target].len() && preds[target][ins] < new_pred) { ins += 1; }
+            for (mut phi in s.phis[target]) {
+                let mapped = jt_resolve_val(vfrom[..], vto[..], phi.incoming[bk_pi]);
+                jt_insert_phi_incoming(mut phi, ins, mapped);
+            }
+
+            // Insert phis in `target` for any `chain_defs` used in blocks dominated by `target`,
+            // and rewrite those dominated uses to the new phi destinations.
+            let orig_t_phis = s.phis[target].len();
+            let new_t_preds = preds[target].len() + 1;
+            for (v in need_phi_t) {
+                let v_new = s.next;
+                s.next += 1;
+                let mapped = jt_resolve_val(vfrom[..], vto[..], v);
+                var inc = List[u32].with_capacity(new_t_preds);
+                for (i in 0..new_t_preds) {
+                    if (i == ins) {
+                        inc.push(mapped);
+                    } else {
+                        let old_i = if (i < ins) i else i - 1;
+                        let q = preds[target][old_i];
+                        inc.push(if (ssa_dominates(idom[..], target, q)) v_new else v);
+                    }
+                }
+                s.phis[target].push(LirPhi{ original = v_new, dst = v_new, incoming = move inc });
+                for (u in 0..cur_nb) {
+                    if (!reach_t[u] || !ssa_dominates(idom[..], target, u)) { continue; }
+                    for (mut inst in s.blocks[u].insts) {
+                        jt_replace_inst_operand(mut inst, mut s.args, v, v_new);
+                    }
+                    s.blocks[u].term = jt_replace_term_operand(s.blocks[u].term, v, v_new);
+                    for (succ in adj[u]) {
+                        if (succ == target) {
+                            for (qi, q in preds[target]) {
+                                if (q == u) {
+                                    let adj_qi = if (qi < ins) qi else qi + 1;
+                                    for (pi_t in 0..orig_t_phis) {
+                                        if (s.phis[target][pi_t].incoming[adj_qi] == v) {
+                                            s.phis[target][pi_t].incoming[adj_qi] = v_new;
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        for (qi, q in preds[succ]) {
+                            if (q == u) {
+                                for (mut sphi in s.phis[succ]) {
+                                    if (sphi.incoming[qi] == v) { sphi.incoming[qi] = v_new; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Update `preds` incrementally (preserving any edges folded earlier by `prove_ranges`
+            // so `preds` stays 100% aligned with `s.phis` until `.Sccp` prunes dead edges)
+            // and recompute `idom` from `preds`.
+            jt_remove_pred(mut preds[b1], pi_in_b1);
+            if (new_pred >= cur_nb) {
+                var sp = List[usize].with_capacity(1);
+                sp.push(p);
+                preds.push(move sp);
+            }
+            jt_insert_pred(mut preds[target], ins, new_pred);
+            idom = compute_idoms(preds[..]);
+            threaded += 1;
+        }
+    }
+    return threaded;
+}
