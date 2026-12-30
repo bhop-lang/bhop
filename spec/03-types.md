@@ -716,7 +716,7 @@ made from; `mut` written on it makes it mutable (below).
 | View expression | Gives, read-only |
 |---|---|
 | `a[i..j]` and the other ranges of 5.7 | a slice of an array, `List`, slice or `StringBuilder` (as bytes) |
-| `s.bytes()` | for `s` of type `str`: a `[]u8` of its bytes, read-only |
+| `s.as_bytes()` | for `s` of type `str`: a `[]u8` of its bytes, read-only |
 | `a.reshape(e0, e1)`, `a.reshape_col_major(e0, e1)`, `a.strided((e0, e1), (s0, s1))` | an N-dimensional view (below) |
 | `v.transpose()`, `v[r0, r1]` | a view of a view parameter or view expression `v` (below, 5.7) |
 | `v[i, ..]`, `v[.., j]` | a slice of a row or column of a view `v`; traps if the stride of the range's dimension is not 1 (`non-contiguous-view`, 5.7) |

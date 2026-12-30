@@ -189,20 +189,20 @@ zero initialization. Their `new` constructors still give empty collections.
 
 `str` is an immutable, reference-counted UTF-8 string (spec 3.5). `[]u8` is the
 type for bytes, and every string function that makes sense on bytes is also
-available on `[]u8` through `s.bytes()`, so there is one API, not two (Go's
+available on `[]u8` through `s.as_bytes()`, so there is one API, not two (Go's
 `strings`/`bytes` duplication).
 
 - Indexing and slicing use Unicode scalar positions (spec 5.7), not grapheme
   clusters. `s[i]` is a `char`; `s[i..j]` shares storage. Looking up a
   position can take linear time. Use `s.chars()` for a single-pass traversal.
   A reversed or out-of-bounds range traps with `index-out-of-bounds`.
-- `s.bytes()` is a view expression (spec 3.6): it gives the string's bytes
+- `s.as_bytes()` is a view expression (spec 3.6): it gives the string's bytes
   as a read-only `[]u8`, without a copy, and is written only where a view
   expression may be, as an argument, a method receiver or the operand of a
-  `for`: `parse_int[u32](s.bytes(), 10)`, `for (b in s.bytes())`. There is
+  `for`: `parse_int[u32](s.as_bytes(), 10)`, `for (b in s.as_bytes())`. There is
   no implicit conversion from `str` to `[]u8`.
 - Bytes are UTF-8 encoding units, not characters. Sorting a copy of
-  `s.bytes()` can break multi-byte sequences, so `str.from_utf8` may reject
+  `s.as_bytes()` can break multi-byte sequences, so `str.from_utf8` may reject
   the result. For a character-sorted anagram key, collect `s.chars()` into
   a `List[char]`, sort the scalars, and encode them with
   `StringBuilder.push_char`. This does not normalize Unicode or group
@@ -301,7 +301,8 @@ are sliced read-only as those of a `List[u8]` are, `sb[..]` (spec 3.6).
 | Method | Result |
 |---|---|
 | `StringBuilder.new() StringBuilder` | an empty builder, which is also its zero value (spec 4.1) |
-| `push(mut self, s: str)` | copies `s` into the builder |
+| `push_str(mut self, s: str)` | copies `s` into the builder |
+| `push_byte(mut self, b: u8)` | appends an ASCII byte (`b < 0x80`); panics on non-ASCII bytes |
 | `push_parts(mut self, first: str, middle: str, last: str)` | appends the three strings in order, reserving space for them together |
 | `push_byte_range(mut self, s: str, start: usize, end: usize)` | copies the byte range `[start, end)` of `s`, without creating a string handle |
 | `push_ascii(mut self, b: []u8)` | checks that every byte is ASCII, then copies the bytes |
@@ -311,12 +312,12 @@ are sliced read-only as those of a `List[u8]` are, `sb[..]` (spec 3.6).
 | `push_char(mut self, c: char)` | appends `c`, encoded as UTF-8 |
 | `print(mut self, fmt: str, args: ..dyn Format)` | appends the formatted text (5) |
 | `len(self) usize` | the length in bytes, as `str.byte_len()` |
-| `finish(move self) str` | consumes and adopts the backing bytes without copying or UTF-8 revalidation; nonempty output allocates a shared owner |
+| `to_str(move self) str` | consumes and adopts the backing bytes without copying or UTF-8 revalidation; nonempty output allocates a shared owner |
 | `into_bytes(move self) List[u8]` | transfers the backing byte list without a copy |
 
-`push`, `push_parts`, `push_byte_range`, `push_ascii`, `push_char` and `print` return nothing.
+`push_str`, `push_byte`, `push_parts`, `push_byte_range`, `push_ascii`, `push_char` and `print` return nothing.
 A builder that cannot grow panics, as any allocation does (spec 5.10).
-`sb.push_byte_range(s, start, end)` is the bulk form of `sb.push(s.slice_bytes(start, end))`:
+`sb.push_byte_range(s, start, end)` is the bulk form of `sb.push_str(s.slice_bytes(start, end))`:
 it copies the range directly without creating an intermediate `str`.
 `push_byte_range` checks `start <= end <= s.byte_len()` first, panicking with
 `index-out-of-bounds` otherwise; both offsets must then be character
@@ -329,7 +330,7 @@ resulting builder neither refers to the input nor retains a string handle.
 
 Parsing numbers: `parse_int[T: Integer](s: []u8, base: u32) T ! ParseError`,
 `parse_float[T: Float](s: []u8) T ! ParseError`, called on a string as
-`parse_int[u32](s.bytes(), 10)`. Floats are parsed with correct rounding to
+`parse_int[u32](s.as_bytes(), 10)`. Floats are parsed with correct rounding to
 the target type and printed in the shortest form that reads back exactly.
 
 `ParseError` is predeclared, and a module that declares its own
@@ -467,7 +468,7 @@ elements are destroyed last first (spec 7.8).
 array's elements into a new list. A list of elements without `clone` is
 built with `push`. `seq.extend` takes anything that converts to a slice
 (spec 3.10), such as the bytes of a string:
-`seq.extend[u8](mut out, key.bytes())`. A list cannot be extended from a
+`seq.extend[u8](mut out, key.as_bytes())`. A list cannot be extended from a
 part of itself, `seq.extend[u8](mut xs, xs[..2])`, since `xs` is a `mut`
 argument (`overlapping-arguments`, spec 7.3); copy the part first. A
 `List` has no `clone` or `contains` method: `seq.from[T](xs)` clones it,
@@ -501,7 +502,8 @@ lookup, and moved in only by `insert` and `upsert`:
 | `Map[K, V].with_hasher(h: Hasher) Map[K, V]` | an empty map that hashes with `h` |
 | `len(self) usize` | the number of entries |
 | `hasher(self) Hasher` | the hasher the map was made with |
-| `contains(self, key: K) bool` | whether `key` has an entry |
+| `contains_key(self, key: K) bool` | whether `key` has an entry |
+| `get(self, key: K) ?V` | returns a copy of the value of `key`, or `null`; requires a copyable `V` (plain, `str`, `shared`, or aggregates of them) — for owned `V` use `get_ref` or `with` |
 | `get_ref(self, key: K) ?&V`, `get_mut(mut self, key: K) ?&mut V` | returns a lexically scoped read or mutable reference to the value of `key`, or `null` |
 | `with(self, key: K, body: do(V))` | runs `body` once on the value of `key`, in place, if `key` has an entry |
 | `update(mut self, key: K, body: do(mut V))` | runs `body` once on the value of `key`, as a mutable place, if `key` has an entry |
@@ -1036,7 +1038,7 @@ conversion validates the complete buffer.
 | `StringWriter.with_builder(sb: move StringBuilder) StringWriter` | takes the builder's backing bytes as its initial prefix |
 | `into_bytes(move self) List[u8]` | transfers all bytes, including invalid UTF-8, without validation or a copy |
 | `into_builder(move self) StringBuilder ! Utf8Error` | validates all bytes and returns a valid text builder |
-| `finish(move self) str ! Utf8Error` | validates all bytes and returns valid UTF-8 text |
+| `to_str(move self) str ! Utf8Error` | validates all bytes and returns valid UTF-8 text |
 
 A failed text conversion consumes the writer, as a successful one does.
 Its `Utf8Error.valid_up_to` is relative to the complete byte buffer,
@@ -1053,7 +1055,7 @@ byte writes could manufacture an invalid `str` or poison a builder.
 ```c
 var w = io.StringWriter.new();
 try json.write[T](mut w, v, .{});
-io.print("{}\n", try w.finish());
+io.print("{}\n", try w.to_str());
 ```
 
 A source or sink that must stay with its owner while it is read or
@@ -1738,6 +1740,11 @@ io.print("{} {}\n", out_v.status.code() ?? -1, out_v.stdout.len());   // 3 6
     inherited. A program that is not found fails with `NotFound`, and one
     that may not be executed with `PermissionDenied`, both with op
     `.Spawn`.
+  - `status(mut self) ExitStatus ! IoError` starts the child with inherited
+    streams (unless set), waits for it to finish, and returns its
+    `ExitStatus` (killing and reaping on cancellation). Piped `stdout` or
+    `stderr` fails with `InvalidInput` before launching; use `output()` or
+    `start()` when capturing pipes.
   - `output(mut self) Output ! IoError` starts the child, with standard
     input `Null` and standard output and error `Pipe` unless set, collects
     the output and waits for it: `pub struct Output { pub status:
@@ -2890,7 +2897,7 @@ fn examples(text: str, w: mut dyn io.Write, r: mut dyn io.Read, users: List[User
 
     var enc = json.Encoder.new(.{});              // a list at the top level
     encoding.encode_seq[User, json.Encoder](users, mut enc) catch (e) fail Error.from[encoding.EncodeError](e);
-    let all = enc.finish() catch (e) fail Error.from[encoding.EncodeError](e);
+    let all = enc.to_str() catch (e) fail Error.from[encoding.EncodeError](e);
     io.print("{} {}\n", out_v, all);
 }
 ```
@@ -2907,7 +2914,7 @@ fn examples(text: str, w: mut dyn io.Write, r: mut dyn io.Read, users: List[User
 | `json.encode_value(value: Value, o: Options) str ! EncodeError` | write a dynamic JSON document to a new string |
 | `json.write[T: Encode](w: mut dyn io.Write, v: T, o: Options) void ! EncodeError` | encode to a writer |
 | `json.Decoder` | a `Decoder` that owns its input: `Decoder.new(text: str) Decoder` (default options), `Decoder.with_options(text: str, o: Options) Decoder`, `Decoder.from_bytes(b: move List[u8], o: Options) Decoder ! Utf8Error` (checked consuming ingress); `finish(mut self) void ! DecodeError` fails on anything but whitespace after the value |
-| `json.Encoder` | an `Encoder` that owns its output: `Encoder.new(o: Options) Encoder`; `finish(move self) str ! EncodeError` gives one complete value |
+| `json.Encoder` | an `Encoder` that owns its output: `Encoder.new(o: Options) Encoder`; `to_str(move self) str ! EncodeError` gives one complete value |
 | `Decoder.int_seq(mut self) List[i64] ! DecodeError` | read a signed 64-bit integer array at the current value, with the same errors as decoding the sequence element by element |
 | `Encoder.int_seq(mut self, items: []i64) void ! EncodeError` | write a whole integer array with a direct loop in compact mode; same output and depth limit as `encoding.encode_seq` |
 | `json.Tokens` | pull parser: `peek_kind`, `next`, `skip`, `path`; no allocation per scalar token |
@@ -3113,7 +3120,7 @@ is private; custom format-independent codecs use `encoding.Decoder.error`.
 `json.Emitter.new(o: Options) Emitter` owns a string-output buffer. Its methods
 `none`, `bool(v: bool)`, `number(text: str)`, `string(v: str)`, `name(v: str)`,
 `begin_array`, `end_array`, `begin_object`, `end_object`, and `raw(text: str)`
-return `void ! EncodeError`. `finish(move self) str ! EncodeError` returns
+return `void ! EncodeError`. `to_str(move self) str ! EncodeError` returns
 exactly one complete value without a trailing newline. `name` precedes each
 object value; number and raw text are validated. Layout and escaping follow
 the rules above; `max_bytes` does not apply and depth is capped as above.
@@ -3175,7 +3182,7 @@ fn header(out_v: mut List[u8], kind: u8, key: str, value: []u8) {
     encoding.push_le[u32](mut out_v, key.len() as u32);
     encoding.push_le[u32](mut out_v, value.len() as u32);
     out_v.push(kind);
-    seq.extend[u8](mut out_v, key.bytes());
+    seq.extend[u8](mut out_v, key.as_bytes());
     seq.extend[u8](mut out_v, value);
 }
 

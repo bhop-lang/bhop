@@ -15,7 +15,7 @@ def generate(n):
         'import "pkg/json";',
         'type Port = distinct u64 where self > 0;',
         'pub fn main() void ! Error {',
-        f'    _ = try json.decode[[{n}]Port]("[]".bytes(), .{{}});',
+        f'    _ = try json.decode[[{n}]Port]("[]".as_bytes(), .{{}});',
         '}', '',
     ])
 

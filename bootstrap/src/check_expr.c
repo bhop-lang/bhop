@@ -390,6 +390,13 @@ Path resolve_path(Checker *k, NodeId e)
             kerr(k, e, "drop-called-directly", "`drop` is called only by the compiler: it cannot be called or named");
             return (Path){ P_ERROR, 0, 0 };
         }
+        if (md && owner == c->prog->map_decl && !strcmp(sym(k, n->b), "get") && type_kind(c, t) == TY_STRUCT) {
+            const Decl *inst = decl_get(c, type_decl(c, t));
+            if (inst->targs && type_class(c, find_type(k, inst->targs[1])) >= TC_OWNED) {
+                kerr(k, e, "move-out-of-place", "`Map.get` requires a copyable value type (plain, `str`, or `shared`); for owned values use `get_ref` or `with`");
+                return (Path){ P_ERROR, 0, 0 };
+            }
+        }
         if (md) {
             /* `T.m`: an associated function, or a method called or used
              * through its type (4.3). */
@@ -5921,6 +5928,13 @@ static TypeId check_method_on(Checker *k, NodeId e, NodeId callee, TypeId raw, T
             if (md && md == decl_get(c, owner)->drop) {
                 kerr(k, callee, "drop-called-directly", "`drop` is called only by the compiler: it cannot be called directly");
                 return bad_call(k, e);
+            }
+            if (md && owner == c->prog->map_decl && !strcmp(sym(k, cn->b), "get") && bk == TY_STRUCT) {
+                const Decl *inst = decl_get(c, type_decl(c, bt));
+                if (inst->targs && type_class(c, find_type(k, inst->targs[1])) >= TC_OWNED) {
+                    kerr(k, callee, "move-out-of-place", "`Map.get` requires a copyable value type (plain, `str`, or `shared`); for owned values use `get_ref` or `with`");
+                    return bad_call(k, e);
+                }
             }
             if (md && has_self(c, md)) {
                 call_visible(k, callee, md);

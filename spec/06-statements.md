@@ -194,7 +194,7 @@ Any other operand, a `str` included, is `not-iterable`, and so is a
 declared type without the method that the written form calls, or one whose
 method's last parameter is not a block type with as many parameters as the
 loop has names, with `mut` parameters where names are written `mut`. A
-`str` is iterated through `s.bytes()`, a view expression that gives its
+`str` is iterated through `s.as_bytes()`, a view expression that gives its
 bytes as a `[]u8` (3.6), or through `s.chars()`, which gives a value of
 the library type `Chars`, whose `each` method passes each `char` to the
 block (rule 3, [std 3](../docs/std.md)). A parameter of a

@@ -36,18 +36,18 @@ body.append("    for (_ in 0..(1000000 as usize)) { ms.push('a' as u8); }")
 for name in NAMES:
     for label, m, _ in inputs + [('ms', b'a' * 1000000, None)]:
         lines.append(f'{name} {ALGS[name](m).hex()}')
-        arg = 'ms[..]' if label == 'ms' else f'"{"" if label == "empty" else "abc"}".bytes()'
+        arg = 'ms[..]' if label == 'ms' else f'"{"" if label == "empty" else "abc"}".as_bytes()'
         body.append(f'    {{ let d = digest.{name}({arg}); show("{name}", d[..]); }}')
 for bits, n in ((128, 32), (256, 64)):
     for label, m, _ in inputs:
         lines.append(f'shake{bits} {shake(bits, m, n).hex()}')
-        body.append(f'    {{ let d = digest.shake{bits}({'"".bytes()' if label == 'empty' else '"abc".bytes()'}, {n}); show("shake{bits}", d[..]); }}')
+        body.append(f'    {{ let d = digest.shake{bits}({'"".as_bytes()' if label == 'empty' else '"abc".as_bytes()'}, {n}); show("shake{bits}", d[..]); }}')
 # Output longer than one block (rates 168 and 136): summarize with SHA-256.
 for bits in (128, 256):
     lines.append(f'shake{bits}-400 {hashlib.sha256(shake(bits, b"abc", 400)).hexdigest()}')
-    body.append(f'    {{ let d = digest.shake{bits}("abc".bytes(), 400); let s = digest.sha256(d[..]); show("shake{bits}-400", s[..]); }}')
+    body.append(f'    {{ let d = digest.shake{bits}("abc".as_bytes(), 400); let s = digest.sha256(d[..]); show("shake{bits}-400", s[..]); }}')
 lines.append('shake128-0 0')
-body.append('    { let d = digest.shake128("abc".bytes(), 0); io.print("shake128-0 {}\\n", d.len()); }')
+body.append('    { let d = digest.shake128("abc".as_bytes(), 0); io.print("shake128-0 {}\\n", d.len()); }')
 body = [b for b in body if 'million' not in b]
 src = header('''// FIPS 180-4, FIPS 202 and RFC 1321 known answers: each algorithm on the
 // empty message, "abc" and one million 'a's. Keccak is the original
@@ -113,9 +113,9 @@ for name in NAMES:
         }}
         let d = h.finish();
         io.print("{name} {{}} {{}} {{}}", h.algorithm().size(), a.block_size(), digest.hex(d[..]));
-        h.update("abc".bytes());
+        h.update("abc".as_bytes());
         let r = h.finish();
-        let want = digest.{name}("abc".bytes());
+        let want = digest.{name}("abc".as_bytes());
         if (digest.hex(r[..]) == digest.hex(want[..])) {{ io.print(" reset"); }}
         h.update(m[..500]);
         var c = h;
@@ -137,8 +137,8 @@ def literals_to_locals(path):
     src = open(path).read()
     decl = ''
     for name, lit in (('empty', '""'), ('abc', '"abc"')):
-        if f'{lit}.bytes()' in src:
-            src = src.replace(f'{lit}.bytes()', f'{name}.bytes()')
+        if f'{lit}.as_bytes()' in src:
+            src = src.replace(f'{lit}.as_bytes()', f'{name}.as_bytes()')
             decl += f'    let {name} = {lit};\n'
     src = src.replace('pub fn main() {\n', 'pub fn main() {\n' + decl, 1)
     open(path, 'w').write(src)

@@ -119,7 +119,7 @@ fn even() u64 {{
         total += units(i) * UNIT;
     }}
     let text = os.env("BHOP_WORKERS") ?? "1";
-    let n = parse_int[u64](text.bytes(), 10) catch 1;
+    let n = parse_int[u64](text.as_bytes(), 10) catch 1;
     var sum: u64 = 0;
     task_scope {{
         var hs = List[Task[u64]].new();

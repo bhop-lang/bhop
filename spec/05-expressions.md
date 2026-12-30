@@ -443,7 +443,7 @@ Slices and `List`s whose element type `T` is plain (3.1) have the built-in
 method `s.to_array[N]()`, which behaves as if declared
 `fn to_array[N: usize](self) ?[N]T`: it gives a copy of the elements as an
 array when `s.len() == N`, and `null` otherwise. `N` is written; an array is
-sliced first (`a[..].to_array[4]()`), and a `str` through `s.bytes()`. A
+sliced first (`a[..].to_array[4]()`), and a `str` through `s.as_bytes()`. A
 non-constant `N` is `non-constant-argument`, and a `T` that is not plain is
 `constraint-not-satisfied`. With `!` it is the usual way to read a
 fixed-size field out of a byte buffer, with the conversions of 3.2:
@@ -501,7 +501,7 @@ by grapheme cluster). `s[i]` returns a `char`; `s[i..j]` returns a `str`
 sharing the original buffer. The same range and bounds checks apply as for
 other sequences, with the length in scalars. Neither is a mutable place.
 Locating a scalar by position can require scanning from the start.
-`s.bytes()[i]` indexes the encoding. `s.slice_bytes(i, j)` shares an
+`s.as_bytes()[i]` indexes the encoding. `s.slice_bytes(i, j)` shares an
 exact byte range: bounds are checked first (`index-out-of-bounds`), then
 both ends must be character boundaries (`not-char-boundary`).
 
@@ -509,7 +509,7 @@ both ends must be character boundaries (`not-char-boundary`).
 let s = "aé!";
 let c = s[1];              // 'é'
 let t = s[1..2];           // "é"
-let b = s.bytes()[1];      // 0xc3
+let b = s.as_bytes()[1];      // 0xc3
 let u = s.slice_bytes(1, 3); // "é"
 ```
 

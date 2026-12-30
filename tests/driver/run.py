@@ -2537,8 +2537,8 @@ def case_native_windows_arm64_object(compiler, tmp):
         '    var frame = [65536]u8{};\n'
         '    unsafe { fill_frame(ptr_of(mut frame[0])); }\n'
         '    var total = frame[65535] as i32;\n'
-        '    for (b in FIRST.bytes()) { total = total +% (b as i32); }\n'
-        '    for (b in SECOND.bytes()) { total = total +% (b as i32); }\n'
+        '    for (b in FIRST.as_bytes()) { total = total +% (b as i32); }\n'
+        '    for (b in SECOND.as_bytes()) { total = total +% (b as i32); }\n'
         '    return unsafe { verify_arguments(1, 2, 3, 4, 5, 6, 7, 8, 9) } +% total;\n'
         '}\n', encoding="utf-8")
     obj = root / "entry \u03bb.obj"
@@ -4020,20 +4020,19 @@ def case_info_queries(compiler, tmp):
 
     # `@suggest_for` aliases are indexed by `bhopc info` direct lookup and `--search`.
     for query, want in (
-        ("StringBuilder.to_str", "StringBuilder.finish"),
-        ("StringBuilder.push_str", "StringBuilder.push"),
-        ("Map.get", "Map[K, V].get_ref"),
-        ("Map.contains_key", "Map[K, V].contains"),
-        ("Duration.from_millis", "Duration.millis"),
-        ("KeyCode.Esc", "enum KeyCode"),
+        ("StringBuilder.finish", "StringBuilder.to_str"),
+        ("StringBuilder.push", "StringBuilder.push_str"),
+        ("Map.has", "Map[K, V].contains_key"),
+        ("Duration.millis", "Duration.from_millis"),
+        ("KeyCode.Escape", "enum KeyCode"),
     ):
         out = run_info(query)
         if want not in out:
             raise Failure(f"info {query!r} missing {want!r}: {out!r}")
 
     alias_search = run_info("--search", "contains_key")
-    if "Map[K, V].contains" not in alias_search:
-        raise Failure(f"info --search contains_key missing Map.contains: {alias_search!r}")
+    if "Map[K, V].contains_key" not in alias_search:
+        raise Failure(f"info --search contains_key missing Map.contains_key: {alias_search!r}")
 
 
 def case_info_error_hints(compiler, tmp):
@@ -4148,7 +4147,7 @@ def case_fmt_spacing_and_continuations(compiler, tmp):
 
     canonical = (
         'fn f(b: u32, c: u32, s: []u8, refs: []&u32) u32 {\n'
-        '    let n = "abc".bytes().len() as u32;\n'
+        '    let n = "abc".as_bytes().len() as u32;\n'
         '    let x = (b as u32)\n'
         '        | (c as u32 << 8);\n'
         '    let y = b +\n'

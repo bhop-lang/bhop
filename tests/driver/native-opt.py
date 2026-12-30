@@ -257,13 +257,13 @@ pub fn main() {
     for (k in 0..41) {
         let n = k as usize;
         var b = StringBuilder.new();
-        b.push("!");
+        b.push_str("!");
         fresh(mut b, n);
-        existing(mut b, ".".bytes());
-        let s = b.finish();
-        assert(s.bytes().len() == n + 2);
-        assert(s.bytes()[0] == 33 && s.bytes()[n + 1] == 46);
-        for (i in 0..n) { assert(s.bytes()[i + 1] == (65 + i) as u8); }
+        existing(mut b, ".".as_bytes());
+        let s = b.to_str();
+        assert(s.as_bytes().len() == n + 2);
+        assert(s.as_bytes()[0] == 33 && s.as_bytes()[n + 1] == 46);
+        for (i in 0..n) { assert(s.as_bytes()[i + 1] == (65 + i) as u8); }
     }
 }
 """)
@@ -371,10 +371,10 @@ def test_remainder_magnitude(td: Path):
 }
 pub fn main() {
     let args = os.args() catch panic("args");
-    let x = parse_int[i64](args[1].bytes(), 10) catch panic("x");
-    let d = parse_int[i64](args[2].bytes(), 10) catch panic("d");
-    let want = parse_int[i64](args[3].bytes(), 10) catch panic("want");
-    let extra = parse_int[i64](args[4].bytes(), 10) catch panic("extra");
+    let x = parse_int[i64](args[1].as_bytes(), 10) catch panic("x");
+    let d = parse_int[i64](args[2].as_bytes(), 10) catch panic("d");
+    let want = parse_int[i64](args[3].as_bytes(), 10) catch panic("want");
+    let extra = parse_int[i64](args[4].as_bytes(), 10) catch panic("extra");
     assert(magnitude(x, d) == want);
     assert(observed(x, d) == extra);
 }
@@ -557,7 +557,7 @@ fn main() {
     var k: u32 = 0;
     while (k < 1025) {
         arr.push(k *% 3 +% 1);
-        out.push(0);
+        out.push_str(0);
         a64.push((k as u64) *% 7 +% 2);
         k += 1;
     }
@@ -685,15 +685,15 @@ fn fmt_u64(buf: []mut u8, pos: usize, v: u64) usize {
         let pair = (mag % 100) as usize * 2;
         mag /= 100;
         at -= 2;
-        digits[at] = DIGITS.bytes()[pair];
-        digits[at + 1] = DIGITS.bytes()[pair + 1];
+        digits[at] = DIGITS.as_bytes()[pair];
+        digits[at + 1] = DIGITS.as_bytes()[pair + 1];
     }
     let head = mag as usize;
     at -= 1;
-    digits[at] = DIGITS.bytes()[head * 2 + 1];
+    digits[at] = DIGITS.as_bytes()[head * 2 + 1];
     if (head >= 10) {
         at -= 1;
-        digits[at] = DIGITS.bytes()[head * 2];
+        digits[at] = DIGITS.as_bytes()[head * 2];
     }
     var out_pos = pos;
     while (at < 20) {
@@ -707,9 +707,9 @@ fn fmt_u64(buf: []mut u8, pos: usize, v: u64) usize {
 fn check_fmt(v: u64, want: str) {
     var buf = [32]u8{};
     let n = fmt_u64(mut buf[..], 0, v);
-    assert(n == want.bytes().len());
+    assert(n == want.as_bytes().len());
     for (i in 0..n) {
-        assert(buf[i] == want.bytes()[i]);
+        assert(buf[i] == want.as_bytes()[i]);
     }
 }
 
@@ -755,15 +755,15 @@ pure fn parse_u64(b: []u8) u64 {
 }
 
 fn main() {
-    assert(parse_u64("0".bytes()) == 0);
-    assert(parse_u64("7".bytes()) == 7);
-    assert(parse_u64("42".bytes()) == 42);
-    assert(parse_u64("1234567890".bytes()) == 1234567890);
-    assert(parse_u64("18446744073709551615".bytes()) == 18446744073709551615);
-    assert(parse_u64("99abc".bytes()) == 99);
-    assert(parse_u64("abc".bytes()) == 0);
-    assert(parse_u64("/0".bytes()) == 0);
-    assert(parse_u64(":0".bytes()) == 0);
+    assert(parse_u64("0".as_bytes()) == 0);
+    assert(parse_u64("7".as_bytes()) == 7);
+    assert(parse_u64("42".as_bytes()) == 42);
+    assert(parse_u64("1234567890".as_bytes()) == 1234567890);
+    assert(parse_u64("18446744073709551615".as_bytes()) == 18446744073709551615);
+    assert(parse_u64("99abc".as_bytes()) == 99);
+    assert(parse_u64("abc".as_bytes()) == 0);
+    assert(parse_u64("/0".as_bytes()) == 0);
+    assert(parse_u64(":0".as_bytes()) == 0);
 }
 """)
     exe = td / "decode_loop_opt"
@@ -786,15 +786,15 @@ fn scan_tokens(r: mut Reader) usize {
     var p = r.pos;
     while (p < r.end) {
         // Read-only inner loop: r.text ptr/len are invariant across it.
-        while (p < r.end && r.text.bytes()[p] == b' ') {
+        while (p < r.end && r.text.as_bytes()[p] == b' ') {
             p += 1;
         }
         if (p >= r.end) { break; }
-        let b = r.text.bytes()[p];
+        let b = r.text.as_bytes()[p];
         if (b == b'!') { break; }
         // Mutate a field inside a second inner loop to ensure DomLoad still invalidates on writes.
         var adv: usize = 0;
-        while (p < r.end && r.text.bytes()[p] != b' ') {
+        while (p < r.end && r.text.as_bytes()[p] != b' ') {
             p += 1;
             r.pos = p;
             adv += 1;
@@ -807,9 +807,9 @@ fn scan_tokens(r: mut Reader) usize {
 
 fn main() {
     let s = "  123   456 7890  ";
-    var r = Reader{ text = s, end = s.bytes().len(), pos = 0 };
+    var r = Reader{ text = s, end = s.as_bytes().len(), pos = 0 };
     let n = scan_tokens(mut r);
-    assert(n == 3 && r.pos == s.bytes().len());
+    assert(n == 3 && r.pos == s.as_bytes().len());
 }
 """)
     exe = td / "domload_ro_loop"
@@ -849,11 +849,11 @@ fn copy_big(x: Big136) Big136 {
 }
 
 fn main() {
-    assert(bytes_eq("active".bytes(), "active".bytes()));
-    assert(!bytes_eq("active".bytes(), "activf".bytes()));
-    assert(!bytes_eq("active".bytes(), "act".bytes()));
-    assert(bytes_eq("".bytes(), "".bytes()));
-    assert(count_utf8_cont("Helsinki 東京".bytes()) == 4);
+    assert(bytes_eq("active".as_bytes(), "active".as_bytes()));
+    assert(!bytes_eq("active".as_bytes(), "activf".as_bytes()));
+    assert(!bytes_eq("active".as_bytes(), "act".as_bytes()));
+    assert(bytes_eq("".as_bytes(), "".as_bytes()));
+    assert(count_utf8_cont("Helsinki 東京".as_bytes()) == 4);
 
     var b = Big136{ a = [17]u64{} };
     for (i in 0 as usize..17 as usize) { b.a[i] = (i as u64) * 10 + 3; }
@@ -1005,15 +1005,15 @@ pure fn sum_items(xs: []Item152) u64 {
 
 fn main() {
     let s = "0123456789abcdef0123456789abcdef\"tail";
-    assert(scan_quote(s.bytes()) == 32);
-    assert(scan_masks(s.bytes()[0..32], b"0fz") == 4918950);
-    assert(wide_mask(s.bytes(), b'0') == 0x80018001);
-    assert(wide_mask(s.bytes(), b'x') == 0x80008000);
+    assert(scan_quote(s.as_bytes()) == 32);
+    assert(scan_masks(s.as_bytes()[0..32], b"0fz") == 4918950);
+    assert(wide_mask(s.as_bytes(), b'0') == 0x80018001);
+    assert(wide_mask(s.as_bytes(), b'x') == 0x80008000);
     assert(wide_mask(b"00000000000000000000000000000000", b'0') == 0xffffffff);
     assert(wide_mask(b"0000000000000000xxxxxxxxxxxxxxxx", b'0') == 0xffff);
     let s2 = "0123456789abcdef0123456789abcdef\\tail";
-    assert(scan_quote(s2.bytes()) == 32);
-    let v = u8x16.load(s.bytes(), 0);
+    assert(scan_quote(s2.as_bytes()) == 32);
+    let v = u8x16.load(s.as_bytes(), 0);
     let digits = (v .>= b'0') && (v .<= b'9');
     let mixed = digits || (v .== b'f');
     assert(bitmask(mixed) == 0x83ff && any(mixed) && !all(mixed));
@@ -1202,9 +1202,9 @@ fn Reader.collect(mut self) u64 {
     var out = List[u64].new();
     var i: u64 = 0;
     while (i < self.limit) {
-        out.push(self.base +% i *% self.step);
+        out.push_str(self.base +% i *% self.step);
         if (i % 7 == 0) {
-            out.push(self.base +% self.step);
+            out.push_str(self.base +% self.step);
         }
         i = i + 1;
     }
@@ -1251,7 +1251,7 @@ fn push_vals(n: i64) i64 {
     var out = List[Val40].new();
     var i: i64 = 0;
     while (i < n) {
-        out.push(Val40{ tag = 2, flag = 0, num = i * 3 - 5, pad1 = 0, pad2 = 0, pad3 = 0 });
+        out.push_str(Val40{ tag = 2, flag = 0, num = i * 3 - 5, pad1 = 0, pad2 = 0, pad3 = 0 });
         i = i + 1;
     }
     var sum: i64 = 0;

@@ -611,6 +611,10 @@ static KirOperand own_impl(Lower *L, NodeId e, KirOperand o, bool require_marker
                 for_move_hint(L->c, L->ast, L->cb->locals.items[L->cb->node_res[x].id].lent_by));
         return o;
     }
+    if (type_kind(L->c, o.type) == TY_PARAM && L->b && L->b->fn &&
+        decl_get(L->c, L->b->fn)->owner == L->c->prog->map_decl &&
+        !strcmp(sym_text(&L->c->names, decl_get(L->c, L->b->fn)->name), "get"))
+        return o;
     diag_at(L->c, L->ast, e, "move-out-of-place",
             "a value of type `%s` is not copied implicitly, and can be moved only out of a local binding, "
             "a temporary or a field of one, not out of an element, a borrowed value or a part of a value "

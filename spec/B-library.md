@@ -23,7 +23,7 @@ functions of chapters 3, 5 and 13 (`str` as a type, `cstr`, `Range[T]`,
 | Declaration | Properties the language relies on | Rules |
 |---|---|---|
 | `str` methods `len`, `find`, `contains`, `starts_with` | `pure`; `len` makes `str` conform to `Len`, `contains` to `Contains[str]` | 8.3, 8.5, 14.1 |
-| `s.bytes()` | a view expression giving the `[]u8` of the bytes, read-only | 3.6, 6.5 |
+| `s.as_bytes()` | a view expression giving the `[]u8` of the bytes, read-only | 3.6, 6.5 |
 | `s.chars()`, `Chars` | a value of the library type `Chars`, whose `each(self, body: do(char))` a `for` calls | 3.6, 6.5 |
 | `str.from_utf8`, `Utf8Error` | `Utf8Error` is predeclared: `struct Utf8Error: Eq, Format { pub valid_up_to: usize; }` | 8.5 |
 | the byte methods of `[]u8` | built-in methods of the slice type, declared for `[]u8` only | 8.3 |
