@@ -84,8 +84,8 @@ def answers():
 
     values["matrix-chain"] = chain(0, 112)
     values["held-karp"] = tour(0, (1 << 13)-1)
-    # Known counts: pi(250000) and all solutions (including symmetries) for 12 queens.
-    values.update({"primes": 22044, "n-queens": 14200})
+    # Known counts: pi(250000), pi(1000000), and all solutions (including symmetries) for 12 queens.
+    values.update({"primes": 22044, "primes-wheel": 78498, "n-queens": 14200})
     chunk = bytes(((i * 31 + 17) & 0xff) for i in range(4096))
     h = hashlib.md5()
     for _ in range(256):

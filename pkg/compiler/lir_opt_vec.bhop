@@ -202,8 +202,13 @@ fn vec_match_loop(f: LirFunc, bi: usize, nb0: usize, allow_up_incl: bool, allow_
             exit_bb = bc.true_bb; matched_u = true;
         }
         if (matched_u) {
+            var copy_src: u32 = VREG_NONE;
+            for (ci in f.blocks[bi].insts) {
+                if (ci.op == .Copy && ci.dst == bc.a) { copy_src = ci.a; }
+            }
             for (ii, ci in f.blocks[bi].insts) {
-                if (ci.op == .Add && ci.dst == bc.a && (ci.a == bc.a || ci.b == bc.a)) {
+                if (ci.op == .Add && (ci.dst == bc.a || (copy_src != VREG_NONE && ci.dst == copy_src)) &&
+                    (ci.a == bc.a || ci.b == bc.a)) {
                     let cand = if (ci.a == bc.a) ci.b else ci.a;
                     if (vec_is_const(f, cand, 1)) {
                         return VecLoop{
@@ -252,6 +257,7 @@ fn vec_body_closed(f: LirFunc, lp: VecLoop, inv0: u32, inv1: u32, extra_carried:
     for (_ in 0..(f.num_vregs as usize)) { body_defs.push(false); }
     for (ci in f.blocks[lp.body].insts) {
         if (ci.dst == VREG_NONE || (ci.dst as usize) >= body_defs.len()) { continue; }
+        if (ci.op == .ConstI64 && ci.dst == lp.step_v && ci.imm == 1) { continue; }
         if (ci.dst == inv0 || ci.dst == inv1 || ci.dst == lp.bound || ci.dst == lp.step_v) { return false; }
         if (ci.dst != lp.iv && ci.dst != extra_carried && body_defs[ci.dst as usize]) { return false; }
         body_defs[ci.dst as usize] = true;
@@ -1258,6 +1264,76 @@ fn opt_vec_i32_min_3load(f: mut LirFunc) {
     }
 }
 
+struct VecAccInfo {
+    cnt_v: u32;
+    sext_bits: i64; // 8/16/32 if read via SROA `ShiftRight(cnt_v, 0, bits|512)`, else 0
+    wb_mask: i64;   // 0xFF/0xFFFF/0xFFFFFFFF if written back via `BitAnd(res, mask)`, else 0
+}
+
+fn vec_is_int_mask(f: LirFunc, v: u32) i64 {
+    if let (m = vec_const_of(f, v)) {
+        if (m == 0xFF || m == 0xFFFF || m == 0xFFFFFFFF) { return m; }
+    }
+    return 0;
+}
+
+// Trace an accumulator read `acc_v` back through SROA narrow-local normalization
+// (`Copy`, `ShiftRight(src, 0, bits|512)`, or `BitAnd(src, 0xFF/0xFFFF/0xFFFFFFFF)`).
+fn vec_unwrap_sroa_acc(f: LirFunc, bi: usize, before_i: usize, acc_v: u32) VecAccInfo {
+    var cur = acc_v;
+    var sext_bits: i64 = 0;
+    for (_ in 0..(3 as usize)) {
+        var stepped = false;
+        var ii = before_i;
+        while (ii > 0) {
+            ii -= 1;
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.dst != cur) { continue; }
+            if (ci.op == .Copy) {
+                cur = ci.a; stepped = true; break;
+            } else if (ci.op == .ShiftRight && (ci.imm & 512) != 0 && vec_is_const(f, ci.b, 0)) {
+                let bits = ci.imm & 255;
+                if (bits == 8 || bits == 16 || bits == 32) {
+                    cur = ci.a; sext_bits = bits; stepped = true; break;
+                }
+            } else if (ci.op == .BitAnd) {
+                let mb = vec_is_int_mask(f, ci.b);
+                let ma = vec_is_int_mask(f, ci.a);
+                if (mb != 0) { cur = ci.a; stepped = true; break; }
+                else if (ma != 0) { cur = ci.b; stepped = true; break; }
+            }
+            break;
+        }
+        if (!stepped) { break; }
+    }
+    return VecAccInfo{ cnt_v = cur, sext_bits = sext_bits, wb_mask = 0 };
+}
+
+// Match writeback from `res_v` to `cnt_v` (direct, `Copy`, or SROA `BitAnd(res_v, mask)`).
+// Returns `-1` if no writeback matches, `0` for direct/Copy, or `mask` for `BitAnd`.
+fn vec_match_acc_writeback(f: LirFunc, bi: usize, after_i: usize, res_v: u32, cnt_v: u32) i64 {
+    if (res_v == cnt_v) { return 0; }
+    let n = f.blocks[bi].insts.len();
+    var cur = res_v;
+    var mask: i64 = 0;
+    for (ii in (after_i + 1)..n) {
+        let ci = f.blocks[bi].insts[ii];
+        if (ci.op == .Copy && ci.a == cur) {
+            cur = ci.dst;
+            if (cur == cnt_v) { return mask; }
+        } else if (ci.op == .BitAnd && (ci.a == cur || ci.b == cur)) {
+            let ov = if (ci.a == cur) ci.b else ci.a;
+            let m = vec_is_int_mask(f, ov);
+            if (m != 0) {
+                cur = ci.dst;
+                mask = m;
+                if (cur == cnt_v) { return mask; }
+            }
+        }
+    }
+    return -1;
+}
+
 // =========================================================================
 // Pass 4: Byte-Equality Count Reduction Vectorization
 // =========================================================================
@@ -1268,7 +1344,8 @@ fn opt_vec_byte_count(f: mut LirFunc) {
     let nb0 = f.blocks.len();
     if (nb0 < 3 || f.asm_sites.len() != 0) { return; }
     for (bi in (1 as usize)..nb0) {
-        let lp = vec_match_loop(f, bi, nb0, true, false, false) ?? continue;
+        let lp = vec_match_loop(f, bi, nb0, true, true, false) ?? continue;
+        let is_excl = lp.dir is .UpExclusiveSelf;
         let end_const = vec_const_of(f, lp.bound);
 
         let n = f.blocks[bi].insts.len();
@@ -1292,36 +1369,32 @@ fn opt_vec_byte_count(f: mut LirFunc) {
         let ld = f.blocks[bi].insts[ld_i as usize];
         let sel = f.blocks[bi].insts[sel_i as usize];
 
-        // Match `sel`: `ld.dst == target_v ? (cnt_v + 1) : cnt_v` (or `!=` swapped).
+        // Match `sel`: `ld.dst == target_v ? (acc_in + 1) : acc_in` (or `!=` swapped).
         var target_v: u32 = VREG_NONE;
         var inc_cnt_v: u32 = VREG_NONE;
-        var cnt_v: u32 = VREG_NONE;
+        var acc_in: u32 = VREG_NONE;
         if (sel.cond == .Eq && (sel.a == ld.dst || sel.b == ld.dst)) {
             target_v = if (sel.a == ld.dst) sel.b else sel.a;
             inc_cnt_v = sel.extra_a;
-            cnt_v = sel.extra_b;
+            acc_in = sel.extra_b;
         } else if (sel.cond == .Ne && (sel.a == ld.dst || sel.b == ld.dst)) {
             target_v = if (sel.a == ld.dst) sel.b else sel.a;
             inc_cnt_v = sel.extra_b;
-            cnt_v = sel.extra_a;
+            acc_in = sel.extra_a;
         } else { continue; }
 
-        // Verify `cnt_v` is updated from `sel.dst`.
-        var cnt_upd = sel.dst == cnt_v;
-        if (!cnt_upd) {
-            for (ii in ((sel_i as usize) + 1)..n) {
-                let ci = f.blocks[bi].insts[ii];
-                if (ci.op == .Copy && ci.dst == cnt_v && ci.a == sel.dst) { cnt_upd = true; break; }
-            }
-        }
-        if (!cnt_upd) { continue; }
+        let acc_info = vec_unwrap_sroa_acc(f, bi, sel_i as usize, acc_in);
+        let cnt_v = acc_info.cnt_v;
+        let wb_mask = vec_match_acc_writeback(f, bi, sel_i as usize, sel.dst, cnt_v);
+        if (wb_mask < 0) { continue; }
 
-        // Verify `inc_cnt_v = Add(cnt_v, 1)`.
+        // Verify `inc_cnt_v = Add(acc_in_or_cnt_v, 1)`.
         var cnt_add_imm: i64 = -1;
         for (ii in 0..(sel_i as usize)) {
             let ci = f.blocks[bi].insts[ii];
-            if (ci.op == .Add && ci.dst == inc_cnt_v && (ci.a == cnt_v || ci.b == cnt_v)) {
-                let ov = if (ci.a == cnt_v) ci.b else ci.a;
+            if (ci.op == .Add && ci.dst == inc_cnt_v &&
+                (ci.a == acc_in || ci.b == acc_in || ci.a == cnt_v || ci.b == cnt_v)) {
+                let ov = if (ci.a == acc_in || ci.a == cnt_v) ci.b else ci.a;
                 if (vec_is_const(f, ov, 1)) { cnt_add_imm = ci.imm; }
             }
         }
@@ -1356,17 +1429,20 @@ fn opt_vec_byte_count(f: mut LirFunc) {
             pre.insts.push(ti_inst);
         }
         let c16 = f.num_vregs; f.num_vregs += 1; pre.insts.push(LirInst.make(.ConstI64, c16, VREG_NONE, VREG_NONE, 16));
+        let c_mask = f.num_vregs; f.num_vregs += 1;
+        if (wb_mask != 0) { pre.insts.push(LirInst.make(.ConstI64, c_mask, VREG_NONE, VREG_NONE, wb_mask)); }
+        let need_k: i64 = if (is_excl) 16 else 15;
         let lim_v = f.num_vregs; f.num_vregs += 1;
         var pre2: ?LirBlock = null;
-        if (end_const != null && end_const! >= 15) {
-            pre.insts.push(LirInst.make(.ConstI64, lim_v, VREG_NONE, VREG_NONE, end_const! - 15));
+        if (end_const != null && end_const! >= need_k) {
+            pre.insts.push(LirInst.make(.ConstI64, lim_v, VREG_NONE, VREG_NONE, end_const! - need_k));
             pre.term = .BrCond{ cond = .Ule, a = lp.iv, b = lim_v, true_bb = vec_bi, false_bb = bi as u32 };
         } else {
             let pre2_bi = tail_chk_bi + 1;
-            let c15 = f.num_vregs; f.num_vregs += 1; pre.insts.push(LirInst.make(.ConstI64, c15, VREG_NONE, VREG_NONE, 15));
-            pre.term = .BrCond{ cond = .Uge, a = lp.bound, b = c15, true_bb = pre2_bi, false_bb = bi as u32 };
+            let c_need = f.num_vregs; f.num_vregs += 1; pre.insts.push(LirInst.make(.ConstI64, c_need, VREG_NONE, VREG_NONE, need_k));
+            pre.term = .BrCond{ cond = .Uge, a = lp.bound, b = c_need, true_bb = pre2_bi, false_bb = bi as u32 };
             var p2 = LirBlock.new(pre2_bi);
-            p2.insts.push(LirInst.make(.Sub, lim_v, lp.bound, c15, 0));
+            p2.insts.push(LirInst.make(.Sub, lim_v, lp.bound, c_need, 0));
             p2.term = .BrCond{ cond = .Ule, a = lp.iv, b = lim_v, true_bb = vec_bi, false_bb = bi as u32 };
             pre2 = move p2;
         }
@@ -1376,12 +1452,180 @@ fn opt_vec_byte_count(f: mut LirFunc) {
         let vc = f.num_vregs; f.num_vregs += 1;
         let args = [_]u32{ vp, u_targ };
         vec_emit_call(mut f, mut vec, vc, "__bhop_simd_count_eq_u8x16", args[..]);
-        vec.insts.push(LirInst.make(.Add, cnt_v, cnt_v, vc, cnt_add_imm));
+        if (wb_mask != 0) {
+            let tmp_cnt = f.num_vregs; f.num_vregs += 1;
+            vec.insts.push(LirInst.make(.Add, tmp_cnt, cnt_v, vc, cnt_add_imm));
+            vec.insts.push(LirInst.make(.BitAnd, cnt_v, tmp_cnt, c_mask, 0));
+        } else {
+            vec.insts.push(LirInst.make(.Add, cnt_v, cnt_v, vc, cnt_add_imm));
+        }
         vec.insts.push(LirInst.make(.Add, lp.iv, lp.iv, c16, 0));
         vec.term = .BrCond{ cond = .Ule, a = lp.iv, b = lim_v, true_bb = vec_bi, false_bb = tail_chk_bi };
 
         var tail_chk = LirBlock.new(tail_chk_bi);
-        tail_chk.term = .BrCond{ cond = .Ule, a = lp.iv, b = lp.bound, true_bb = bi as u32, false_bb = lp.exit_bb };
+        tail_chk.term = .BrCond{ cond = if (is_excl) .Ult else .Ule, a = lp.iv, b = lp.bound, true_bb = bi as u32, false_bb = lp.exit_bb };
+
+        f.blocks.push(move pre);
+        f.blocks.push(move vec);
+        f.blocks.push(move tail_chk);
+        if (pre2 != null) { f.blocks.push(move pre2!); }
+    }
+}
+
+// Vectorize byte-slice popcount / zero-bit-count reduction loops:
+//   `for (i in lo..hi) { count += xs[i].count_ones(); }`
+//   `for (i in lo..hi) { count -= xs[i].count_ones(); }`
+//   `for (i in lo..hi) { count += 8 - xs[i].count_ones(); }`
+// into a 16-byte/iter NEON (`CNT V0.16B; ADDV B0, V0.16B`) / SSE2 / WASM loop
+// calling `__bhop_simd_popcnt_u8x16(ptr)` plus the original scalar tail.
+fn opt_vec_byte_popcnt(f: mut LirFunc) {
+    let nb0 = f.blocks.len();
+    if (nb0 < 3 || f.asm_sites.len() != 0) { return; }
+    for (bi in (1 as usize)..nb0) {
+        let lp = vec_match_loop(f, bi, nb0, true, true, false) ?? continue;
+        let is_excl = lp.dir is .UpExclusiveSelf;
+        let end_const = vec_const_of(f, lp.bound);
+
+        let n = f.blocks[bi].insts.len();
+        if (n < 4) { continue; }
+        var ld_i: i64 = -1;
+        var pc_i: i64 = -1;
+        var ok = true;
+        for (ii in 0..n) {
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.op == .Load) {
+                if (ld_i >= 0 || ci.width != .Byte || ci.signed_load || ci.imm != 0) { ok = false; break; }
+                ld_i = ii as i64;
+            } else if (ci.op == .CallExternal && (ci.imm as usize) < f.extern_names.len() &&
+                       f.extern_names[ci.imm as usize] == "bhop_popcnt64_fn" && ci.extra_b == 1 && ci.dst != VREG_NONE) {
+                if (pc_i >= 0) { ok = false; break; }
+                pc_i = ii as i64;
+            } else if (ci.op == .Store || vec_has_side_effect(ci.op)) {
+                ok = false; break;
+            }
+        }
+        if (!ok || ld_i < 0 || pc_i < 0 || ld_i >= pc_i) { continue; }
+        let ld = f.blocks[bi].insts[ld_i as usize];
+        let pc = f.blocks[bi].insts[pc_i as usize];
+
+        // Verify `pc` arg0 is `ld.dst` (or Copy / BitAnd(ld.dst, 255) of `ld.dst`).
+        var pc_arg = f.call_args[pc.extra_a as usize];
+        if (pc_arg != ld.dst) {
+            var resolved = false;
+            for (ii in ((ld_i as usize) + 1)..(pc_i as usize)) {
+                let ci = f.blocks[bi].insts[ii];
+                if (ci.dst == pc_arg && ((ci.op == .Copy && ci.a == ld.dst) ||
+                    (ci.op == .BitAnd && ((ci.a == ld.dst && vec_is_const(f, ci.b, 255)) ||
+                                          (ci.b == ld.dst && vec_is_const(f, ci.a, 255)))))) {
+                    resolved = true; break;
+                }
+            }
+            if (!resolved) { continue; }
+        }
+
+        // Follow optional Copy / narrow-width normalization from `pc.dst` and optional `Sub(8, pc_val)`.
+        var pc_val = pc.dst;
+        var is_zeros = false;
+        for (ii in ((pc_i as usize) + 1)..n) {
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.op == .Copy && ci.a == pc_val && ci.dst != lp.iv) {
+                pc_val = ci.dst;
+            } else if (ci.op == .ShiftRight && ci.a == pc_val && (ci.imm & 512) != 0 && vec_is_const(f, ci.b, 0) && ci.dst != lp.iv) {
+                pc_val = ci.dst;
+            } else if (ci.op == .BitAnd && (ci.a == pc_val || ci.b == pc_val) && ci.dst != lp.iv) {
+                let ov = if (ci.a == pc_val) ci.b else ci.a;
+                if (vec_is_int_mask(f, ov) != 0) { pc_val = ci.dst; }
+            } else if (!is_zeros && ci.op == .Sub && ci.b == pc_val && vec_is_const(f, ci.a, 8) && ci.dst != lp.iv) {
+                pc_val = ci.dst;
+                is_zeros = true;
+            }
+        }
+
+        // Find accumulator update: `res = Add(acc_in, pc_val)` or `Sub(acc_in, pc_val)`.
+        var acc_in: u32 = VREG_NONE;
+        var cnt_add_op: LirOp = .Add;
+        var cnt_add_imm: i64 = -1;
+        var upd_i: i64 = -1;
+        for (ii in ((pc_i as usize) + 1)..n) {
+            let ci = f.blocks[bi].insts[ii];
+            if (ci.op == .Add && (ci.a == pc_val || ci.b == pc_val) && ci.dst != lp.iv) {
+                let acc = if (ci.a == pc_val) ci.b else ci.a;
+                if (acc != lp.iv && acc != pc_val) {
+                    acc_in = acc; cnt_add_op = .Add; cnt_add_imm = ci.imm; upd_i = ii as i64;
+                    break;
+                }
+            } else if (!is_zeros && ci.op == .Sub && ci.b == pc_val && ci.a != lp.iv && ci.a != pc_val && ci.dst != lp.iv) {
+                acc_in = ci.a; cnt_add_op = .Sub; cnt_add_imm = ci.imm; upd_i = ii as i64;
+                break;
+            }
+        }
+        if (upd_i < 0 || acc_in == VREG_NONE) { continue; }
+        let upd = f.blocks[bi].insts[upd_i as usize];
+        let acc_info = vec_unwrap_sroa_acc(f, bi, upd_i as usize, acc_in);
+        let cnt_v = acc_info.cnt_v;
+        let wb_mask = vec_match_acc_writeback(f, bi, upd_i as usize, upd.dst, cnt_v);
+        if (wb_mask < 0) { continue; }
+
+        let addr = vec_match_affine_addr(f, bi, ld.a, lp.iv, VREG_NONE, 1, false) ?? continue;
+        let inv_base = if (addr.base_def != null) VREG_NONE else addr.base;
+        if (!vec_body_closed(f, lp, inv_base, VREG_NONE, cnt_v)) { continue; }
+        if (!vec_entry_ready(f, lp)) { continue; }
+
+        let pre_bi = f.blocks.len() as u32;
+        let vec_bi = pre_bi + 1;
+        let tail_chk_bi = pre_bi + 2;
+        vec_redirect_entries(mut f, lp, pre_bi as usize, pre_bi);
+
+        var pre = LirBlock.new(pre_bi);
+        var u_base = addr.base;
+        if let (bd = addr.base_def) {
+            u_base = f.num_vregs; f.num_vregs += 1;
+            var bi_inst = bd; bi_inst.dst = u_base;
+            pre.insts.push(bi_inst);
+        }
+        let c16 = f.num_vregs; f.num_vregs += 1; pre.insts.push(LirInst.make(.ConstI64, c16, VREG_NONE, VREG_NONE, 16));
+        let c128 = f.num_vregs; f.num_vregs += 1;
+        if (is_zeros) { pre.insts.push(LirInst.make(.ConstI64, c128, VREG_NONE, VREG_NONE, 128)); }
+        let c_mask = f.num_vregs; f.num_vregs += 1;
+        if (wb_mask != 0) { pre.insts.push(LirInst.make(.ConstI64, c_mask, VREG_NONE, VREG_NONE, wb_mask)); }
+        let need_k: i64 = if (is_excl) 16 else 15;
+        let lim_v = f.num_vregs; f.num_vregs += 1;
+        var pre2: ?LirBlock = null;
+        if (end_const != null && end_const! >= need_k) {
+            pre.insts.push(LirInst.make(.ConstI64, lim_v, VREG_NONE, VREG_NONE, end_const! - need_k));
+            pre.term = .BrCond{ cond = .Ule, a = lp.iv, b = lim_v, true_bb = vec_bi, false_bb = bi as u32 };
+        } else {
+            let pre2_bi = tail_chk_bi + 1;
+            let c_need = f.num_vregs; f.num_vregs += 1; pre.insts.push(LirInst.make(.ConstI64, c_need, VREG_NONE, VREG_NONE, need_k));
+            pre.term = .BrCond{ cond = .Uge, a = lp.bound, b = c_need, true_bb = pre2_bi, false_bb = bi as u32 };
+            var p2 = LirBlock.new(pre2_bi);
+            p2.insts.push(LirInst.make(.Sub, lim_v, lp.bound, c_need, 0));
+            p2.term = .BrCond{ cond = .Ule, a = lp.iv, b = lim_v, true_bb = vec_bi, false_bb = bi as u32 };
+            pre2 = move p2;
+        }
+
+        var vec = LirBlock.new(vec_bi);
+        let vp = f.num_vregs; f.num_vregs += 1; vec.insts.push(LirInst.make(.Add, vp, u_base, lp.iv, 0));
+        let vc = f.num_vregs; f.num_vregs += 1;
+        let args = [_]u32{ vp };
+        vec_emit_call(mut f, mut vec, vc, "__bhop_simd_popcnt_u8x16", args[..]);
+        let delta_v = if (is_zeros) f.num_vregs else vc;
+        if (is_zeros) {
+            f.num_vregs += 1;
+            vec.insts.push(LirInst.make(.Sub, delta_v, c128, vc, 0));
+        }
+        if (wb_mask != 0) {
+            let tmp_cnt = f.num_vregs; f.num_vregs += 1;
+            vec.insts.push(LirInst.make(if (is_zeros) .Add else cnt_add_op, tmp_cnt, cnt_v, delta_v, cnt_add_imm));
+            vec.insts.push(LirInst.make(.BitAnd, cnt_v, tmp_cnt, c_mask, 0));
+        } else {
+            vec.insts.push(LirInst.make(if (is_zeros) .Add else cnt_add_op, cnt_v, cnt_v, delta_v, cnt_add_imm));
+        }
+        vec.insts.push(LirInst.make(.Add, lp.iv, lp.iv, c16, 0));
+        vec.term = .BrCond{ cond = .Ule, a = lp.iv, b = lim_v, true_bb = vec_bi, false_bb = tail_chk_bi };
+
+        var tail_chk = LirBlock.new(tail_chk_bi);
+        tail_chk.term = .BrCond{ cond = if (is_excl) .Ult else .Ule, a = lp.iv, b = lp.bound, true_bb = bi as u32, false_bb = lp.exit_bb };
 
         f.blocks.push(move pre);
         f.blocks.push(move vec);
