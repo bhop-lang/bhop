@@ -406,6 +406,73 @@ static bool try_print_module(const LocalDocs *ld, const char *query)
     return true;
 }
 
+static bool entry_matches_alias(const BhopDocEntry *e, const char *query)
+{
+    if (!e->doc || !*e->doc)
+        return false;
+    const char *p = e->doc;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        const char *lend = nl ? nl : p + strlen(p);
+        if ((size_t)(lend - p) > 9 && strncmp(p, "Aliases: ", 9) == 0) {
+            const char *cur = p + 9;
+            const char *dot = strchr(e->name, '.');
+            bool is_type = (strcmp(e->kind, "enum") == 0 || strcmp(e->kind, "struct") == 0);
+            while (cur < lend) {
+                while (cur < lend && (*cur == ' ' || *cur == '\t'))
+                    cur++;
+                if (cur >= lend)
+                    break;
+                const char *comma = memchr(cur, ',', (size_t)(lend - cur));
+                const char *aend = comma ? comma : lend;
+                while (aend > cur && (aend[-1] == ' ' || aend[-1] == '\t'))
+                    aend--;
+                size_t alen = (size_t)(aend - cur);
+                if (alen > 0 && alen < 128) {
+                    char alias[128];
+                    memcpy(alias, cur, alen);
+                    alias[alen] = '\0';
+                    if (ci_eq(alias, query))
+                        return true;
+                    char qual[256];
+                    if (dot) {
+                        size_t olen = (size_t)(dot - e->name);
+                        snprintf(qual, sizeof qual, "%.*s.%s", (int)olen, e->name, alias);
+                        if (ci_eq(qual, query))
+                            return true;
+                        snprintf(qual, sizeof qual, "%s.%.*s.%s", short_mod(e->module), (int)olen, e->name, alias);
+                        if (ci_eq(qual, query))
+                            return true;
+                        snprintf(qual, sizeof qual, "%s.%.*s.%s", e->module, (int)olen, e->name, alias);
+                        if (ci_eq(qual, query))
+                            return true;
+                    } else if (is_type) {
+                        snprintf(qual, sizeof qual, "%s.%s", e->name, alias);
+                        if (ci_eq(qual, query))
+                            return true;
+                        snprintf(qual, sizeof qual, "%s.%s.%s", short_mod(e->module), e->name, alias);
+                        if (ci_eq(qual, query))
+                            return true;
+                        snprintf(qual, sizeof qual, "%s.%s.%s", e->module, e->name, alias);
+                        if (ci_eq(qual, query))
+                            return true;
+                    } else {
+                        snprintf(qual, sizeof qual, "%s.%s", short_mod(e->module), alias);
+                        if (ci_eq(qual, query))
+                            return true;
+                        snprintf(qual, sizeof qual, "%s.%s", e->module, alias);
+                        if (ci_eq(qual, query))
+                            return true;
+                    }
+                }
+                cur = comma ? comma + 1 : lend;
+            }
+        }
+        p = nl ? nl + 1 : lend;
+    }
+    return false;
+}
+
 static bool entry_matches_exact(const BhopDocEntry *e, const char *query)
 {
     if (ci_eq(e->name, query))
@@ -413,7 +480,9 @@ static bool entry_matches_exact(const BhopDocEntry *e, const char *query)
     char qual1[256], qual2[256];
     snprintf(qual1, sizeof qual1, "%s.%s", e->module, e->name);
     snprintf(qual2, sizeof qual2, "%s.%s", short_mod(e->module), e->name);
-    return ci_eq(qual1, query) || ci_eq(qual2, query);
+    if (ci_eq(qual1, query) || ci_eq(qual2, query))
+        return true;
+    return entry_matches_alias(e, query);
 }
 
 static void print_methods_of(const LocalDocs *ld, const BhopDocEntry *type_entry)
@@ -464,7 +533,7 @@ static bool run_text_search(const LocalDocs *ld, const char *query)
         snprintf(qual, sizeof qual, "%s.%s", short_mod(e->module), e->name);
         bool is_spec = (strcmp(e->kind, "spec") == 0);
         int score = -1;
-        if (!is_spec && (ci_eq(e->name, query) || ci_eq(qual, query)))
+        if (!is_spec && (ci_eq(e->name, query) || ci_eq(qual, query) || entry_matches_alias(e, query)))
             score = 0;
         else if (!is_spec && (ci_contains(e->name, query) || ci_contains(qual, query)))
             score = (strcmp(e->kind, "guide") == 0 || strcmp(e->kind, "topic") == 0 ||

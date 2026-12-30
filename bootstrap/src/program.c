@@ -893,6 +893,7 @@ static const struct { const char *name; uint32_t targets; } attr_table[] = {
     { "optimize", ATB(AT_FN) },
     { "expect_codegen", ATB(AT_FN) },
     { "deprecated", AT_ANY },
+    { "suggest_for", AT_ANY },
     { "extensible", ATB(AT_ENUM) },
     { "key", ATB(AT_FIELD) | ATB(AT_PAYLOAD_FIELD) | ATB(AT_VARIANT) },
     { "alias", ATB(AT_FIELD) | ATB(AT_PAYLOAD_FIELD) | ATB(AT_VARIANT) },
@@ -1036,6 +1037,19 @@ static uint16_t check_attributes_ex(Compiler *c, const Ast *ast, NodeId item, At
                 diag_at(c, ast, an, "invalid-attribute-argument",
                         "`@deprecated` takes no argument or one string literal");
             flags |= DA_DEPRECATED;
+        } else if (strcmp(name, "suggest_for") == 0) {
+            if (nargs == 0) {
+                diag_at(c, ast, an, "invalid-attribute-argument",
+                        "`@suggest_for` requires at least one non-empty string literal");
+            } else {
+                for (uint32_t j = 0; j < nargs; j++) {
+                    const Node *arg = ast_node(ast, args[j]);
+                    if (arg->kind != N_STRING_LIT || arg->op != SK_PLAIN) {
+                        diag_at(c, ast, args[j], "invalid-attribute-argument",
+                                "`@suggest_for` arguments must be non-empty string literals");
+                    }
+                }
+            }
         } else if (strcmp(name, "align") == 0) {
             if (nargs != 1 || ast_node(ast, args[0])->kind == N_MUT_ARG) {
                 diag_at(c, ast, an, "invalid-attribute-argument", "`@align` takes one argument");
