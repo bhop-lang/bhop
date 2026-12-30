@@ -2773,7 +2773,15 @@ def case_native_x86_rotate_and_spills(compiler, tmp):
     if status:
         raise Failure(f"x86-64 emit-obj failed: {err}")
 
-    objdump = shutil.which("llvm-objdump") or shutil.which("objdump")
+    objdump = (
+        shutil.which("llvm-objdump")
+        or shutil.which("x86_64-linux-gnu-objdump")
+        or (
+            shutil.which("objdump")
+            if (sys.platform == "darwin" or platform.machine().lower() in ("x86_64", "amd64"))
+            else None
+        )
+    )
     if objdump:
         status, out, err = tool_output([objdump, "-d", "rotmix.o"], tmp)
         if status:
