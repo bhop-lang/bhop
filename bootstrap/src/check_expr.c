@@ -390,6 +390,13 @@ Path resolve_path(Checker *k, NodeId e)
             kerr(k, e, "drop-called-directly", "`drop` is called only by the compiler: it cannot be called or named");
             return (Path){ P_ERROR, 0, 0 };
         }
+        if (md && owner == c->prog->map_decl && !strcmp(sym(k, n->b), "get") && type_kind(c, t) == TY_STRUCT) {
+            const Decl *inst = decl_get(c, type_decl(c, t));
+            if (inst->targs && type_class(c, inst->targs[1]) >= TC_OWNED) {
+                kerr(k, e, "move-out-of-place", "`Map.get` requires a copyable value type (plain, `str`, or `shared`); for owned values use `get_ref` or `with`");
+                return (Path){ P_ERROR, 0, 0 };
+            }
+        }
         if (md) {
             /* `T.m`: an associated function, or a method called or used
              * through its type (4.3). */

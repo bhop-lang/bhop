@@ -122,7 +122,7 @@ Of the **175** unique `syntax-error`s (~46 of which were single-line parser-reco
 | **`List[T]` / sequences** | `unknown sequence method` (**23×**), `.items` (**13×**) | `.items` is Zig bleed (BunnyHopper uses `list[..]`); `sema_fields.bhop:545` omits the attempted method name. |
 | **`StringBuilder`** | `.push_byte(...)`, `.push_str(...)`, `.append_str(...)`, `.to_str()` (**18×**) | Has `push` + `push_char` + `finish` but no `push_byte`; `sema_fields.bhop:682` prints generic `StringBuilder has no such method`. |
 | **`str`** | `.byte_at(i)` (**9×**), `.as_bytes()` (**2×**), `.concat(...)` (**1×**) | Has `byte_len()`, `find_bytes()`, `slice_bytes_from()`, but no `byte_at(i)`. |
-| **`std/time`** | `Duration.from_millis` (**6×**), `Instant.now` (**4×**) | Uses `Duration.millis(...)` and free `time.now()`. |
+| **`std/time`** | `Duration.from_millis` (**6×**), `Instant.now` (**4×**) | Uses `Duration.from_millis(...)` and free `time.now()`. |
 | **`std/os.Command`** | `.status()` (**3×**), `.run()` (**2×**) | Only has `start()` and `output()`; no `status()` for exit-code-only execution. |
 | **`pkg/term.KeyCode`** | `.Esc` (**5×**) | Spelled `.Escape`. |
 

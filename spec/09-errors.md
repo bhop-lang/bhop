@@ -69,7 +69,7 @@ enum ParseError: Format { Empty; BadDigit { at: usize; } Overflow; }
 fn parse_u32(s: str) u32 ! ParseError {
     if (s.len() == 0) { fail .Empty; }
     var n: u32 = 0;
-    for (i, ch in s.bytes()) {
+    for (i, ch in s.as_bytes()) {
         if (ch < b'0' || ch > b'9') { fail .BadDigit{ at = i }; }
         n = try_mul_add(n, 10, (ch - b'0') as u32) ?? fail .Overflow;
     }
@@ -286,11 +286,11 @@ converts to `?T` (rule 1 of 3.10), and the handler's expected type is
 
 ```c
 fn decimal(s: str) ?u64 {
-    return parse_int[u64](s.bytes(), 10) catch null;
+    return parse_int[u64](s.as_bytes(), 10) catch null;
 }
 
 fn port(text: str) u16 {
-    let p: ?u16 = parse_int[u16](text.bytes(), 10) catch null;
+    let p: ?u16 = parse_int[u16](text.as_bytes(), 10) catch null;
     return p ?? 8080;
 }
 ```

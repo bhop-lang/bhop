@@ -66,7 +66,7 @@ pub fn main() {
 ## Strings and UTF-8
 
 `str` is always valid UTF-8 and reference-counted. `s.len()`, `s[i]`, `s[i..j]` and `s.find()` use **Unicode scalars**.
-Use `s.bytes()[i]`, `s.byte_len()` and `s.slice_bytes(i, j)` for exact byte offsets.
+Use `s.as_bytes()[i]`, `s.byte_len()` and `s.slice_bytes(i, j)` for exact byte offsets.
 
 Use `s.prefix_bytes(n)` or `s.suffix_bytes(n)` for a byte budget. For parsing, prefer text methods:
 
@@ -76,18 +76,18 @@ fn parse_header(line: str) ?(str, str) {
     if (!trimmed.contains(":")) { return null; }
     let (k, v) = trimmed.cut(":") ?? return null;
     let tail = v.trim().suffix_bytes(24);           // UTF-8 safe; never `slice_bytes` arbitrary offsets
-    let b0 = if (tail.byte_len() > 0) tail.bytes()[0] else 0;
+    let b0 = if (tail.byte_len() > 0) tail.as_bytes()[0] else 0;
     var out_v = StringBuilder.new();
-    out_v.push(k.trim().to_ascii_lower());
-    out_v.push("=");
-    out_v.push(v.trim());
+    out_v.push_str(k.trim().to_ascii_lower());
+    out_v.push_str("=");
+    out_v.push_str(v.trim());
     if (b0 == b'#') { return null; }
-    return (k.trim(), out_v.finish());
+    return (k.trim(), out_v.to_str());
 }
 ```
 
 - **Iterate safely**: use `s.chars()` for Unicode scalars (`char`), `s.char_indices()` for `(scalar_index, char)`,
-  and `s.bytes()` only when intentionally working on raw bytes. Never sort or reverse raw bytes of a `str`.
+  and `s.as_bytes()` only when intentionally working on raw bytes. Never sort or reverse raw bytes of a `str`.
   `s.slice_bytes(i, j)` panics (`not-char-boundary`) if `i` or `j` splits a multi-byte UTF-8 sequence — only pass known char boundaries (e.g. from `find_bytes`).
 - **Search and split**: `cut`, `split`, `lines`, `fields`, `trim`, `starts_with`, `ends_with`, `contains`, `replace`
   all preserve UTF-8 boundaries (`bhopc info str`).
@@ -245,7 +245,7 @@ enum ParseError: Format { Empty; BadDigit { at: usize; } }
 fn parse_u32(s: str) u32 ! ParseError {
     if (s.len() == 0) { fail .Empty; }
     var n: u32 = 0;
-    for (i, ch in s.bytes()) {
+    for (i, ch in s.as_bytes()) {
         if (ch < b'0' || ch > b'9') { fail .BadDigit{ at = i }; }
         n = n * 10 + (ch - b'0') as u32;
     }

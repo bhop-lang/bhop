@@ -4020,20 +4020,19 @@ def case_info_queries(compiler, tmp):
 
     # `@suggest_for` aliases are indexed by `bhopc info` direct lookup and `--search`.
     for query, want in (
-        ("StringBuilder.to_str", "StringBuilder.finish"),
-        ("StringBuilder.push_str", "StringBuilder.push"),
-        ("Map.get", "Map[K, V].get_ref"),
-        ("Map.contains_key", "Map[K, V].contains"),
-        ("Duration.from_millis", "Duration.millis"),
-        ("KeyCode.Esc", "enum KeyCode"),
+        ("StringBuilder.finish", "StringBuilder.to_str"),
+        ("StringBuilder.push", "StringBuilder.push_str"),
+        ("Map.has", "Map[K, V].contains_key"),
+        ("Duration.millis", "Duration.from_millis"),
+        ("KeyCode.Escape", "enum KeyCode"),
     ):
         out = run_info(query)
         if want not in out:
             raise Failure(f"info {query!r} missing {want!r}: {out!r}")
 
     alias_search = run_info("--search", "contains_key")
-    if "Map[K, V].contains" not in alias_search:
-        raise Failure(f"info --search contains_key missing Map.contains: {alias_search!r}")
+    if "Map[K, V].contains_key" not in alias_search:
+        raise Failure(f"info --search contains_key missing Map.contains_key: {alias_search!r}")
 
 
 def case_info_error_hints(compiler, tmp):

@@ -406,6 +406,9 @@ bool scrutinee_borrowed(Checker *k, NodeId e)
  * milestones. */
 static bool move_only(Checker *k, TypeId t)
 {
+    if (k->fn && decl_get(k->c, k->fn)->owner == k->c->prog->map_decl &&
+        !strcmp(sym_text(&k->c->names, decl_get(k->c, k->fn)->name), "get"))
+        return false;
     return t && type_kind(k->c, t) == TY_PARAM && !param_provides_pred(k, t, PI_PLAIN);
 }
 
