@@ -57,6 +57,7 @@ static inline bool rd_end(const Rd *r) { return r->bad || r->pos == r->len; }
 
 typedef struct Cache {
     char *dir;
+    char *readonly_dir;     /* optional read-only fallback cache (BHOPC_READONLY_CACHE) */
     bool error;             /* an I/O failure: the run exits 2 (7.1) */
 } Cache;
 

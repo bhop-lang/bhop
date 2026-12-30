@@ -992,6 +992,7 @@ int incr_finish(Compiler *c, int status)
     free(in->toks);
     free(in->logged.slots);
     free(in->cache.dir);
+    free(in->cache.readonly_dir);
     free(in);
     c->incr = NULL;
     return bad ? 2 : status;
