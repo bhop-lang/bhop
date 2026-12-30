@@ -4018,6 +4018,23 @@ def case_info_queries(compiler, tmp):
     if "[std/seq]" not in seq_filled or "fn filled" not in seq_filled:
         raise Failure(f"unexpected info seq.filled: {seq_filled!r}")
 
+    # `@suggest_for` aliases are indexed by `bhopc info` direct lookup and `--search`.
+    for query, want in (
+        ("StringBuilder.to_str", "StringBuilder.finish"),
+        ("StringBuilder.push_str", "StringBuilder.push"),
+        ("Map.get", "Map[K, V].get_ref"),
+        ("Map.contains_key", "Map[K, V].contains"),
+        ("Duration.from_millis", "Duration.millis"),
+        ("KeyCode.Esc", "enum KeyCode"),
+    ):
+        out = run_info(query)
+        if want not in out:
+            raise Failure(f"info {query!r} missing {want!r}: {out!r}")
+
+    alias_search = run_info("--search", "contains_key")
+    if "Map[K, V].contains" not in alias_search:
+        raise Failure(f"info --search contains_key missing Map.contains: {alias_search!r}")
+
 
 def case_info_error_hints(compiler, tmp):
     import json

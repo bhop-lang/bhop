@@ -197,6 +197,53 @@ static const char *skip_literal(const char *p)
     return p;
 }
 
+/* Scan [s, end) for `@suggest_for("a", "b", ...)` and append alias names
+ * (comma-separated) to `out`. */
+static void collect_suggest_for_aliases(const char *s, const char *end, StrBuf *out)
+{
+    const char *p = s;
+    while (p < end) {
+        if (*p == '/' && p + 1 < end && p[1] == '/')
+            break;
+        if (*p == '"' || *p == '\'') {
+            const char *q = skip_literal(p);
+            p = q < end ? q : end;
+            continue;
+        }
+        if ((size_t)(end - p) >= 13 && strncmp(p, "@suggest_for", 12) == 0 &&
+            !(isalnum((unsigned char)p[12]) || p[12] == '_')) {
+            p += 12;
+            while (p < end && (*p == ' ' || *p == '\t'))
+                p++;
+            if (p < end && *p == '(') {
+                p++;
+                int depth = 1;
+                while (p < end && depth > 0) {
+                    if (*p == '"') {
+                        const char *q = skip_literal(p);
+                        if (q <= end && q >= p + 2) {
+                            const char *astart = p + 1;
+                            size_t alen = (size_t)((q - 1) - astart);
+                            if (alen > 0) {
+                                if (out->len > 0)
+                                    sb_append(out, ", ");
+                                sb_append_n(out, astart, alen);
+                            }
+                        }
+                        p = q < end ? q : end;
+                        continue;
+                    }
+                    if (*p == '(') depth++;
+                    else if (*p == ')') depth--;
+                    p++;
+                }
+                continue;
+            }
+        }
+        p++;
+    }
+}
+
 /* Extract a clean single-line signature from `start` up to `{` or `;` at
  * paren/bracket depth 0. Returns a pointer to the stopping `{` or `;` (or end). */
 static const char *extract_signature(const char *start, const char *kind, StrBuf *out)
@@ -208,6 +255,29 @@ static const char *extract_signature(const char *start, const char *kind, StrBuf
     const char *p = start;
 
     while (*p) {
+        if (parens == 0 && brackets == 0 && strncmp(p, "@suggest_for", 12) == 0 &&
+            !(isalnum((unsigned char)p[12]) || p[12] == '_')) {
+            const char *q = p + 12;
+            while (*q == ' ' || *q == '\t')
+                q++;
+            if (*q == '(') {
+                q++;
+                int depth = 1;
+                while (*q && depth > 0) {
+                    if (*q == '"' || *q == '\'') {
+                        q = skip_literal(q);
+                        continue;
+                    }
+                    if (*q == '(') depth++;
+                    else if (*q == ')') depth--;
+                    q++;
+                }
+                while (*q == ' ' || *q == '\t')
+                    q++;
+                p = q;
+                continue;
+            }
+        }
         if (*p == '/' && p[1] == '/') {
             while (*p && *p != '\n')
                 p++;
@@ -425,6 +495,7 @@ bool scan_kee_file(LocalDocs *ld, const char *mod_name, const char *path)
     source[ok ? size : 0] = '\0';
 
     StrBuf comment = { 0 };
+    StrBuf aliases = { 0 };
     StrBuf sig = { 0 };
     StrBuf body = { 0 };
     StrBuf full_doc = { 0 };
@@ -463,6 +534,7 @@ bool scan_kee_file(LocalDocs *ld, const char *mod_name, const char *path)
         sb_free(&line_tmp);
 
         if (is_decl) {
+            collect_suggest_for_aliases(s, e, &aliases);
             const char *stop = extract_signature(s, kind, &sig);
             normalize_prelude_alias(mod_name, name, (size_t)size + 256, &sig);
 
@@ -475,6 +547,9 @@ bool scan_kee_file(LocalDocs *ld, const char *mod_name, const char *path)
                 *stop == '{') {
                 const char *close = find_matching_brace(stop);
                 if (close) {
+                    if (strcmp(kind, "enum") == 0 || strcmp(kind, "struct") == 0) {
+                        collect_suggest_for_aliases(stop + 1, close, &aliases);
+                    }
                     extract_type_body(kind, stop, close, &body);
                     if (body.len > 0) {
                         const char *hdr = strcmp(kind, "struct") == 0 ? "Fields:\n"
@@ -495,20 +570,35 @@ bool scan_kee_file(LocalDocs *ld, const char *mod_name, const char *path)
                 advance_to = after_stop ? after_stop + 1 : stop;
             }
 
+            if (aliases.len > 0) {
+                if (full_doc.len > 0)
+                    sb_append(&full_doc, "\n\n");
+                else
+                    sb_putc(&full_doc, '\n');
+                sb_append(&full_doc, "Aliases: ");
+                sb_append_n(&full_doc, aliases.data, aliases.len);
+            }
+
             local_push(ld, mod_name, name, kind, sig.data ? sig.data : "", full_doc.data ? full_doc.data : "");
             sb_clear(&comment);
+            sb_clear(&aliases);
             p = advance_to;
             continue;
         }
 
+        if (llen > 0 && s[0] == '@') {
+            collect_suggest_for_aliases(s, e, &aliases);
+        }
         if (!(llen >= 2 && s[0] == '/' && s[1] == '/') &&
             !(llen > 0 && s[0] == '@' && !(llen >= 5 && strncmp(s, "@when", 5) == 0))) {
             sb_clear(&comment);
+            sb_clear(&aliases);
         }
         p = next;
     }
 
     sb_free(&comment);
+    sb_free(&aliases);
     sb_free(&sig);
     sb_free(&body);
     sb_free(&full_doc);
