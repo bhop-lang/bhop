@@ -16,9 +16,9 @@ def generate(n):
     out += [f'struct R{i}: Encode, Decode {{ value: i64; }}' for i in range(n)]
     out.append('pub fn main() void ! Error {')
     for i in range(n):
-        out += [f'    let list{i} = try json.decode[List[R{i}]](r#"[{{"value":1}}]"#.bytes(), .{{}});',
+        out += [f'    let list{i} = try json.decode[List[R{i}]](r#"[{{"value":1}}]"#.as_bytes(), .{{}});',
                 f'    _ = try json.encode(list{i}, .{{}});',
-                f'    let tuple{i} = try json.decode[(R{i}, bool)](r#"[{{"value":2}},true]"#.bytes(), .{{}});',
+                f'    let tuple{i} = try json.decode[(R{i}, bool)](r#"[{{"value":2}},true]"#.as_bytes(), .{{}});',
                 f'    _ = try json.encode(tuple{i}, .{{}});']
     out += ['}', '']
     return "\n".join(out)

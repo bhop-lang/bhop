@@ -189,13 +189,13 @@ fn is_unicode_word_char(cp: u32) bool {
 fn push_unicode_property(raw_name: str, out: mut List[CharRange]) bool {
     // Normalize property name: lowercase, strip '_' '-' ' '.
     var norm_sb = StringBuilder.new();
-    for (b in raw_name.bytes()) {
+    for (b in raw_name.as_bytes()) {
         if (b == b'_' || b == b'-' || b == b' ') { continue; }
         if (b >= b'A' && b <= b'Z') { norm_sb.push_char((b + 32) as char); }
         else if (b < 0x80) { norm_sb.push_char(b as char); }
         else { return false; }
     }
-    let name = norm_sb.finish();
+    let name = norm_sb.to_str();
     if (name == "any") { push_valid_scalars(mut out, 0, 0x10FFFF); return true; }
     if (name == "ascii") { out.push(CharRange{ lo = 0, hi = 0x7F }); return true; }
     if (name == "whitespace" || name == "wspace" || name == "space") { push_unicode_space(mut out); return true; }

@@ -2537,8 +2537,8 @@ def case_native_windows_arm64_object(compiler, tmp):
         '    var frame = [65536]u8{};\n'
         '    unsafe { fill_frame(ptr_of(mut frame[0])); }\n'
         '    var total = frame[65535] as i32;\n'
-        '    for (b in FIRST.bytes()) { total = total +% (b as i32); }\n'
-        '    for (b in SECOND.bytes()) { total = total +% (b as i32); }\n'
+        '    for (b in FIRST.as_bytes()) { total = total +% (b as i32); }\n'
+        '    for (b in SECOND.as_bytes()) { total = total +% (b as i32); }\n'
         '    return unsafe { verify_arguments(1, 2, 3, 4, 5, 6, 7, 8, 9) } +% total;\n'
         '}\n', encoding="utf-8")
     obj = root / "entry \u03bb.obj"
@@ -4147,7 +4147,7 @@ def case_fmt_spacing_and_continuations(compiler, tmp):
 
     canonical = (
         'fn f(b: u32, c: u32, s: []u8, refs: []&u32) u32 {\n'
-        '    let n = "abc".bytes().len() as u32;\n'
+        '    let n = "abc".as_bytes().len() as u32;\n'
         '    let x = (b as u32)\n'
         '        | (c as u32 << 8);\n'
         '    let y = b +\n'

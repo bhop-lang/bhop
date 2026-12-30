@@ -58,8 +58,8 @@ test('files opened for appending keep what they hold', () => {
 import "std/io";
 pub fn main() void ! io.IoError {
     var f = try fs.open("log", .{ append = true });
-    try f.write_all("two\\n".bytes());
-    try fs.write("new", "made".bytes());
+    try f.write_all("two\\n".as_bytes());
+    try fs.write("new", "made".as_bytes());
 }
 ` });
   assert.equal(r.status, 0, r.text);

@@ -15,7 +15,7 @@ def generate(n):
     out = ['import "pkg/json";', 'struct Record: Encode, Decode {']
     out += [f'    f{i}: i64 = {i};' for i in range(n)]
     out += ['}', 'pub fn main() void ! Error {',
-            '    let value = try json.decode[Record]("{}".bytes(), .{});',
+            '    let value = try json.decode[Record]("{}".as_bytes(), .{});',
             '    _ = try json.encode(value, .{});', '}', '']
     return "\n".join(out)
 
