@@ -91,7 +91,10 @@ sanitize: STAGE_DEBUG = -g
 sanitize: compiler
 	$(PYTHON) tools/sanitize.py $(SANITIZE_ARGS)
 
-test: test-host-bundle test-host-cache test-host-path test-host-process test-host-target test-driver test-build
+test: test-grammar test-host-bundle test-host-cache test-host-path test-host-process test-host-target test-driver test-build
+
+test-grammar:
+	$(PYTHON) tools/grammar/check.py
 
 test-host-bundle:
 	@$(MKHOST)

@@ -13,7 +13,7 @@
     X(ENUM, "enum") X(ERRDEFER, "errdefer") X(EXTERN, "extern")               \
     X(FAIL, "fail") X(FALSE, "false") X(FN, "fn") X(FOR, "for")               \
     X(HERMETIC, "hermetic") X(IF, "if") X(IMPORT, "import") X(IN, "in")       \
-    X(INTERFACE, "interface") X(IS, "is") X(KERNEL, "kernel") X(LET, "let")   \
+    X(INTERFACE, "interface") X(IS, "is") X(LET, "let")                       \
     X(MATCH, "match") X(MOVE, "move") X(MUT, "mut") X(NOT, "not") X(NULL, "null") \
     X(OUT, "out") X(PARALLEL, "parallel") X(PUB, "pub") X(PURE, "pure")                     \
     X(RETURN, "return") X(SCOPE, "scope") X(SELECT, "select")                 \

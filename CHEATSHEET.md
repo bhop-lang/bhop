@@ -354,4 +354,4 @@ fn concurrency(a: []u8, d: Doc) {
 | `A => x = 1,` or `A => f();` as a match arm | `A => { x = 1; },` and `A => f(),` |
 | `fn mk() fn() i32`, a field `f: fn()` | `shared fn() i32`, `f: shared fn()` |
 | `%d`, `{0}` | `{}`, `{:x}`, in order (`bhopc info formatting`) |
-| reserved words as names (`match`, `type`, `move`, `out`, `in`, `is`, `not`, `do`) | `kind`, `ty`, `target`, `out_v` |
+| reserved words as names (`match`, `type`, `move`, `out`, `scope`, `shared`, `in`, `is`, `not`, `do`) | `kind`, `ty`, `target`, `out_v`, `sc` |

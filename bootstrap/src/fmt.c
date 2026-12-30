@@ -235,7 +235,7 @@ static bool is_prefix_context(TokKind prev)
     case T_MOVE: case T_MUT: case T_SHARED: case T_DYN: case T_AS:
     case T_IS: case T_ELSE: case T_DO: case T_ASSERT: case T_CONST:
     case T_LET: case T_VAR: case T_FN: case T_PUB: case T_PURE:
-    case T_HERMETIC: case T_KERNEL: case T_STRUCT: case T_ENUM:
+    case T_HERMETIC: case T_STRUCT: case T_ENUM:
     case T_UNION: case T_INTERFACE: case T_TYPE: case T_DISTINCT:
         return true;
     default:
@@ -463,7 +463,9 @@ static bool need_space_between(const Token *toks, uint32_t ntoks, uint32_t prev_
     }
 
     /* `kernel? fn` contextual optional-kernel marker: no space between `kernel` and `?`. */
-    if (prev == T_KERNEL && cur == T_QUEST)
+    if (prev == T_IDENT && cur == T_QUEST && cur_idx + 1 < ntoks &&
+        (toks[cur_idx + 1].kind == T_FN || toks[cur_idx + 1].kind == T_UNSAFE ||
+         toks[cur_idx + 1].kind == T_PURE || toks[cur_idx + 1].kind == T_HERMETIC))
         return false;
 
     /* Binary operators always take spaces on both sides. */
