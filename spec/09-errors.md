@@ -64,7 +64,7 @@ In a function returning `T ! E`:
   boundary; for `T ! Error`, write `Error.from` (9.5).
 
 ```c
-enum ParseError: Format { Empty; BadDigit { at: usize; } Overflow; }
+enum ParseError: Format { Empty; BadDigit { at: i64; } Overflow; }
 
 fn parse_u32(s: str) u32 ! ParseError {
     if (s.len() == 0) { fail .Empty; }
@@ -106,7 +106,7 @@ chain, in the operands of an operator, and in the arguments of a call:
 ```c
 fn validate(s: str) bool ! ParseError { ... }
 
-fn sizes(path: str, a: str, b: str) usize ! ConfigError {   // ConfigError below
+fn sizes(path: str, a: str, b: str) i64 ! ConfigError {   // ConfigError below
     let text = try fs.read_to_str(path).trim();   // the receiver of trim is unwrapped
     let n = try parse_u32(a) + parse_u32(b);       // either call may fail
     if (try validate(text)) { io.print("{}\n", n); }

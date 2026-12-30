@@ -181,11 +181,11 @@ on targets with the `int128` capability (see
 
 ### Fixed arrays: `[N]T`
 
-`N` is a constant expression of type `usize`; only an array literal may
+`N` is a constant expression of type `i64` (non-negative); only an array literal may
 write it `_`, to take the number of its elements (see
 [5.8](05-expressions.md#58-literals-of-composite-types)). An array is a value. It is copied
 or moved as a whole and never decays to a pointer. Its kind is the kind of `T`.
-`a.len()` is its length `N`, as a `usize` (see
+`a.len()` is its length `N`, as an `i64` (see
 [5.7](05-expressions.md#57-indexing-and-slicing)).
 
 Like a tuple, an array has no operators and gets no method through its
@@ -211,7 +211,7 @@ here. All of them are plain.
 The arguments of `vec`, `mat` and `complex` are checked against the ranges
 below: `T` must be of the kind each section names, which a distinct type
 (4.4) of such a type is not, and `N`, `R` and `C` are
-constant expressions of type `usize`, like an array length. An argument
+constant expressions of type `i64`, like an array length. An argument
 outside its range, such as `vec[f32, 1]`, `vec[str, 4]`, `mat[i32, 2, 2]` or
 `complex[i64]`, is an error (`invalid-builtin-type-argument`).
 
@@ -249,15 +249,15 @@ instantiated (see [8.4](08-generics.md#84-checking-generic-code)).
   zero), and `blend(m, a, b)` takes each lane from `a` where `m` is true and
   from `b` where it is false; `a` and `b` have one vector type with as many
   lanes as `m` (`operand-type-mismatch` otherwise).
-- `v[i]` is lane `i`, for any `N`. `i` must be `usize`, an index past the
-  last lane traps (`index-out-of-bounds`), and `v[i]` is a mutable place when
+- `v[i]` is lane `i`, for any `N`. `i` must be `i64`, an index outside
+  `0..N` traps (`index-out-of-bounds`), and `v[i]` is a mutable place when
   `v` is.
 - `vec[T, N].from_array(a: [N]T) vec[T, N]` constructs a vector from an array
-  of its lanes, `vec[T, N].load(s: []T, at: usize) vec[T, N]` loads `N`
+  of its lanes, `vec[T, N].load(s: []T, at: i64) vec[T, N]` loads `N`
   consecutive lanes starting at `at`, and
-  `vec[T, N].store(mut s: []mut T, at: usize, v: vec[T, N])` stores `v`'s `N`
+  `vec[T, N].store(mut s: []mut T, at: i64, v: vec[T, N])` stores `v`'s `N`
   lanes into `s` starting at `at`, trapping (`index-out-of-bounds`) unless
-  `at + N <= s.len()`. `vec[T, N].zip_lo(a: vec[T, N], b: vec[T, N]) vec[T, N]`
+  `0 <= at` and `at + N <= s.len()`. `vec[T, N].zip_lo(a: vec[T, N], b: vec[T, N]) vec[T, N]`
   and `vec[T, N].zip_hi(a: vec[T, N], b: vec[T, N]) vec[T, N]` interleave the
   lower and upper halves of `a` and `b` lane-by-lane (`[a[0], b[0], a[1], b[1], ...]`
   and `[a[N/2], b[N/2], ...]`). For floating-point vectors, `vec[T, N].sqrt(a)`,
@@ -325,7 +325,7 @@ so on (`TxRxC`).
 | `m[c]` | column `c`, as `vec[T, R]` |
 | `m[c][r]` | the element in row `r` of column `c` |
 
-`m[c]` and `m[c][r]` are mutable places when `m` is. `c` must be `usize`,
+`m[c]` and `m[c][r]` are mutable places when `m` is. `c` must be `i64`,
 and a column past the last traps (`index-out-of-bounds`), even when `c` is a
 constant, as for arrays (5.7).
 
@@ -753,7 +753,7 @@ A view holds a pointer and, for each dimension
 elements between neighbors). Element `(i0, i1)` of a rank-2 view is
 `i0 * stride(0) + i1 * stride(1)` elements past the pointer, and likewise for
 the other ranks. For rank 2, dimension 0 is the row and dimension 1 the
-column. Strides are `usize`, so a view never runs backwards.
+column. Strides are non-negative `i64` values, so a view never runs backwards.
 
 Views are made from a slice, an array or a `List`, as arguments:
 
@@ -763,10 +763,11 @@ Views are made from a slice, an array or a `List`, as arguments:
 | `s.reshape_col_major(e0, e1)`, and any higher rank | all of `s`, column-major: the first stride is 1 |
 | `s.strided((e0, e1), (s0, s1))`, and any higher rank | the given extents and strides, from the start of `s` |
 
-The arguments are `usize`. `reshape` and `reshape_col_major` trap unless
+The arguments are `i64` and must be non-negative (a negative extent or stride
+traps with `invalid-argument`). `reshape` and `reshape_col_major` trap unless
 the product of the extents is `s.len()` (`invalid-argument`), and `strided`
 traps if an element would lie past the end of `s` (`index-out-of-bounds`).
-These checks compute exactly, so extents whose product overflows `usize`
+These checks compute exactly, so extents whose product overflows `i64`
 give the same traps. A nested array `[M][N]T` converts to `[rank 2]T`, and as a
 `mut` argument to `[rank 2]mut T` (3.10), with extents `(M, N)`, so `v[i, j]` is
 `a[i][j]`; so do arrays nested to any depth of at least two, to a view of that
@@ -783,7 +784,7 @@ traps with `index-out-of-bounds`.
 
 | Method | Result |
 |---|---|
-| `v.extent(d)`, `v.stride(d)` | `usize`: the extent or stride of dimension `d`; traps if `d` is not below the rank (`index-out-of-bounds`) |
+| `v.extent(d)`, `v.stride(d)` | `i64`: the extent or stride of dimension `d`; traps if `d` is negative or not below the rank (`index-out-of-bounds`) |
 | `v.rows()`, `v.cols()` | rank 2: `v.extent(0)` and `v.extent(1)` |
 | `v.transpose()` | rank 2, a view expression: the same elements with the extents and strides swapped, so `v.transpose()[j, i]` is `v[i, j]`; copies nothing |
 | `v.is_contiguous()` | `bool`: whether the elements are adjacent in row-major order, that is, each stride of a dimension with an extent above 1 is the product of the extents after it |
@@ -795,7 +796,7 @@ fn scale_rows(m: [rank 2]mut f32, k: f32) {
     }
 }
 
-fn halves(data: []mut f32, h: usize, w: usize) {
+fn halves(data: []mut f32, h: i64, w: i64) {
     let mid = h / 2 * w;
     scale_rows(mut data[..mid].reshape(h / 2, w), 2.0);
     scale_rows(mut data[mid..].reshape(h - h / 2, w), 0.5);
@@ -827,8 +828,8 @@ mutable view), is an error at that parameter (`impure-operation`), as it is
 on a pure function.
 
 ```c
-pure fn count_if(xs: []i32, keep: pure fn(i32) bool) usize {
-    var n: usize = 0;
+pure fn count_if(xs: []i32, keep: pure fn(i32) bool) i64 {
+    var n: i64 = 0;
     for (x in xs) { if (keep(x)) { n += 1; } }
     return n;
 }

@@ -460,7 +460,7 @@ static bool nominal_generic(Compiler *c, TypeId t, DeclId *g, const TypeId **arg
 static TypeId array_len_type(Compiler *c, TypeId t)
 {
     const Type *ty = type_get(c, t);
-    return (ty->flags & TYF_PLEN) ? (TypeId)ty->n : type_constarg(c, TY_USIZE, ty->n);
+    return (ty->flags & TYF_PLEN) ? (TypeId)ty->n : type_constarg(c, TY_I64, ty->n);
 }
 
 /* The rows and columns of matrix type t, a TY_TARGS of two counts. */
@@ -469,7 +469,7 @@ static TypeId matrix_dims_type(Compiler *c, TypeId t)
     const Type *ty = type_get(c, t);
     if (ty->flags & TYF_PLEN)
         return (TypeId)ty->n;
-    TypeId dims[2] = { type_constarg(c, TY_USIZE, ty->n & 0xFF), type_constarg(c, TY_USIZE, ty->n >> 8) };
+    TypeId dims[2] = { type_constarg(c, TY_I64, ty->n & 0xFF), type_constarg(c, TY_I64, ty->n >> 8) };
     return type_targs(c, dims, 2);
 }
 
@@ -2788,7 +2788,7 @@ bool eval_length(Checker *k, NodeId e, const char *slug, uint64_t *len)
     Compiler *c = k->c;
     uint32_t mark = k->consts.len, errs = c->error_count;
     if (!slug) {
-        check_expect(k, e, TY_USIZE);
+        check_expect(k, e, TY_I64);
         if (errs != c->error_count)
             return false;
         if (!(k->t->flags[e] & NFL_CONST)) {
@@ -2797,12 +2797,12 @@ bool eval_length(Checker *k, NodeId e, const char *slug, uint64_t *len)
         }
     } else {
         /* Errors inside the expression keep their own slugs; a value that
-         * is not a usize constant is reported with `slug`. */
-        TypeId t = check_expr(k, e, TY_USIZE);
+         * is not an i64 constant is reported with `slug`. */
+        TypeId t = check_expr(k, e, TY_I64);
         if (errs != c->error_count)
             return false;
-        if (!coerce_to(k, e, t, TY_USIZE) || !(k->t->flags[e] & NFL_CONST)) {
-            kerr(k, e, slug, "expected a constant expression of type `usize`");
+        if (!coerce_to(k, e, t, TY_I64) || !(k->t->flags[e] & NFL_CONST)) {
+            kerr(k, e, slug, "expected a constant expression of type `i64`");
             k->t->flags[e] |= NFL_BAD;
             return false;
         }
@@ -2812,6 +2812,11 @@ bool eval_length(Checker *k, NodeId e, const char *slug, uint64_t *len)
     if ((k->t->flags[e] & (NFL_DONE | NFL_BAD)) != NFL_DONE)
         return false;
     ConstValue v = k->t->konst[e];
+    if (v.neg) {
+        kerr(k, e, slug ? slug : "constant-does-not-fit", "length must be non-negative");
+        k->t->flags[e] |= NFL_BAD;
+        return false;
+    }
     *len = (uint64_t)v.mag;
     return true;
 }
@@ -2836,7 +2841,7 @@ static bool count_value(Checker *k, NodeId node, CxPoly *out)
          * meets that part's type, which it must fit (2.7). */
         TypeId t = type_underlying(c, final_type(k, node));
         if (!type_is_integer(t))
-            t = TY_USIZE;
+            t = TY_I64;
         if (!exact_to_cv(k, k->t->exact[node], t, &v)) {
             kerr(k, node, "constant-overflow", "this constant does not fit `%s`", tname(k, t));
             return false;
@@ -2995,7 +3000,7 @@ static TypeId check_count(Checker *k, NodeId expr)
     uint32_t errs = c->error_count;
     uint32_t mark = k->consts.len;
     /* A length, or a constant argument of another integer type (8.4). */
-    TypeId want = c->prog->count_type ? c->prog->count_type : TY_USIZE;
+    TypeId want = c->prog->count_type ? c->prog->count_type : TY_I64;
     c->prog->count_arg = c->prog->count_type != 0;
     c->prog->count_type = 0;
     check_expect(k, expr, want);

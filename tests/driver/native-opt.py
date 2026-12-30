@@ -149,7 +149,7 @@ fn main() {
 
 def test_guarded_unwrap(td: Path):
     src = td / "guarded-unwrap.bhop"
-    src.write_text("""@noinline pure fn get(xs: []?u64, i: usize) u64 {
+    src.write_text("""@noinline pure fn get(xs: []?u64, i: i64) u64 {
     if (i >= xs.len()) { return 0; }
     if (xs[i] == null) { return 0; }
     return xs[i]!;
@@ -222,12 +222,12 @@ def test_checked_forward_copy(td: Path):
     if platform.machine() != "x86_64" or sys.platform != "linux":
         return
     src = td / "checked-copy.bhop"
-    src.write_text("""@noinline fn transfer(out: []mut u8, src: []u8, offset: usize, first: usize, count: usize) {
+    src.write_text("""@noinline fn transfer(out: []mut u8, src: []u8, offset: i64, first: i64, count: i64) {
     for (i in first..count) {
         out[i] = src[offset + i];
     }
 }
-@export("byte_transfer") pub fn transfer_raw(dst: *u8, cap: usize, src: *const u8, len: usize, offset: usize, first: usize, count: usize) {
+@export("byte_transfer") pub fn transfer_raw(dst: *u8, cap: i64, src: *const u8, len: i64, offset: i64, first: i64, count: i64) {
     unsafe { transfer(mut raw_slice_mut(dst, cap), raw_slice(src, len), offset, first, count); }
 }
 pub fn main() {}
@@ -245,7 +245,7 @@ pub fn main() {}
 
 def test_recent_byte_copy(td: Path):
     src = td / "byte-copy.bhop"
-    src.write_text("""@noinline fn fresh(out: mut StringBuilder, n: usize) {
+    src.write_text("""@noinline fn fresh(out: mut StringBuilder, n: i64) {
     var scratch = [41]u8{};
     for (i in 0..n) { scratch[i + 1] = (65 + i) as u8; }
     unsafe { out.push_utf8_unchecked(scratch[1..n + 1]); }
@@ -255,7 +255,7 @@ def test_recent_byte_copy(td: Path):
 }
 pub fn main() {
     for (k in 0..41) {
-        let n = k as usize;
+        let n = k as i64;
         var b = StringBuilder.new();
         b.push_str("!");
         fresh(mut b, n);
@@ -490,13 +490,13 @@ pub fn main() {
     for (k in 0..12) {
         for (j in 0..xs.len()) { xs[j] = ((j * 17) % 29) as i32; }
         if (k > 0) {
-            xs[(k * 7) as usize] = if (k % 2 == 0) i32.MAX else -13;
+            xs[(k * 7) as i64] = if (k % 2 == 0) i32.MAX else -13;
         }
         let got = peaks(xs[..], 5);
         var digest: i32 = 0;
         var peak: i32 = 5;
         var prev: i32 = 0;
-        var j: usize = 0;
+        var j: i64 = 0;
         while (j < xs.len()) {
             let v = xs[j];
             if ((v & 1) == 0) { peak = prev +% 1; }
@@ -521,7 +521,7 @@ def test_scalar_loop_vectorization(td: Path):
     src.write_text("""
 fn sum_u32_while(xs: []u32) u32 {
     var acc: u32 = 0;
-    var i: usize = 0;
+    var i: i64 = 0;
     while (i < xs.len()) {
         acc = acc +% xs[i];
         i += 1;
@@ -544,7 +544,7 @@ fn sum_u64_for(xs: []u64) u64 {
 }
 fn add_u32(dst: []mut u32, a: []u32, b: []u32) {
     let n = dst.len();
-    var i: usize = 0;
+    var i: i64 = 0;
     while (i < n) {
         dst[i] = a[i] +% b[i];
         i += 1;
@@ -561,16 +561,16 @@ fn main() {
         a64.push((k as u64) *% 7 +% 2);
         k += 1;
     }
-    var lens = List[usize].with_capacity(15);
+    var lens = List[i64].with_capacity(15);
     lens.push(0); lens.push(1); lens.push(3); lens.push(4); lens.push(15);
     lens.push(16); lens.push(17); lens.push(31); lens.push(32); lens.push(33);
     lens.push(63); lens.push(64); lens.push(65); lens.push(1024); lens.push(1025);
-    var li: usize = 0;
+    var li: i64 = 0;
     while (li < lens.len()) {
         let n = lens[li];
         var exp32: u32 = 0;
         var exp64: u64 = 0;
-        var j: usize = 0;
+        var j: i64 = 0;
         while (j < n) {
             exp32 = exp32 +% ((j as u32) *% 3 +% 1);
             exp64 = exp64 +% ((j as u64) *% 7 +% 2);
@@ -630,7 +630,7 @@ fn diamond_const(flag: bool) i64 {
     return 0;
 }
 fn diamond_bounds(flag: bool, xs: []u32) u32 {
-    var idx: usize = 0;
+    var idx: i64 = 0;
     if (flag) {
         idx = 1;
     } else {
@@ -639,7 +639,7 @@ fn diamond_bounds(flag: bool, xs: []u32) u32 {
     // Acyclic join: ub(idx) == 2 < 4 (if len is const 4)
     return xs[idx];
 }
-fn branch_refine(x: usize, xs: []u32) u32 {
+fn branch_refine(x: i64, xs: []u32) u32 {
     if (x == 2) {
         // Branch-edge predicate refines x == 2 -> x < 4, eliminating bounds check
         return xs[x];
@@ -677,18 +677,18 @@ def test_scalar_int_loop_divrem_and_ranges(td: Path):
     src.write_text("""
 const DIGITS: str = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 
-fn fmt_u64(buf: []mut u8, pos: usize, v: u64) usize {
+fn fmt_u64(buf: []mut u8, pos: i64, v: u64) i64 {
     var digits = [20]u8{};
-    var at: usize = 20;
+    var at: i64 = 20;
     var mag: u64 = v;
     while (mag >= 100) {
-        let pair = (mag % 100) as usize * 2;
+        let pair = (mag % 100) as i64 * 2;
         mag /= 100;
         at -= 2;
         digits[at] = DIGITS.as_bytes()[pair];
         digits[at + 1] = DIGITS.as_bytes()[pair + 1];
     }
-    let head = mag as usize;
+    let head = mag as i64;
     at -= 1;
     digits[at] = DIGITS.as_bytes()[head * 2 + 1];
     if (head >= 10) {
@@ -743,7 +743,7 @@ def test_decode_loop_opt(td: Path):
 pure fn parse_u64(b: []u8) u64 {
     if (b.len() == 0) { return 0; }
     if (!is_digit(b[0])) { return 0; }
-    var pos: usize = 0;
+    var pos: i64 = 0;
     var val: u64 = 0;
     while (pos < b.len()) {
         let d = b[pos] -% b'0';
@@ -777,12 +777,12 @@ def test_domload_across_readonly_loop(td: Path):
     src.write_text("""
 struct Reader {
     text: str;
-    end: usize;
-    pos: usize;
+    end: i64;
+    pos: i64;
 }
 
-fn scan_tokens(r: mut Reader) usize {
-    var count: usize = 0;
+fn scan_tokens(r: mut Reader) i64 {
+    var count: i64 = 0;
     var p = r.pos;
     while (p < r.end) {
         // Read-only inner loop: r.text ptr/len are invariant across it.
@@ -793,7 +793,7 @@ fn scan_tokens(r: mut Reader) usize {
         let b = r.text.as_bytes()[p];
         if (b == b'!') { break; }
         // Mutate a field inside a second inner loop to ensure DomLoad still invalidates on writes.
-        var adv: usize = 0;
+        var adv: i64 = 0;
         while (p < r.end && r.text.as_bytes()[p] != b' ') {
             p += 1;
             r.pos = p;
@@ -829,8 +829,8 @@ pure fn bytes_eq(a: []u8, b: []u8) bool {
     return true;
 }
 
-pure fn count_utf8_cont(s: []u8) usize {
-    var n: usize = 0;
+pure fn count_utf8_cont(s: []u8) i64 {
+    var n: i64 = 0;
     for (i in 0..s.len()) {
         if ((s[i] & 0xC0) == 0x80) { n += 1; }
     }
@@ -856,7 +856,7 @@ fn main() {
     assert(count_utf8_cont("Helsinki 東京".as_bytes()) == 4);
 
     var b = Big136{ a = [17]u64{} };
-    for (i in 0 as usize..17 as usize) { b.a[i] = (i as u64) * 10 + 3; }
+    for (i in 0 as i64..17 as i64) { b.a[i] = (i as u64) * 10 + 3; }
     let c = copy_big(b);
     assert(c.a[0] == 4 && c.a[8] == 83 && c.a[16] == 165);
 }
@@ -883,7 +883,7 @@ enum Tok : u8 { Num; Str; Arr; }
 
 struct Packet { kind: u8; meta: [7]u8; payload: u64; }
 
-fn packet_at(xs: []Packet, i: usize, clear: bool) Packet {
+fn packet_at(xs: []Packet, i: i64, clear: bool) Packet {
     var p = xs[i];
     if (clear) { p = Packet{kind = 0, meta = [7]u8{}, payload = 0}; }
     p.kind = 5;
@@ -892,7 +892,7 @@ fn packet_at(xs: []Packet, i: usize, clear: bool) Packet {
 
 struct Envelope { sequence: u64; packet: Packet; }
 
-fn relay(src: []Packet, i: usize, clear: bool) Envelope {
+fn relay(src: []Packet, i: i64, clear: bool) Envelope {
     var out = Envelope{sequence = 7, packet = packet_at(src, i, clear)};
     out.packet.kind = 9;
     return out;
@@ -903,12 +903,12 @@ struct Frame136 {
     data: [16]u64;
 }
 
-@inline fn pop_frame(xs: []Frame136, n: usize) ?Frame136 {
+@inline fn pop_frame(xs: []Frame136, n: i64) ?Frame136 {
     if (n == 0) { return null; }
     return xs[n - 1];
 }
 
-fn unwrap_frame_tag(xs: []Frame136, n: usize) u64 {
+fn unwrap_frame_tag(xs: []Frame136, n: i64) u64 {
     let f = pop_frame(xs, n)!;
     return f.data[0] +% f.data[15] +% (f.tag as u64);
 }
@@ -955,13 +955,13 @@ struct Item152 {
     a: [19]u64;
 }
 
-pure fn scan_quote(b: []u8) usize {
-    var pos: usize = 0;
+pure fn scan_quote(b: []u8) i64 {
+    var pos: i64 = 0;
     while (b.len() - pos >= 16) {
         let v = u8x16.load(b, pos);
         let hit = (v .< 0x20) || (v .== b'"') || (v .== b'\\');
         if (any(hit)) {
-            return pos + (bitmask(hit).trailing_zeros() as usize);
+            return pos + (bitmask(hit).trailing_zeros() as i64);
         }
         pos += 16;
     }
@@ -985,7 +985,7 @@ pure fn wide_mask(xs: []u8, key: u8) u64 {
 pure fn scan_masks(xs: []u8, keys: []u8) u64 {
     var total: u64 = 0;
     for (key in keys) {
-        var pos: usize = 0;
+        var pos: i64 = 0;
         while (xs.len() - pos >= 16) {
             let v = u8x16.load(xs, pos);
             total = total *% 5 +% bitmask(v .== key);
@@ -1311,18 +1311,18 @@ fn main() {
 def test_loop_carried_array_fwd_and_row_addr_licm(td: Path):
     src = td / "alg_wave10.bhop"
     src.write_text("""import "std/math";
-fn row_dp(n: usize) i32 {
+fn row_dp(n: i64) i32 {
     var row = [129]i32{};
-    var i: usize = 0;
+    var i: i64 = 0;
     while (i <= n) {
         row[i] = i as i32;
         i = i + 1;
     }
-    var r: usize = 0;
+    var r: i64 = 0;
     while (r < 8) {
         var diag: i32 = row[0];
         row[0] = (r + 1) as i32;
-        var j: usize = 0;
+        var j: i64 = 0;
         while (j < n) {
             let above = row[j + 1];
             let cost = if (((r + j) & 3) == 0) diag else diag + 1;
@@ -1336,21 +1336,21 @@ fn row_dp(n: usize) i32 {
 }
 fn mat_min() i32 {
     var m = [16][16]i32{};
-    var i: usize = 0;
+    var i: i64 = 0;
     while (i < 16) {
-        var j: usize = 0;
+        var j: i64 = 0;
         while (j < 16) {
             m[i][j] = ((i * 7 + j * 13 + 5) % 29) as i32;
             j = j + 1;
         }
         i = i + 1;
     }
-    var k: usize = 0;
+    var k: i64 = 0;
     while (k < 16) {
-        var r: usize = 0;
+        var r: i64 = 0;
         while (r < 16) {
             let via = m[r][k];
-            var c: usize = 0;
+            var c: i64 = 0;
             while (c < 16) {
                 m[r][c] = math.min[i32](m[r][c], via + m[k][c]);
                 c = c + 1;
@@ -1360,9 +1360,9 @@ fn mat_min() i32 {
         k = k + 1;
     }
     var s: i32 = 0;
-    var r: usize = 0;
+    var r: i64 = 0;
     while (r < 16) {
-        var c: usize = 0;
+        var c: i64 = 0;
         while (c < 16) {
             s = s + m[r][c];
             c = c + 1;
@@ -1389,7 +1389,7 @@ def test_prove_dec_slack_and_branchless_or(td: Path):
     src.write_text("""fn subset_small() i32 {
     var reach = [257]bool{};
     reach[0] = true;
-    var i: usize = 0;
+    var i: i64 = 0;
     while (i < 12) {
         let w = 3 * (1 + i * 7 % 11);
         var cap = reach.len();
@@ -1424,22 +1424,22 @@ def test_neon_i32_minmax_add_ovf_and_for_loop_ub(td: Path):
     src.write_text("""import "std/math";
 fn floyd_small() i32 {
     var d = [24][24]i32{};
-    for (i in 0..24 as usize) {
-        for (j in 0..24 as usize) {
+    for (i in 0..24 as i64) {
+        for (j in 0..24 as i64) {
             d[i][j] = if (i == j) 0 else (1 + (i * 17 + j * 31 + i * j * 7) % 53) as i32;
         }
     }
-    for (k in 0..24 as usize) {
-        for (i in 0..24 as usize) {
+    for (k in 0..24 as i64) {
+        for (i in 0..24 as i64) {
             let via = d[i][k];
-            for (j in 0..24 as usize) {
+            for (j in 0..24 as i64) {
                 d[i][j] = math.min[i32](d[i][j], via + d[k][j]);
             }
         }
     }
     var sum: i32 = 0;
-    for (i in 0..24 as usize) {
-        for (j in 0..24 as usize) { sum = sum + d[i][j]; }
+    for (i in 0..24 as i64) {
+        for (j in 0..24 as i64) { sum = sum + d[i][j]; }
     }
     return sum;
 }
@@ -1462,10 +1462,10 @@ fn main() {
     var d = [16][16]i32{};
     d[0][0] = 2000000000;
     d[0][13] = 2000000000;
-    for (k in 0..16 as usize) {
-        for (i in 0..16 as usize) {
+    for (k in 0..16 as i64) {
+        for (i in 0..16 as i64) {
             let via = d[i][k];
-            for (j in 0..16 as usize) {
+            for (j in 0..16 as i64) {
                 d[i][j] = math.min[i32](d[i][j], via + d[k][j]);
             }
         }
@@ -1485,7 +1485,7 @@ def test_wave13_licm_split_preheader_slot_lt_lim_and_branchless_ovf(td: Path):
     src = td / "alg_wave13.bhop"
     src.write_text("""import "std/math";
 fn matrix_chain_small() i32 {
-    const N: usize = 24;
+    const N: i64 = 24;
     var dim = [25]i32{};
     for (i in 0..dim.len()) { dim[i] = (2 + i * 47 % 83) as i32; }
     var dp = [24][24]i32{};
@@ -1540,9 +1540,9 @@ fn main() {
 def test_wave14_neon_u8_count_and_col_ptr_sr(td: Path):
     src = td / "alg_wave14.bhop"
     src.write_text("""fn count_primes_1000() i32 {
-    const N: usize = 1000;
+    const N: i64 = 1000;
     var composite = [1001]u8{};
-    var p: usize = 2;
+    var p: i64 = 2;
     while (p * p <= N) {
         if (composite[p] == 0) {
             var m = p * p;
@@ -1569,7 +1569,7 @@ fn main() {
     trap_src.write_text("""fn main() {
     var a = [200]u8{};
     var count: i32 = i32.MAX - 10;
-    for (i in 0..=199 as usize) {
+    for (i in 0..=199 as i64) {
         if (a[i] == 0) { count += 1; }
     }
     assert(count > 0);
@@ -1587,13 +1587,13 @@ def test_local_cse_backward_block_remap(td: Path):
     """Pass 5 local CSE (and Pass 1d/1e) must apply vreg remaps across all blocks,
     including lower-indexed blocks dominated by a higher-indexed block."""
     src = td / "cse_backward_remap.bhop"
-    src.write_text("""fn helper(x: usize) usize {
+    src.write_text("""fn helper(x: i64) i64 {
     return x + 8;
 }
 
-fn dispatch(tag: u8, rows: usize, cols: usize, n: usize) usize {
-    var acc: usize = 0;
-    var i: usize = 0;
+fn dispatch(tag: u8, rows: i64, cols: i64, n: i64) i64 {
+    var acc: i64 = 0;
+    var i: i64 = 0;
     while (i < 4) {
         if (tag == 1 && rows % 16 == 0 && (cols & 255) == 0 && n >= 64) {
             let a = helper(rows);

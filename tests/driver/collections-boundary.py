@@ -63,7 +63,7 @@ def main():
         check("renamed cold build", SOURCE, build=True)
         check("renamed warm build", SOURCE, build=True)
         check("structural map zero rejection", 'import "pkg/renamed" as c; fn f(m: mut c.SortedMap[i64, str]) { _ = take(mut m); }', "no-zero-value")
-        check("private declarations stay private", 'import "pkg/renamed" as c; fn f() { _ = c.copy_indexes([0]usize{}); }', "not-public")
+        check("private declarations stay private", 'import "pkg/renamed" as c; fn f() { _ = c.copy_indexes([0]i64{}); }', "not-public")
         check("private generic methods stay private", 'import "pkg/renamed" as c; fn f(m: c.SortedMap[i64, str]) { _ = m.root_index(); }', "not-public")
         (package / "forbidden.bhop").write_text('fn forbidden() { _ = builtin.fmt_str("private"); }')
         check("no std builtin privilege", SOURCE, "undefined-name")

@@ -7,7 +7,7 @@ let x = 10;              // immutable binding, i64
 let y: f32 = 1.5;        // with explicit type
 var count: i32 = 0;      // mutable binding
 var buf: [256]u8;        // must be assigned before it is read
-const N: usize = 64;     // compile-time constant
+const N: i64 = 64;       // compile-time constant
 const K = 1024;          // untyped constant: typed at each use, like a literal
 let (q, r) = div_rem(17, 5);   // one binding per tuple element (3.3)
 ```
@@ -422,11 +422,11 @@ function type, the call calls the function the field holds, as
 
 Methods of a generic type are declared with the type's parameters:
 `fn List[T].push(mut self, v: move T)`. A constant parameter is written with
-its type, `fn Buf[N: usize].cap(self) usize`. A prefix with another number of
+its type, `fn Buf[N: i64].cap(self) i64`. A prefix with another number of
 parameters than the type has is `type-argument-count`. A constant parameter
 written without its type or with another type (`fn Buf[N].cap` or
-`fn Buf[N: u32].cap` for `struct Buf[N: usize]`), or a constant parameter
-where the type has a type parameter (`fn Pair[A, N: usize].first` for
+`fn Buf[N: u32].cap` for `struct Buf[N: i64]`), or a constant parameter
+where the type has a type parameter (`fn Pair[A, N: i64].first` for
 `struct Pair[A, B]`), is `type-mismatch`. The constraints the type
 declares on its parameters hold in every method without being written again.
 A method cannot add constraints of its own to them: a prefix that writes a
@@ -444,8 +444,8 @@ is only about constraints written on the type's parameters in the prefix.
 ```c
 fn List[T].map[U](self, f: fn(T) U) List[U] { ... }
 
-fn lengths(names: List[str]) List[usize] {
-    return names.map[usize](fn(s) => s.len());
+fn lengths(names: List[str]) List[i64] {
+    return names.map[i64](fn(s) => s.len());
 }
 ```
 
@@ -705,7 +705,7 @@ grammar writes them, on fields, enum variants and enums, checks only that
 each appears once, and checks nothing else about them. The arguments of `@align` and
 `@deprecated` are checked (`invalid-attribute-argument`):
 
-- `@align(n)` takes one constant expression of type `usize` whose value is a
+- `@align(n)` takes one constant expression of type `i64` whose value is a
   power of two, at least 1. On a struct it raises the alignment, including
   that of a `@packed` struct, and the size is rounded up to a multiple of it.
   On a field of a `@packed` struct, the field is placed at a multiple of
@@ -849,7 +849,7 @@ as `seq.zip`, so that the call in the program is reported:
 
 ```c
 @track_caller
-fn at(xs: []i64, i: usize) i64 {
+fn at(xs: []i64, i: i64) i64 {
     return xs[i];                        // index-out-of-bounds, at the call of at
 }
 ```

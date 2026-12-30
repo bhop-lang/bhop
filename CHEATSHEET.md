@@ -29,7 +29,7 @@ pub fn main() {
     let x = 10;                        // i64; literals take context type (else i64 / f64)
     var count: u32 = 0;
     count += 1;
-    const N: usize = 64;
+    const N: i64 = 64;
     let primes = [_]{ 2, 3, 5, 7 };    // [4]i64
     let (q, r) = (17 / 5, 17 % 5);
     var names = List[str].new();
@@ -52,7 +52,7 @@ pub fn main() {
 
 | Write | Kind | Meaning |
 |---|---|---|
-| `i8`…`i128`, `u8`…`u128`, `usize`, `f32`, `f64`, `bool`, `char` | plain | copied; indexes and lengths are `usize` |
+| `i8`…`i128`, `u8`…`u128`, `usize`, `f32`, `f64`, `bool`, `char` | plain | copied; indexes and lengths are `i64` |
 | `[N]T`, tuples, structs and enums of plain parts | plain | copied |
 | `?T`, `T ! E` | as `T` | a `T` or `null`; a `T` or an error `E` |
 | `List[T]`, `Map[K, V]`, `Box[T]`, `File`, types with `drop` | owned | moved; copied only by explicit clone |
@@ -131,7 +131,7 @@ fn literals() {
 ```c
 fn add(a: i32, b: i32) i32 { return a + b; }        // return type follows ')', no '->'
 fn bump(n: mut u32) { n += 1; }                     // mutates caller's place
-fn consume(xs: move List[i32]) usize { return xs.len(); }
+fn consume(xs: move List[i32]) i64 { return xs.len(); }
 
 struct Counter { n: u64; }
 fn Counter.new() Counter { return Counter{ n = 0 }; }
@@ -155,12 +155,12 @@ fn ownership(obj: mut Holder, a: mut Node, docs: mut List[Doc]) {
 }
 
 // Read params borrow owned/drop types in place (no copy, no drop). `&T` / `?&T` cannot be returned.
-fn draw_mesh(prog: Prog, m: Mesh, texs: []?Tex, tid: usize) {
+fn draw_mesh(prog: Prog, m: Mesh, texs: []?Tex, tid: i64) {
     if let (t = texs[tid]) { prog.bind(t); }        // borrows owned ?Tex in place; no take/move
     prog.draw(m);
 }
 
-fn render_node(w: mut Win, mid: usize, tid: usize) {
+fn render_node(w: mut Win, mid: i64, tid: i64) {
     // Calling `w.draw(w.meshes[mid])` with `mut self` overlaps on `w`;
     // pass disjoint fields (or use read `self`) instead of `take` + `move` (which drops `m`!).
     if let (m = w.meshes[mid]) {
@@ -182,10 +182,10 @@ fn render_node(w: mut Win, mid: usize, tid: usize) {
 ## Control flow and match
 
 ```c
-fn control(xs: []i32, n: usize, s: Shape, kind: Kind, broken: bool) f32 {
+fn control(xs: []i32, n: i64, s: Shape, kind: Kind, broken: bool) f32 {
     if (n == 0) { return 0; }                       // parentheses and braces are mandatory
     let sign = if (n > 10) -1 else 1;               // no ?:, no block branches
-    var i: usize = 0;
+    var i = 0;
     while (i < n) { i += 1; }                       // no do/while
     for (k in 0..n) { io.print("{}\n", k); }        // 0..n-1; 0..=n includes n
     for (j, v in xs) { io.print("{}: {}\n", j, v); }
@@ -240,7 +240,7 @@ fn blocks(b: Bag, m: mut Map[str, u64]) ?i64 {
 ## Optionals and errors
 
 ```c
-enum ParseError: Format { Empty; BadDigit { at: usize; } }
+enum ParseError: Format { Empty; BadDigit { at: i64; } }
 
 fn parse_u32(s: str) u32 ! ParseError {
     if (s.len() == 0) { fail .Empty; }
@@ -303,7 +303,7 @@ fn closures(xs: mut List[i64]) {
 }
 ```
 
-- Constraints: `[K: Eq + Hash, V]`; constants: `[N: usize]`. A generic `T` is move-only unless `T: Plain`.
+- Constraints: `[K: Eq + Hash, V]`; constants: `[N: i64]`. A generic `T` is move-only unless `T: Plain`.
 - Calls infer omitted type arguments from arguments; write any arguments a call cannot infer (`math.max[i32](a, b)`).
 - `fn(A) R` literals borrow caller variables and cannot be stored. `shared fn(A) R` is the stored kind (fields, collections, `spawn`) and copies/moves read-only captures. Write `pure fn(...)` when a `pure fn` type is expected.
 
@@ -341,7 +341,7 @@ fn concurrency(a: []u8, d: Doc) {
 | `Point { x: 1, y: 2 }` | `Point{ x = 1, y = 2 }` |
 | `enum E { A, B(i32, u8) }` | `enum E { A; B { v: i32; w: u8; } }`; one value: `B(i32);` |
 | `f(&mut x)`, `&x`, `fn f(x: &T)` | `f(mut x)`, `f(x)`, `fn f(x: T)`: modes, not references |
-| `fn get(self, i: usize) ?&T` | `&T` cannot be returned; pass `x: T` or `if let (v = xs[i])` |
+| `fn get(self, i: i64) ?&T` | `&T` cannot be returned; pass `x: T` or `if let (v = xs[i])` |
 | `take(mut xs[i])` just to read a `drop` type | `if let (v = xs[i]) { draw(v); }` (pass disjoint fields if `mut self` overlaps) |
 | `A | B => ...` in `match` | `A, B => ...` (comma, not pipe) |
 | `let s = &xs[1..];`, a field `s: []u8` | pass `xs[1..]` as an argument; store `List[u8]` or `str` |

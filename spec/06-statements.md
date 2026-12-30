@@ -202,7 +202,7 @@ block that its block type declares `mut` but whose name is not written
 `mut` is read-only in the body.
 
 `for (i, x in e)` over a range or a built-in sequence also binds `i`, of
-type `usize`, to the number of iterations completed before this one: for
+type `i64`, to the number of iterations completed before this one: for
 `for (i, x in 3..6)` that is `(0, 3)`, `(1, 4)` and `(2, 5)`. Over a
 declared type, the two names are the two parameters of the block (rule 3).
 

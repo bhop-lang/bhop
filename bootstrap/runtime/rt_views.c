@@ -2,8 +2,8 @@ BHOP_RT_WEAK _Noreturn void bhop_panic_index(uint64_t index, uint64_t len, const
                                uint32_t line, uint32_t col)
 {
     char msg[96];
-    snprintf(msg, sizeof msg, "index %llu is out of bounds for length %llu",
-                     (unsigned long long)index, (unsigned long long)len);
+    snprintf(msg, sizeof msg, "index %lld is out of bounds for length %lld",
+                     (long long)(int64_t)index, (long long)(int64_t)len);
     bhop_panic("index-out-of-bounds", msg, file, line, col);
 }
 
@@ -11,12 +11,16 @@ BHOP_RT_WEAK _Noreturn void bhop_panic_slice(uint64_t start, uint64_t end, uint6
                                const char *file, uint32_t line, uint32_t col)
 {
     char msg[96];
-    if (start > end)
-        snprintf(msg, sizeof msg, "slice start %llu is after its end %llu",
-                     (unsigned long long)start, (unsigned long long)end);
+    int64_t s = (int64_t)start, e = (int64_t)end, l = (int64_t)len;
+    if (s < 0)
+        snprintf(msg, sizeof msg, "slice start %lld is out of bounds for length %lld",
+                     (long long)s, (long long)l);
+    else if (s > e)
+        snprintf(msg, sizeof msg, "slice start %lld is after its end %lld",
+                     (long long)s, (long long)e);
     else
-        snprintf(msg, sizeof msg, "slice end %llu is out of bounds for length %llu",
-                     (unsigned long long)end, (unsigned long long)len);
+        snprintf(msg, sizeof msg, "slice end %lld is out of bounds for length %lld",
+                     (long long)e, (long long)l);
     bhop_panic("index-out-of-bounds", msg, file, line, col);
 }
 
@@ -43,6 +47,8 @@ BHOP_RT_WEAK void bhop_view_reshape(uint64_t *ext, uint64_t *str, uint64_t rank,
     bool zero = false, over = false;
     uint64_t prod = 1;
     for (uint64_t d = 0; d < rank; d++) {
+        if ((int64_t)extents[d] < 0)
+            view_panic("invalid-argument", "view extent cannot be negative", file, line, col);
         if (extents[d] == 0)
             zero = true;
         else if (__builtin_mul_overflow(prod, extents[d], &prod))
@@ -74,6 +80,8 @@ BHOP_RT_WEAK void bhop_view_strided(uint64_t *ext, uint64_t *str, uint64_t rank,
 {
     bool empty = false;
     for (uint64_t d = 0; d < rank; d++) {
+        if ((int64_t)extents[d] < 0 || (int64_t)strides[d] < 0)
+            view_panic("invalid-argument", "view extent or stride cannot be negative", file, line, col);
         ext[d] = extents[d];
         str[d] = strides[d];
         empty |= extents[d] == 0;

@@ -13,7 +13,7 @@ kernel fn saxpy(a: f32, x: f32, y: f32) f32 {
     return a * x + y;
 }
 
-kernel fn blur_at(img: []f32, w: usize, i: usize) f32 {
+kernel fn blur_at(img: []f32, w: i64, i: i64) f32 {
     ...
 }
 ```
@@ -115,7 +115,7 @@ otherwise). So with
 ```c
 struct Bodies { name: str; pos: List[f64]; vel: List[f64]; mass: List[f64]; }
 
-kernel fn fold(n: usize, f: fn(usize) f64) f64 {
+kernel fn fold(n: i64, f: fn(i64) f64) f64 {
     var total = 0.0;
     for (i in 0..n) { total += f(i); }
     return total;
@@ -144,14 +144,14 @@ function, and what this section says of a kernel function's closure
 parameters holds of its closure parameters too:
 
 ```c
-kernel fn reduce_range(lo: usize, hi: usize, init: f32,
-                       f: fn(usize) f32, combine: fn(f32, f32) f32) f32 {
+kernel fn reduce_range(lo: i64, hi: i64, init: f32,
+                       f: fn(i64) f32, combine: fn(f32, f32) f32) f32 {
     var acc = init;
     for (i in lo..hi) { acc = combine(acc, f(i)); }
     return acc;
 }
 
-kernel fn row_sum(m: []f32, w: usize, row: usize) f32 {
+kernel fn row_sum(m: []f32, w: i64, row: i64) f32 {
     return reduce_range(0, w, 0.0, fn(i) => m[row * w + i], fn(a, b) => a + b);
 }
 ```
@@ -209,12 +209,12 @@ The same rule makes decorators (see
 [4.8](04-declarations.md#48-decorators)) usable on kernel functions:
 
 ```c
-kernel fn guard[T: Plain](i: usize, n: usize, zero: T, body: fn() T) T {
+kernel fn guard[T: Plain](i: i64, n: i64, zero: T, body: fn() T) T {
     return if (i < n) body() else zero;
 }
 
 @guard(i, n, 0.0)
-kernel fn blur_at(img: []f32, n: usize, i: usize) f32 {
+kernel fn blur_at(img: []f32, n: i64, i: i64) f32 {
     ...
 }
 ```
@@ -244,7 +244,7 @@ storage, barriers, and subgroup/workgroup collectives across device targets
 // Launch precondition: one 128-invocation workgroup per grid row
 // (grid = (128, num_groups), workgroup = (128, 1)) so `local_i` is
 // the workgroup-local lane 0..127 and `group_i` is the workgroup index.
-kernel fn reduce_tile(src: []f32, out_v: []mut f32, grid: (usize, usize)) {
+kernel fn reduce_tile(src: []f32, out_v: []mut f32, grid: (i64, i64)) {
     let (local_i, group_i) = grid;
     @workgroup var tile: [128]f32;
     tile[local_i] = src[group_i * 128 + local_i] * 2.0;
@@ -294,15 +294,15 @@ kernel fn reduce_tile(src: []f32, out_v: []mut f32, grid: (usize, usize)) {
   multi-lane participation error; device tests are required to validate those.
 - **Execution geometry**: kernels can query their position and group dimensions
   directly without target-specific packages:
-  - `workgroup.id_x()`, `workgroup.id_y()`, `workgroup.id_z()` (`usize`,
+  - `workgroup.id_x()`, `workgroup.id_y()`, `workgroup.id_z()` (`i64`,
     workgroup-uniform): the workgroup's 3D index in the dispatch grid (`0` on
     single-lane CPU).
-  - `workgroup.size_x()`, `workgroup.size_y()`, `workgroup.size_z()` (`usize`,
+  - `workgroup.size_x()`, `workgroup.size_y()`, `workgroup.size_z()` (`i64`,
     workgroup-uniform): the workgroup's 3D extent (`1` on single-lane CPU).
   - `workgroup.local_id_x()`, `workgroup.local_id_y()`, `workgroup.local_id_z()`
-    (`usize`, lane-varying): the invocation's 3D index within its workgroup (`0`
+    (`i64`, lane-varying): the invocation's 3D index within its workgroup (`0`
     on single-lane CPU).
-  - `workgroup.local_index()` (`usize`, lane-varying): the invocation's linear
+  - `workgroup.local_index()` (`i64`, lane-varying): the invocation's linear
     index within its workgroup (`0` on single-lane CPU).
   - `subgroup.lane()` (lane-varying `u32`), `subgroup.index()` (subgroup-uniform `u32`), and
     `subgroup.size()` (`u32`, workgroup-uniform): the invocation's lane index
@@ -392,28 +392,28 @@ kernel fn reduce_tile(src: []f32, out_v: []mut f32, grid: (usize, usize)) {
   - **Construction and memory transfer** (slices may refer to device/global
     buffers or `@workgroup` shared storage):
     - `tile[T, M, N].zero()` and `tile[T, M, N].fill(val: T)`.
-    - `tile[T, M, N].load(src: []T, offset: usize, stride: usize)`: loads an
+    - `tile[T, M, N].load(src: []T, offset: i64, stride: i64)`: loads an
       `M × N` row-major tile from `src` starting at `offset` with row stride
       `stride`.
-    - `tile[T, M, N].load_t(src: []T, offset: usize, stride: usize)`: transposed
+    - `tile[T, M, N].load_t(src: []T, offset: i64, stride: i64)`: transposed
       load of an `M × N` tile from an `N × M` row-major source at `offset` with
       row stride `stride` (element `(r, c)` reads source `(c, r)`).
-    - `tile[T, M, N].load_or(src: []T, offset: usize, stride: usize, rows: usize, cols: usize, pad: T)`:
+    - `tile[T, M, N].load_or(src: []T, offset: i64, stride: i64, rows: i64, cols: i64, pad: T)`:
       bounds-checked load that fills out-of-bounds entries (`r >= rows` or
       `c >= cols`) with `pad`.
-    - `tile[T, M, N].load_t_or(src: []T, offset: usize, stride: usize, rows: usize, cols: usize, pad: T)`:
+    - `tile[T, M, N].load_t_or(src: []T, offset: i64, stride: i64, rows: i64, cols: i64, pad: T)`:
       transposed bounds-checked load from a source submatrix of `rows × cols`
       elements at `offset` with row stride `stride` (element `(r, c)` of the
       tile reads source `(c, r)` when `c < rows` and `r < cols`, else `pad`).
-    - `tile[i8, M, N].load_packed(src: []u32, offset: usize, stride: usize)` and
-      `tile[i8, M, N].load_t_packed(src: []u32, offset: usize, stride: usize)`:
+    - `tile[i8, M, N].load_packed(src: []u32, offset: i64, stride: i64)` and
+      `tile[i8, M, N].load_t_packed(src: []u32, offset: i64, stride: i64)`:
       row-major and transposed loads of an `i8` tile from packed little-endian
       `i8x4` words (`u32`, four signed bytes per word, matching `math.dot_i8x4`
       and `math.pack_s8x4`). `offset` and `stride` are measured in `u32` words
       (`M × (N / 4)` words for `load_packed`, `N × (M / 4)` words for
       `load_t_packed`).
-    - `t.store(mut dst: []mut T, offset: usize, stride: usize)` and
-      `t.store_bounds(mut dst: []mut T, offset: usize, stride: usize, rows: usize, cols: usize)`.
+    - `t.store(mut dst: []mut T, offset: i64, stride: i64)` and
+      `t.store_bounds(mut dst: []mut T, offset: i64, stride: i64, rows: i64, cols: i64)`.
   - **Matrix multiply-accumulate**:
     - `subgroup.mma(a: tile[Ta, M, K], b: tile[Tb, K, N], acc: tile[Tc, M, N]) -> tile[Tc, M, N]`
       computes `acc + a * b` for `f16 × f16 → f32`, `f32 × f32 → f32`, or
@@ -426,10 +426,10 @@ kernel fn reduce_tile(src: []f32, out_v: []mut f32, grid: (usize, usize)) {
         `t.sub_rows(v: [M]f32) -> tile[f32, M, N]`,
         `t.mul_rows(v: [M]f32) -> tile[f32, M, N]`,
         `t.mul_cols(v: [N]f32) -> tile[f32, M, N]`,
-        `t.mul_rows_slice(src: []f32, offset: usize) -> tile[f32, M, N]`,
-        `t.mul_cols_slice(src: []f32, offset: usize) -> tile[f32, M, N]`,
+        `t.mul_rows_slice(src: []f32, offset: i64) -> tile[f32, M, N]`,
+        `t.mul_cols_slice(src: []f32, offset: i64) -> tile[f32, M, N]`,
         `t.exp() -> tile[f32, M, N]`.
-      - `t.mask_causal(q_row0: usize, k_col0: usize, valid_cols: usize, fill: f32) -> tile[f32, M, N]`:
+      - `t.mask_causal(q_row0: i64, k_col0: i64, valid_cols: i64, fill: f32) -> tile[f32, M, N]`:
         replaces element `(r, c)` with `fill` when `k_col0 + c > q_row0 + r` or
         `c >= valid_cols`.
       - `t.cast_f16() -> tile[f16, M, N]`.
@@ -444,7 +444,7 @@ outside a `kernel fn` is rejected with `kernel-only-operation`.
 ```c
 extern kernel fn mix32(x: u32, mask: u32) u32;
 
-kernel fn transform(dst: []mut u32, x: u32, i: usize) {
+kernel fn transform(dst: []mut u32, x: u32, i: i64) {
     dst[i] = mix32(x, 3);
 }
 ```
@@ -469,8 +469,8 @@ The signature is fixed (no variadics, `mut` or `move` parameter modes):
   matrix, not a per-thread array. Other signatures are `invalid-extern`.
 
 ```bhop
-extern kernel fn unpack_q4(src: []u8, dst: []mut i32, index: usize, zero: i32);
-@workgroup extern kernel fn gather(scratch: []f32, i: usize) f32;
+extern kernel fn unpack_q4(src: []u8, dst: []mut i32, index: i64, zero: i32);
+@workgroup extern kernel fn gather(scratch: []f32, i: i64) f32;
 @inline(always) @subgroup
 extern kernel fn imma(a: tile[i8, 16, 32], b: tile[i8, 32, 16], acc: tile[i32, 16, 16]) tile[i32, 16, 16];
 ```
@@ -581,7 +581,7 @@ Kernel code cannot use `io.print`, which needs `str`, `dyn` and allocation.
 It uses the predeclared function `kprint` instead:
 
 ```c
-kernel fn step(p: Particle, i: usize) Particle {
+kernel fn step(p: Particle, i: i64) Particle {
     if (p.energy < 0) { kprint("particle {} at {}: energy {}\n", i, p.pos, p.energy); }
     ...
 }

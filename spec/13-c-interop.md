@@ -145,7 +145,7 @@ for an empty buffer: a null `p` with an `n` of 0 gives an empty slice, and
 with any other `n` panics with `invalid-argument`. `raw_slice_mut` takes
 only a `*T` or `?*T`; a `*const T` is `type-mismatch`. A `*T` converts to
 the `*const T` that `raw_slice` takes (above). `T` must have a size: a
-`c_void` target is `invalid-operand-type`. `n` is a `usize`.
+`c_void` target is `invalid-operand-type`. `n` is an `i64` (a negative `n` panics with `invalid-argument`).
 
 ```c
 type sqlite3_stmt = distinct c_void;
@@ -162,7 +162,7 @@ fn Statement.step(mut self) bool ! DbError { ... }
 fn Statement.column_str(self, i: i32) ?str ! Utf8Error {
     unsafe {
         let p = sqlite3_column_text(self.raw, i) ?? return null;
-        let n = sqlite3_column_bytes(self.raw, i) as usize;
+        let n = sqlite3_column_bytes(self.raw, i) as i64;
         return try str.from_utf8(raw_slice(p, n));   // a validated copy
     }
 }

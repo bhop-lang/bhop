@@ -79,13 +79,13 @@ static uint32_t check_usize_tuple(Checker *k, NodeId a, uint32_t rank)
             }
             rank = type_kind(c, t) == TY_TUPLE ? type_list_len(c, t) : 0;
             if (rank < 2) {
-                kerr(k, a, "type-mismatch", "expected a tuple of at least 2 `usize` values, found `%s`", tname(k, t));
+                kerr(k, a, "type-mismatch", "expected a tuple of at least 2 `i64` values, found `%s`", tname(k, t));
                 return 0;
             }
             TypeId *u = arena_alloc(&c->arena, (size_t)rank * sizeof *u);
-            for (uint32_t i = 0; i < rank; i++) u[i] = TY_USIZE;
+            for (uint32_t i = 0; i < rank; i++) u[i] = TY_I64;
             if (!coerce_to(k, a, t, type_tuple(c, u, rank))) {
-                kerr(k, a, "type-mismatch", "expected a tuple of at least 2 `usize` values, found `%s`", tname(k, t));
+                kerr(k, a, "type-mismatch", "expected a tuple of at least 2 `i64` values, found `%s`", tname(k, t));
             }
             return rank;
         }
@@ -96,7 +96,7 @@ static uint32_t check_usize_tuple(Checker *k, NodeId a, uint32_t rank)
         }
     }
     TypeId *u = arena_alloc(&c->arena, (size_t)rank * sizeof *u);
-    for (uint32_t i = 0; i < rank; i++) u[i] = TY_USIZE;
+    for (uint32_t i = 0; i < rank; i++) u[i] = TY_I64;
     check_expect(k, a, type_tuple(c, u, rank));
     return rank;
 }
@@ -151,7 +151,7 @@ TypeId check_view_maker(Checker *k, NodeId e, NodeId callee, TypeId bt, TypeId e
             return bad(k, e);
     } else {
         for (uint32_t i = 0; i < na; i++)
-            check_expect(k, view_operand(k, args[i]), TY_USIZE);
+            check_expect(k, view_operand(k, args[i]), TY_I64);
         if (na < 2) {
             kerr(k, e, "type-mismatch", "a view has at least 2 dimensions: `%s` takes at least 2 extents", name);
             return bad(k, e);
