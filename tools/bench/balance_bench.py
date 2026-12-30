@@ -82,7 +82,7 @@ fn units(i: u64) u64 {{
 
 fn flat() u64 {{
     var sum: u64 = 0;
-    scope {{
+    task_scope {{
         var hs = List[Task[u64]].new();
         for (i in 0..FLAT) {{
             hs.push(spawn work(i, units(i) * UNIT));
@@ -103,7 +103,7 @@ fn tree(id: u64, depth: u64, fine: bool) u64 {{
         return work(id, units(id) * UNIT);
     }}
     var sum: u64 = 0;
-    scope {{
+    task_scope {{
         let a = spawn tree(id * 4, depth - 1, fine);
         let b = spawn tree(id * 4 + 1, depth - 1, fine);
         let c = spawn tree(id * 4 + 2, depth - 1, fine);
@@ -121,7 +121,7 @@ fn even() u64 {{
     let text = os.env("BHOP_WORKERS") ?? "1";
     let n = parse_int[u64](text.bytes(), 10) catch 1;
     var sum: u64 = 0;
-    scope {{
+    task_scope {{
         var hs = List[Task[u64]].new();
         for (i in 0..n) {{
             hs.push(spawn work(i, total / n));
@@ -144,7 +144,7 @@ fn run(which: i64) u64 {{
 fn timed(which: i64) (i64, u64) {{
     let t0 = time.now();
     var sum: u64 = 0;
-    scope {{
+    task_scope {{
         let h = spawn run(which);
         sum = h.join();
     }}

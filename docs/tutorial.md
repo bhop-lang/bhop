@@ -150,7 +150,7 @@ Multiple workers can read the same input simultaneously without copying:
 
 ```c
 fn parallel_check(data: []u8) {
-    scope {
+    task_scope {
         let a = spawn checksum(data);
         let b = spawn checksum(data);
         io.print("{} {}\n", a.join(), b.join());

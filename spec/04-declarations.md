@@ -943,7 +943,7 @@ also be used in a decorator argument.
 
 ```c
 pub fn deadline[T, E](d: Duration, body: fn() T ! E) T ! E {   // form 1
-    scope (timeout = d) { return body(); }
+    task_scope (timeout = d) { return body(); }
 }
 
 pub fn require_admin(req: mut Request, res: mut Response,         // form 2

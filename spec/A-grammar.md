@@ -104,7 +104,7 @@ params          = param ( "," param )* ;
 param           = ( "mut" | "move" )? "self"
                 | IDENT ":" mode? type
                 | IDENT ":" ".." "dyn" type ;
-mode            = "mut" | "move" | "out" ;
+mode            = "mut" | "move" | "uninit" ;
 
 extern_function = "extern" "kernel"? "fn" IDENT
                   "(" ( param ( "," param )* ( "," ".." )? | ".." )? ")"
@@ -239,7 +239,7 @@ select_arms     = ( select_head arm_expr "," | select_head value_block ","? )*
                   ( select_head arm_expr )? ;
 select_head     = ( IDENT "=" )? expr "=>" ;
 
-scope_stmt      = "scope" options? block ;
+scope_stmt      = "task_scope" options? block ;
 options         = "(" option ( "," option )* ")" ;
 option          = IDENT ( "=" expr )? ;
 
@@ -323,7 +323,7 @@ postfix_op      = postfix "." IDENT
                 | primary ;
 tuple_expr      = "(" index_arg "," index_arg ( "," index_arg )* ")" ;
 
-argument        = ( "mut" | "out" ) expr
+argument        = ( "mut" | "uninit" ) expr
                 | ".." bit_or
                 | index_arg \ ".." ;
 index_arg       = expr | type_only ;

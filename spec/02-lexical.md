@@ -55,10 +55,10 @@ The following are reserved and cannot be used as identifiers:
 as        asm       assert    break     catch     const     continue  defer
 distinct  do        dyn       else      enum      errdefer  extern    fail
 false     fn        for       hermetic  if        import    in        interface
-is        let       match     move      mut       not       null      out
-parallel  pub       pure      return    scope     select    self      Self
-shared    spawn     struct    true      try       type      union     unsafe
-var       while
+is        let       match     move      mut       not       null      parallel
+pub       pure      return    select    self      Self      shared    spawn
+struct    task_scope          true      try       type      uninit    union
+unsafe    var       while
 ```
 
 The following are *contextual* keywords. They have special meaning only in the
@@ -75,7 +75,8 @@ positions shown, and are ordinary identifiers elsewhere:
 | `where` | introducing a refinement predicate on a `type` or `distinct` declaration |
 | `cancelled` | as an arm of `select` |
 | `pinned`, `stack` | in the options of `spawn` |
-| `deadline`, `timeout`, `fail_fast` | in the options of `scope` |
+| `out` | as an output operand clause in `asm(...)` |
+| `deadline`, `timeout`, `fail_fast` | in the options of `task_scope` |
 
 `builtin` is not a keyword. It is a predeclared name through which every
 other predeclared name can be reached, and nothing may be declared with it

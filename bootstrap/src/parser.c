@@ -297,7 +297,7 @@ static NodeId parse_argument(Parser *P)
         NodeId e = parse_expr(P);
         return mk(P, N_MUT_ARG, 0, 0, e, 0, 0, from);
     }
-    if (at(P, T_OUT)) {
+    if (at(P, T_UNINIT)) {
         Span from = here(P);
         P->pos++;
         NodeId e = parse_expr(P);
@@ -1251,7 +1251,7 @@ static ListId parse_fn_params(Parser *P)
                 name = ident(P);
                 P->pos++;
             }
-            uint32_t flags = accept(P, T_MUT) ? NF_MUT : accept(P, T_MOVE) ? NF_MOVE : accept(P, T_OUT) ? NF_OUT : 0;
+            uint32_t flags = accept(P, T_MUT) ? NF_MUT : accept(P, T_MOVE) ? NF_MOVE : accept(P, T_UNINIT) ? NF_OUT : 0;
             NodeId type = parse_type(P);
             push(P, mk(P, N_FN_PARAM, 0, flags, name, type, 0, from));
         } while (accept(P, T_COMMA));
@@ -1840,7 +1840,7 @@ static NodeId parse_stmt(Parser *P, NodeId *final)
         }
         s = parse_select(P);
         break;
-    case T_SCOPE: {
+    case T_TASK_SCOPE: {
         P->pos++;
         ListId opts = 0;
         uint32_t flags = 0;
@@ -1961,11 +1961,11 @@ static NodeId parse_stmt(Parser *P, NodeId *final)
             } else {
                 Sym kw = 0;
                 if (at(P, T_IN)) { P->pos++; dir = 0; }
-                else if (accept(P, T_OUT)) dir = 1;
                 else if (at(P, T_IDENT)) {
                     kw = ident(P);
                     const char *ks = sym_text(&P->c->names, kw);
-                    if (!strcmp(ks, "lateout")) dir = 2;
+                    if (!strcmp(ks, "out")) dir = 1;
+                    else if (!strcmp(ks, "lateout")) dir = 2;
                     else if (!strcmp(ks, "inout")) dir = 3;
                     else if (!strcmp(ks, "clobber")) dir = 5;
                 } else {
@@ -2121,7 +2121,7 @@ static NodeId parse_param(Parser *P)
         flags = NF_MUT;
     else if (accept(P, T_MOVE))
         flags = NF_MOVE;
-    else if (accept(P, T_OUT))
+    else if (accept(P, T_UNINIT))
         flags = NF_OUT;
     NodeId type = parse_type(P);
     NodeId pred = 0;

@@ -1872,7 +1872,7 @@ usually used as a decorator (spec 4.8):
 
 ```c
 pub fn deadline[T, E](d: Duration, body: fn() T ! E) T ! E {
-    scope (timeout = d) { return body(); }
+    task_scope (timeout = d) { return body(); }
 }
 
 @time.deadline(2 * time.SECOND)
@@ -2007,7 +2007,7 @@ two).
 ```c
 fn serve() void ! IoError {
     var l = try net.listen("0.0.0.0:8080", .{});      // TcpListener
-    scope (s) {
+    task_scope (s) {
         while (true) {
             let conn = try l.accept();                 // TcpConn, owned
             spawn (s) handle(conn);                    // handle(conn: move TcpConn)
@@ -2048,7 +2048,7 @@ Socket operations that wait are cancellation points (spec 11.3).
 readiness when needed. Timeouts are scope deadlines:
 
 ```c
-scope (timeout = 2 * time.SECOND) {
+task_scope (timeout = 2 * time.SECOND) {
     let conn = try net.dial("example.com:443", .{});
     ...
 }   // at the deadline, blocked operations fail with Cancelled

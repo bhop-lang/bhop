@@ -15,11 +15,12 @@
     X(HERMETIC, "hermetic") X(IF, "if") X(IMPORT, "import") X(IN, "in")       \
     X(INTERFACE, "interface") X(IS, "is") X(LET, "let")                       \
     X(MATCH, "match") X(MOVE, "move") X(MUT, "mut") X(NOT, "not") X(NULL, "null") \
-    X(OUT, "out") X(PARALLEL, "parallel") X(PUB, "pub") X(PURE, "pure")                     \
-    X(RETURN, "return") X(SCOPE, "scope") X(SELECT, "select")                 \
+    X(PARALLEL, "parallel") X(PUB, "pub") X(PURE, "pure")                     \
+    X(RETURN, "return") X(SELECT, "select")                                   \
     X(SELF, "self") X(SELF_TYPE, "Self") X(SHARED, "shared")                  \
-    X(SPAWN, "spawn") X(STRUCT, "struct") X(TRUE, "true") X(TRY, "try")       \
-    X(TYPE, "type") X(UNION, "union") X(UNSAFE, "unsafe") X(VAR, "var")       \
+    X(SPAWN, "spawn") X(STRUCT, "struct") X(TASK_SCOPE, "task_scope")         \
+    X(TRUE, "true") X(TRY, "try") X(TYPE, "type") X(UNINIT, "uninit")         \
+    X(UNION, "union") X(UNSAFE, "unsafe") X(VAR, "var")                       \
     X(WHILE, "while")
 
 /* Operators and punctuation (2.6), longest first within each prefix so that

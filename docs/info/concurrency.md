@@ -7,7 +7,7 @@ finishes before the scope exits.
 
 ```c
 fn run_pair(a: []u8) {
-    scope {
+    task_scope {
         let first = spawn checksum(a);          // overlapping read loans are fine
         let second = spawn checksum(a);
         io.print("{} {}\n", first.join(), second.join());

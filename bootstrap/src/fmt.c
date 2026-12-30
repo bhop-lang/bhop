@@ -191,14 +191,14 @@ static bool is_word_like(TokKind k)
 static bool is_control_kw(TokKind k)
 {
     return k == T_IF || k == T_WHILE || k == T_FOR || k == T_MATCH ||
-           k == T_SELECT || k == T_CATCH || k == T_SCOPE || k == T_PARALLEL;
+           k == T_SELECT || k == T_CATCH || k == T_TASK_SCOPE || k == T_PARALLEL;
 }
 
 static bool is_decl_or_block_kw(TokKind k)
 {
     return k == T_STRUCT || k == T_ENUM || k == T_UNION || k == T_INTERFACE ||
            k == T_FN || k == T_IF || k == T_ELSE || k == T_WHILE || k == T_FOR ||
-           k == T_MATCH || k == T_SELECT || k == T_SCOPE || k == T_PARALLEL ||
+           k == T_MATCH || k == T_SELECT || k == T_TASK_SCOPE || k == T_PARALLEL ||
            k == T_UNSAFE || k == T_DEFER || k == T_ERRDEFER || k == T_CATCH || k == T_DO;
 }
 
@@ -394,7 +394,7 @@ static bool need_space_between(const Token *toks, uint32_t ntoks, uint32_t prev_
         if (in_header)
             return true;
         if (prev == T_RPAREN || prev == T_FAT_ARROW || prev == T_ELSE || prev == T_UNSAFE ||
-            prev == T_DEFER || prev == T_ERRDEFER || prev == T_SCOPE || prev == T_PARALLEL ||
+            prev == T_DEFER || prev == T_ERRDEFER || prev == T_TASK_SCOPE || prev == T_PARALLEL ||
             prev == T_SELECT || prev == T_CATCH || prev == T_DO || prev == T_TRY)
             return true;
         if (prev == T_IDENT || prev == T_RBRACKET || prev == T_SELF_TYPE)

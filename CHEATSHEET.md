@@ -172,7 +172,7 @@ fn render_node(w: mut Win, mid: usize, tid: usize) {
 - **Modes**: read `x: T` (default, by reference — never copies), `mut`, `move`. Omitted result is `void`.
 - **Move markers**: write `move x` to move an owned local in assignments, `move` params, literals, `return`, `try`, `??`, `catch`.
   Method receivers (`buf.finish()`) and fresh temporaries need no `move`.
-  `out` parameters (`dst: out T`, called `f(out x)`) start uninitialized, must be assigned before normal return, and drop on `fail` if initialized.
+  `uninit` parameters (`dst: uninit T`, called `f(uninit x)`) start uninitialized, must be assigned before normal return, and drop on `fail` if initialized.
 - **Places**: nothing moves directly out of a collection element, read/`mut` param, match binding, `Box`, or `shared`
   (`move-out-of-place`); use `take`, `replace`, or `swap`.
 - **Overlap rule**: call operands must not overlap with `mut`/`move` (sequence elements count as one place; struct fields are separate).
@@ -315,7 +315,7 @@ fn concurrency(a: []u8, d: Doc) {
     io.print("{}\n", (*s).title);
     var mine = unshare(s);                          // unique owner again (clones if shared)
     mine.title = "new";
-    scope {
+    task_scope {
         let first = spawn checksum(a);              // overlapping read loans are fine
         let second = spawn checksum(a);
         io.print("{} {}\n", first.join(), second.join());
@@ -354,4 +354,4 @@ fn concurrency(a: []u8, d: Doc) {
 | `A => x = 1,` or `A => f();` as a match arm | `A => { x = 1; },` and `A => f(),` |
 | `fn mk() fn() i32`, a field `f: fn()` | `shared fn() i32`, `f: shared fn()` |
 | `%d`, `{0}` | `{}`, `{:x}`, in order (`bhopc info formatting`) |
-| reserved words as names (`match`, `type`, `move`, `out`, `scope`, `shared`, `in`, `is`, `not`, `do`) | `kind`, `ty`, `target`, `out_v`, `sc` |
+| reserved words as names (`match`, `type`, `move`, `in`, `is`, `not`, `do`, `shared`) | `kind`, `ty`, `target`, `sh` |
