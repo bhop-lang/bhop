@@ -1,0 +1,227 @@
+// pkg/compiler: Unified concrete type facts (copy class, drop/retain requirements,
+// destructor symbol, and enum-cycle indirection). Replaces independent depth-capped
+// walks across KIR lowering and LIR drop/retain glue so finite type chains of any
+// depth are classified to completion without silent negative answers.
+
+pub enum CopyKind {
+    Plain;
+    Counted;
+    MoveOnly;
+    Scoped;
+}
+
+pub struct ConcreteTypeFacts {
+    pub copy_kind: CopyKind = .Plain;
+    pub needs_drop: bool = false;
+    pub needs_retain: bool = false;
+    pub contains_scoped: bool = false;
+    pub destructor: u32 = SYM_NONE;
+}
+
+struct TypeFactsStackEntry {
+    ty: TypeId;
+    is_enum: bool;
+}
+
+fn copy_kind_join(a: CopyKind, b: CopyKind) CopyKind {
+    if (a is .Scoped || b is .Scoped) { return .Scoped; }
+    if (a is .MoveOnly || b is .MoveOnly) { return .MoveOnly; }
+    if (a is .Counted || b is .Counted) { return .Counted; }
+    return .Plain;
+}
+
+fn facts_join(a: ConcreteTypeFacts, b: ConcreteTypeFacts) ConcreteTypeFacts {
+    return ConcreteTypeFacts{
+        copy_kind = copy_kind_join(a.copy_kind, b.copy_kind),
+        needs_drop = a.needs_drop || b.needs_drop,
+        needs_retain = a.needs_retain || b.needs_retain,
+        contains_scoped = a.contains_scoped || b.contains_scoped,
+        destructor = if (a.destructor != SYM_NONE) a.destructor else b.destructor,
+    };
+}
+
+fn compute_concrete_type_facts_rec(
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    ty: TypeId,
+    stack: mut List[TypeFactsStackEntry],
+    done: mut Map[TypeId, ConcreteTypeFacts]
+) ConcreteTypeFacts {
+    if (ty == TY_NONE || ty == TY_ERROR || ty == TY_VOID || ty == TY_NEVER || (ty as usize) >= types.items.len()) {
+        return ConcreteTypeFacts{};
+    }
+    if (ty == TY_STR || ty == TY_ANYERROR) {
+        return ConcreteTypeFacts{ copy_kind = .Counted, needs_drop = true, needs_retain = true };
+    }
+    if (ty == TY_STRING_BUILDER) {
+        return ConcreteTypeFacts{ copy_kind = .MoveOnly, needs_drop = true };
+    }
+    let t = types.items[ty as usize];
+    if (t.kind == .Shared) {
+        return ConcreteTypeFacts{ copy_kind = .Counted, needs_drop = true, needs_retain = true };
+    }
+    if (t.kind == .Borrow) {
+        return ConcreteTypeFacts{ copy_kind = .Scoped, contains_scoped = true };
+    }
+    if (t.kind == .Box || t.kind == .List || t.kind == .Map || (t.kind == .Fn && (t.flags & TYF_ONCE) != 0) ||
+        (t.kind == .Interface && t.a == builtin_interface("Task"))) {
+        return ConcreteTypeFacts{ copy_kind = .MoveOnly, needs_drop = true };
+    }
+    if (t.kind == .Cell || t.kind == .Scope) {
+        return ConcreteTypeFacts{ copy_kind = .MoveOnly };
+    }
+    if (t.kind == .Distinct) {
+        var res = compute_concrete_type_facts_rec(types, syms, sym_fields, sym_variants, t.b, mut stack, mut done);
+        if ((t.a as usize) < syms.len() && syms[t.a as usize].drop_sym_id != SYM_NONE) {
+            res.copy_kind = copy_kind_join(res.copy_kind, .MoveOnly);
+            res.needs_drop = true;
+            res.destructor = syms[t.a as usize].drop_sym_id;
+        }
+        return res;
+    }
+    if (t.kind == .Optional) {
+        return compute_concrete_type_facts_rec(types, syms, sym_fields, sym_variants, t.a, mut stack, mut done);
+    }
+    if (t.kind == .ErrUnion) {
+        let a = compute_concrete_type_facts_rec(types, syms, sym_fields, sym_variants, t.a, mut stack, mut done);
+        let b = compute_concrete_type_facts_rec(types, syms, sym_fields, sym_variants, t.b, mut stack, mut done);
+        var res = facts_join(a, b);
+        if (kir_err_is_boxed(types, syms, sym_fields, sym_variants, t.b)) {
+            res.needs_retain = true;
+            res.needs_drop = true;
+        }
+        return res;
+    }
+    if (t.kind == .Array) {
+        if (t.n == 0) { return ConcreteTypeFacts{}; }
+        return compute_concrete_type_facts_rec(types, syms, sym_fields, sym_variants, t.a, mut stack, mut done);
+    }
+    if (t.kind == .Tuple) {
+        var res = ConcreteTypeFacts{};
+        for (i in 0..(t.list_len as usize)) {
+            let elem = types.list_pool[(t.list_start as usize) + i];
+            res = facts_join(res, compute_concrete_type_facts_rec(types, syms, sym_fields, sym_variants, elem, mut stack, mut done));
+        }
+        return res;
+    }
+    if (t.kind != .Struct && t.kind != .Enum && t.kind != .Payload) {
+        return ConcreteTypeFacts{};
+    }
+    // Active cycle check: any cycle passing through an enum/payload has an
+    // indirect heap-allocated payload (spec 4.4), making it MoveOnly + needs_drop.
+    for (si in 0..stack.len()) {
+        if (stack[si].ty == ty) {
+            for (sj in si..stack.len()) {
+                if (stack[sj].is_enum) {
+                    return ConcreteTypeFacts{ copy_kind = .MoveOnly, needs_drop = true };
+                }
+            }
+            return ConcreteTypeFacts{};
+        }
+    }
+    if let (cached = done.get(ty)) { return cached; }
+    stack.push(TypeFactsStackEntry{ ty = ty, is_enum = t.kind == .Enum || t.kind == .Payload });
+    defer { _ = stack.pop(); }
+
+    var res = ConcreteTypeFacts{};
+    if (t.kind == .Struct && (t.a as usize) < syms.len()) {
+        let ssym = syms[t.a as usize];
+        if (ssym.drop_sym_id != SYM_NONE) {
+            res.copy_kind = .MoveOnly;
+            res.needs_drop = true;
+            res.destructor = ssym.drop_sym_id;
+        }
+        for (fi in 0..(ssym.field_len as usize)) {
+            let fty = kir_struct_field_ty(types, ty, sym_fields[(ssym.field_start as usize) + fi].ty);
+            let ff = compute_concrete_type_facts_rec(types, syms, sym_fields, sym_variants, fty, mut stack, mut done);
+            res = facts_join(res, ConcreteTypeFacts{
+                copy_kind = ff.copy_kind,
+                needs_drop = ff.needs_drop,
+                needs_retain = ff.needs_retain,
+                contains_scoped = ff.contains_scoped,
+            });
+        }
+    } else if (t.kind == .Payload && (t.a as usize) < syms.len()) {
+        let esym = syms[t.a as usize];
+        let vi = t.n as usize;
+        if ((esym.var_start as usize) + vi < sym_variants.len()) {
+            let sv = sym_variants[(esym.var_start as usize) + vi];
+            if (sv.kind == .Tuple && sv.payload_ty != TY_NONE) {
+                let pty = kir_struct_field_ty(types, ty, sv.payload_ty);
+                if (kir_enum_field_is_indirect(types, syms, sym_fields, sym_variants, pty, ty)) {
+                    res = facts_join(res, ConcreteTypeFacts{ copy_kind = .MoveOnly, needs_drop = true });
+                } else {
+                    let pf = compute_concrete_type_facts_rec(types, syms, sym_fields, sym_variants, pty, mut stack, mut done);
+                    res = facts_join(res, ConcreteTypeFacts{
+                        copy_kind = pf.copy_kind, needs_drop = pf.needs_drop, needs_retain = pf.needs_retain, contains_scoped = pf.contains_scoped,
+                    });
+                }
+            } else if (sv.kind == .Struct) {
+                for (fi in 0..(sv.field_len as usize)) {
+                    let fty = kir_struct_field_ty(types, ty, sym_fields[(sv.field_start as usize) + fi].ty);
+                    if (kir_enum_field_is_indirect(types, syms, sym_fields, sym_variants, fty, ty)) {
+                        res = facts_join(res, ConcreteTypeFacts{ copy_kind = .MoveOnly, needs_drop = true });
+                    } else {
+                        let ff = compute_concrete_type_facts_rec(types, syms, sym_fields, sym_variants, fty, mut stack, mut done);
+                        res = facts_join(res, ConcreteTypeFacts{
+                            copy_kind = ff.copy_kind, needs_drop = ff.needs_drop, needs_retain = ff.needs_retain, contains_scoped = ff.contains_scoped,
+                        });
+                    }
+                }
+            }
+        }
+    } else if (t.kind == .Enum && (t.a as usize) < syms.len()) {
+        let esym = syms[t.a as usize];
+        if (esym.enum_backing != TY_NONE) {
+            if (stack.len() == 1) { _ = done.insert(ty, res); }
+            return res;
+        }
+        if (esym.drop_sym_id != SYM_NONE) {
+            res.copy_kind = .MoveOnly;
+            res.needs_drop = true;
+            res.destructor = esym.drop_sym_id;
+        }
+        for (vi in 0..(esym.var_len as usize)) {
+            let sv = sym_variants[(esym.var_start as usize) + vi];
+            if (sv.kind == .Tuple && sv.payload_ty != TY_NONE) {
+                let pty = kir_struct_field_ty(types, ty, sv.payload_ty);
+                if (kir_enum_field_is_indirect(types, syms, sym_fields, sym_variants, pty, ty)) {
+                    res = facts_join(res, ConcreteTypeFacts{ copy_kind = .MoveOnly, needs_drop = true });
+                } else {
+                    let pf = compute_concrete_type_facts_rec(types, syms, sym_fields, sym_variants, pty, mut stack, mut done);
+                    res = facts_join(res, ConcreteTypeFacts{
+                        copy_kind = pf.copy_kind, needs_drop = pf.needs_drop, needs_retain = pf.needs_retain, contains_scoped = pf.contains_scoped,
+                    });
+                }
+            } else if (sv.kind == .Struct) {
+                for (fi in 0..(sv.field_len as usize)) {
+                    let fty = kir_struct_field_ty(types, ty, sym_fields[(sv.field_start as usize) + fi].ty);
+                    if (kir_enum_field_is_indirect(types, syms, sym_fields, sym_variants, fty, ty)) {
+                        res = facts_join(res, ConcreteTypeFacts{ copy_kind = .MoveOnly, needs_drop = true });
+                    } else {
+                        let ff = compute_concrete_type_facts_rec(types, syms, sym_fields, sym_variants, fty, mut stack, mut done);
+                        res = facts_join(res, ConcreteTypeFacts{
+                            copy_kind = ff.copy_kind, needs_drop = ff.needs_drop, needs_retain = ff.needs_retain, contains_scoped = ff.contains_scoped,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if (stack.len() == 1) { _ = done.insert(ty, res); }
+    return res;
+}
+
+pub fn compute_concrete_type_facts(
+    types: TypeStore,
+    syms: []Symbol,
+    sym_fields: []SymField,
+    sym_variants: []SymVariant,
+    ty: TypeId
+) ConcreteTypeFacts {
+    var stack = List[TypeFactsStackEntry].new();
+    var done = Map[TypeId, ConcreteTypeFacts].new();
+    return compute_concrete_type_facts_rec(types, syms, sym_fields, sym_variants, ty, mut stack, mut done);
+}

@@ -164,6 +164,8 @@ def parse_directives(test, lines):
                     if d.lower() == name:
                         raise Malformed("misspelt directive %r (write "
                                         "'// %s:')" % (line, d))
+                if name == "expect" or name.startswith("expect-") or name.startswith("expect_"):
+                    raise Malformed("unknown expectation directive %r (use '// expect-exit:', '// expect-stdout:', '// expect-stderr:', '// expect-panic:', or '// expect-error:')" % line)
             continue
         key, value = m.group(1), m.group(2).strip()
         if key == "Spec":
