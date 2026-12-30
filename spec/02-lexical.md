@@ -55,9 +55,8 @@ The following are reserved and cannot be used as identifiers:
 as        asm       assert    break     catch     const     continue  defer
 distinct  do        dyn       else      enum      errdefer  extern    fail
 false     fn        for       hermetic  if        import    in        interface
-is        kernel    let       match     move      mut       not       null
-out       parallel  pub       pure      return    scope     select    self
-Self
+is        let       match     move      mut       not       null      out
+parallel  pub       pure      return    scope     select    self      Self
 shared    spawn     struct    true      try       type      union     unsafe
 var       while
 ```
@@ -72,6 +71,8 @@ positions shown, and are ordinary identifiers elsewhere:
 | `static_assert` | at module level as a compile-time assertion |
 | `rank` | after `[` before an integer literal in a view type (3.6) |
 | `scoped` | before a generic type parameter name (`[scoped W: I]`, 8.2) |
+| `kernel` | as a function modifier (`kernel fn`, `kernel? fn`, `extern kernel fn`) |
+| `where` | introducing a refinement predicate on a `type` or `distinct` declaration |
 | `cancelled` | as an arm of `select` |
 | `pinned`, `stack` | in the options of `spawn` |
 | `deadline`, `timeout`, `fail_fast` | in the options of `scope` |

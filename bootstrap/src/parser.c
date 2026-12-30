@@ -2144,15 +2144,17 @@ static NodeId parse_function(Parser *P, Span from)
 {
     uint32_t flags = 0;
     for (;;) {
-        switch (peek(P)) {
-        case T_UNSAFE: flags |= NF_UNSAFE; break;
-        case T_KERNEL:
+        if (at_word(P, "kernel")) {
             flags |= NF_KERNEL;
             if (P->pos + 1 < P->ntoks && P->toks[P->pos + 1].kind == T_QUEST) {
                 flags |= NF_KERNEL_POLY;
                 P->pos++;
             }
-            break;
+            P->pos++;
+            continue;
+        }
+        switch (peek(P)) {
+        case T_UNSAFE: flags |= NF_UNSAFE; break;
         case T_PURE: case T_HERMETIC:
             /* At most one of `pure` and `hermetic`, once (14.1). */
             if (flags & (NF_PURE | NF_HERMETIC))
@@ -2215,7 +2217,8 @@ name:
 static NodeId parse_extern_function(Parser *P, Span from)
 {
     expect(P, T_EXTERN);
-    bool kernel = accept(P, T_KERNEL);
+    bool kernel = at_word(P, "kernel");
+    if (kernel) P->pos++;
     expect(P, T_FN);
     Sym name = ident(P);
     expect(P, T_LPAREN);
@@ -2405,8 +2408,10 @@ static NodeId parse_struct(Parser *P, Span from)
 static NodeId parse_declaration(Parser *P)
 {
     Span from = here(P);
+    if (at_word(P, "kernel"))
+        return parse_function(P, from);
     switch (peek(P)) {
-    case T_UNSAFE: case T_KERNEL: case T_PURE: case T_HERMETIC: case T_FN:
+    case T_UNSAFE: case T_PURE: case T_HERMETIC: case T_FN:
         return parse_function(P, from);
     case T_EXTERN:
         if (peek2(P) == T_VAR || peek2(P) == T_CONST) {
