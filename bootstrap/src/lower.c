@@ -2911,9 +2911,38 @@ void hash_value(Lower *L, TypeId t, KirPlace p, KirOperand h, NodeId at, int dep
 }
 
 /* Binary chains: the left spine is lowered iteratively. */
+typedef Vec(NodeId) NodeIdVec;
+
+static void collect_str_concat_parts(Lower *L, NodeId e, NodeIdVec *out)
+{
+    const Node *n = node(L, e);
+    if (n->kind == N_PAREN) {
+        collect_str_concat_parts(L, n->a, out);
+        return;
+    }
+    if (n->kind == N_BINARY && (BinaryOp)n->op == BOP_ADD && ntype(L, e) == TY_STR
+        && !folded(L, e) && !instance_value(L, e)) {
+        collect_str_concat_parts(L, n->a, out);
+        collect_str_concat_parts(L, n->b, out);
+        return;
+    }
+    vec_push(&L->c->arena, out, e);
+}
+
 static KirOperand lower_binary(Lower *L, NodeId e)
 {
     Compiler *c = L->c;
+    if (node(L, e)->kind == N_BINARY && (BinaryOp)node(L, e)->op == BOP_ADD
+        && ntype(L, e) == TY_STR && !folded(L, e) && !instance_value(L, e)) {
+        NodeIdVec parts = { 0 };
+        collect_str_concat_parts(L, e, &parts);
+        KirOperand *ops = arena_alloc(&c->arena, parts.len * sizeof *ops);
+        for (uint32_t i = 0; i < parts.len; i++)
+            ops[i] = stable(L, value(L, parts.items[i]), parts.items[i]);
+        KirRvalue rv = rv_ops(L, KR_BUF, TY_STR, ops, parts.len);
+        rv.op = KB_STR_CONCAT;
+        return to_temp(L, rv, e);
+    }
     Vec(NodeId) spine = { 0 };
     NodeId x = e;
     while (node(L, x)->kind == N_BINARY && !folded(L, x) && !instance_value(L, x)) {
@@ -6531,6 +6560,29 @@ static void lower_assign(Lower *L, NodeId s)
         return;
     }
     BinaryOp op = kernel_wrap_op(L, assign_binop[n->op], p.type);
+    if (op == BOP_ADD && p.type == TY_STR) {
+        KirOperand cur = stable(L, kir_copy(p), s);
+        KirOperand ops[2] = { cur, v };
+        KirRvalue rv = rv_ops(L, KR_BUF, TY_STR, ops, 2);
+        rv.op = KB_STR_CONCAT;
+        KirOperand res = own(L, s, to_temp(L, rv, s));
+        bool detach = false;
+        for (uint32_t i = 0; i < p.nproj && !detach; i++)
+            detach = L->b->projs.items[p.first_proj + i].kind == KP_DEREF;
+        if (detach) {
+            LocalId old = temp(L, p.type, n->a);
+            assign(L, kir_place_local(L->b, old), rv_use(L, kir_copy(p)), sp);
+            assign(L, p, rv_use(L, res), sp);
+            drop_place(L, kir_place_local(L->b, old), 0, sp);
+            return;
+        }
+        if (p.base_kind == KB_LOCAL && p.nproj == 0)
+            drop_local(L, p.base, sp);
+        else
+            drop_place(L, p, 0, sp);
+        assign(L, p, rv_use(L, res), sp);
+        return;
+    }
     KirOperand cur = stable(L, kir_copy(p), s);
     KirOperand ops[2] = { cur, v };
     KirRvalue rv = rv_ops(L, KR_BINARY, p.type, ops, 2);

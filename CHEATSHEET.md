@@ -91,8 +91,7 @@ fn parse_header(line: str) ?(str, str) {
   `s.slice_bytes(i, j)` panics (`not-char-boundary`) if `i` or `j` splits a multi-byte UTF-8 sequence — only pass known char boundaries (e.g. from `find_bytes`).
 - **Search and split**: `cut`, `split`, `lines`, `fields`, `trim`, `starts_with`, `ends_with`, `contains`, `replace`
   all preserve UTF-8 boundaries (`bhopc info str`).
-- **Build strings**: there is no `+` on `str`. Use `StringBuilder` (`push_str`, `push_byte`, `push_char`, `push_utf8`, `to_str`)
-  for loops/assembly (`bhopc info StringBuilder`), or `fmt.str("{}-{}", a, b)` for one-shot formatting.
+- **Build strings**: use `+` / `+=` for one-off `str` joins (`a + "/" + b`), `fmt.str("{}-{}", a, b)` for formatted strings, or `StringBuilder` (`push_str`, `push_byte`, `push_char`, `push_utf8`, `to_str`) for loops/assembly (`bhopc info StringBuilder`).
 - **Validate raw bytes**: `str.from_utf8(b)` / `str.from_utf8_owned(move list)` return `str ! Utf8Error`.
 
 ## Structs, enums, distinct types
@@ -335,7 +334,7 @@ fn concurrency(a: []u8, d: Doc) {
 | `for (int i = 0; i < n; i++)`, `i++` | `for (i in 0..n)`, `i += 1;` |
 | `[1, 2, 3]`, `vec![1, 2, 3]` | `[_]{ 1, 2, 3 }`, `seq.from[i64]([_]{ 1, 2, 3 })` |
 | `Vec<T>`, `Option<T>`, `Result<T, E>` | `List[T]`, `?T`, `T ! E` |
-| `s[i..j]` on arbitrary byte offsets, `s + t` | `s.chars()`, `s.cut()`, `s.split()`, `StringBuilder`, `fmt.str` |
+| `s[i..j]` on arbitrary byte offsets | `s.chars()`, `s.cut()`, `s.split()`, `StringBuilder`, `fmt.str` |
 | `f()?`, `try f() + try g()` | `try f()`, `try f() + g()`: one prefix over the expression |
 | `opt.unwrap()`, `None`, `Some(x)`, `Ok(v)` | `opt ?? default`, `null`, `if let (x = opt)`, `ok(v)` / `err(e)` |
 | `Point { x: 1, y: 2 }` | `Point{ x = 1, y = 2 }` |

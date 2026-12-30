@@ -2747,7 +2747,9 @@ static bool supports_in(Checker *k, BinaryOp op, TypeId t, int depth, U32Map *se
         return false;   /* vectors only: simd_binary (3.3) */
     case BOP_ROTATE_LEFT: case BOP_ROTATE_RIGHT:
         return false;   /* only in KIR: the methods (3.2) */
-    case BOP_ADD: case BOP_SUB: case BOP_MUL: case BOP_DIV: case BOP_REM:
+    case BOP_ADD:
+        return type_is_numeric(u) || (u == TY_STR && u == t);
+    case BOP_SUB: case BOP_MUL: case BOP_DIV: case BOP_REM:
         return type_is_numeric(u);
     case BOP_ADD_WRAP: case BOP_SUB_WRAP: case BOP_MUL_WRAP:
     case BOP_BIT_AND: case BOP_BIT_OR: case BOP_BIT_XOR: case BOP_SHL: case BOP_SHR:

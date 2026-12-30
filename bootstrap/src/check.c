@@ -1369,6 +1369,20 @@ static bool scalar_binary(Checker *k, NodeId n, BinaryOp op, TypeId lt, ConstVal
     default:
         break;
     }
+    if (u == TY_STR && op == BOP_ADD) {
+        Sym sa = a.kind == CV_STR ? a.str : 0;
+        Sym sb = b.kind == CV_STR ? b.str : 0;
+        uint32_t la = sym_len(&c->names, sa), lb = sym_len(&c->names, sb);
+        char *buf = arena_alloc(&c->arena, la + lb + 1);
+        if (la) memcpy(buf, sym_text(&c->names, sa), la);
+        if (lb) memcpy(buf + la, sym_text(&c->names, sb), lb);
+        buf[la + lb] = '\0';
+        ConstValue r = { 0 };
+        r.kind = CV_STR;
+        r.str = intern(&c->names, buf, la + lb);
+        *out = r;
+        return true;
+    }
     if (type_is_float(u)) {
         double x = a.f, y = b.f, r;
         switch (op) {

@@ -31,6 +31,48 @@ bhop_str bhop_str_from_bytes(const uint8_t *p, uint64_t n)
     return (bhop_str){ copy, n, buf };
 }
 
+bhop_str bhop_str_concat(const bhop_str *parts, uint64_t count)
+{
+    uint64_t total = 0;
+    uint64_t non_empty = 0;
+    uint64_t single_idx = 0;
+    for (uint64_t i = 0; i < count; i++) {
+        uint64_t len = parts[i].len;
+        if (len == 0)
+            continue;
+        if (len > UINT64_MAX - total)
+            out_of_memory("concatenating strings");
+        total += len;
+        non_empty++;
+        single_idx = i;
+    }
+    if (total == 0)
+        return (bhop_str){ (const uint8_t *)"", 0, 0 };
+    if (non_empty == 1) {
+        bhop_str r = parts[single_idx];
+        bhop_str_retain(&r);
+        return r;
+    }
+    if ((size_t)total > SIZE_MAX - sizeof(bhop_strbuf))
+        out_of_memory("concatenating strings");
+    rt_count_alloc();
+    bhop_strbuf *buf = malloc(sizeof(bhop_strbuf) + (size_t)total);
+    if (!buf)
+        out_of_memory("concatenating strings");
+    atomic_init(&buf->count, 1);
+    buf->allocation = NULL;
+    uint8_t *copy = (uint8_t *)(buf + 1);
+    size_t off = 0;
+    for (uint64_t i = 0; i < count; i++) {
+        uint64_t len = parts[i].len;
+        if (len > 0) {
+            memcpy(copy + off, parts[i].ptr, (size_t)len);
+            off += (size_t)len;
+        }
+    }
+    return (bhop_str){ copy, total, buf };
+}
+
 /* The caller owns the list and has established UTF-8 validity. Detach its
  * fields only after the string owner is ready, so the list's normal drop
  * remains correct. Empty lists release even reserved storage immediately. */

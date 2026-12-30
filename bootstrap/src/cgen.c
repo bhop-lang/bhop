@@ -3333,6 +3333,14 @@ static void emit_assign(Cgen *g, const KirStmt *st)
             emit_operand(g, o0);
             emit(g, ").len);\n");
             return;
+        case KB_STR_CONCAT:
+            emit(g, "bhop_str_concat((const bhop_str[]){ ");
+            for (uint32_t i = 0; i < rv->nops; i++) {
+                if (i) emit(g, ", ");
+                emit_operand(g, op_at(g, rv->first_op, i));
+            }
+            emit(g, " }, %uULL);\n", rv->nops);
+            return;
         case KB_FMT_STR: {
             const KirOperand *o1 = op_at(g, rv->first_op, 1);
             emit(g, "bhop_format_str(");

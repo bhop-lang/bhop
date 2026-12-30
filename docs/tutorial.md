@@ -68,7 +68,7 @@ fn normalize_tag(raw: str) ?str {
 - Walk characters with `for (c in s.chars())` or `for (off, c in s.char_indices())`.
 - Split safely with `cut`, `split`, `lines`, `fields`, `trim`, `replace`.
 - Assemble strings with `StringBuilder` (`bhopc info StringBuilder`) or
-  `fmt.str("{}-{}", a, b)` — there is no `+` on `str`.
+  `a + "-" + b` or `fmt.str("{}-{}", a, b)`.
 
 ## 4. Ownership, modes, and moves
 
