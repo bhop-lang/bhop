@@ -17,11 +17,12 @@ functions default to the host. A different plan cannot reuse checked bodies.
 `Program` (source and ASTs) and its matching `CheckedProgram` (types, symbols,
 resolved expressions and selected bodies) to `BackendPlan.compile_owned_host_object`
 when there are no device requests. After initial KIR construction and optional
-verification, this path drops the checked file tables and module ASTs before
-flow analysis. The remaining `Program` supports source diagnostics, debug
-locations and linking, not another check, even if a later phase fails.
+verification, by default this path drops the checked file tables and module
+ASTs before flow analysis. The remaining `Program` supports source diagnostics,
+debug locations and linking, not another check, even if a later phase fails.
+The opt-in whole-program planner retains these tables and borrows optimized
+KIR during lowering so that all representations coexist at its planning point.
 
-Keep later host passes independent of ASTs and per-file semantic tables.
 `compile_host` and `compile_host_object` borrow reusable inputs; device jobs
 also retain the full frontend. All paths share the same initial lowering and
 flow elaboration in `backend.bhop`:
@@ -103,46 +104,60 @@ can still have loop-carried dependencies, conditional execution or traps.
 
 ## Experimental region planning
 
-`--region-opt=off` (default) does not construct records or run the planner.
-`observe` proposes plans and writes captures to stderr without changing
-lowering. `apply` also validates and installs eligible plans. These modes
-never enable an otherwise disabled optimization, unroll or SIMD pass. Use
-`--jobs=1` for reproducible record order. For example, from the repo root:
+`--region-opt=off` (default) skips the planner. `observe` analyzes the
+program and reports proposals to stderr without installing them. `apply`
+installs proven inputs before ordinary optimization, so later opportunities
+can differ from `observe`. The switch does not enable optimization in debug
+builds or override disabled unrolling or SIMD. Use `--jobs=1` for reproducible
+record order. JSON and Xcode diagnostic modes suppress the text reports,
+not the optimization.
+
+On optimized AArch64 and x86-64 hosts, `region_program.bhop` works directly
+with the program, checked tables, optimized KIR and host LIR. It runs after
+SROA and before refinement sealing on the advanced pipeline, or before the
+local pipeline at level 1. Host lowering identifies integer and slice-length
+slots among the first 64 ABI words. `[region-input]` reports a constant only
+when every reference to the callee supplies the same bits. Roots, address
+uses, unexamined calls, unresolved cycles and disagreements block publication.
+
+The worklist propagates copies and re-runs SCCP on affected callers to
+resolve computed arguments. Full-width differences with the same SSA base
+also recover lengths of shifted slices. Each call slot contributes at most
+once. Only after convergence does `apply` materialize constants at entry;
+it leaves signatures, call sites and any caller-side traps intact.
+
+To capture and replay the **local sum choice** from the repo root:
 
 ```sh
 build/bhopc build --opt=3 --jobs=1 --verify-lir --region-opt=observe \
   --emit-obj build/tiles.o tools/bench/refinement_tiles.bhop 2>build/tiles.capture
-build/bhopc build --opt=2 -o build/replay pkg/regionopt/cmd/replay
+build/bhopc build --opt=2 -o build/replay pkg/compiler/regionopt/cmd/replay
 build/replay build/tiles.capture 1
 build/replay build/tiles.capture
 build/bhopc run --opt=3 --verify-lir --region-opt=apply tools/bench/refinement_tiles.bhop
 ```
 
-`pkg/regionir` defines the closed input and proposal vocabulary. Each
-`sum-v1` line contains target (1 NEON, 2 SSE2), input and result widths,
-signed-load, modular-add, safe-exit, zero-start and zero-seed flags, then
-an exact element count or -1. The separate `[region]` diagnostic identifies
-the site and decision. The standalone replay command ignores diagnostics,
-rejects malformed or unknown sum records, and runs `pkg/regionopt` without
-the compiler. No capture is ever used to authorize a rewrite.
+`pkg/compiler/regionopt` contains the argument worklist, sum policy and
+replay tools. A `sum-v1` record describes an existing packed prefix with a
+scalar final iteration; `sum-s1` describes a scalar incumbent. Both contain
+target (1 NEON, 2 SSE2), input and result widths, signed-load, modular-add,
+safe-exit, zero-start and zero-seed flags, then an exact count or -1.
+`[region]` identifies the site and decision. Replay ignores diagnostics
+and rejects malformed or unknown sum records. It does not rerun program
+analysis or authorize rewrites.
 
-The initial search has two refinements. Budget 0 keeps the existing
-prefix (which leaves at least one scalar element). Budget 1 can include
-the final element when that buys another 64-byte chunk or the length is
-unknown. The latter is a heuristic: dynamic lengths may pay for extra
-guards without gaining packed work. A wrapped count takes the original
-scalar path; only a nonempty residual enters the scalar tail. Budget 2
-(default) can remove both guards and tail for a proven positive multiple
-with zero start and seed. The typed result merge still normalizes narrow
-lanes. A failed validation retains ordinary lowering, including the
-separate overflow-guarded implementation for checked sums.
+Budget 0 keeps the incumbent. Budget 1 can pack an additional 64-byte
+chunk, or try a guarded prefix for unknown lengths. This is a heuristic:
+extra guards need not pay off. Budget 2 (default) can remove the guards
+and tail for a proven positive multiple with zero start and seed. A typed
+merge normalizes narrow results.
 
-`lir_region_opt.bhop` builds evidence on the matched preheader edge after
-rotation. It checks the current continuation for live skipped values and
-uses constants or a bounded chain of success edges, not earlier SSA visit
-counts or stale site proofs. Only the compiler knows register identities,
-changes the graph or emits SIMD. The planner is statically linked, has no
-compiler dependency, and sees only values from `pkg/regionir`.
+`lir_region_opt.bhop` checks the current CFG after rotation, including
+liveness of skipped results. For equality latches a wrapped count falls
+back to the scalar loop. For exclusive self-latches the entry guard must
+prove the same strict order; zero trips bypass the new code. Only a
+nonempty residual enters the scalar tail. Failed validation retains
+ordinary lowering, including overflow protection for checked sums.
 
 ## Information that must survive
 

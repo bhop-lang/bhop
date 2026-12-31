@@ -1,16 +1,14 @@
-// Compiler side of the region boundary. Only this package sees registers,
-// CFG edges, and the mutating SIMD emitter. Never apply a replay record.
+// Late region planning on the actual CFG. Never apply a replay record.
 import "std/io";
-import "pkg/regionir" as ir;
-import "pkg/regionopt";
+import "pkg/compiler/regionopt";
 
 pub enum RegionMode { Off; Observe; Apply; }
 
 // Validate independently of the search and profitability policy. The
 // closed sum matcher already verified the step, addressing and recurrence.
-fn valid_sum_plan(s: ir.Sum, plan: ir.Plan) bool {
-    if (!ir.valid(s) || !s.modular || !s.exit_safe) { return false; }
-    if (s.target == ir.SSE2 && s.signed_load && s.input_bits == 32 && s.result_bits == 64) { return false; }
+fn valid_sum_plan(s: regionopt.Sum, plan: regionopt.Plan) bool {
+    if (!regionopt.valid(s) || !s.modular || !s.exit_safe) { return false; }
+    if (s.target == regionopt.SSE2 && s.signed_load && s.input_bits == 32 && s.result_bits == 64) { return false; }
     return match (plan) {
         .Whole => s.zero_start && s.zero_seed && s.count > 0 && s.count % (512 / s.input_bits) == 0,
         .Inclusive => true,
@@ -21,18 +19,19 @@ fn valid_sum_plan(s: ir.Sum, plan: ir.Plan) bool {
 // Rebuild the boundary after rotation and destruction of SSA. Do not copy
 // earlier site evidence across those edits. In particular AddOvf is never
 // interchangeable with Add simply because a vector lane is wide enough.
-fn plan_sum_region(f: LirFunc, mode: RegionMode, simd: ReductionSimd, pre: i64, bi: i64, exit: u32,
-idx: u32, last: u32, load: LirInst, sum: LirInst, bits: i64)(ir.Plan, i64) {
-    if (mode is .Off || !(simd is .Neon || simd is .Sse2)) { return (.Keep, -1); }
+fn plan_sum_region(f: LirFunc, options: LirPipelineOptions, simd: ReductionSimd, pre: i64, bi: i64, exit: u32,
+idx: u32, last: u32, load: LirInst, sum: LirInst, bits: i64, exclusive: bool)(regionopt.Plan, i64) {
+    if (options.region_opt is .Off || !(simd is .Neon || simd is .Sse2)) { return (.Keep, -1); }
     let start = local_constant(f.blocks[pre], idx);
     let end = local_constant(f.blocks[pre], last);
     var count: i64 = -1;
     if (start != null && end != null && start! >= 0 && end! >= start! && end! - start! < i64.MAX) {
-        count = end! - start! + 1;
+        count = end! - start!;
+        if (!exclusive) { count += 1; }
     }
     var zero_start = start == 0;
     var zero_seed = local_constant(f.blocks[pre], sum.dst) == 0;
-    if (count == -1 && sum.op == .Add) {
+    if (!exclusive && count == -1 && sum.op == .Add) {
         let chunk: u64 = 64 >> (load.width as u8);
         if let (proof = whole_chunk_evidence(f, pre, idx, last, sum.dst, chunk, u64.MAX, true)) {
             zero_start = true;
@@ -40,15 +39,59 @@ idx: u32, last: u32, load: LirInst, sum: LirInst, bits: i64)(ir.Plan, i64) {
             count = proof.exact;
         }
     }
-    let s = ir.Sum{ target = if (simd is .Neon) ir.NEON else ir.SSE2,
+    let s = regionopt.Sum{ target = if (simd is .Neon) regionopt.NEON else regionopt.SSE2,
     input_bits = 8 << (load.width as u8), result_bits = bits, signed_load = load.signed_load,
     modular = sum.op == .Add, exit_safe = reduction_exit_safe(f, bi, exit as i64, idx, sum.dst),
-    zero_start = zero_start, zero_seed = zero_seed, count = count };
-    if (!ir.valid(s)) { return (.Keep, -1); }
+    zero_start = zero_start, zero_seed = zero_seed, count = count, scalar_loop = exclusive };
+    if (!regionopt.valid(s)) { return (.Keep, -1); }
     let plan = regionopt.choose(s, regionopt.DEFAULT_BUDGET);
-    let apply = mode is .Apply && valid_sum_plan(s, plan);
-    io.eprint("{}\n[region] {} bb{} plan={} applied={}\n", ir.encode(s), f.name, bi, ir.label(plan), apply);
+    let apply = options.region_opt is .Apply && valid_sum_plan(s, plan);
+    if (options.report_regions) {
+        io.eprint("{}\n[region] {} bb{} plan={} applied={}\n", regionopt.encode(s), f.name, bi, regionopt.label(plan), apply);
+    }
     return (if (apply) plan else .Keep, count);
+}
+
+// The entry test must establish the same strict order as the latch. Only
+// redirect this edge: zero trips and any unrelated entries stay untouched.
+fn exclusive_sum_region(f: mut LirFunc, lp: VecLoop, base: u32, load: LirInst, sum: LirInst,
+bits: i64, options: LirPipelineOptions, simd: ReductionSimd, prune: mut bool) {
+    let body = lp.body as u32;
+    for (guard in 0..f.blocks.len()) {
+        if (guard == lp.body) { continue; }
+        let c = match (f.blocks[guard].term) { .BrCond(x) => x, _ => continue };
+        if (c.a != lp.iv || c.b != lp.bound || c.true_bb == c.false_bb) { continue; }
+        let less = if (lp.is_signed) LirCond.Slt else LirCond.Ult;
+        let ge = if (lp.is_signed) LirCond.Sge else LirCond.Uge;
+        if (!(c.cond == less && c.true_bb == body) && !(c.cond == ge && c.false_bb == body)) { continue; }
+        // Rotation often leaves an empty guard. Look through it only if
+        // every path to it carries the same predecessor's definitions.
+        var facts = guard;
+        if (guard != 0 && f.blocks[guard].insts.len() == 0) {
+            for (p, b in f.blocks) {
+                if (!branches_to(b.term, guard as u32)) { continue; }
+                if (facts != guard) { facts = guard; break; }
+                facts = p;
+            }
+        }
+        let (plan, count) = plan_sum_region(f, options, simd, facts, lp.body, lp.exit_bb, lp.iv, lp.bound, load, sum, bits, true);
+        if (plan is .Keep) { return; }
+        let setup = f.blocks.len();
+        f.blocks[guard].term = f.blocks[guard].term.redirect(body, setup as u32);
+        f.blocks.push(LirBlock.new(setup as u32));
+        if (plan is .Whole) {
+            whole_sum_region(mut f, setup, lp.exit_bb, lp.iv, base, count, load, sum, bits);
+            prune = true;
+        } else {
+            // Strict order makes the unsigned distance positive even
+            // when the signed interval crosses zero. No +1 can wrap.
+            let remaining = f.num_vregs; f.num_vregs += 1;
+            f.blocks[setup].insts.push(LirInst.make(.Sub, remaining, lp.bound, lp.iv, 320));
+            let tail = simd_reduce_prefix(mut f, setup, lp.iv, base, remaining, load, sum, bits, VREG_NONE, false);
+            f.blocks[tail].term = .BrZero{ a = remaining, zero_bb = lp.exit_bb, nonzero_bb = body };
+        }
+        return;
+    }
 }
 
 fn whole_sum_region(f: mut LirFunc, pre: i64, exit: u32, idx: u32, base: u32, count: i64,
