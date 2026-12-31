@@ -1971,19 +1971,6 @@ fn phi_induction_range(
     return SignedRange{};
 }
 
-struct RangeDomLoad {
-    location: SsaLocation;
-    signed_load: bool;
-    is_param: bool;
-    val: u32;
-}
-
-fn ssa_is_param(index: SsaIndex, vr: u32) bool {
-    if (vr == VREG_NONE || (vr as i64) >= index.defs.len()) { return false; }
-    let def = index.defs[vr as i64] ?? return false;
-    return def.block == 0 && def.position == 0;
-}
-
 struct StepDelta {
     delta: i64;
     limit: i64;
@@ -2748,64 +2735,8 @@ fn phi_edge_range(s: LirSsa, index: SsaIndex, p: i64, bi: i64, v: u32, p_exits: 
     return r;
 }
 
-// 0 = pure register/read-only intrinsic (no memory writes),
-// 1 = SIMD intrinsic writing only to a local stack-slot destination,
-// 2 = general call (may write arbitrary memory).
-fn ssa_ext_call_mem_kind(inst: LirInst, args: []u32, extern_names: []str, addresses: []SsaAddress, nv: i64) u8 {
-    if (inst.op != .CallExternal || (inst.imm as i64) >= extern_names.len()) { return 2; }
-    let cn = extern_names[inst.imm as i64];
-    if (cn == "bhop_popcnt64_fn" || cn == "bhop_clz64_fn" || cn == "bhop_ctz64_fn" ||
-        cn == "bhop_bswap_fn" || cn == "sqrt" ||
-        cn == "__bhop_rol32" || cn == "__bhop_ror32" || cn == "__bhop_rol64" || cn == "__bhop_ror64") {
-        return 0;
-    }
-    if (cn.starts_with("__bhop_simd_")) {
-        if (cn.ends_with("_any") || cn.ends_with("_all") || cn.ends_with("_bitmask")) {
-            return 0;
-        }
-        if (inst.extra_b >= 1) {
-            let a0 = args[inst.extra_a as i64] as i64;
-            if (a0 < nv && addresses[a0].slot != VREG_NONE) { return 1; }
-        }
-    }
-    return 2;
-}
-
-fn ssa_is_slot_only_write(inst: LirInst, addresses: []SsaAddress, nv: i64) bool {
-    if (inst.op == .Store || inst.op == .Memcpy || inst.op == .Memzero) {
-        return (inst.a as i64) < nv && addresses[inst.a as i64].slot != VREG_NONE;
-    }
-    return false;
-}
-
-// True if no block on any backward path from `preds[bi]` up to `parent` has `dirty[b] == true`.
-fn range_join_clean(parent: i64, bi: i64, preds: []List[i64], dirty: []bool, vis: mut List[bool], stk: mut List[i64]) bool {
-    let nb = dirty.len();
-    for (k in 0..nb) { vis[k] = false; }
-    stk.clear();
-    vis[parent] = true;
-    for (p in preds[bi]) {
-        if (p < nb && !vis[p]) {
-            if (dirty[p]) { return false; }
-            vis[p] = true;
-            stk.push(p);
-        }
-    }
-    while (stk.len() > 0) {
-        let cur = stk.pop()!;
-        for (p in preds[cur]) {
-            if (p < nb && !vis[p]) {
-                if (dirty[p]) { return false; }
-                vis[p] = true;
-                stk.push(p);
-            }
-        }
-    }
-    return true;
-}
-
 // All five columns have the same length for one invocation of prove_ranges.
-// Recycle only dead rows; variable-length dominating loads stay separate.
+// Recycle only dead rows.
 struct RangeSpare {
     bounds: List[SignedRange] = List[SignedRange].new();
     rows: List[OrderRow] = List[OrderRow].new();
@@ -2826,13 +2757,16 @@ fn interval_to_signed_range(interval: IntegerInterval) SignedRange {
     return SignedRange{};
 }
 
-fn prove_ranges(s: mut LirSsa, preds: mut List[List[i64]], idom: mut List[i32], index: SsaIndex, cells: i64,
+fn prove_ranges(s: mut LirSsa, preds: mut List[List[i64]], idom: mut List[i32], index: SsaIndex, cells: i64, memory_work: i64,
 slots: []LirSlot, extern_names: []str, entry: []IntegerInterval, value_bounds: mut List[IntegerInterval], positive: u64,
 pairs: []LengthPair, targets: []LirFunc, proven: []mut CallProofs) ?RangeStats {
     let nv = s.next as i64;
     if (nv > cells / s.blocks.len()) { return null; }
     var elements = element_facts(s, index, slots);
     let addresses = ssa_addresses(s);
+    // Take the snapshot before folding edges. It conservatively retains
+    // every original path; jump threading only runs after the last query.
+    var memory = SsaMemory.new(s, preds[..], idom[..], addresses[..], extern_names, memory_work);
     var stats = RangeStats{};
     let nb = s.blocks.len();
     var exits = List[List[SignedRange]].with_capacity(nb);
@@ -2840,65 +2774,12 @@ pairs: []LengthPair, targets: []LirFunc, proven: []mut CallProofs) ?RangeStats {
     var dec1_exits = List[List[u32]].with_capacity(nb);
     var sub_base_exits = List[List[u32]].with_capacity(nb);
     var sub_const_exits = List[List[i64]].with_capacity(nb);
-    var dl_exits = List[List[RangeDomLoad]].with_capacity(nb);
     for (_ in s.blocks) {
         exits.push(List[SignedRange].new());
         row_exits.push(List[OrderRow].new());
         dec1_exits.push(List[u32].new());
         sub_base_exits.push(List[u32].new());
         sub_const_exits.push(List[i64].new());
-        dl_exits.push(List[RangeDomLoad].new());
-    }
-    // A param pointer that is never stored through and never passed to any non-panic call
-    // has loop-invariant fields (e.g. `data.ptr` / `data.len` of `data: []u8`).
-    var param_readonly = List[bool].with_capacity(nv);
-    for (r in 0..nv) { param_readonly.push(ssa_is_param(index, r as u32)); }
-    for (b in s.blocks) {
-        if (b.term is .Unreachable) { continue; }
-        for (inst in b.insts) {
-            if (inst.op == .Assembly) {
-                for (r in 0..nv) { param_readonly[r] = false; }
-            } else if (inst.op == .Store || inst.op == .StoreOff || inst.op == .StoreIdx8 || inst.op == .OrderedStore ||
-                inst.op == .ListSet || inst.op == .SetField || inst.op == .Memcpy || inst.op == .Memzero ||
-                inst.op.is_atomic_update()) {
-                if ((inst.a as i64) < nv) {
-                    let nb = addresses[inst.a as i64].base as i64;
-                    if (nb < nv) { param_readonly[nb] = false; }
-                }
-                if ((inst.b as i64) < nv) {
-                    let nb = addresses[inst.b as i64].base as i64;
-                    if (nb < nv) { param_readonly[nb] = false; }
-                }
-                if (inst.op == .StoreIdx8 && (inst.extra_a as i64) < nv) {
-                    let nb = addresses[inst.extra_a as i64].base as i64;
-                    if (nb < nv) { param_readonly[nb] = false; }
-                }
-            } else if (inst.op == .Add || inst.op == .Sub || inst.op == .AddOvf || inst.op == .SubOvf) {
-                // Dynamic address derivation from a param may feed a store; be conservative.
-                if ((inst.a as i64) < nv) {
-                    let nb = addresses[inst.a as i64].base as i64;
-                    if (nb < nv && (inst.dst as i64) < nv && addresses[inst.dst as i64].base != addresses[inst.a as i64].base) {
-                        param_readonly[nb] = false;
-                    }
-                }
-                if ((inst.b as i64) < nv) {
-                    let nb = addresses[inst.b as i64].base as i64;
-                    if (nb < nv && (inst.dst as i64) < nv && addresses[inst.dst as i64].base != addresses[inst.b as i64].base) {
-                        param_readonly[nb] = false;
-                    }
-                }
-            } else if (lir_op_is_call(inst.op)) {
-                let start = inst.extra_a as i64;
-                let cnt = inst.extra_b as i64;
-                for (ai in 0..cnt) {
-                    let av = s.args[start + ai] as i64;
-                    if (av < nv) {
-                        let nb = addresses[av].base as i64;
-                        if (nb < nv) { param_readonly[nb] = false; }
-                    }
-                }
-            }
-        }
     }
     // Only the read-only caller prepass needs construction endpoints.
     var subs = List[LengthSub].new();
@@ -2941,34 +2822,6 @@ pairs: []LengthPair, targets: []LirFunc, proven: []mut CallProofs) ?RangeStats {
             rpo_post.push(cur);
         }
     }
-    // Per-block memory mutation summaries so join blocks preserve dominating loads across
-    // read-only diamonds/loops (e.g. skip_space, is_digit, SIMD scan loops).
-    var blk_mod_mem = List[bool].with_capacity(nb);
-    var blk_mod_non_slot = List[bool].with_capacity(nb);
-    for (bi in 0..nb) {
-        var mm = false;
-        var mns = false;
-        if (!(s.blocks[bi].term is .Unreachable)) {
-            for (inst in s.blocks[bi].insts) {
-                if (inst.invalidates_memory()) {
-                    if (inst.op == .CallExternal) {
-                        let mk = ssa_ext_call_mem_kind(inst, s.args[..], extern_names, addresses[..], nv);
-                        if (mk == 0) { continue; }
-                        mm = true;
-                        if (mk == 2) { mns = true; break; }
-                    } else {
-                        mm = true;
-                        if (!ssa_is_slot_only_write(inst, addresses[..], nv)) { mns = true; break; }
-                    }
-                }
-            }
-        }
-        blk_mod_mem.push(mm);
-        blk_mod_non_slot.push(mns);
-    }
-    var join_vis = List[bool].with_capacity(nb);
-    for (_ in 0..nb) { join_vis.push(false); }
-    var join_stk = List[i64].new();
     var skipped = List[bool].with_capacity(nb);
     var rem_reads = List[u32].with_capacity(nb);
     for (bi in 0..nb) {
@@ -3011,7 +2864,6 @@ pairs: []LengthPair, targets: []LirFunc, proven: []mut CallProofs) ?RangeStats {
         var dec1_src = List[u32].new();
         var sub_base = List[u32].new();
         var sub_const = List[i64].new();
-        var dom_loads = List[RangeDomLoad].new();
         if (bi == 0) {
             bounds = List[SignedRange].with_capacity(nv);
             rows = List[OrderRow].with_capacity(nv);
@@ -3053,24 +2905,6 @@ pairs: []LengthPair, targets: []LirFunc, proven: []mut CallProofs) ?RangeStats {
             dec1_src = take(mut dec1_exits[parent]);
             sub_base = take(mut sub_base_exits[parent]);
             sub_const = take(mut sub_const_exits[parent]);
-            if (preds[bi].len() == 1) {
-                dom_loads = take(mut dl_exits[parent]);
-            } else if (dl_exits[parent].len() > 0) {
-                if (range_join_clean(parent, bi, preds, blk_mod_mem[..], mut join_vis, mut join_stk)) {
-                    dom_loads = take(mut dl_exits[parent]);
-                } else {
-                    let clean_ns = range_join_clean(parent, bi, preds, blk_mod_non_slot[..], mut join_vis, mut join_stk);
-                    for (dl in dl_exits[parent]) {
-                        if ((clean_ns && (dl.location.base as i64) < nv && addresses[dl.location.base as i64].slot == VREG_NONE) ||
-                            (dl.is_param && (dl.location.base as i64) < nv && param_readonly[dl.location.base as i64])) {
-                            dom_loads.push(dl);
-                        }
-                    }
-                    dl_exits[parent].clear();
-                }
-            } else {
-                dl_exits[parent].clear();
-            }
         } else {
             rem_reads[parent] -= 1;
             // Shared parent: reuse storage, never facts. Refill every column
@@ -3092,21 +2926,6 @@ pairs: []LengthPair, targets: []LirFunc, proven: []mut CallProofs) ?RangeStats {
                 dec1_src.push(dec1_exits[parent][r]);
                 sub_base.push(sub_base_exits[parent][r]);
                 sub_const.push(sub_const_exits[parent][r]);
-            }
-            if (preds[bi].len() == 1) {
-                for (dl in dl_exits[parent]) { dom_loads.push(dl); }
-            } else if (dl_exits[parent].len() > 0) {
-                if (range_join_clean(parent, bi, preds, blk_mod_mem[..], mut join_vis, mut join_stk)) {
-                    for (dl in dl_exits[parent]) { dom_loads.push(dl); }
-                } else {
-                    let clean_ns = range_join_clean(parent, bi, preds, blk_mod_non_slot[..], mut join_vis, mut join_stk);
-                    for (dl in dl_exits[parent]) {
-                        if ((clean_ns && (dl.location.base as i64) < nv && addresses[dl.location.base as i64].slot == VREG_NONE) ||
-                            (dl.is_param && (dl.location.base as i64) < nv && param_readonly[dl.location.base as i64])) {
-                            dom_loads.push(dl);
-                        }
-                    }
-                }
             }
         }
         if (preds[bi].len() == 1) { range_edge(s, preds, index, parent, bi, mut bounds, mut rows, mut sub_base, mut sub_const); }
@@ -3137,7 +2956,6 @@ pairs: []LengthPair, targets: []LirFunc, proven: []mut CallProofs) ?RangeStats {
                             sub_base = take(mut sub_base_exits[p]), sub_const = take(mut sub_const_exits[p]),
                         };
                         if (spares.len() < spare_limit) { spares.push(move dead); }
-                        dl_exits[p] = List[RangeDomLoad].new();
                     }
                 }
             }
@@ -3171,66 +2989,11 @@ pairs: []LengthPair, targets: []LirFunc, proven: []mut CallProofs) ?RangeStats {
                 if (cb != inst.b) { inst.b = cb; stats.rewrites += 1; }
             }
             if (inst.op == .Load && inst.dst != VREG_NONE && (inst.a as i64) < nv) {
-                var loc = addresses[inst.a as i64].location(inst);
-                loc.base = canon[loc.base as i64];
-                let is_pm = ssa_is_param(index, loc.base);
-                var hit: u32 = VREG_NONE;
-                for (dl in dom_loads) {
-                    if (dl.location.same_bytes(loc) && dl.signed_load == inst.signed_load) {
-                        hit = dl.val;
-                        break;
-                    }
-                }
+                let loc = addresses[inst.a as i64].location(inst);
+                let hit = memory.before_load(inst, loc, preds[..]);
                 if (hit != VREG_NONE) {
-                    inst = LirInst.make(.Copy, inst.dst, hit, VREG_NONE, 0);
+                    inst = LirInst.make(.Copy, inst.dst, canon[hit as i64], VREG_NONE, 0);
                     stats.rewrites += 1;
-                } else if (dom_loads.len() < 32) {
-                    dom_loads.push(RangeDomLoad{ location = loc, signed_load = inst.signed_load, is_param = is_pm, val = inst.dst });
-                }
-            } else if (inst.op == .Store && (inst.a as i64) < nv) {
-                var loc = addresses[inst.a as i64].location(inst);
-                loc.base = canon[loc.base as i64];
-                // A disjoint field write preserves this version, not a
-                // function-wide readonly guarantee. Compact in place.
-                var count: i64 = 0;
-                for (i in 0..dom_loads.len()) {
-                    let dl = dom_loads[i];
-                    if ((loc.slot != VREG_NONE && dl.is_param) || dl.location.disjoint(loc)) {
-                        dom_loads[count] = dl;
-                        count += 1;
-                    }
-                }
-                while (dom_loads.len() > count) { _ = dom_loads.pop(); }
-                // A full-width store establishes the exact bits of a later
-                // load. Narrow stores truncate. Never let a stored value
-                // inherit a parameter's readonly exemption at calls or joins.
-                if (inst.width is .Double && dom_loads.len() < 32) {
-                    dom_loads.push(RangeDomLoad{ location = loc, signed_load = false, is_param = false, val = inst.b });
-                }
-            } else if (inst.op == .StoreOff || inst.op == .StoreIdx8) {
-                dom_loads.clear();
-            } else if (inst.op == .Memcpy || inst.op == .Memzero) {
-                let dst_is_sl = (inst.a as i64) < nv && addresses[inst.a as i64].slot != VREG_NONE;
-                if (dst_is_sl) {
-                    var kept = List[RangeDomLoad].new();
-                    for (dl in dom_loads) {
-                        if (dl.is_param) { kept.push(dl); }
-                    }
-                    dom_loads = move kept;
-                } else {
-                    dom_loads.clear();
-                }
-            } else if (inst.invalidates_memory()) {
-                let mk: u8 = if (inst.op == .CallExternal) ssa_ext_call_mem_kind(inst, s.args[..], extern_names, addresses[..], nv) else 2;
-                if (mk == 1) {
-                    var kept = List[RangeDomLoad].new();
-                    for (dl in dom_loads) {
-                        if (dl.location.slot == VREG_NONE) { kept.push(dl); }
-                    }
-                    dom_loads = move kept;
-                } else if (mk == 2) {
-                    // Pointer parameters may alias module/task-local globals mutated by a callee.
-                    dom_loads.clear();
                 }
             }
             if (inst.dst == VREG_NONE) { s.blocks[bi].insts[ii] = inst; continue; }
@@ -3362,7 +3125,6 @@ pairs: []LengthPair, targets: []LirFunc, proven: []mut CallProofs) ?RangeStats {
             dec1_exits[bi] = move dec1_src;
             sub_base_exits[bi] = move sub_base;
             sub_const_exits[bi] = move sub_const;
-            dl_exits[bi] = move dom_loads;
         } else if (spares.len() < spare_limit) {
             spares.push(RangeSpare{
                 bounds = move bounds, rows = move rows,

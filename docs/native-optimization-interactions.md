@@ -77,6 +77,24 @@ not a case for adding an ARM64 peephole that guesses two loads are equal.
   cycle. Neither an unconditional second SSA region nor another whole-pipeline
   iteration follows from that difference.
 
+### Self-hosted SSA: load availability versus motion
+
+Ranges and load PRE build the same `SsaMemory` snapshot on their respective
+SSA revisions. `prev` links dominating accesses, including reads. `version`
+skips reads and names the last write, barrier or join. For a join, follow
+predecessor exit versions back to the immediate dominator's exit. Every
+path, including backedges, must be clean for the requested bytes. Disjoint
+writes can pass; unknown aliases, barriers or exhausted work lose the proof.
+Only a dominating matching read or an exact full-width store supplies a value.
+A query visits at most 512 nodes, subject to `max_memory_work` per snapshot.
+
+Ranges can replace a load by a copy without changing memory. PRE queries
+individual predecessor exits and preserves the original result name with a
+phi. It can insert a missing read only on a live, single-successor edge and
+never before a retained load or another possible trap. A predecessor slot
+alone is not evidence of an edge: folded branches keep their phi slots until
+SCCP repairs them. Neither snapshot survives cleanup or CFG restructuring.
+
 ### Native code: consume proofs before losing them
 
 * Bootstrap `lir_liveness.c`, `arm64_regalloc.c` and `arm64_emit.c` use
