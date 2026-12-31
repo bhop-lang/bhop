@@ -2382,6 +2382,19 @@ static bool const_tparam_named(Compiler *c, const ResolveEnv *env, const Ast *as
     return decl_get(c, env->generic)->tparams[*i].const_type != 0;
 }
 
+TypeId array_length_param(Compiler *c, const ResolveEnv *env, NodeId node)
+{
+    const Ast *ast = file_ast(c, env->file);
+    uint32_t ti;
+    if (!const_tparam_named(c, env, ast, node, &ti))
+        return TY_NONE;
+    if (decl_get(c, env->generic)->tparams[ti].const_type != TY_I64) {
+        diag_at(c, ast, node, "type-mismatch", "an array length must have type `i64` (3.3)");
+        return TY_ERROR;
+    }
+    return env->subst ? env->subst[ti] : type_param(c, env->generic, ti);
+}
+
 /* ---- Counts computed from constant parameters (8.2) ------------------------- */
 
 /* The count `expr` of an array, vector or matrix type in generic
@@ -3465,7 +3478,6 @@ static TypeId resolve_node(Compiler *c, const ResolveEnv *env, const Ast *ast, N
         if (!n->a)
             return e == TY_ERROR ? TY_ERROR : type_slice(c, e, (n->flags & NF_MUT) != 0);
         uint64_t len;
-        uint32_t ti;
         const Node *ln = ast_node(ast, n->a);
         if (ln->kind == N_NAME && sym_len(&c->names, ln->a) == 1 && sym_text(&c->names, ln->a)[0] == '_') {
             /* `_` is a length only in an array literal (3.3, 5.8). */
@@ -3473,11 +3485,9 @@ static TypeId resolve_node(Compiler *c, const ResolveEnv *env, const Ast *ast, N
                     "the length `_` is allowed only in an array literal; write the length");
             return TY_ERROR;
         }
-        if (const_tparam_named(c, env, ast, n->a, &ti)) {
-            if (e == TY_ERROR)
-                return TY_ERROR;
-            return type_array_plen(c, e, env->subst ? env->subst[ti] : type_param(c, env->generic, ti));
-        }
+        TypeId param = array_length_param(c, env, n->a);
+        if (param != TY_NONE)
+            return type_array_plen(c, e, param);
         if (mentions_tparam(c, env, ast, n->a, 0)) {
             TypeId count = param_count(c, env, n->a);
             if (!env->subst && type_kind(c, count) == TY_CONSTARG && e != TY_ERROR)    /* `[(N - N + 4)]u8` */

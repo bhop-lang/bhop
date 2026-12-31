@@ -2522,11 +2522,18 @@ static TypeId check_array_lit(Checker *k, NodeId e, TypeId expected)
     }
     uint32_t ne = ast_list_len(k->ast, n->c);
     bool infer_len = is_blank_name(k, n->a);
-    bool len_ok = true;
+    /* An open parameter is neither an evaluation failure nor a known zero. */
+    TypeId param = TY_NONE;
+    if (!infer_len && k->generic && !k->subst) {
+        ResolveEnv env;
+        resolve_env(k, &env);
+        param = array_length_param(c, &env, n->a);
+    }
+    bool len_ok = param != TY_ERROR;
     if (infer_len) {
         /* `[_]`: the number of elements, which may be none (5.8). */
         len = ne;
-    } else {
+    } else if (param == TY_NONE) {
         len_ok = eval_length(k, n->a, NULL, &len);
     }
     bool ok = elem != TY_ERROR && len_ok;
@@ -2585,17 +2592,19 @@ static TypeId check_array_lit(Checker *k, NodeId e, TypeId expected)
     }
     if (!n->b)
         elem = hint ? hint : joined ? joined : new_type_var(k, e);
-    if (!infer_len && len_ok && ne != 0 && ne != len) {
-        kerr(k, e, "array-literal-length", "the array has %llu elements, but %u are given",
-             (unsigned long long)len, ne);
+    if (!infer_len && len_ok && ne != 0 && (param || ne != len)) {
+        if (param)
+            kerr(k, e, "array-literal-length", "a fixed element count cannot match every array length");
+        else
+            kerr(k, e, "array-literal-length", "the array has %llu elements, but %u are given",
+                 (unsigned long long)len, ne);
         ok = false;
     }
-    if (ok && ne == 0 && len > 0) {
+    if (ok && ne == 0 && (param || len > 0)) {
         if (is_var(k, elem))
             vec_push(&c->arena, &k->deferred, ((Deferred){ DF_ZERO_VALUE, e, e }));
         else if (!has_zero_value(c, find_type(k, elem), 0)) {
-            kerr(k, e, "no-zero-value", "`[%llu]%s{}` needs the zero value of `%s`, which has none (5.8)",
-                 (unsigned long long)len, tname(k, elem), tname(k, elem));
+            kerr(k, e, "no-zero-value", "array element type `%s` has no zero value (5.8)", tname(k, elem));
             ok = false;
         }
     }
@@ -2603,9 +2612,9 @@ static TypeId check_array_lit(Checker *k, NodeId e, TypeId expected)
      * (5.8); consumers still check their own independent rules. */
     if (!ok && !(n->b && elem != TY_ERROR && len_ok))
         return bad(k, e);
-    TypeId t = type_array(c, elem, len);
+    TypeId t = param ? type_array_plen(c, elem, param) : type_array(c, elem, len);
     set_type(k, e, t);
-    if (ok && all_const(k, n->c, false))
+    if (ok && !param && all_const(k, n->c, false))
         mark_const(k, e);
     return t;
 }
