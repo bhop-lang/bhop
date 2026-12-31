@@ -69,7 +69,25 @@ semantics. `lir_oracle_test.bhop` provides a bounded scalar LIR execution oracle
 to verify pass-by-pass semantic equivalence.
 
 With the advanced pipeline, `--verbose` enables `LirPipelineOptions.loop_census`
-just before SSA address legalization. `lir_loop_summary.bhop` visits natural
+at two separate snapshots. Counts need not match across scalar rewrites.
+
+At `Ranges` input, `lir_loop_proofs.bhop` selects leaf loops with a contiguous
+access. During range transfer it records the upper bound on **header visits**
+(including an exit test, not an exact trip count) and binary integer add,
+subtract and multiply sites. `checked` means a check survived, `discharged`
+means scalar transfer proved it unnecessary, and `modular` means the input
+LIR operation had no overflow check, including address arithmetic. The last
+group does not imply either source-level wrapping syntax or no overflow.
+
+Each record retains the original mode and operand intervals at that site,
+before a successful check can refine later operations. `exact_in` requires
+inputs and mathematical result to fit both the original and proposed lane
+domains. It does not prove a reordered reduction safe. Only aggregate counts
+survive the traversal; do not reuse site proofs after rewriting the region.
+`max_loop_proofs` caps records per function. Incomplete regions count only
+as `exhausted`, without aborting scalar optimization.
+
+Just before SSA address legalization, `lir_loop_summary.bhop` visits natural
 loops inside out. It counts each access relative to its innermost loop, so an
 outer index in a sub-slice base is invariant during the inner traversal.
 `stream-nests` counts top-level non-leaf loops containing at least one leaf
