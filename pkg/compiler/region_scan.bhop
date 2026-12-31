@@ -1,0 +1,117 @@
+import "std/io";
+import "pkg/compiler/regionopt";
+
+// Search one natural-loop exit at a time. The ordinary lowering reduces
+// the mask on every iteration and packs it again on a hit. Try carrying
+// one scalar with four bits per lane over the nonempty edge instead.
+struct RegionScan { body: i64; exit: i64; pack: i64; }
+
+fn region_scan_site(f: LirFunc) ?RegionScan {
+    var any = false;
+    var pack = false;
+    for (name in f.extern_names) {
+        if (name == "__bhop_simd_b16_any") { any = true; }
+        if (name == "__bhop_simd_b16_bitmask") { pack = true; }
+    }
+    if (!any || !pack) { return null; }
+    let preds = lir_predecessors(f);
+    if (preds.len() == 0 || preds[0].len() != 0) { return null; }
+    let idom = compute_idoms(preds[..]);
+    for (parent in idom) { if (parent < 0) { return null; } }
+    let loops = SsaLoops.new(preds[..], idom[..]);
+    let at = find_slot_addrs(f);
+    var uses = List[u32].new();
+    lir_use_counts(f, mut uses);
+    for (bi, b in f.blocks) {
+        if (b.insts.len() == 0) { continue; }
+        let test = b.insts[b.insts.len() - 1];
+        if (test.op != .CallExternal || test.extra_b != 1 || test.dst == VREG_NONE ||
+            f.extern_names[test.imm] != "__bhop_simd_b16_any" || uses[test.dst as i64] != 1) { continue; }
+        if let (.BrZero(edge) = b.term) {
+            let hit = edge.nonzero_bb as i64;
+            if (edge.a != test.dst || hit == 0 || preds[hit].len() != 1) { continue; }
+            let h = if (loops.is_header(bi)) bi else loops.parent[bi] as i64;
+            if (h <= 0 || !loops.is_exit(h, bi, hit) || !loops.contains(h, edge.zero_bb as i64)) { continue; }
+            // No clobbers, copies of the boolean, or alternate entries.
+            // Require identical unique slot addresses even though the LIR
+            // is no longer SSA. The packed result must feed only ctz.
+            var i: i64 = 0;
+            while (i < f.blocks[hit].insts.len() && f.blocks[hit].insts[i].op == .SlotAddr) { i += 1; }
+            if (i + 2 >= f.blocks[hit].insts.len()) { continue; }
+            let mask = f.blocks[hit].insts[i];
+            let bits = f.blocks[hit].insts[i + 1];
+            let count = f.blocks[hit].insts[i + 2];
+            if (mask.op != .CallExternal || mask.extra_b != 1 || mask.dst == VREG_NONE ||
+                f.extern_names[mask.imm] != "__bhop_simd_b16_bitmask" || uses[mask.dst as i64] != 1 ||
+                bits.op != .ConstI64 || bits.imm != 64 || bits.dst == mask.dst ||
+                count.op != .CallExternal || count.extra_b != 2 || count.dst == VREG_NONE ||
+                f.extern_names[count.imm] != "bhop_ctz64_fn" || f.call_args[count.extra_a as i64] != mask.dst ||
+                f.call_args[(count.extra_a as i64) + 1] != bits.dst) { continue; }
+            let a = f.call_args[test.extra_a as i64];
+            let c = f.call_args[mask.extra_a as i64];
+            if (at.of(a) == VREG_NONE || at.of(a) != at.of(c) || at.off[a as i64] != at.off[c as i64]) { continue; }
+            return RegionScan{ body = bi, exit = hit, pack = i };
+        }
+    }
+    return null;
+}
+
+fn RegionScan.lower(self, f: mut LirFunc) {
+    let word = f.num_vregs;
+    f.num_vregs += 1;
+    let last = f.blocks[self.body].insts.len() - 1;
+    f.blocks[self.body].insts[last].imm = f.extern_names.len();
+    f.blocks[self.body].insts[last].dst = word;
+    f.extern_names.push("__bhop_simd_b16_sparse");
+    if let (.BrZero(edge) = f.blocks[self.body].term) {
+        f.blocks[self.body].term = .BrZero{ a = word, zero_bb = edge.zero_bb, nonzero_bb = edge.nonzero_bb };
+    }
+    // Leave deletion of the obsolete copy, address and width to normal DCE.
+    let packed = f.blocks[self.exit].insts[self.pack].dst;
+    f.blocks[self.exit].insts[self.pack] = LirInst.make(.Copy, packed, word, VREG_NONE, 0);
+    var first = f.blocks[self.exit].insts[self.pack + 2];
+    first.imm = f.extern_names.len();
+    f.extern_names.push("__bhop_a64_first_nibble");
+    first.extra_a = f.call_args.len() as u32;
+    f.call_args.push(word);
+    first.extra_b = 1;
+    f.blocks[self.exit].insts[self.pack + 2] = first;
+}
+
+fn region_spills(f: LirFunc, options: LirPipelineOptions) i64 {
+    if (options.memory_arch != .Aarch64) { return 0; }
+    var fp = !(options.reductions is .None);
+    for (name in f.extern_names) {
+        if (name.starts_with("__bhop_simd_") || name.starts_with("__bhop_a64_")) { fp = false; break; }
+    }
+    var leaf = false;
+    let ra = a64_allocate_gprs(f, fp, mut leaf);
+    return ra.num_spill_slots as i64;
+}
+
+fn compete_scan(f: mut LirFunc, function_count: i64, options: LirPipelineOptions, stats: mut LirPipelineStats) void ! str {
+    if (!(options.reductions is .Neon) || options.memory_arch != .Aarch64 || f.asm_sites.len() != 0 ||
+        f.blocks.len() > options.max_loop_blocks || (f.codegen_flags & CG_NO_VECTORIZE) != 0) { return; }
+    let site = region_scan_site(f) ?? return;
+    if (options.region_opt is .Observe) {
+        if (options.report_regions) { io.eprint("[region-scan] {} body={} exit={} applied=false\n", f.name, site.body, site.exit); }
+        return;
+    }
+    var incumbent = RegionBody.snapshot(f);
+    var before = region_cost(f);
+    before.spills = region_spills(f, options);
+    site.lower(mut f);
+    var candidate = LirPipelineStats{};
+    try run_lir_passes(mut f, function_count, [_]LirPass{ .Dce } [..], options, mut candidate);
+    var after = region_cost(f);
+    after.spills = region_spills(f, options);
+    // Both alternatives process the same packed lanes. One scalarized
+    // reduction replaces two, rather than losing vector coverage.
+    after.packed += 1;
+    let win = regionopt.improves(before, after);
+    if (options.report_regions) {
+        io.eprint("[region-scan] {} body={} exit={} work={}->{} spills={}->{} applied={}\n", f.name, site.body, site.exit,
+            before.work, after.work, before.spills, after.spills, win);
+    }
+    if (win) { stats.add_assign(candidate); } else { incumbent.exchange(mut f); }
+}

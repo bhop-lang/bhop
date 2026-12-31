@@ -128,23 +128,57 @@ first eight eligible ABI positions (slots 1–8). A second worklist proves
 these from shared SSA values, equal literals and forwarded pairs, even
 when the common value differs across calls. No pointer equality is assumed.
 
+On the advanced pipeline, `region_contract.bhop` also listens to the
+read-only SSA walk used for refinement sealing. It uses caller facts at
+**the call**, not facts at a block exit or speculative callee requirements.
+Among ABI words 1–8 it joins signed intervals (`[region-range]`) and keeps
+the minimum proven slack `lhs + gap <=u rhs` (`[region-order]`) across all
+calls. The hulls alone need not imply the order. The candidate seeds the
+ordinary range and order tables; signed comparisons can use unsigned order
+only within one half of the word. Unknown and unvisited references cannot
+certify a contract. This is a single caller-to-callee transfer, not a
+recursive assumption or general path-sensitive call graph analysis.
+
+`[region-memory]` certifies disjoint byte prefixes of two incoming words.
+Both must resolve to caller-owned storage on every call. Clip to both
+remaining object sizes and, for two fields in one slot, their distance.
+`region_memory.bhop` checks both full accesses before looking past a store
+in the SSA memory graph. It can also omit a repeated or reverse block-local
+copy of an unchanged disjoint range, retaining the first access. Unknown
+writes, partial overlap, fences and opaque calls kill that equality. These
+proofs do not imply heap uniqueness, non-nullness or permission to speculate.
+
 The planner queues entry definitions without editing code. Refinement
 sealing sees the same program in all modes. In `region_compete.bhop`, each
 worker runs the ordinary pipeline first, then tries a private alternative
-with constants and copies at entry. With no entry facts, possible local
-reductions share the pipeline up to late optimization. A guarded copy can
-use a length literal defined at its bounds check: `last < len` and
+with constants, copies and contracts at entry. Without entry or memory
+opportunities, possible local reductions share the pipeline up to late
+optimization. A guarded copy can use a length literal defined at its
+bounds check: `last < len` and
 `offset < len - last` bound every index from `k` through `last`. Disjointness,
 size overflow and scalar fallback checks still apply.
 
-`[region-choice]` is the final function decision. The policy compares LIR
-after the remaining passes, before register allocation. It rejects a loss
-of bulk memory calls or SIMD intrinsics, favors gaining either, then favors
-less static work (branches and instructions, discounting copies and
-literals). Ties keep the regular body. This is a heuristic, not a prediction
-of cycles. Only the winning pass statistics are counted. The alternate
-body owns all mutable pass state, including the argument pool, value
-bounds and extern names. Signatures and caller-side traps are unchanged.
+`[region-choice]` compares the two completed bodies. It rejects a loss of
+bulk calls or packed coverage, favors gaining either, then weighs static
+work (discounting copies and literals). For same-coverage AArch64 changes
+within 32 work units, excluding exact ties, the native allocator scores
+both versions. A compacted spill slot costs eight work units. `spills=-1`
+means allocation was skipped. This is a heuristic, not dynamic spill traffic
+or a cycle prediction. Ties keep the incumbent. Only the winning pass
+statistics are counted. The alternate body owns all mutable pass state,
+including argument and extern pools and value bounds. Signatures and
+caller-side traps are unchanged.
+
+`[region-scan]` is an independent final competition on the winning body.
+On AArch64 it tries one natural-loop exit per function: `any(m)` branches
+to a unique hit block consuming `bitmask(m).trailing_zeros()` on the same
+16-byte mask. No other use of either scalar or intervening write is allowed.
+The alternative carries four bits per lane over the edge (CMTST, SHRN,
+FMOV), then counts trailing zeros and divides by four only on a hit. It
+trades one extra instruction on a promoted no-hit iteration for a shorter
+hit path. Both process the same packed lanes. Run the allocator on both;
+the ordinary exit remains available. No assumption about JSON, byte values,
+trip count or padding is required.
 
 To capture and replay the **local sum choice** from the repo root:
 
