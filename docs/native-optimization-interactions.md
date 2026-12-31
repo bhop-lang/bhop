@@ -255,6 +255,14 @@ blocks. It never authorizes reuse: `prove_ranges` rechecks dominance, load
 shape and memory barriers on the repacked SSA body. A skipped refresh
 needs no new def/use index. No refresh rebuilds the dominator tree.
 
+The current scheduler instead records load expressions in GVN's existing
+dominator scope. The key includes the numbered base, full displacement,
+width and extension; the entry records the original base, **not** a load
+result. A match with a different original base requests reanalysis even
+when only one address changed. Siblings cannot match. A match says nothing
+about intervening writes: the memory graph must still prove availability
+after cleanup.
+
 On ARM64, 20 checksum-checked samples per build gave median capture times
 of 0.555 ms at `73bdafe`, 0.521 ms selective and 0.520 ms with unconditional
 Ranges → SCCP → GVN replay. Replaying only `backtrack_captures` at eight
