@@ -106,8 +106,8 @@ can still have loop-carried dependencies, conditional execution or traps.
 
 `--region-opt=off` (default) skips the planner. `observe` analyzes the
 program and reports proposals to stderr without installing them. `apply`
-installs proven inputs before ordinary optimization, so later opportunities
-can differ from `observe`. The switch does not enable optimization in debug
+competes with the regular compiler, so its proposals can differ from
+`observe`. The switch does not enable optimization in debug
 builds or override disabled unrolling or SIMD. Use `--jobs=1` for reproducible
 record order. JSON and Xcode diagnostic modes suppress the text reports,
 not the optimization.
@@ -123,8 +123,28 @@ uses, unexamined calls, unresolved cycles and disagreements block publication.
 The worklist propagates copies and re-runs SCCP on affected callers to
 resolve computed arguments. Full-width differences with the same SSA base
 also recover lengths of shifted slices. Each call slot contributes at most
-once. Only after convergence does `apply` materialize constants at entry;
-it leaves signatures, call sites and any caller-side traps intact.
+once. `[region-equal]` reports pairs of equal incoming words among the
+first eight eligible ABI positions (slots 1–8). A second worklist proves
+these from shared SSA values, equal literals and forwarded pairs, even
+when the common value differs across calls. No pointer equality is assumed.
+
+The planner queues entry definitions without editing code. Refinement
+sealing sees the same program in all modes. In `region_compete.bhop`, each
+worker runs the ordinary pipeline first, then tries a private alternative
+with constants and copies at entry. With no entry facts, possible local
+reductions share the pipeline up to late optimization. A guarded copy can
+use a length literal defined at its bounds check: `last < len` and
+`offset < len - last` bound every index from `k` through `last`. Disjointness,
+size overflow and scalar fallback checks still apply.
+
+`[region-choice]` is the final function decision. The policy compares LIR
+after the remaining passes, before register allocation. It rejects a loss
+of bulk memory calls or SIMD intrinsics, favors gaining either, then favors
+less static work (branches and instructions, discounting copies and
+literals). Ties keep the regular body. This is a heuristic, not a prediction
+of cycles. Only the winning pass statistics are counted. The alternate
+body owns all mutable pass state, including the argument pool, value
+bounds and extern names. Signatures and caller-side traps are unchanged.
 
 To capture and replay the **local sum choice** from the repo root:
 
@@ -142,9 +162,10 @@ replay tools. A `sum-v1` record describes an existing packed prefix with a
 scalar final iteration; `sum-s1` describes a scalar incumbent. Both contain
 target (1 NEON, 2 SSE2), input and result widths, signed-load, modular-add,
 safe-exit, zero-start and zero-seed flags, then an exact count or -1.
-`[region]` identifies the site and decision. Replay ignores diagnostics
-and rejects malformed or unknown sum records. It does not rerun program
-analysis or authorize rewrites.
+`[region]` identifies the site and local decision. Its `applied` flag
+refers to the proposed body; `[region-choice]` can still reject that body.
+Replay ignores diagnostics and rejects malformed or unknown sum records.
+It does not rerun program analysis or authorize rewrites.
 
 Budget 0 keeps the incumbent. Budget 1 can pack an additional 64-byte
 chunk, or try a guarded prefix for unknown lengths. This is a heuristic:
