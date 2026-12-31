@@ -101,6 +101,49 @@ regions above `max_loop_blocks` or with pending edge folds are omitted. They
 are not execution frequencies or SIMD legality proofs. A contiguous stream
 can still have loop-carried dependencies, conditional execution or traps.
 
+## Experimental region planning
+
+`--region-opt=off` (default) does not construct records or run the planner.
+`observe` proposes plans and writes captures to stderr without changing
+lowering. `apply` also validates and installs eligible plans. These modes
+never enable an otherwise disabled optimization, unroll or SIMD pass. Use
+`--jobs=1` for reproducible record order. For example, from the repo root:
+
+```sh
+build/bhopc build --opt=3 --jobs=1 --verify-lir --region-opt=observe \
+  --emit-obj build/tiles.o tools/bench/refinement_tiles.bhop 2>build/tiles.capture
+build/bhopc build --opt=2 -o build/replay pkg/regionopt/cmd/replay
+build/replay build/tiles.capture 1
+build/replay build/tiles.capture
+build/bhopc run --opt=3 --verify-lir --region-opt=apply tools/bench/refinement_tiles.bhop
+```
+
+`pkg/regionir` defines the closed input and proposal vocabulary. Each
+`sum-v1` line contains target (1 NEON, 2 SSE2), input and result widths,
+signed-load, modular-add, safe-exit, zero-start and zero-seed flags, then
+an exact element count or -1. The separate `[region]` diagnostic identifies
+the site and decision. The standalone replay command ignores diagnostics,
+rejects malformed or unknown sum records, and runs `pkg/regionopt` without
+the compiler. No capture is ever used to authorize a rewrite.
+
+The initial search has two refinements. Budget 0 keeps the existing
+prefix (which leaves at least one scalar element). Budget 1 can include
+the final element when that buys another 64-byte chunk or the length is
+unknown. The latter is a heuristic: dynamic lengths may pay for extra
+guards without gaining packed work. A wrapped count takes the original
+scalar path; only a nonempty residual enters the scalar tail. Budget 2
+(default) can remove both guards and tail for a proven positive multiple
+with zero start and seed. The typed result merge still normalizes narrow
+lanes. A failed validation retains ordinary lowering, including the
+separate overflow-guarded implementation for checked sums.
+
+`lir_region_opt.bhop` builds evidence on the matched preheader edge after
+rotation. It checks the current continuation for live skipped values and
+uses constants or a bounded chain of success edges, not earlier SSA visit
+counts or stale site proofs. Only the compiler knows register identities,
+changes the graph or emits SIMD. The planner is statically linked, has no
+compiler dependency, and sees only values from `pkg/regionir`.
+
 ## Information that must survive
 
 | Producer | Consumer and invariant |
