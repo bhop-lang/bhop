@@ -511,12 +511,16 @@ static KirOperand own_impl(Lower *L, NodeId e, KirOperand o, bool require_marker
         LocalId t = owning_temp(L, o.type, e);
         KirRvalue rv = rv_use(L, o);
         rv.flags |= KRF_RETAIN;
-        if (lc && !p.nproj && lc->owner && lc->user && !(memcheck_flags(L->c, L->cb, e) & MC_KEEP))
+        if (lc && !p.nproj && lc->owner && lc->user && !(L->cb->node_flags[e] & NODE_KEEP_OWNER)
+            && !(memcheck_flags(L->c, L->cb, e) & MC_KEEP))
             rv.flags |= KRF_LASTUSE;
         assign(L, kir_place_local(L->b, t), rv, span(L, e));
         return kir_move(kir_place_local(L->b, t));
     }
-    if (o.kind != KO_COPY || !tracked(L, o.type))
+    /* Forwarding lends a reference in a call or scoped constructor.
+     * Its parent must resume when the derived reservation ends. */
+    if (o.kind != KO_COPY || !tracked(L, o.type)
+        || (type_kind(L->c, o.type) == TY_BORROW && (L->cb->node_flags[e] & NODE_KEEP_OWNER)))
         return o;
     KirPlace p = o.place;
     if (p.base_kind == KB_LOCAL && p.nproj == 0 && L->b->locals.items[p.base].owner) {

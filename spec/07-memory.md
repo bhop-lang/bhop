@@ -609,6 +609,11 @@ exclusive mutable reference of type `&mut T`.
   block, even after its last use. A reference passed only as a call operand
   is fixed through the call (7.3); a scoped result can extend that reservation
   as described below.
+- **Alternative results.** A scoped `if` or `match` result retains the union
+  of the loans of its value-producing branches. Alternatives do not borrow
+  simultaneously: two arms may each yield `&mut x`. No result may retain a
+  loan of a pattern binding or a local declared inside its arm
+  (`lexical-reference-use`).
 - **Borrow conflicts.** While an exclusive (`&mut`) loan of a place is active,
   any other access overlapping that place—read, write, move, destruction or a
   second borrow—is `lexical-borrow-conflict`. While a read (`&`) loan is
@@ -684,7 +689,9 @@ exclusivity:
    read (`w: Writer`), by `mut` (`w: mut Writer`, allowing mutation of
    non-reference fields and dereferencing of reference fields without
    reassigning `w` or its reference fields), or moved downward into a later
-   binding in the same or an inner block or into a `move` parameter.
+   binding in the same or an inner block or into a `move` parameter. A
+   whole-struct move, whether explicit or implicit, transfers the original
+   loans rather than borrowing the moved-from binding.
 
 ### Returning scoped values
 
@@ -697,7 +704,12 @@ boundary rules:
    function (`&T`, `&mut T`, or a scoped struct/composite) or from a `self` /
    `mut self` method receiver—never from a function-local variable, a `move`
    parameter, or an ordinary non-receiver call-scoped read or `mut` parameter
-   (`lexical-reference-signature`). Returning a reference to module-level
+   (`lexical-reference-signature`). A non-receiver scoped parameter lends
+   its referents, not its own storage. For example, given `p: &T`, returning
+   `p` or `&*p` is allowed, but returning `&p` is not. Likewise, a scoped
+   struct parameter `w` permits `&*w.out` through a reference field, not
+   `&w.out` or `&w.count` into the parameter itself. A borrowed receiver
+   can also lend its own storage. Returning a reference to module-level
    read-only (`const` / `let` / `once let`) data is allowed for `&T`.
 2. **No borrowing from temporaries at the call site.** At any call whose
    result type is scoped, every `&` / `&mut` argument must name a place (a
@@ -719,7 +731,10 @@ boundary rules:
 A function whose result type is scoped cannot be called in a context where the
 result is discarded or stored outside a local binding initialized directly by
 the call (or returned directly by an enclosing function obeying rule 1), nor
-used as a first-class function value (`lexical-reference-use`).
+used as a first-class function value (`lexical-reference-use`). A call that
+supplies the value of a `match` arm directly, including as the final
+expression of a block arm, inherits the binding or return context of the
+`match`.
 
 ### Scoped generic parameters
 

@@ -1,16 +1,16 @@
 # Projected Core-O: proof boundary
 
-The self-hosted compiler implements §7.10's projected loans using §7.3
-overlap and lexical duration. The bootstrap checker has not been migrated.
+The self-hosted and bootstrap compilers implement §7.10's projected loans
+using §7.3 overlap and lexical duration.
 In the model `Place.root` names an owning slot, **not** the variable holding
 a reference. Comparing two unresolved source paths would be unsound.
 
-The self-hosted checker represents these relationships as edges to earlier
-bindings. A reborrow reserves a path through its parent while that parent's
-own reservation remains active. A returned scoped value conservatively
-reserves its borrowed receiver and scoped arguments. KIR copies overlapping
-a live read loan carry `keep_owner` so last-use elision cannot invalidate the
-reference. This is an implementation strategy, not a verified translation
+Both checkers represent these relationships as edges to earlier bindings.
+A reborrow reserves a path through its parent while that parent's own
+reservation remains active. A returned scoped value conservatively reserves
+its borrowed receiver and scoped arguments. Copies overlapping a live read
+loan preserve the owner (`keep_owner` in native KIR; `NODE_KEEP_OWNER`
+before bootstrap lowering). This is an implementation strategy, not a verified translation
 from the compiler to the model.
 
 ## What the Lean development establishes
@@ -138,10 +138,10 @@ with `tests/conformance/07-memory/lexical-scoped-reassign.bhop`.
 | `bootstrap/build/bhopc` (sanitized) | 5 | 7 | 2 | 7 | 4 |
 | `build/bhopc` (native) | 12 | 11 | 2 | 0 | 0 |
 
-Bootstrap permits writing through a parent during a read reborrow, both
-before and after the child's last read (`reborrow-live`, `reborrow-frozen`).
-Before migration, native permitted reading the parent of an exclusive
+Before migration, bootstrap permitted writing through a parent during a read
+reborrow, both before and after the child's last read (`reborrow-live`,
+`reborrow-frozen`). Native permitted reading the parent of an exclusive
 projected child (`reborrow-suspended`) and an exclusive borrow through
-`shared` (`shared-mut`). The self-hosted compiler now matches all 25 pairs:
-12 accepted and executed, 13 rejected with the expected diagnostics. This
-is not an allowlist or a proof of compiler correctness.
+`shared` (`shared-mut`). Both compilers now match all 25 pairs: 12 accepted
+and executed, 13 rejected with the expected diagnostics. This is not an
+allowlist or a proof of compiler correctness.

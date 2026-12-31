@@ -384,6 +384,7 @@ TypeId check_match(Checker *k, NodeId m, TypeId expected, bool is_expr)
     uint32_t na = ast_list_len(k->ast, n->b);
     NodeId *bodies = arena_alloc(&c->arena, (na + 1) * sizeof *bodies);
     bool pattern_errors = false;
+    BranchLoans loans = { .first_local = k->body ? k->body->locals.len : 0 };
     TypeId want = expected ? find_type(k, expected) : TY_NONE;
     if (want == TY_ERROR)
         want = TY_NONE;
@@ -415,12 +416,9 @@ TypeId check_match(Checker *k, NodeId m, TypeId expected, bool is_expr)
             guard_bindings(k, &ab, mut_);
         }
         if (is_expr) {
-            if (ast_node(k->ast, an->c)->kind == N_BLOCK) {
-                check_value_block(k, an->c, want, true);
-            } else {
+            if (ast_node(k->ast, an->c)->kind != N_BLOCK)
                 k->lend_branches = lend;
-                check_expr(k, an->c, want);
-            }
+            check_value_block(k, an->c, want, &loans);
         } else {
             /* No arm of a `match` statement gives a value (6.6): the
              * parser made an expression body an expression statement. */
@@ -445,6 +443,8 @@ TypeId check_match(Checker *k, NodeId m, TypeId expected, bool is_expr)
         return set_type(k, m, TY_VOID);
     k->coalesce_alt = alt;
     TypeId t = join_lent_branches(k, bodies, na, want, m, lend);
+    if (t != TY_ERROR && type_is_scoped(c, find_type(k, t)))
+        lexical_join(k, &loans);
     k->coalesce_alt = 0;
     return set_type(k, m, t);
 }
