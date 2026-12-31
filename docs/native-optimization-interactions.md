@@ -152,6 +152,23 @@ the unchosen value.
   operands and emit CMP with CSEL or CMOV. Do not copy the bootstrap sinking
   pass for that representation. Check AOT, not the separate JIT emitters.
 
+### Native addresses: identity, availability and encoding
+
+The advanced native pipeline legalizes addresses after load PRE, before
+phi destruction. `SsaFacts` can reuse PRE's address snapshot if the SSA
+revision is unchanged. Value cleanup, renaming or graph repair invalidates
+it. A memory identity is not always an operand: two `SlotAddr` definitions
+can name the same bytes without dominating one another. Keep slot placement
+with the frame machinery. For ordinary pointers, substitute a dominating
+base only when the immediate producer is a single-use full-width `Add` and
+the combined displacement is encodable. Preserve checked operations.
+
+ARM64 folding and scalar emission both use `a64_mem_immediate`. Prefer
+unsigned imm12 scaled by access size, then signed imm9 in bytes. For an
+eight-byte transfer, +32760 is directly encodable but +4095 is not. Test
+again after adding a rematerialized frame offset. x86-64 accepts signed
+disp32. These decisions are independent of SIMD enablement and ALU immediates.
+
 ## Removal experiment: competing ways to avoid a copy
 
 Same `tools/bench/json_codec` source, 4,000 records, Darwin ARM64. Switches
