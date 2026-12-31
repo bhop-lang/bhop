@@ -34,7 +34,7 @@ fn show_temp(t: Temp, xs: List[i32]) {
 
 ## Helpers
 
-- `fmt.str("key={}", k)` builds a `str` (there is no `+` on `str`).
+- `fmt.str("key={}", k)` builds a formatted `str` (use `+` for plain `str` concatenation).
 - `fmt.seq`, `fmt.map`, `fmt.set`, `fmt.opt`, `fmt.deque` format collections
   (run `bhopc info std/fmt` for full signatures).
 - `io.print` buffers stdout; call `io.flush()` when flushing interactively.

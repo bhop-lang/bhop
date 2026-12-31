@@ -670,6 +670,7 @@ static void check_assign(Checker *k, NodeId s)
             bool int_only = op >= BOP_BIT_OR && op <= BOP_SHR ? true
                           : op == BOP_ADD_WRAP || op == BOP_SUB_WRAP || op == BOP_MUL_WRAP;
             bool ok = type_kind(c, u) == TY_VAR || (int_only ? type_is_integer(u) : type_is_numeric(u))
+                      || (op == BOP_ADD && u == TY_STR && u == f)
                       || (type_kind(c, u) == TY_PARAM && param_supports(k, op, u));
             if (!ok) {
                 kerr(k, s, "invalid-operand-type", "this operator is not defined for `%s`%s", tname(k, f),

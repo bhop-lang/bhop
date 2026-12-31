@@ -1218,6 +1218,7 @@ static inline void bhop_buf_copy_inline(void *p, uint64_t at, const void *src, u
 /* A new `str` holding a copy of the bytes (assumed UTF-8), with a count
  * of one. */
 bhop_str bhop_str_from_bytes(const uint8_t *p, uint64_t n);
+bhop_str bhop_str_concat(const bhop_str *parts, uint64_t count);
 /* Adopt validated UTF-8 from an exclusively owned List[u8], clearing its
  * fields. No payload copy; nonempty input allocates one shared owner. */
 bhop_str bhop_str_take_bytes(uint8_t **bytes, uint64_t *len, uint64_t *cap);

@@ -153,6 +153,25 @@ a float reduction gives the same bits on every run
 Kernels on GPUs may not match CPU results exactly; see
 [12.6](12-kernels.md#126-numeric-semantics-on-devices).
 
+### String concatenation
+
+`+` is also defined on two `str` operands, producing a `str` whose bytes are
+the bytes of the left operand followed by the bytes of the right operand.
+Both operands must have type `str` (`operand-type-mismatch` otherwise);
+there is no implicit conversion from other types. No other arithmetic
+operator (`-`, `*`, `/`, `%`, `+%`, etc.) is defined on `str`
+(`invalid-operand-type`). Compound assignment `s += t` is defined for a
+mutable `str` place `s` and a `str` right-hand side `t`, following the
+standard evaluation order of [6.2](06-statements.md#62-assignment).
+
+When both operands are constant expressions (5.9), `a + b` is a constant
+expression folded at compile time without heap allocation. Otherwise,
+concatenation allocates a new `str` at run time (chained `a + b + c` may be
+combined into a single allocation). Runtime string concatenation allocates
+and is disallowed in `kernel fn` ([12.2](12-kernels.md#122-the-kernel-subset)),
+though a compile-time constant `str` concatenation may appear where a
+constant string message is permitted (such as `panic`).
+
 ## 5.4 Comparison and logic
 
 The comparison operators apply to built-in types only, and call no code.
