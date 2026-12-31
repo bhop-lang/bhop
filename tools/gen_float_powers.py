@@ -1,6 +1,6 @@
-"""Generate and verify lib/runtime/rt_float_powers.bhop using exact arithmetic.
+"""Generate and verify lib/std/fmt/float_powers.bhop using exact arithmetic.
 
-Run: python3 tools/gen_float_powers.py > lib/runtime/rt_float_powers.bhop
+Run: python3 tools/gen_float_powers.py > lib/std/fmt/float_powers.bhop
 """
 from fractions import Fraction
 

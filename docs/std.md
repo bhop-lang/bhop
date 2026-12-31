@@ -1321,6 +1321,18 @@ The default form `{}` of the primitive types, which `kprint` uses too:
   infinities print `inf` and `-inf`, and every NaN, whatever its sign or
   payload, prints `nan`.
 
+For direct decimal conversion, `fmt.shortest[T: Float](v: T) ?fmt.Decimal`
+returns `null` for non-finite values. Otherwise the magnitude is
+`digits: u64` times ten to the power `exponent: i32`; `negative: bool`
+includes negative zero. `fmt.shortest_half(bits: u16, bfloat: bool)` does
+the same for binary16 bits (`false`) or bfloat16 bits (`true`).
+
+`fmt.write_shortest[T: Float](dst: []mut u8, v: T) i64` writes those digits
+as ASCII without a terminator. It uses fixed notation for decimal exponents
+−6 through 20, including `.0` on integers, and otherwise `e` with no `+`
+or exponent padding. It returns the byte count, or zero without writing if
+`v` is non-finite or `dst` is shorter than `fmt.SHORTEST_CAPACITY` (25).
+
 The built-in numeric types (spec 3.3) print from the `{}` forms of their
 elements, which `kprint` uses too:
 
@@ -3147,7 +3159,7 @@ nothing, so a program that uses it does not take in the rest of pkg/json.
 |---|---|
 | `append_string(out: mut StringBuilder, s: str)` | `s` as a JSON string, quotes included: `"` and `\` escaped, `\n`, `\r`, `\t`, `\b` and `\f` by name, other bytes below 0x20 as `\u00` and two lowercase hex digits, everything else as it is |
 | `append_integer[T: Integer](out: mut StringBuilder, v: T)` | the decimal text of `v` |
-| `append_float[T: Float + Format](out: mut StringBuilder, v: T) bool` | a finite `v` as the shortest JSON number that reads back as `v` at its own width, with an exponent only below 1e-6 or from 1e21; NaN and the infinities append nothing and give false |
+| `append_float[T: Float](out: mut StringBuilder, v: T) bool` | a finite `v` as the shortest JSON number that reads back as `v` at its own width, with an exponent only below 1e-6 or from 1e21; NaN and the infinities append nothing and give false |
 
 The emitter currently produces strings only. A future writer form would own
 its sink, for example `Emitter[S: io.Sink]` like `io.Writer[S]`, since a
@@ -3536,6 +3548,7 @@ to an integer (spec 5.6).
 
 | Function | Result |
 |---|---|
+| `mul_u64_full(x: u64, y: u64) (u64, u64)` | the low and high halves of the exact 128-bit product, low half first |
 | `checked_add[T: Integer](a: T, b: T) ?T`, `checked_sub`, `checked_mul` | `a + b`, `a - b` or `a * b`, or `null` when the exact result is outside `T`, where the operator would trap |
 | `truncate[T: Integer](x) T` | for `x` of any integer type: the value of `T` equal to `x` modulo 2^N, where `N` is the width of `T`. So it keeps the low `N` bits of `x`'s two's complement form when `T` is narrower, and extends that form, with copies of the sign bit for a signed `x` and zeros for an unsigned one, when `T` is wider: `truncate[u8](-1 as i32)` is `255` and `truncate[u64](-1 as i8)` is `18446744073709551615` |
 | `try_as[T](x) ?T` | for any `x` and `T` for which `x as T` is valid (spec 5.6): `null` where `x as T` would trap, and its value otherwise |
