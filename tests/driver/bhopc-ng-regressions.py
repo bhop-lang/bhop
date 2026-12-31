@@ -381,13 +381,13 @@ def test_bench_stats_and_profiler(compiler):
         d = Path(tmp)
         (d / "work.bhop").write_text(
             "@noinline\n"
-            "pub fn busy_leaf(n: usize) usize {\n"
-            "    var s: usize = 0;\n"
+            "pub fn busy_leaf(n: i64) i64 {\n"
+            "    var s: i64 = 0;\n"
             "    for (i in 0..n) { s +%= i *% 3 +% 1; }\n"
             "    return s;\n"
             "}\n"
             "@noinline\n"
-            "pub fn work_step(n: usize) usize {\n"
+            "pub fn work_step(n: i64) i64 {\n"
             "    return busy_leaf(n) +% busy_leaf(n / 2);\n"
             "}\n",
             encoding="utf-8",
@@ -479,7 +479,7 @@ struct Reading: Plain { level: f32; n: u32; more: f64; }
     unsafe {
         let a = *p;
         let b = *q;
-        for (i in (0 as usize)..4) { if (a[i] != b[i]) { return false; } }
+        for (i in (0 as i64)..4) { if (a[i] != b[i]) { return false; } }
     }
     return true;
 }
@@ -489,7 +489,7 @@ struct Reading: Plain { level: f32; n: u32; more: f64; }
         let v = *p +% 3;
         let w = v ^ (v >> 7);
         var sum: u32 = 0;
-        for (k in (0 as usize)..8) { sum +%= w[k]; }
+        for (k in (0 as i64)..8) { sum +%= w[k]; }
         return sum;
     }
 }
@@ -755,7 +755,7 @@ def test_gles_kernels(compiler):
         exe = d / "a.out"
         # Emission depends on the kernel and the requested target alone, not on the host.
         source = d / "main.bhop"
-        source.write_text("kernel fn halve(src: []u32, dst: []mut u32, i: usize) { dst[i] = src[i] / 2; }\n"
+        source.write_text("kernel fn halve(src: []u32, dst: []mut u32, i: i64) { dst[i] = src[i] / 2; }\n"
                           "pub fn main() { var x = [1]u32{}; halve([_]u32{ 9 }[..], mut x[..], 0); assert(x[0] == 4); }\n")
         proc = build(source, exe, "--kernel-target=gles")
         assert proc.returncode == 0, proc.stderr
@@ -772,7 +772,7 @@ def test_gles_kernels(compiler):
             ("let m = mat[f64, 2, 2]{}; dst[i] = m[0][0] as u32;", "matrices other than 2x2 to 4x4 of f32"),
         ):
             (d / "bad" / "main.bhop").write_text(
-                "kernel fn wide(dst: []mut u32, i: usize) { %s }\npub fn main() {}\n" % body)
+                "kernel fn wide(dst: []mut u32, i: i64) { %s }\npub fn main() {}\n" % body)
             proc = build(d / "bad", exe)
             assert proc.returncode != 0 and reason in proc.stderr, (body, proc.stderr)
 
@@ -811,7 +811,7 @@ def test_gles_kernels(compiler):
             '    let b = NONE_F ?? a;\n'
             '    return f32x4{ b, at.y, 0.0, 1.0 };\n'
             '}\n'
-            'kernel fn vec4u(dst: []mut u32, i: usize) {\n'
+            'kernel fn vec4u(dst: []mut u32, i: i64) {\n'
             '    let a = u32x4{ 1, 2, 3, 4 };\n'
             '    let b = u32x4{ 5, 6, 7, 8 };\n'
             '    let c = ((a +% b) ^ a) << 1;\n'

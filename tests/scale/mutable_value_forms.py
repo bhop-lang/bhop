@@ -19,7 +19,7 @@ SIZES = (4000, 16000)
 def generate(n):
     out = ['import "std/io";',
            "interface Sink { fn puts(mut self, s: str); }",
-           "struct Acc { n: usize; }",
+           "struct Acc { n: i64; }",
            "fn Acc.puts(mut self, s: str) { self.n += s.len(); }",
            "fn run(v: mut dyn Sink, s: str) {"]
     for _ in range(n):

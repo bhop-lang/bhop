@@ -24,33 +24,33 @@ def generate(n):
     body = ["    var out = List[[]u8].new();",
             "    let l = List.from([_]u8{ 1, 2, 3 });"]
     body += ["    out.push(l[1..]);"] * n
-    out.append("fn push_one() usize {\n" + "\n".join(body)
+    out.append("fn push_one() i64 {\n" + "\n".join(body)
                + "\n    return out.len();\n}")
 
     body = ["    var out = List[[]u8].new();",
             "    let b = new(B{ l = List.from([_]u8{ 1, 2 }) });"]
     body += ["    putl(mut out, b.l[..]);\n    out.push(b.l[1..]);"] * n
-    out.append("fn call_one() usize {\n" + "\n".join(body)
+    out.append("fn call_one() i64 {\n" + "\n".join(body)
                + "\n    return out.len();\n}")
 
     body = ["    var out = List[[]u8].new();",
             "    let l = List.from([_]u8{ 1, 2, 3 });"]
     body += [f"    let s{i} = l[..];\n    put2(mut out, s{i}, l[1..]);"
              for i in range(n)]
-    out.append("fn store_sources() usize {\n" + "\n".join(body)
+    out.append("fn store_sources() i64 {\n" + "\n".join(body)
                + "\n    return out.len();\n}")
 
     body = ["    var out = List[[]u8].new();"]
     body += [f"    let l{i} = List.from([_]u8{{ 1, 2, 3 }});\n    out.push(l{i}[1..]);"
              for i in range(n)]
-    out.append("fn push_many() usize {\n" + "\n".join(body)
+    out.append("fn push_many() i64 {\n" + "\n".join(body)
                + "\n    return out.len();\n}")
 
     body = ["    var out = List[[]u8].new();"]
     body += [f"    let b{i} = new(B{{ l = List.from([_]u8{{ 1, 2 }}) }});\n"
              f"    putl(mut out, b{i}.l[..]);\n    out.push(b{i}.l[1..]);"
              for i in range(n)]
-    out.append("fn ref_many() usize {\n" + "\n".join(body)
+    out.append("fn ref_many() i64 {\n" + "\n".join(body)
                + "\n    return out.len();\n}")
 
     out.append("pub fn main() {\n"

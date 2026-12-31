@@ -1693,14 +1693,14 @@ static bool ku_body_uses_wg_geometry(const KirBody *b)
 
 static bool ku_is_grid_param_type(Compiler *c, TypeId t)
 {
-    if (t == TY_USIZE || t == TY_U32)
+    if (t == TY_I64 || t == TY_USIZE || t == TY_U32)
         return true;
     if (type_kind(c, t) == TY_TUPLE) {
         uint32_t n = type_list_len(c, t);
         if (n == 2 || n == 3) {
             const TypeId *fs = type_list(c, t);
             for (uint32_t i = 0; i < n; i++)
-                if (fs[i] != TY_USIZE && fs[i] != TY_U32)
+                if (fs[i] != TY_I64 && fs[i] != TY_USIZE && fs[i] != TY_U32)
                     return false;
             return true;
         }

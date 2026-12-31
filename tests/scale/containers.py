@@ -14,7 +14,7 @@ def generate(n):
     out = []
     for k in range(n):
         out.append(f"struct E{k} {{ a: u32; b: i64; }}")
-        out.append(f"fn use{k}() usize {{")
+        out.append(f"fn use{k}() i64 {{")
         out.append(f"    var xs = List[E{k}].new();")
         out.append(f"    xs.push(E{k}{{ a = {k}, b = 1 }});")
         out.append(f"    var m = Map[u32, E{k}].new();")
@@ -22,7 +22,7 @@ def generate(n):
         out.append("    return xs.len() + m.len();")
         out.append("}")
     out.append("pub fn main() {")
-    out.append("    var t: usize = 0;")
+    out.append("    var t: i64 = 0;")
     for k in range(n):
         out.append(f"    t += use{k}();")
     out.append("}")

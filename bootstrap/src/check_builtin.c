@@ -112,16 +112,16 @@ static TypeId check_std_builtin(Checker *k, NodeId e, Builtin b, const uint32_t 
     TypeId rt = TY_VOID;
     switch (b) {
     case BI_BUF_REALLOC:
-        check_expect(k, args[1], TY_USIZE);
-        check_expect(k, args[2], TY_USIZE);
+        check_expect(k, args[1], TY_I64);
+        check_expect(k, args[2], TY_I64);
         rt = et == TY_ERROR ? TY_ERROR : type_buf(c, et);
         break;
     case BI_BUF_READ:
-        check_expect(k, args[1], TY_USIZE);
+        check_expect(k, args[1], TY_I64);
         rt = et;
         break;
     case BI_BUF_WRITE:
-        check_expect(k, args[1], TY_USIZE);
+        check_expect(k, args[1], TY_I64);
         if (et != TY_ERROR)
             check_expect(k, args[2], et);
         else
@@ -130,10 +130,10 @@ static TypeId check_std_builtin(Checker *k, NodeId e, Builtin b, const uint32_t 
         break;
     case BI_BUF_MOVE:
         for (uint32_t i = 1; i < 4; i++)
-            check_expect(k, args[i], TY_USIZE);
+            check_expect(k, args[i], TY_I64);
         break;
     case BI_BUF_WRITE_ARRAY: {
-        check_expect(k, args[1], TY_USIZE);
+        check_expect(k, args[1], TY_I64);
         TypeId at = find_type(k, check_expr(k, args[2], TY_NONE));
         note_move(k, args[2], false);
         if (at != TY_ERROR && et != TY_ERROR
@@ -144,7 +144,7 @@ static TypeId check_std_builtin(Checker *k, NodeId e, Builtin b, const uint32_t 
     case BI_BUF_CLONE_FROM:
         /* Lowering clones each element as `x.clone()` would, so the
          * methods it calls are needed (need_clone). */
-        check_expect(k, args[1], TY_USIZE);
+        check_expect(k, args[1], TY_I64);
         if (et != TY_ERROR) {
             check_expect(k, args[2], type_slice(c, et, false));
             TypeId z = zonk(k, et, 0);
@@ -161,7 +161,7 @@ static TypeId check_std_builtin(Checker *k, NodeId e, Builtin b, const uint32_t 
         note_value_use(k, args[2], MU_BORROW);
         break;
     case BI_BUF_DROP:
-        check_expect(k, args[1], TY_USIZE);
+        check_expect(k, args[1], TY_I64);
         break;
     case BI_BUF_NEEDS_DROP: case BI_BUF_IS_NULL:
         rt = TY_BOOL;
@@ -170,7 +170,7 @@ static TypeId check_std_builtin(Checker *k, NodeId e, Builtin b, const uint32_t 
         rt = TY_USIZE;
         break;
     case BI_BUF_SLICE: case BI_BUF_SLICE_MUT:
-        check_expect(k, args[1], TY_USIZE);
+        check_expect(k, args[1], TY_I64);
         rt = et == TY_ERROR ? TY_ERROR : type_slice(c, et, b == BI_BUF_SLICE_MUT);
         break;
     default:
@@ -356,7 +356,7 @@ static TypeId check_raw_slice(Checker *k, NodeId e, Builtin b)
     if (k->unsafe_depth == 0)
         kerr(k, e, "unsafe-required", "`%s` requires `unsafe`", name);
     TypeId pt = find_type(k, check_expr(k, args[0], TY_NONE));
-    check_expect(k, args[1], TY_USIZE);
+    check_expect(k, args[1], TY_I64);
     if (pt == TY_ERROR)
         return bad(k, e);
     TypeId raw = type_kind(c, pt) == TY_OPTIONAL ? type_elem(c, pt) : pt;
@@ -504,7 +504,7 @@ TypeId check_builtin_call(Checker *k, NodeId e, Builtin b, TypeId expected)
             return bad(k, e);
         }
         if (want)
-            check_expect(k, args[0], TY_USIZE);
+            check_expect(k, args[0], TY_I64);
         purity_call(k, e, 0);
         return set_type(k, e, TY_VOID);
     }
@@ -619,7 +619,7 @@ TypeId check_builtin_call(Checker *k, NodeId e, Builtin b, TypeId expected)
             return bad(k, e);
         }
         bool is_u32 = b == BI_SUBGROUP_LANE || b == BI_SUBGROUP_INDEX || b == BI_SUBGROUP_SIZE || b == BI_WORKGROUP_SUBGROUP_COUNT;
-        return set_type(k, e, is_u32 ? TY_U32 : TY_USIZE);
+        return set_type(k, e, is_u32 ? TY_U32 : TY_I64);
     }
     case BI_WORKGROUP_BARRIER:
     case BI_SUBGROUP_BARRIER:
@@ -799,9 +799,9 @@ TypeId check_builtin_call(Checker *k, NodeId e, Builtin b, TypeId expected)
         if (type_is_open(c, t)) {
             /* In a generic declaration: known per instantiation (8.4),
              * and not a constant expression (8.2: count_value). */
-            set_type(k, e, TY_USIZE);
+            set_type(k, e, TY_I64);
             k->t->flags[e] |= NFL_CONST | NFL_BAD | NFL_TYPED;
-            return TY_USIZE;
+            return TY_I64;
         }
         uint64_t size, align;
         if (type_too_large(c, t)) {
@@ -815,9 +815,9 @@ TypeId check_builtin_call(Checker *k, NodeId e, Builtin b, TypeId expected)
             kerr(k, e, "type-mismatch", "`%s` has no layout", type_name(c, t));
             return bad(k, e);
         }
-        set_type(k, e, TY_USIZE);
+        set_type(k, e, TY_I64);
         const_done(k, e, cv_int(false, b == BI_SIZEOF ? size : align));
-        return TY_USIZE;
+        return TY_I64;
     }
     case BI_OFFSETOF: {
         if (na != 2) {
@@ -839,9 +839,9 @@ TypeId check_builtin_call(Checker *k, NodeId e, Builtin b, TypeId expected)
             return bad(k, e);
         }
         if (type_is_open(c, u)) {
-            set_type(k, e, TY_USIZE);
+            set_type(k, e, TY_I64);
             k->t->flags[e] |= NFL_CONST | NFL_BAD | NFL_TYPED;
-            return TY_USIZE;
+            return TY_I64;
         }
         DeclId d = type_decl(c, u);
         const Decl *dp = decl_get(c, d);
@@ -858,9 +858,9 @@ TypeId check_builtin_call(Checker *k, NodeId e, Builtin b, TypeId expected)
             kerr(k, e, "type-mismatch", "`%s` has no layout", tname(k, t));
             return bad(k, e);
         }
-        set_type(k, e, TY_USIZE);
+        set_type(k, e, TY_I64);
         const_done(k, e, cv_int(false, off));
-        return TY_USIZE;
+        return TY_I64;
     }
     case BI_DISPATCH: {
         k->t->res[n->a] = (Res){ RES_BUILTIN, BI_DISPATCH, 0 };
@@ -1423,7 +1423,7 @@ TypeId check_to_array(Checker *k, NodeId e, NodeId callee, TypeId bt, NodeId tar
         }
         ResolveEnv env;
         resolve_env(k, &env);
-        len = resolve_const_targ(c, &env, ast_list(k->ast, tn->b)[0], TY_USIZE);
+        len = resolve_const_targ(c, &env, ast_list(k->ast, tn->b)[0], TY_I64);
         if (len == TY_ERROR)
             return bad_call(k, e);
     } else {
@@ -1434,7 +1434,7 @@ TypeId check_to_array(Checker *k, NodeId e, NodeId callee, TypeId bt, NodeId tar
             return bad_call(k, e);
         }
         const Type *xt = type_get(c, x);
-        len = xt->flags & TYF_PLEN ? (TypeId)xt->n : type_constarg(c, TY_USIZE, xt->n);
+        len = xt->flags & TYF_PLEN ? (TypeId)xt->n : type_constarg(c, TY_I64, xt->n);
     }
     return set_type(k, e, type_optional(c, type_array_plen(c, et, len)));
 }
@@ -1483,14 +1483,14 @@ TypeId check_tile_ctor(Checker *k, NodeId e, Builtin b, TypeId t)
         if (check_expect(k, args[0], sl_t) == TY_ERROR)
             return bad(k, e);
         note_value_use(k, args[0], MU_BORROW);
-        if (check_expect(k, args[1], TY_USIZE) == TY_ERROR
-            || check_expect(k, args[2], TY_USIZE) == TY_ERROR)
+        if (check_expect(k, args[1], TY_I64) == TY_ERROR
+            || check_expect(k, args[2], TY_I64) == TY_ERROR)
             return bad(k, e);
         note_value_use(k, args[1], MU_BORROW);
         note_value_use(k, args[2], MU_BORROW);
         if (b == BI_TILE_LOAD_OR || b == BI_TILE_LOAD_T_OR) {
-            if (check_expect(k, args[3], TY_USIZE) == TY_ERROR
-                || check_expect(k, args[4], TY_USIZE) == TY_ERROR
+            if (check_expect(k, args[3], TY_I64) == TY_ERROR
+                || check_expect(k, args[4], TY_I64) == TY_ERROR
                 || check_expect(k, args[5], elem) == TY_ERROR)
                 return bad(k, e);
             note_value_use(k, args[3], MU_BORROW);
@@ -1594,15 +1594,15 @@ TypeId check_tile_method(Checker *k, NodeId e, NodeId callee, TypeId bt, Sym mna
         } else if (check_expect(k, a0, sl_t) == TY_ERROR) {
             return bad(k, e);
         }
-        if (check_expect(k, args[1], TY_USIZE) == TY_ERROR
-            || check_expect(k, args[2], TY_USIZE) == TY_ERROR)
+        if (check_expect(k, args[1], TY_I64) == TY_ERROR
+            || check_expect(k, args[2], TY_I64) == TY_ERROR)
             return bad(k, e);
         note_value_use(k, a0, MU_BORROW);
         note_value_use(k, args[1], MU_BORROW);
         note_value_use(k, args[2], MU_BORROW);
         if (bm == BM_TILE_STORE_BOUNDS) {
-            if (check_expect(k, args[3], TY_USIZE) == TY_ERROR
-                || check_expect(k, args[4], TY_USIZE) == TY_ERROR)
+            if (check_expect(k, args[3], TY_I64) == TY_ERROR
+                || check_expect(k, args[4], TY_I64) == TY_ERROR)
                 return bad(k, e);
             note_value_use(k, args[3], MU_BORROW);
             note_value_use(k, args[4], MU_BORROW);
@@ -1628,7 +1628,7 @@ TypeId check_tile_method(Checker *k, NodeId e, NodeId callee, TypeId bt, Sym mna
     case BM_TILE_MUL_ROWS_SLICE:
     case BM_TILE_MUL_COLS_SLICE:
         if (check_expect(k, args[0], type_slice(c, elem, false)) == TY_ERROR
-            || check_expect(k, args[1], TY_USIZE) == TY_ERROR)
+            || check_expect(k, args[1], TY_I64) == TY_ERROR)
             return bad(k, e);
         note_value_use(k, args[0], MU_BORROW);
         note_value_use(k, args[1], MU_BORROW);
@@ -1639,9 +1639,9 @@ TypeId check_tile_method(Checker *k, NodeId e, NodeId callee, TypeId bt, Sym mna
         note_value_use(k, args[0], MU_BORROW);
         break;
     case BM_TILE_MASK_CAUSAL:
-        if (check_expect(k, args[0], TY_USIZE) == TY_ERROR
-            || check_expect(k, args[1], TY_USIZE) == TY_ERROR
-            || check_expect(k, args[2], TY_USIZE) == TY_ERROR
+        if (check_expect(k, args[0], TY_I64) == TY_ERROR
+            || check_expect(k, args[1], TY_I64) == TY_ERROR
+            || check_expect(k, args[2], TY_I64) == TY_ERROR
             || check_expect(k, args[3], elem) == TY_ERROR)
             return bad(k, e);
         note_value_use(k, args[0], MU_BORROW);

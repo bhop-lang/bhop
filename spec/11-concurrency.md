@@ -60,8 +60,8 @@ defaults are large enough for a tree walk, a recursive descent parser or
 an interpreter to recurse as deep as ordinary data does, written in its
 natural form: on 64-bit targets, 128 MiB for the main task and 64 MiB for
 other tasks. A task can be given a different maximum with
-`spawn (stack = 256 << 20) f()`. The size is a `usize`, not necessarily a
-constant, in bytes; the runtime rounds it up to its minimum and to whole
+`spawn (stack = 256 << 20) f()`. The size is an `i64`, not necessarily a
+constant, in bytes (a negative size traps with `invalid-argument`); the runtime rounds it up to its minimum and to whole
 pages, and `0` means the default. The main task uses the native main stack, subject to platform limits.
 Exhausting the stack terminates the process (9.10). A target may abort with an overflow report, terminate
 with a native stack fault, or report a fatal `stack-overflow` diagnostic.
@@ -579,14 +579,14 @@ completes:
 
 - **Chunk bindings:** Each `mut x in target.chunks(size)` partitions a mutable
   slice (`[]mut T`), `List[T]`, array (`[M]T`), or mutable sub-slice
-  `target[lo..hi]` where `T: Send` and `size: usize`. The binding `x` has the
+  `target[lo..hi]` where `T: Send` and `size: i64`. The binding `x` has the
   parameter-only type `[]mut T` inside the body, covering
   `[k * size .. min((k + 1) * size, target.len()))`. Any other chunk source
-  form, non-mutable target, non-`usize` size, or non-`Send` element type is
+  form, non-mutable target, non-`i64` size, or non-`Send` element type is
   `parallel-bad-chunk-source`.
-- **Optional chunk index:** A leading `k,` binds `k: usize` to the zero-based
+- **Optional chunk index:** A leading `k,` binds `k: i64` to the zero-based
   chunk index (`0..num_chunks`).
-- **Runtime bounds:** `size == 0` traps with `invalid-argument`. If multiple
+- **Runtime bounds:** `size <= 0` traps with `invalid-argument`. If multiple
   chunk bindings have different chunk counts `ceil(len / size)`, the statement
   traps with `invalid-argument` before running any chunk. When `num_chunks == 0`,
   the body does not run.
@@ -610,12 +610,12 @@ completes:
 ### Private-result `pkg/par` map and reduce
 
 `par.map[C: Send, R: Send](range, context, callback)` returns `List[R]` in range
-iteration order. Its callback is `shared fn(C, usize) R`. Context is read, not
+iteration order. Its callback is `shared fn(C, i64) R`. Context is read, not
 cloned or moved; workers cannot mutate it. An ordinary struct of owned collections
 can provide several related inputs without hiding a borrowed capture.
 
 `par.reduce[C: Send, T: Plain](range, context, init, fold, combine)` takes
-`shared fn(C, T, usize) T` and `shared fn(T, T) T`. Each block folds left to right
+`shared fn(C, T, i64) T` and `shared fn(T, T) T`. Each block folds left to right
 from init; adjacent block results are combined in a fixed balanced tree, with an
 odd last node promoted unchanged. Init must be an identity of combine. The tree
 and block partition depend only on the range, not worker count, preserving the

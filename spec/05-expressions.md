@@ -281,8 +281,8 @@ struct Span { start: ?Pos; name: ?str; }
 struct Pos { line: u32; col: u32; }
 
 fn start_line(s: Span) ?u32 { return s.start?.line; }
-fn name_len(s: Span) usize { return s.name?.len() ?? 0; }
-fn label(names: ?List[str], i: usize) str { return names?[i] ?? "none"; }
+fn name_len(s: Span) i64 { return s.name?.len() ?? 0; }
+fn label(names: ?List[str], i: i64) str { return names?[i] ?? "none"; }
 ```
 
 `a?.b`, `a?.0`, `a?.m(args)` and `a?[i]` apply to an optional `a`, of any
@@ -428,12 +428,12 @@ the element at index `i`, a place
 mutable slice or view. Indexing a value of any other type, a declared type
 included, is `invalid-operand-type`; such a type gives access to its
 elements through its own methods, passing an element down to a block where
-it must not be copied (5.15). `i` must be `usize` (`index-not-usize`). An
-out-of-range index traps, even when it is a constant and the array's length
+it must not be copied (5.15). `i` must be `i64` (`index-not-i64`). An
+out-of-range index (negative or `>= len`) traps, even when it is a constant and the array's length
 is known: this is not a compile-time error. Indexing a `List[T]` traps the
 same way, with `index-out-of-bounds` reported at the indexing expression.
 
-Arrays and slices have the built-in methods `a.len() usize`, the number of
+Arrays and slices have the built-in methods `a.len() i64`, the number of
 elements, and, when the element type `T` has `==` (5.4),
 `a.contains(x: T) bool`, whether some element equals `x`:
 `[3]u8{ b' ', b'\t', b'\n' }.contains(ch)`. They are the methods of `Len`
@@ -441,7 +441,7 @@ and `Contains[T]` (8.5).
 
 Slices and `List`s whose element type `T` is plain (3.1) have the built-in
 method `s.to_array[N]()`, which behaves as if declared
-`fn to_array[N: usize](self) ?[N]T`: it gives a copy of the elements as an
+`fn to_array[N: i64](self) ?[N]T`: it gives a copy of the elements as an
 array when `s.len() == N`, and `null` otherwise. `N` is written; an array is
 sliced first (`a[..].to_array[4]()`), and a `str` through `s.as_bytes()`. A
 non-constant `N` is `non-constant-argument`, and a `T` that is not plain is
@@ -449,7 +449,7 @@ non-constant `N` is `non-constant-argument`, and a `T` that is not plain is
 fixed-size field out of a byte buffer, with the conversions of 3.2:
 
 ```c
-fn read_u32(buf: []u8, at: usize) u32 {
+fn read_u32(buf: []u8, at: i64) u32 {
     return u32.from_le_bytes(buf[at..at + 4].to_array[4]()!);
 }
 ```
@@ -458,7 +458,7 @@ A vector is indexed by lane, `v[i]` (see [3.3](03-types.md#vectors-vect-n)).
 
 An N-dimensional view (see [3.6](03-types.md#n-dimensional-views)) takes one
 index per dimension: `v[i, j]` is the element in row `i` and column `j` of a
-rank-2 view. Each index is `usize` and traps if it is not below its extent
+rank-2 view. Each index is `i64` and traps if it is negative or not below its extent
 (`index-out-of-bounds`). The element is a mutable place when the view is
 mutable; an element of a view expression, which is read-only (3.6), is
 mutable only where `mut` is written on it: `f(mut s.reshape(2, 3)[i, j])`. With a range in every position, `v[r0, r1]` is a view of the same
@@ -478,11 +478,11 @@ any other type with more than one.
 `a[i..=j]` one that includes `j`;
 `a[i..]` and `a[..j]` omit a bound, and `a[..]` is the whole sequence. An
 inclusive slice needs its upper bound: `a[i..=]` is an error.
-Slicing traps if `i > j` or `j > len` (`index-out-of-bounds`). `a[i..=j]`
+Slicing traps if `i < 0`, `i > j`, or `j > len` (`index-out-of-bounds`). `a[i..=j]`
 is `a[i..j + 1]`, where `j + 1` is computed exactly, so it never overflows:
-with `j` the largest `usize`, `a[0..=j]` traps with `index-out-of-bounds`,
-never `integer-overflow`. So `a[i..=j]` is empty when `j + 1 == i`, as
-`a[1..=0]`, and traps when `i > j + 1`, as `a[2..=0]`, or when `j >= len`. Slicing applies to arrays, slices, `List`s,
+with `j` the largest `i64`, `a[0..=j]` traps with `index-out-of-bounds`,
+never `integer-overflow`. So `a[i..=j]` is empty when `i >= 0` and `j + 1 == i`, as
+`a[1..=0]`, and traps when `i < 0`, `i > j + 1`, as `a[2..=0]`, or when `j >= len`. Slicing applies to arrays, slices, `List`s,
 `StringBuilder`s (as bytes) and `str`; slicing a value of any other type,
 a declared type included, is `invalid-operand-type`. A slice is a parameter-only type
 ([3.6](03-types.md#36-parameter-only-types)), so a slice expression is
@@ -669,8 +669,8 @@ A constant expression is one of:
 - an operator, `as` conversion, or `if` expression applied to constant
   expressions (for `if`, its condition and both branches);
 - `sizeof(T)` and `alignof(T)`, the size and alignment of `T` in bytes, of
-  type `usize`, and `a.len()` where `a` is a name of fixed array type, of type
-  `usize`: only the type of `a` is used, so `a` may be any binding;
+  type `i64`, and `a.len()` where `a` is a name of fixed array type, of type
+  `i64`: only the type of `a` is used, so `a` may be any binding;
 - an array, struct, tuple, or C-style enum literal whose elements are
   constant expressions;
 - a vector, matrix or complex literal, or a broadcast `T(s)`, whose elements
@@ -733,7 +733,7 @@ index is past the end is an error (`constant-index-out-of-bounds`).
 Elsewhere in a function body, the same index traps at run time (5.7).
 
 A type whose size exceeds the target's maximum object size is an error, so
-`sizeof(T)` always fits in `usize`. The limit is implementation-defined.
+`sizeof(T)` always fits in `i64`. The limit is implementation-defined.
 The error is reported once for each such type, where it is written, or at
 the declaration of a struct, enum or union that exceeds the limit although
 the types of its fields do not; never again at a type that contains one
@@ -1036,8 +1036,8 @@ that bound; two integer bounds of different types are
 `operand-type-mismatch`. When one bound is typed, the other, an untyped
 constant, takes its type. When both bounds are untyped constants, `T` is
 the expected type's, and otherwise `i64`, at once (2.7), whatever the
-range is used for later: `for (i in 0..4)` gives an `i64` `i`, and
-`for (i in 0..4 as usize) { out[i] = 0; }` a `usize` one. If `b` is less than `a`
+range is used for later: `for (i in 0..4) { out[i] = 0; }` gives an `i64` `i`
+that indexes directly, and `for (i in 0..4 as u32)` a `u32` one. If `b` is less than `a`
 (or, for `a..b`, equal to it), the
 range is empty. A range has the predeclared plain type `Range[T]`, with
 the method `next`: `r.next()` on a mutable range returns its first
@@ -1050,10 +1050,10 @@ also has these methods, the first two those of `Len` and `Contains[T]`
 
 | Method | Result |
 |---|---|
-| `r.len() usize` | the number of values; traps if it does not fit in `usize` |
+| `r.len() i64` | the number of values; traps if it does not fit in `i64` |
 | `r.contains(x: T) bool` | whether `x` is one of the values |
 | `r.rev() Range[T]` | the same values in the opposite order |
-| `r.step(k: usize) Range[T]` | every `k`-th value, starting with the first; traps if `k` is 0, with panic kind `invalid-argument` |
+| `r.step(k: i64) Range[T]` | every `k`-th value, starting with the first; traps if `k <= 0`, with panic kind `invalid-argument` |
 | `r.start() T`, `r.end() T` | the bounds `a` and `b` the range was written with |
 | `r.is_inclusive() bool` | whether it was written `a..=b` |
 
@@ -1068,7 +1068,7 @@ and `0..n - 1` is `0..(n - 1)`.
 Slicing (5.7) and range patterns (6.6) use the same syntax, but are not range
 values: a slice bound may be omitted, as in `a[i..]`, and a slice is always
 contiguous. Slicing is syntactic: the `..` or `..=` must appear directly
-inside the brackets, and `a[i..=j]` includes element `j`. A `Range[usize]`
+inside the brackets, and `a[i..=j]` includes element `j`. A `Range[i64]`
 value cannot be used as an index.
 
 ## 5.14 Move expressions
@@ -1220,7 +1220,7 @@ that differs from the block type's, in either direction (`do (x)` for a
 a `do(move i64)`), is `block-parameter-mode`, reported at that parameter.
 As for an argument (4.2), a read parameter whose type grants mutable
 access, such as `[]mut T`, `[rank 2]mut T` or `mut dyn I`, is written `mut`:
-`do (mut room, mut n)` for a `do([]mut u8, mut usize)`, and `do (room, mut n)`
+`do (mut room, mut n)` for a `do([]mut u8, mut i64)`, and `do (room, mut n)`
 there is `block-parameter-mode`.
 The type is taken from the block type and is never written: a block
 parameter written with a type, as in `do (x: i64)` or `do (v: mut u64)`,

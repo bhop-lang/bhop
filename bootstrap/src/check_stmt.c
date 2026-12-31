@@ -927,7 +927,7 @@ TypeId check_range_iter(Checker *k, NodeId e, int depth, TypeId expected_element
             return TY_ERROR;
         }
         if (step)
-            check_expect(k, ast_list(k->ast, n->b)[0], TY_USIZE);
+            check_expect(k, ast_list(k->ast, n->b)[0], TY_I64);
         if (t != TY_ERROR)
             set_type(k, e, type_range(c, t));
         return t;
@@ -1255,7 +1255,7 @@ static void for_take(Checker *k, NodeId s, TypeId coll)
         }
         const Type *ty = type_get(c, coll);
         TypeId args[2] = { type_elem(c, coll),
-                           (ty->flags & TYF_PLEN) ? (TypeId)ty->n : type_constarg(c, TY_USIZE, ty->n) };
+                           (ty->flags & TYF_PLEN) ? (TypeId)ty->n : type_constarg(c, TY_I64, ty->n) };
         tt = instantiate_type(c, p->array_loop_decl, args);
     }
     TypeId lsig, nsig;
@@ -1465,7 +1465,7 @@ static void check_for(Checker *k, NodeId s)
     for (uint32_t i = 0; i < nv; i++) {
         const Node *v = ast_node(k->ast, vars[i]);
         bool is_index = nv == 2 && i == 0;
-        TypeId vt = err ? TY_ERROR : is_index ? TY_USIZE : elem;
+        TypeId vt = err ? TY_ERROR : is_index ? TY_I64 : elem;
         if (v->kind == N_FOR_TUPLE) {
             if (is_index)
                 kerr(k, vars[i], "type-mismatch", "the count of a `for` loop is one name");
@@ -1864,7 +1864,7 @@ static void check_parallel(Checker *k, NodeId s)
         k->in_mut_arg = true;
         TypeId tt = find_type(k, check_expr(k, target, TY_NONE));
         k->in_mut_arg = saved_mut;
-        check_expect(k, size_expr, TY_USIZE);
+        check_expect(k, size_expr, TY_I64);
 
         if (tt == TY_ERROR) {
             set_type(k, b, TY_ERROR);
@@ -1921,7 +1921,7 @@ static void check_parallel(Checker *k, NodeId s)
     k->in_parallel = true;
 
     scope_open(k);
-    uint32_t idx_l = add_local(k, n->c, TY_USIZE, s, LK_VALUE, false);
+    uint32_t idx_l = add_local(k, n->c, TY_I64, s, LK_VALUE, false);
     if (n->c)
         declare(k, n->c, idx_l, s);
     for (uint32_t i = 0; i < nb; i++) {
@@ -2032,12 +2032,13 @@ void assume_condition(Checker *k, NodeId id, bool truth, uint32_t depth)
         bool ok_str = is_byte_len && type_underlying(c, loc.type) == TY_STR;
         if (!ok_slice && !ok_str)
             return;
-        IntegerInterval declared = ii_domain(c, TY_USIZE);
+        IntegerInterval declared = ii_domain(c, TY_I64);
+        declared.lo = 0;
         if (ok_slice && type_get(c, loc.type)->n > 0)
             declared.lo = (__int128)type_get(c, loc.type)->n;
         if (ok_str && type_refinement(c, loc.type).base == TY_STR) {
             declared = type_refinement(c, loc.type);
-            declared.base = TY_USIZE;
+            declared.base = TY_I64;
         }
         IntegerInterval prev = known_length(k, li, declared);
         IntegerInterval b = prev;

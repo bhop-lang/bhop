@@ -13,7 +13,7 @@ def generate(n):
     out = ["fn dup[T: Clone](x: T) T { return x.clone(); }", ""]
     for k in range(n):
         out.append(f"struct Tree{k}[T]: Clone, Format {{ v: T; kids: List[Tree{k}[T]]; }}")
-        out.append(f"fn use{k}(t: Tree{k}[u32]) usize {{")
+        out.append(f"fn use{k}(t: Tree{k}[u32]) i64 {{")
         out.append("    let c = dup(t);")
         out.append("    return c.kids.len();")
         out.append("}")

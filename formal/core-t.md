@@ -105,7 +105,7 @@ expression.
 "A declared binding type, a parameter type, the function's return type,
 a field type, the target of an assignment, and the other operand of a
 binary operator give an expression an expected type" (8.2 rule 1). A
-condition expects `bool`, an index or a slice bound `usize`. "An
+condition expects `bool`, an index or a slice bound `i64`. "An
 argument's expected type is its parameter's type, with the call's type
 arguments put in" (8.2 rule 1). A binding without a written type gives
 `⊥`.

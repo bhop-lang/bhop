@@ -1379,7 +1379,8 @@ static bool coerce_base(Checker *k, NodeId e, TypeId got, TypeId want)
              && w->n > g->n && unify(k, g->a, w->a) && e) {
         NodeId ue = ast_unparen(k->ast, e);
         if (k->t->res[ue].kind == RES_LOCAL) {
-            IntegerInterval decl_iv = ii_domain(c, TY_USIZE);
+            IntegerInterval decl_iv = ii_domain(c, TY_I64);
+            decl_iv.lo = 0;
             if (g->n > 0) decl_iv.lo = (__int128)g->n;
             IntegerInterval kl = known_length(k, k->t->res[ue].id, decl_iv);
             if (kl.lo >= (__int128)w->n)
@@ -1397,12 +1398,13 @@ static bool coerce_base(Checker *k, NodeId e, TypeId got, TypeId want)
         if (k->t->res[ue].kind == RES_LOCAL) {
             uint32_t li = k->t->res[ue].id;
             if (want_iv.base == TY_STR && type_refinement_base(c, got) == TY_STR) {
-                IntegerInterval decl_iv = ii_domain(c, TY_USIZE);
+                IntegerInterval decl_iv = ii_domain(c, TY_I64);
+                decl_iv.lo = 0;
                 if (type_refinement(c, got).base == TY_STR) {
                     decl_iv = type_refinement(c, got);
-                    decl_iv.base = TY_USIZE;
+                    decl_iv.base = TY_I64;
                 }
-                want_iv.base = TY_USIZE;
+                want_iv.base = TY_I64;
                 IntegerInterval kl = known_length(k, li, decl_iv);
                 if (ii_includes(want_iv, kl))
                     ok = true;
@@ -4199,21 +4201,21 @@ static TypeId check_tuple_index(Checker *k, NodeId e)
     return t;
 }
 
-/* An index or a slice bound: usize (5.7). */
+/* An index or a slice bound: i64 (5.7). */
 void check_index_expr(Checker *k, NodeId i)
 {
-    TypeId t = find_type(k, check_expr(k, i, TY_USIZE));
+    TypeId t = find_type(k, check_expr(k, i, TY_I64));
     if (t == TY_ERROR || t == TY_NEVER)
         return;
-    if (type_is_transparent_refinement(k->c, t) && type_refinement_base(k->c, t) == TY_USIZE) {
-        record_coerce(k, i, t, TY_USIZE);
+    if (type_is_transparent_refinement(k->c, t) && type_refinement_base(k->c, t) == TY_I64) {
+        record_coerce(k, i, t, TY_I64);
         return;
     }
-    if (!unify(k, t, TY_USIZE)) {
+    if (!unify(k, t, TY_I64)) {
         if (var_class(k, t) == VC_FLOAT)
-            kerr(k, i, "float-constant-to-integer", "an index must be `usize`");
+            kerr(k, i, "float-constant-to-integer", "an index must be `i64`");
         else
-            kerr(k, i, "index-not-usize", "an index must be `usize`, found `%s`", tname(k, t));
+            kerr(k, i, "index-not-i64", "an index must be `i64`, found `%s`", tname(k, t));
     }
 }
 
@@ -5771,7 +5773,7 @@ static TypeId check_method_on(Checker *k, NodeId e, NodeId callee, TypeId raw, T
                     if (st != TY_ERROR && !coerce_to(k, inner, st, type_slice(c, lane, true)))
                         report_mismatch(k, inner, st, type_slice(c, lane, true), "type-mismatch");
                 }
-                check_expect(k, args[1], TY_USIZE);
+                check_expect(k, args[1], TY_I64);
                 k->t->res[callee] = (Res){ RES_BUILTIN_METHOD, BM_VEC_STORE, 0 };
                 return set_type(k, e, TY_VOID);
             }

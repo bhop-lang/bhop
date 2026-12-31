@@ -688,7 +688,7 @@ static void check_import_cycles(Compiler *c)
 /* The predeclared types that are ordinary declarations (8.5). */
 static const char prelude_text[] =
     "pub enum Ordering { Less; Equal; Greater; }\n"
-    "pub struct Utf8Error: Eq, Format { pub valid_up_to: usize; }\n"
+    "pub struct Utf8Error: Eq, Format { pub valid_up_to: i64; }\n"
     "pub pure fn Utf8Error.eq(self, o: Utf8Error) bool { return self.valid_up_to == o.valid_up_to; }\n"
     "pub fn Utf8Error.format(self, f: mut Formatter) {\n"
     "    f.write(\"Utf8Error{ valid_up_to = \");\n"
@@ -698,7 +698,7 @@ static const char prelude_text[] =
     "pub struct AllocError: Eq, Format {}\n"
     "pub pure fn AllocError.eq(self, o: AllocError) bool { return true; }\n"
     "pub fn AllocError.format(self, f: mut Formatter) { f.write(\"AllocError{}\"); }\n"
-    "pub enum ParseError: Eq, Format { Empty; Invalid { at: usize; } Overflow; }\n"
+    "pub enum ParseError: Eq, Format { Empty; Invalid { at: i64; } Overflow; }\n"
     "pub pure fn ParseError.eq(self, o: ParseError) bool {\n"
     "    match (self) {\n"
     "        Empty => return o is .Empty,\n"
@@ -2487,8 +2487,8 @@ static TypeId generic_vector(Compiler *c, const ResolveEnv *env, const Ast *ast,
     }
     if (computed)
         return type_vector_plen(c, elem, computed);
-    if (decl_get(c, env->generic)->tparams[ti].const_type != TY_USIZE) {
-        not_implemented(c, ast, count, "a vector lane count of a constant parameter that is not `usize`");
+    if (decl_get(c, env->generic)->tparams[ti].const_type != TY_I64) {
+        not_implemented(c, ast, count, "a vector lane count of a constant parameter that is not `i64`");
         return TY_ERROR;
     }
     TypeId len = env->subst ? env->subst[ti] : type_param(c, env->generic, ti);
@@ -2513,8 +2513,8 @@ static TypeId generic_matrix(Compiler *c, const ResolveEnv *env, const Ast *ast,
     for (uint32_t i = 0; i < 2; i++) {
         uint32_t ti;
         if (const_tparam_named(c, env, ast, dims[i], &ti)) {
-            if (decl_get(c, env->generic)->tparams[ti].const_type != TY_USIZE) {
-                not_implemented(c, ast, dims[i], "a matrix size of a constant parameter that is not `usize`");
+            if (decl_get(c, env->generic)->tparams[ti].const_type != TY_I64) {
+                not_implemented(c, ast, dims[i], "a matrix size of a constant parameter that is not `i64`");
                 return TY_ERROR;
             }
             size[i] = env->subst ? env->subst[ti] : type_param(c, env->generic, ti);
@@ -2530,7 +2530,7 @@ static TypeId generic_matrix(Compiler *c, const ResolveEnv *env, const Ast *ast,
             continue;
         if (!const_arg(c, env, dims[i], "invalid-builtin-type-argument", &n))
             return TY_ERROR;
-        size[i] = type_constarg(c, TY_USIZE, n);
+        size[i] = type_constarg(c, TY_I64, n);
     }
     if (size[0] == TY_ERROR || size[1] == TY_ERROR)
         return TY_ERROR;
@@ -3841,7 +3841,8 @@ static TypeId resolve_refinement_decl(Compiler *c, DeclId d, TypeId t, NodeId pr
         return TY_ERROR;
     if (!is_distinct && type_kind(c, t) == TY_SLICE) {
         IntegerInterval bounds;
-        IntegerInterval dom = ii_domain(c, TY_USIZE);
+        IntegerInterval dom = ii_domain(c, TY_I64);
+        dom.lo = 0;
         if (!predicate_bounds(c, ast, pred, dom, 0, 1, &bounds) || bounds.lo > bounds.hi || bounds.lo < 0) {
             diag_at(c, ast, pred, "invalid-refinement", "invalid slice length refinement predicate");
             return TY_ERROR;
@@ -3892,7 +3893,9 @@ static TypeId resolve_refinement_decl(Compiler *c, DeclId d, TypeId t, NodeId pr
     }
     if (u == TY_STR) {
         IntegerInterval bounds;
-        if (!predicate_bounds(c, ast, pred, ii_domain(c, TY_USIZE), 0, 2, &bounds) || bounds.lo > bounds.hi) {
+        IntegerInterval str_dom = ii_domain(c, TY_I64);
+        str_dom.lo = 0;
+        if (!predicate_bounds(c, ast, pred, str_dom, 0, 2, &bounds) || bounds.lo > bounds.hi) {
             diag_at(c, ast, pred, "invalid-refinement", "invalid `str` refinement predicate");
             return TY_ERROR;
         }
@@ -4001,7 +4004,7 @@ static TypeId resolve_alias(Compiler *c, DeclId d)
             t = resolve_refinement_decl(c, d, t, pred, false);
         } else if (type_kind(c, t) == TY_SLICE) {
             DeclId td = alias_target_decl(c, dp->file, ast_node(ast, dp->node)->b);
-            if (td && decl_get(c, td)->kind == DK_ALIAS && decl_get(c, td)->refinement.base == TY_USIZE) {
+            if (td && decl_get(c, td)->kind == DK_ALIAS && decl_get(c, td)->refinement.base == TY_I64) {
                 dp = decl_get(c, d);
                 dp->refinement = decl_get(c, td)->refinement;
                 dp->is_refinement = true;
@@ -4307,7 +4310,8 @@ static void resolve_fn(Compiler *c, DeclId d)
         IntegerInterval *pbounds = np ? arena_alloc(&c->arena, np * sizeof *pbounds) : NULL;
         uint32_t *proot = np ? arena_alloc(&c->arena, np * sizeof *proot) : NULL;
         for (uint32_t i = 0; i < np; i++) {
-            pbounds[i] = ii_domain(c, TY_USIZE);
+            pbounds[i] = ii_domain(c, TY_I64);
+            pbounds[i].lo = 0;
             proot[i] = i;
             if (type_kind(c, params[i].type) == TY_SLICE && type_get(c, params[i].type)->n > 0)
                 pbounds[i].lo = (__int128)type_get(c, params[i].type)->n;
@@ -4331,7 +4335,9 @@ static void resolve_fn(Compiler *c, DeclId d)
                     continue;
                 }
                 IntegerInterval b;
-                if (predicate_bounds(c, ast, cid, ii_domain(c, TY_USIZE), 0, 1, &b)) {
+                IntegerInterval sdom = ii_domain(c, TY_I64);
+                sdom.lo = 0;
+                if (predicate_bounds(c, ast, cid, sdom, 0, 1, &b)) {
                     cur = ii_intersect(cur, b);
                     continue;
                 }
@@ -4876,7 +4882,7 @@ static void finish_record_rules(Compiler *c)
                 break;
             }
             if (r->len_kind == 1) {
-                if (r->rhs == UINT32_MAX || base_fty != TY_USIZE) { valid = false; break; }
+                if (r->rhs == UINT32_MAX || base_fty != TY_I64) { valid = false; break; }
                 TypeId st_ty = decl_field(c, owner_id, r->rhs)->type;
                 if (type_kind(c, st_ty) != TY_ARRAY || (type_get(c, st_ty)->flags & TYF_PLEN)) {
                     valid = false; break;
@@ -4884,7 +4890,7 @@ static void finish_record_rules(Compiler *c)
                 r->constant = (__int128)type_get(c, st_ty)->n;
                 r->rhs = UINT32_MAX;
             } else if (r->len_kind == 2) {
-                if (r->rhs == UINT32_MAX || base_fty != TY_USIZE) { valid = false; break; }
+                if (r->rhs == UINT32_MAX || base_fty != TY_I64) { valid = false; break; }
                 TypeId rty = decl_field(c, owner_id, r->rhs)->type;
                 if (type_underlying(c, rty) != TY_STR) { valid = false; break; }
                 r->constant = 0;

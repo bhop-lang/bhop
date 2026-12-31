@@ -546,7 +546,7 @@ TypeId simd_vec_ctor(Checker *k, NodeId e, Builtin b, TypeId t)
         TypeId sl_t = type_slice(c, lane, false);
         if (check_expect(k, args[0], sl_t) == TY_ERROR)
             return bad(k, e);
-        if (check_expect(k, args[1], TY_USIZE) == TY_ERROR)
+        if (check_expect(k, args[1], TY_I64) == TY_ERROR)
             return bad(k, e);
         return set_type(k, e, t);
     } else if (b == BI_VEC_ZIP_LO || b == BI_VEC_ZIP_HI || b == BI_VEC_MIN || b == BI_VEC_MAX) {
@@ -563,7 +563,7 @@ TypeId simd_vec_ctor(Checker *k, NodeId e, Builtin b, TypeId t)
         TypeId sl_t = type_slice(c, lane, true);
         if (check_expect(k, ast_node(k->ast, args[0])->a, sl_t) == TY_ERROR)
             return bad(k, e);
-        if (check_expect(k, args[1], TY_USIZE) == TY_ERROR)
+        if (check_expect(k, args[1], TY_I64) == TY_ERROR)
             return bad(k, e);
         if (check_expect(k, args[2], t) == TY_ERROR)
             return bad(k, e);

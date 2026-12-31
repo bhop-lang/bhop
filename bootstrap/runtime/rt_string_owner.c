@@ -62,6 +62,8 @@ BHOP_RT_WEAK void bhop_str_retain_buf(bhop_strbuf *b)
 
 BHOP_RT_WEAK uint64_t bhop_scalar_offset(bhop_str s, uint64_t i, const char *file, uint32_t line, uint32_t col)
 {
+    if ((int64_t)i < 0)
+        bhop_panic("index-out-of-bounds", "negative scalar offset", file, line, col);
     size_t off = 0;
     while (i && off < s.len) {
         utf8_next((const char *)s.ptr, s.len, &off);

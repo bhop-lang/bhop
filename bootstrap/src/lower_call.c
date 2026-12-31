@@ -96,7 +96,7 @@ static KirOperand lower_arg(Lower *L, NodeId a, const Param *p)
 /* Element i (an expression) of buffer operand b, of type et. */
 static KirPlace buf_elem(Lower *L, KirOperand b, NodeId i, TypeId et)
 {
-    LocalId il = temp(L, TY_USIZE, i);
+    LocalId il = temp(L, TY_I64, i);
     assign(L, kir_place_local(L->b, il), rv_use(L, value(L, i)), span(L, i));
     return kir_place_project(L->c, L->b, b.place, (KirProj){ .kind = KP_INDEX, .a = il }, et);
 }
@@ -208,7 +208,7 @@ static KirOperand lower_std_builtin(Lower *L, NodeId e, Builtin bi, const uint32
             LocalId src = temp(L, art, args[2]);
             assign(L, kir_place_local(L->b, src), rv_use(L, own(L, args[2], value(L, args[2]))), s);
             uint64_t len = type_get(c, type_underlying(c, art))->n;
-            LocalId il = temp(L, TY_USIZE, e);
+            LocalId il = temp(L, TY_I64, e);
             assign(L, kir_place_local(L->b, il), rv_use(L, usize_const(L, 0)), s);
             BlockId head = lower_new_block(L), body = lower_new_block(L), done = lower_new_block(L);
             go(L, head, s);
@@ -218,9 +218,9 @@ static KirOperand lower_std_builtin(Lower *L, NodeId e, Builtin bi, const uint32
             lt.op = BOP_LT;
             branch(L, to_temp(L, lt, e), body, done, s);
             L->bb = body;
-            LocalId jl = temp(L, TY_USIZE, e);
+            LocalId jl = temp(L, TY_I64, e);
             KirOperand sum[2] = { at, kir_copy(kir_place_local(L->b, il)) };
-            KirRvalue add = rv_ops(L, KR_BINARY, TY_USIZE, sum, 2);
+            KirRvalue add = rv_ops(L, KR_BINARY, TY_I64, sum, 2);
             add.op = BOP_ADD_WRAP;
             assign(L, kir_place_local(L->b, jl), add, s);
             KirPlace to = kir_place_project(c, L->b, b.place, (KirProj){ .kind = KP_INDEX, .a = jl }, et);
@@ -228,7 +228,7 @@ static KirOperand lower_std_builtin(Lower *L, NodeId e, Builtin bi, const uint32
                                               (KirProj){ .kind = KP_INDEX, .a = il }, et);
             assign(L, to, rv_use(L, kir_copy(from)), s);
             KirOperand inc[2] = { kir_copy(kir_place_local(L->b, il)), usize_const(L, 1) };
-            KirRvalue next = rv_ops(L, KR_BINARY, TY_USIZE, inc, 2);
+            KirRvalue next = rv_ops(L, KR_BINARY, TY_I64, inc, 2);
             next.op = BOP_ADD_WRAP;
             assign(L, kir_place_local(L->b, il), next, s);
             go(L, head, s);
@@ -255,8 +255,8 @@ static KirOperand lower_std_builtin(Lower *L, NodeId e, Builtin bi, const uint32
                 break;
             }
             KirPlace xp = place_of_operand(L, xs, args[2]);
-            KirOperand n = to_temp(L, rv_ops(L, KR_LEN, TY_USIZE, &xs, 1), e);
-            LocalId il = temp(L, TY_USIZE, e);
+            KirOperand n = to_temp(L, rv_ops(L, KR_LEN, TY_I64, &xs, 1), e);
+            LocalId il = temp(L, TY_I64, e);
             KirPlace ip = kir_place_local(L->b, il);
             assign(L, ip, rv_use(L, usize_const(L, 0)), s);
             BlockId head = lower_new_block(L), body = lower_new_block(L), done = lower_new_block(L);
@@ -269,14 +269,14 @@ static KirOperand lower_std_builtin(Lower *L, NodeId e, Builtin bi, const uint32
             L->bb = body;
             KirOperand v = clone_elem(L, et, kir_place_project(c, L->b, xp, (KirProj){ .kind = KP_INDEX, .a = il }, et),
                                       args[2]);
-            LocalId jl = temp(L, TY_USIZE, e);
+            LocalId jl = temp(L, TY_I64, e);
             KirOperand sum[2] = { at, kir_copy(ip) };
-            KirRvalue add = rv_ops(L, KR_BINARY, TY_USIZE, sum, 2);
+            KirRvalue add = rv_ops(L, KR_BINARY, TY_I64, sum, 2);
             add.op = BOP_ADD_WRAP;
             assign(L, kir_place_local(L->b, jl), add, s);
             assign(L, kir_place_project(c, L->b, b.place, (KirProj){ .kind = KP_INDEX, .a = jl }, et), rv_use(L, v), s);
             KirOperand inc[2] = { kir_copy(ip), usize_const(L, 1) };
-            KirRvalue next = rv_ops(L, KR_BINARY, TY_USIZE, inc, 2);
+            KirRvalue next = rv_ops(L, KR_BINARY, TY_I64, inc, 2);
             next.op = BOP_ADD;          /* below the length: never overflows */
             assign(L, ip, next, s);
             go(L, head, s);
@@ -402,7 +402,7 @@ KirOperand param_seq_call(Lower *L, TypeId t, const char *name, const KirOperand
     IfaceMethod im = { 0 };
     if (!param_seq_method(c, t, name, na, &im) || !c->generic_trial) {
         not_implemented(c, L->ast, at, "a call through a type parameter's constraint here");
-        return kir_const(c, L->b, TY_USIZE, (ConstValue){ 0 });
+        return kir_const(c, L->b, TY_I64, (ConstValue){ 0 });
     }
     TypeId rt = type_fn_ret(c, im.type);
     KirOperand *ops = arena_alloc(KIR_AR(c), (na + 1) * sizeof *ops);
@@ -464,13 +464,13 @@ static void list_index_check(Lower *L, DeclId d, KirOperand recv, KirOperand i, 
     if (!ins && strcmp(name, "remove") != 0 && strcmp(name, "swap_remove") != 0)
         return;
     if (recv.kind != KO_COPY || type_kind(c, recv.type) != TY_BORROW
-        || type_underlying(c, i.type) != TY_USIZE)
+        || type_underlying(c, i.type) != TY_I64)
         return;
     TypeId lt = type_elem(c, recv.type);
     KirPlace lp = kir_place_project(c, L->b, recv.place, (KirProj){ .kind = KP_DEREF }, lt);
-    KirOperand len = kir_copy(kir_place_project(c, L->b, lp, (KirProj){ .kind = KP_FIELD, .a = 1 }, TY_USIZE));
+    KirOperand len = kir_copy(kir_place_project(c, L->b, lp, (KirProj){ .kind = KP_FIELD, .a = 1 }, TY_I64));
     if (ins)
-        len = arith(L, BOP_ADD, TY_USIZE, len, usize_const(L, 1), at);
+        len = arith(L, BOP_ADD, TY_I64, len, usize_const(L, 1), at);
     KirOperand ops[2] = { i, len };
     KirStmt st = { .kind = KS_CHECK_BOUNDS, .span = span(L, at) };
     st.first_op = kir_operands(c, L->b, ops, 2);
@@ -1325,7 +1325,7 @@ KirOperand lower_call(Lower *L, NodeId e)
             KirPlace sp = kir_place_local(L->b, staged);
             assign(L, sp, rv_use(L, src), s);
             TypeId ot = type_elem(c, src.type), et = type_elem(c, ot);
-            LocalId acc = temp(L, rt, e), il = temp(L, TY_USIZE, e);
+            LocalId acc = temp(L, rt, e), il = temp(L, TY_I64, e);
             KirPlace ip = kir_place_local(L->b, il);
             assign(L, ip, rv_use(L, usize_const(L, 0)), s);
             BlockId head = lower_new_block(L), body = lower_new_block(L), done = lower_new_block(L);
@@ -1343,7 +1343,7 @@ KirOperand lower_call(Lower *L, NodeId e)
             assign(L, dst, rv_use(L, kir_copy(vp)), s);
             assign(L, op, rv_ops(L, KR_OPT_NULL, ot, NULL, 0), s);
             KirOperand iops[2] = { kir_copy(ip), usize_const(L, 1) };
-            KirRvalue inc = rv_ops(L, KR_BINARY, TY_USIZE, iops, 2);
+            KirRvalue inc = rv_ops(L, KR_BINARY, TY_I64, iops, 2);
             inc.op = BOP_ADD;
             assign(L, ip, inc, s);
             go(L, head, s);
@@ -1588,13 +1588,13 @@ KirOperand lower_call(Lower *L, NodeId e)
                         KirOperand bself = lower_param_by_ref(c, bm, 0) ? lent_value(L, inner) : borrow_arg_(L, lent_value(L, inner), inner, true);
                         bval = method_call(L, br, &bself, 1, an);
                     }
-                    LocalId idx = temp(L, TY_USIZE, an);
+                    LocalId idx = temp(L, TY_I64, an);
                     assign(L, kir_place_local(L->b, idx), rv_use(L, usize_const(L, bi++)), span(L, an));
                     KirPlace slot = kir_place_project(c, L->b, kir_place_local(L->b, buf_arr), (KirProj){ .kind = KP_INDEX, .a = idx }, bind_ty);
                     assign(L, slot, rv_use(L, bval), span(L, an));
                 } else {
                     KirOperand sval = stable(L, value(L, inner), inner);
-                    LocalId off_l = temp(L, TY_USIZE, an);
+                    LocalId off_l = temp(L, TY_I64, an);
                     assign(L, kir_place_local(L->b, off_l), rv_use(L, usize_const(L, scalar_offs[si++])), span(L, an));
                     KirPlace bp = kir_place_project(c, L->b, kir_place_local(L->b, arg_arr), (KirProj){ .kind = KP_INDEX, .a = off_l }, TY_U8);
                     KirRvalue pref = { .kind = KR_REF, .flags = KRF_MUT, .type = type_borrow(c, TY_U8, true), .place = bp };
@@ -1644,13 +1644,13 @@ KirOperand lower_call(Lower *L, NodeId e)
             Param sp = { .type = type_slice(c, lane, false), .mode = PM_BORROW };
             KirOperand s = stable(L, lower_arg(L, args[0], &sp), args[0]);
             KirOperand at = stable(L, value(L, args[1]), args[1]);
-            KirOperand slen = to_temp(L, rv_ops(L, KR_LEN, TY_USIZE, &s, 1), e);
+            KirOperand slen = to_temp(L, rv_ops(L, KR_LEN, TY_I64, &s, 1), e);
             KirOperand b1[2] = { at, slen };
             KirStmt ck1 = { .kind = KS_CHECK_BOUNDS, .span = span(L, e) };
             ck1.first_op = kir_operands(c, L->b, b1, 2);
             ck1.nops = 2;
             kir_push(c, L->b, L->bb, ck1);
-            KirOperand rem = arith(L, BOP_SUB_WRAP, TY_USIZE, slen, at, e);
+            KirOperand rem = arith(L, BOP_SUB_WRAP, TY_I64, slen, at, e);
             KirOperand b2[2] = { usize_const(L, nlanes - 1), rem };
             KirStmt ck2 = { .kind = KS_CHECK_BOUNDS, .span = span(L, e) };
             ck2.first_op = kir_operands(c, L->b, b2, 2);
@@ -1692,13 +1692,13 @@ KirOperand lower_call(Lower *L, NodeId e)
             Param sp = { .type = type_slice(c, lane, true), .mode = PM_BORROW };
             KirOperand s = stable(L, lower_arg(L, args[0], &sp), args[0]);
             KirOperand at = stable(L, value(L, args[1]), args[1]);
-            KirOperand slen = to_temp(L, rv_ops(L, KR_LEN, TY_USIZE, &s, 1), e);
+            KirOperand slen = to_temp(L, rv_ops(L, KR_LEN, TY_I64, &s, 1), e);
             KirOperand b1[2] = { at, slen };
             KirStmt ck1 = { .kind = KS_CHECK_BOUNDS, .span = span(L, e) };
             ck1.first_op = kir_operands(c, L->b, b1, 2);
             ck1.nops = 2;
             kir_push(c, L->b, L->bb, ck1);
-            KirOperand rem = arith(L, BOP_SUB_WRAP, TY_USIZE, slen, at, e);
+            KirOperand rem = arith(L, BOP_SUB_WRAP, TY_I64, slen, at, e);
             KirOperand b2[2] = { usize_const(L, nlanes - 1), rem };
             KirStmt ck2 = { .kind = KS_CHECK_BOUNDS, .span = span(L, e) };
             ck2.first_op = kir_operands(c, L->b, b2, 2);
@@ -2034,13 +2034,13 @@ KirOperand lower_call(Lower *L, NodeId e)
         Param sp = { .type = type_slice(c, lane, true), .mode = PM_BORROW };
         KirOperand s_op = stable(L, lower_arg(L, args[0], &sp), args[0]);
         KirOperand at = stable(L, value(L, args[1]), args[1]);
-        KirOperand slen = to_temp(L, rv_ops(L, KR_LEN, TY_USIZE, &s_op, 1), e);
+        KirOperand slen = to_temp(L, rv_ops(L, KR_LEN, TY_I64, &s_op, 1), e);
         KirOperand b1[2] = { at, slen };
         KirStmt ck1 = { .kind = KS_CHECK_BOUNDS, .span = span(L, e) };
         ck1.first_op = kir_operands(c, L->b, b1, 2);
         ck1.nops = 2;
         kir_push(c, L->b, L->bb, ck1);
-        KirOperand rem = arith(L, BOP_SUB_WRAP, TY_USIZE, slen, at, e);
+        KirOperand rem = arith(L, BOP_SUB_WRAP, TY_I64, slen, at, e);
         KirOperand b2[2] = { usize_const(L, nlanes - 1), rem };
         KirStmt ck2 = { .kind = KS_CHECK_BOUNDS, .span = span(L, e) };
         ck2.first_op = kir_operands(c, L->b, b2, 2);

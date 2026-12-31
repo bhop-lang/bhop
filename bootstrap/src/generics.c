@@ -917,7 +917,7 @@ static bool pred_method_(Compiler *c, TypeId iface, TypeId self, Sym name, Iface
         if (strcmp(nm, mut ? "at_mut" : "at") || type_list_len(c, iface) != 1)
             return false;
         ms[0] = mut ? PM_MUT : PM_BORROW;
-        ps[1] = TY_USIZE;
+        ps[1] = TY_I64;
         /* Index[T] is a pure interface and IndexMut[T] a hermetic one
          * (8.5, 14.1). */
         *out = (IfaceMethod){ type_fn(c, type_borrow(c, type_list(c, iface)[0], mut), ps, ms, 2), true,
@@ -931,10 +931,10 @@ static bool pred_method_(Compiler *c, TypeId iface, TypeId self, Sym name, Iface
         *out = (IfaceMethod){ type_fn(c, self, NULL, NULL, 0), false, PUR_NONE, 0, NULL, 0 };
         return true;
     case PI_LEN:
-        /* `pure fn len(self) usize` (8.5): a pure interface (14.1). */
+        /* `pure fn len(self) i64` (8.5): a pure interface (14.1). */
         if (strcmp(nm, "len"))
             return false;
-        *out = (IfaceMethod){ type_fn(c, TY_USIZE, ps, ms, 1), true, PUR_PURE, 0, NULL, 0 };
+        *out = (IfaceMethod){ type_fn(c, TY_I64, ps, ms, 1), true, PUR_PURE, 0, NULL, 0 };
         return true;
     case PI_CONTAINS:
         /* `pure fn contains(self, x: T) bool` (8.5): a pure interface. */
@@ -950,7 +950,7 @@ static bool pred_method_(Compiler *c, TypeId iface, TypeId self, Sym name, Iface
             return false;
         TypeId part = type_slice(c, type_list(c, iface)[0], pi == PI_SPLIT_AT_MUT);
         TypeId parts[2] = { part, part };
-        ps[1] = TY_USIZE;
+        ps[1] = TY_I64;
         *out = (IfaceMethod){ type_fn(c, type_tuple(c, parts, 2), ps, ms, 2), true, PUR_NONE, 0, NULL, 0 };
         return true;
     }
@@ -1426,7 +1426,7 @@ static void caps_param(Compiler *c, TypeId t, SeqCaps *out)
             out->elem = type_elem(c, type_fn_ret(c, im.type));
         if (!out->len && iface_method(c, tp->bounds[b], t, len, &im) && im.has_self && im.purity == PUR_PURE
             && type_kind(c, im.type) == TY_FN && type_fn_param_count(c, im.type) == 1
-            && type_fn_param_mode(c, im.type, 0) == PM_BORROW && type_fn_ret(c, im.type) == TY_USIZE)
+            && type_fn_param_mode(c, im.type, 0) == PM_BORROW && type_fn_ret(c, im.type) == TY_I64)
             out->len = true;
     }
     if (!out->elem)
@@ -1436,7 +1436,7 @@ static void caps_param(Compiler *c, TypeId t, SeqCaps *out)
         IfaceMethod im;
         if (iface_method(c, tp->bounds[b], t, at_mut, &im) && im.has_self && im.purity >= PUR_HERMETIC && type_kind(c, im.type) == TY_FN
             && type_fn_param_count(c, im.type) == 2 && type_fn_param_mode(c, im.type, 0) == PM_MUT
-            && type_fn_param(c, im.type, 1) == TY_USIZE && type_fn_ret(c, im.type) == type_borrow(c, out->elem, true))
+            && type_fn_param(c, im.type, 1) == TY_I64 && type_fn_ret(c, im.type) == type_borrow(c, out->elem, true))
             out->index_mut = true;
     }
 }

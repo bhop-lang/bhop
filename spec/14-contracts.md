@@ -139,7 +139,7 @@ required to terminate.
 ## 14.2 Assertions
 
 ```c
-fn mid(xs: []i64, lo: usize, hi: usize) i64 {
+fn mid(xs: []i64, lo: i64, hi: i64) i64 {
     let m = lo + (hi - lo) / 2;
     assert(m < xs.len());
     return xs[m];
