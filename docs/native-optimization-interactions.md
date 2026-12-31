@@ -95,6 +95,29 @@ never before a retained load or another possible trap. A predecessor slot
 alone is not evidence of an edge: folded branches keep their phi slots until
 SCCP repairs them. Neither snapshot survives cleanup or CFG restructuring.
 
+### Self-hosted SSA: loop facts and placement
+
+`SsaFacts` owns a lazy `SsaLoops` forest for the phi-aligned CFG. Value
+cleanup and pending edge folds preserve it. SCCP graph repair and successful
+jump threading invalidate it. Reverse dominator order lets each outer loop
+contract already-discovered inner loops; subtree intervals represent
+membership without a block set per header. Dominated exit tails are not
+members. Irreducible cycles can remain inside a natural loop, so element
+growth proofs still check acyclicity after accounting for bounded children.
+
+Induction reads the entry phi slot, not the first predecessor visited.
+`ssa_unit_step` recognizes an update, not termination: a narrow update must
+fit before and after the step, and trip bounds require evidence on every
+latch. A self-edge predicate says nothing about another latch.
+
+At a loop header, load PRE can move a read to the end of the unique outside
+predecessor only if its live successor is exactly the header. The address
+must be available there, the read must precede any retained fault or effect,
+and the header memory join must be transparent for its bytes on every path.
+This preserves first-iteration fault order, including zero-trip loops. The
+original SSA name moves with the read. Count this as `loop_loads_moved`,
+not `gvn_reused`. No body-only read is speculated onto the entry path.
+
 ### Self-hosted SSA: facts at a use
 
 `scalar_edge` decodes the condition that actually holds on a transfer. SCCP
