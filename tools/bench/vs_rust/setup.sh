@@ -52,8 +52,12 @@ cp /target/release/{axum,axum-pg,axum-pg-pool} bin/
 
 cd /repo
 make -j4 compiler
-python3 /bench/derive.py /bench/json.bhop /tmp
-python3 /bench/derive.py /bench/web.bhop /tmp
+# Derive each benchmark as a separate module outside the read-only mount.
+for model in json web; do
+    mkdir -p "/tmp/$model"
+    cp "/bench/$model.bhop" "/tmp/$model/"
+    build/bhopc derive "/tmp/$model/$model.bhop"
+done
 build/bhopc build --opt=3 /bench/brc.bhop -o /w/bin/brc
 build/bhopc build --opt=3 /tmp/json -o /w/bin/json
 build/bhopc build --opt=3 /tmp/web /bench/pg.c -l pq -o /w/bin/web

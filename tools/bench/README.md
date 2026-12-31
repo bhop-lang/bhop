@@ -291,7 +291,7 @@ The BunnyHopper program is the `json_codec/` module. Its checked-in explicit rec
 codecs are generated with:
 
 ```sh
-python3 tools/derive/derive.py tools/bench/json_codec/main.bhop
+build/bhopc derive tools/bench/json_codec/main.bhop
 ```
 
 The typed array wrapper delegates to `encoding.encode_seq` and `decode_list`, preserving

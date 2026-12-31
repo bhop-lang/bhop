@@ -35,8 +35,8 @@ Logs, per-round CSVs and raw JSON outputs go to `build/bench/vs_rust/`
   `str`, can share string slices and encodes to a new string; Rust reads bytes
   and reserves writer capacity before timing. Typed string IDs and colors are
   strings rather than Rust's specialized types. Round trips allow f32 rounding
-  and additional null-valued optional fields. `derive.py` applies missing move
-  markers only to generated benchmark code, not to the compiler or libraries.
+  and additional null-valued optional fields. Both JSON and web models use
+  `build/bhopc derive` directly, with no postprocessing of generated code.
 - **Web**: `pkg/http` vs unmodified Axum. Two application CPUs (0–1), two
   PostgreSQL 18 CPUs (2–3), two wrk CPUs (4–5). Five rotated rounds of fresh
   processes, one-second warmup, five seconds per test; pipelining depth 16
