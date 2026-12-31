@@ -1,11 +1,17 @@
 # Projected Core-O: proof boundary
 
-This is evidence for a **proposed** change to §7.10, not a change to the
-specification or either compiler. The experiment applies §7.3 overlap to
-lexical loans instead of reserving the entire local for every projection.
-It keeps lexical duration. `Place.root` names an owning slot, **not** the
-variable holding a reference. Comparing two unresolved source paths would
-be unsound.
+The self-hosted compiler implements §7.10's projected loans using §7.3
+overlap and lexical duration. The bootstrap checker has not been migrated.
+In the model `Place.root` names an owning slot, **not** the variable holding
+a reference. Comparing two unresolved source paths would be unsound.
+
+The self-hosted checker represents these relationships as edges to earlier
+bindings. A reborrow reserves a path through its parent while that parent's
+own reservation remains active. A returned scoped value conservatively
+reserves its borrowed receiver and scoped arguments. KIR copies overlapping
+a live read loan carry `keep_owner` so last-use elision cannot invalidate the
+reference. This is an implementation strategy, not a verified translation
+from the compiler to the model.
 
 ## What the Lean development establishes
 
@@ -56,7 +62,7 @@ result with a receiver-derived write and rules out the trap branch.
   outer loans still restrict owner writes. `sound` restores them on success.
   This is conservative: the continuation can name only the result fields.
 
-## What still gates compiler changes
+## Limits of the compiler evidence
 
 The original `coreO_e2e_sound` still covers the original syntax. The combined
 proof is for straight-line reads and `Box[int]` writes, not arbitrary incoming
@@ -79,7 +85,7 @@ python3 tools/formal/diff_oracle.py --suite projected --bhopc build/bhopc --no-s
 ```
 
 `make lean` includes `ProjectedExamples.lean`. `--suite core-o` still tests
-only the original whole-slot calculus; `all` does not include this proposal.
+only the original whole-slot calculus; `all` does not include `projected`.
 The fixed cases under `tools/formal/fixtures/projected/` use the conformance
 format but live outside the normative suite. Run them with `tests/run.py`
 for the source-only contract. `diff_oracle.py` also checks each inline
@@ -134,7 +140,8 @@ with `tests/conformance/07-memory/lexical-scoped-reassign.bhop`.
 
 Bootstrap permits writing through a parent during a read reborrow, both
 before and after the child's last read (`reborrow-live`, `reborrow-frozen`).
-Native permits reading the parent of an exclusive projected child
-(`reborrow-suspended`) and an exclusive borrow through `shared` (`shared-mut`).
-These are checker discrepancies, not evidence that a forbidden program was
-executed. The baseline is descriptive, not an allowlist.
+Before migration, native permitted reading the parent of an exclusive
+projected child (`reborrow-suspended`) and an exclusive borrow through
+`shared` (`shared-mut`). The self-hosted compiler now matches all 25 pairs:
+12 accepted and executed, 13 rejected with the expected diagnostics. This
+is not an allowlist or a proof of compiler correctness.
