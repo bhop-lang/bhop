@@ -95,6 +95,25 @@ never before a retained load or another possible trap. A predecessor slot
 alone is not evidence of an edge: folded branches keep their phi slots until
 SCCP repairs them. Neither snapshot survives cleanup or CFG restructuring.
 
+### Self-hosted SSA: facts at a use
+
+`scalar_edge` decodes the condition that actually holds on a transfer. SCCP
+can project a literal onto a single executable phi input without changing the
+lattice value at other uses. The literal must follow from the edge and an
+immutable definition: consulting another evolving SCCP value would require
+another scheduling dependency. Range transfer, phi hulls and loop nonzero
+proofs use the same decoder.
+
+The range walk inherits predicates from the immediate dominator and adds a
+guard only on single-predecessor entry. For a pair of SSA values, equality
+and the four possible combinations of signed and unsigned order form five
+outcomes. Intersect the outcomes allowed by matching guards and unsigned
+slack facts. A bounded lookup can lose precision but never exclude a real
+outcome. `ICmp`, `Select` and `BrCond` ask the same question after operand
+canonicalization, including substitutions proven by the memory graph. A
+known select becomes a copy; cleanup must still retain checked producers of
+the unchosen value.
+
 ### Native code: consume proofs before losing them
 
 * Bootstrap `lir_liveness.c`, `arm64_regalloc.c` and `arm64_emit.c` use
