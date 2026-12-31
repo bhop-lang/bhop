@@ -233,6 +233,57 @@ pub fn main() {
             self.assertEqual(invoke(src).returncode, 0)
             self.assertFalse(out.exists())
 
+    def test_decode_slots(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d, 'slots.bhop')
+            src.write_text('''import "pkg/json";
+struct Row: Decode {
+    @key("key") @alias("old") id: u64;
+    enabled: bool;
+    text: str;
+    items: ?List[u32];
+    note: ?str = "default";
+}
+pub fn main() {
+    let x = json.decode[Row](r#"{"key":0,"enabled":false,"text":"","items":[7]}"#, .{}) catch panic("ordered");
+    assert(x.id == 0 && !x.enabled && x.text == "" && x.items![0] == 7 && x.note! == "default");
+    let y = json.decode[Row](r#"{"note":null,"items":null,"text":"abc","old":7,"enabled":true}"#, .{}) catch panic("fallback");
+    assert(y.id == 7 && y.enabled && y.items == null && y.note == null);
+    _ = json.decode[Row](r#"{"items":[1,2],"text":"abc"}"#, .{}) catch (e) {
+        assert(e.kind() == .MissingField && e.detail()! == "key");
+        return;
+    };
+    panic("missing field accepted");
+}
+''')
+            self.assertEqual(invoke(src).returncode, 0)
+            subprocess.run([COMPILER, 'run', '--opt=3', d], check=True)
+            text = Path(out_path(src)).read_text()
+            self.assertNotIn('var fo_id: ?u64', text)
+            self.assertNotIn('var f_t', text)
+
+    def test_decode_mask_boundary(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d, 'wide.bhop')
+            fields = ''.join(f'v{i}: u32;\n' for i in range(65))
+            data = ','.join(f'"v{i}":{i}' for i in range(65))
+            src.write_text('''import "pkg/json";
+struct Wide: Decode {
+    @skip cache: bool = false;
+''' + fields + '''}
+pub fn main() {
+    let x = json.decode[Wide](r#"{''' + data + '''}"#, .{}) catch panic("wide");
+    assert(!x.cache && x.v0 == 0 && x.v63 == 63 && x.v64 == 64);
+    _ = json.decode[Wide](r#"{''' + data.rsplit(',', 1)[0] + '''}"#, .{}) catch (e) {
+        assert(e.kind() == .MissingField && e.detail()! == "v64");
+        return;
+    };
+    panic("aliased presence bit");
+}
+''')
+            self.assertEqual(invoke(src).returncode, 0)
+            subprocess.run([COMPILER, 'run', '--opt=3', d], check=True)
+
     def test_native_methods_and_options(self):
         with tempfile.TemporaryDirectory() as d:
             src = Path(d, 'types.bhop')
