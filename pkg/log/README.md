@@ -43,4 +43,4 @@ See [the complete contract](../../docs/std.md#10-logging) and the runnable
 `JsonLines` uses `pkg/json/text` without importing the complete JSON codec.
 Generated clone/format methods for Record, Field and Value live in
 `log_derived.bhop`; Record.format selects the datetime presentation profile.
-Regenerate derived methods with `python3 tools/derive/derive.py pkg/log/log.bhop`.
+Regenerate derived methods with `bhopc derive pkg/log/log.bhop`.

@@ -16,12 +16,14 @@
   strings, or `@version("PACKAGE_VERSION") >= "1.9.0"` for version precedence.
 - `@inline` hints that a function should be inlined across call sites.
 
-## `tools/derive`
+## `bhopc derive`
 
 Listing `: Eq`, `: Ord`, `: Hash`, `: Clone`, `: Format`, `: Encode`, or
 `: Decode` on a `struct` or `enum` only **checks** that the type declares the
-required methods — it does not auto-generate them. Write the methods directly
-or generate them with `tools/derive` (see `tools/derive/README.md`).
+required methods. Write them directly or run `bhopc derive model.bhop` to
+write `model_derived.bhop` beside the input. The command skips handwritten
+methods, including those in sibling files. Use `--stdout` to preview or
+`--check` to verify freshness in CI. No external generator is required.
 
 ## `bhop.manifest` and `bhopc info`
 

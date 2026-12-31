@@ -55,6 +55,12 @@ and KV runners default to Rust plus BunnyHopper C. Their output label `bhop` den
 per invocation. The KV family requires local loopback sockets. Algorithm runs
 need only Python 3.10+, rustc and bhopc. JSON, regex and KV also use Cargo.
 
+### External Rust comparisons
+
+For [1BRC, serde-rs/json-benchmark and TechEmpower Axum](vs_rust/README.md),
+run `tools/bench/vs_rust/run.sh`. This separate Docker benchmark fetches the
+pinned Rust sources and fixtures on demand. It is not part of `make bench`.
+
 ### Optimization across implementation styles
 
 `--style baseline` (the default), `--style functional` and `--style enterprise`

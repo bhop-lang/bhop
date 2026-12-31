@@ -1,5 +1,6 @@
 import BunnyHopper.CoreT
 import BunnyHopper.CoreO
+import BunnyHopper.CoreO.ProjectedExamples
 import BunnyHopper.Parallel
 import BunnyHopper.KernelTile
 import BunnyHopper.KernelUniform
