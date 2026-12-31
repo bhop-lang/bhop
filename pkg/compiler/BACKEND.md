@@ -68,6 +68,21 @@ bypasses KIR and LIR optimization passes, not flow checks, drops or language
 semantics. `lir_oracle_test.bhop` provides a bounded scalar LIR execution oracle
 to verify pass-by-pass semantic equivalence.
 
+With the advanced pipeline, `--verbose` enables `LirPipelineOptions.loop_census`
+just before SSA address legalization. `lir_loop_summary.bhop` visits natural
+loops inside out. It counts each access relative to its innermost loop, so an
+outer index in a sub-slice base is invariant during the inner traversal.
+`stream-nests` counts top-level non-leaf loops containing at least one leaf
+with a contiguous scalar access. Leaf counts overlap: a loop may contain a
+contiguous access (either direction), another nonzero stride, an unknown
+address difference, calls and overflow-checked arithmetic. Unsupported or
+budget-exhausted address expressions stay unknown.
+
+These are static counts over committed SSA regions, including imported code;
+regions above `max_loop_blocks` or with pending edge folds are omitted. They
+are not execution frequencies or SIMD legality proofs. A contiguous stream
+can still have loop-carried dependencies, conditional execution or traps.
+
 ## Information that must survive
 
 | Producer | Consumer and invariant |
