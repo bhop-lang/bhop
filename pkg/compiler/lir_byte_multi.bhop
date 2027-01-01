@@ -1,7 +1,17 @@
-// One load, one to three horizontal reductions. The intrinsic returns a
-// packed i64: each unsigned partial occupies 16 bits, low field first.
-// A sum is at most 16*255, a count at most 16, extrema and XOR at most 255.
-// Only the equality and threshold operations consume a key argument.
+// One or two input vectors, one to three horizontal reductions. Three
+// unsigned 20-bit fields fit in one i64, even for 16*255*255 products.
+// Arguments: first pointer, optional second pointer, then comparison keys.
+const BYTE_FIELD: i64 = 20;
+const BYTE_DOT: u8 = b'd';
+const BYTE_SQUARE: u8 = b'q';
+const BYTE_DISTANCE: u8 = b'r';
+
+fn byte_product(op: u8) bool { return op == BYTE_DOT || op == BYTE_SQUARE; }
+fn byte_second(ops: str) bool {
+    for (op in ops.as_bytes()) { if (op == BYTE_DOT || op == BYTE_DISTANCE) { return true; } }
+    return false;
+}
+
 const MULTI_PREFIX = "__bhop_simd_multi_";
 const BYTE_SUM: u8 = b's';
 const BYTE_EQ: u8 = b'e';
@@ -14,10 +24,10 @@ fn multi_byte_ops(name: str, arity: i64) ?str {
     if (!name.starts_with(MULTI_PREFIX)) { return null; }
     let ops = name.slice_bytes(MULTI_PREFIX.len(), name.len());
     if (ops.len() < 1 || ops.len() > 3) { return null; }
-    var args: i64 = 1;
+    var args: i64 = if (byte_second(ops)) 2 else 1;
     for (op in ops.as_bytes()) {
         if (op == BYTE_EQ || op == BYTE_LT) { args += 1; }
-        else if (op != BYTE_SUM && op != BYTE_XOR && op != BYTE_MIN && op != BYTE_MAX) { return null; }
+        else if (!byte_product(op) && op != BYTE_DISTANCE && op != BYTE_SUM && op != BYTE_XOR && op != BYTE_MIN && op != BYTE_MAX) { return null; }
     }
     return if (args == arity) ops else null;
 }
@@ -59,7 +69,15 @@ fn byte_folds_closed(f: LirFunc, blocks: []i64, iv: u32, index: u32, invariant: 
     for (_ in 0..f.num_vregs) { temps.push(false); }
     for (body in blocks) {
         for (x in f.blocks[body].insts) {
-            if (x.dst == VREG_NONE || x.dst <= f.num_params || temps[x.dst as i64]) { return false; }
+            if (x.dst == VREG_NONE || x.dst == 0 || temps[x.dst as i64]) { return false; }
+            // Copy propagation can reuse a scalar seed parameter as the
+            // accumulator. Only the exact reproduced destination may change;
+            // slice pointers, lengths and predicate keys must stay invariant.
+            if (x.dst <= f.num_params) {
+                var seed = false;
+                for (fold in folds) { if (fold.acc == x.dst) { seed = true; } }
+                if (!seed) { return false; }
+            }
             temps[x.dst as i64] = true;
         }
     }
@@ -72,6 +90,10 @@ fn byte_folds_closed(f: LirFunc, blocks: []i64, iv: u32, index: u32, invariant: 
     // next index, including the value used by a bounds panic.
     temps[index as i64] = false;
     for (fold in folds) { temps[fold.acc as i64] = false; }
+    return byte_temps_local(f, blocks, temps[..]);
+}
+
+fn byte_temps_local(f: LirFunc, blocks: []i64, temps: []bool) bool {
     var reads = List[u32].new();
     for (i, b in f.blocks) {
         var inside = false;
@@ -87,10 +109,11 @@ fn byte_folds_closed(f: LirFunc, blocks: []i64, iv: u32, index: u32, invariant: 
     return true;
 }
 
-fn emit_byte_folds(f: mut LirFunc, block: mut LirBlock, ptr: u32, folds: []ByteFold) {
+fn emit_byte_folds(f: mut LirFunc, block: mut LirBlock, ptr: u32, rhs: u32, folds: []ByteFold) {
     var args = [4]u32{};
     args[0] = ptr;
     var n: i64 = 1;
+    if (rhs != VREG_NONE) { args[n] = rhs; n += 1; }
     var name = StringBuilder.new();
     name.push_str(MULTI_PREFIX);
     for (fold in folds) {
@@ -99,11 +122,11 @@ fn emit_byte_folds(f: mut LirFunc, block: mut LirBlock, ptr: u32, folds: []ByteF
     }
     let packed = f.num_vregs; f.num_vregs += 1;
     vec_emit_call(mut f, mut block, packed, name.to_str(), args[..n]);
-    let mask = block.define(.ConstI64, 65535, mut f.num_vregs);
+    let mask = block.define(.ConstI64, (1 << (BYTE_FIELD as u8))-1, mut f.num_vregs);
     for (i, fold in folds) {
         var field = packed;
         if (i != 0) {
-            let shift = block.define(.ConstI64, i*16, mut f.num_vregs);
+            let shift = block.define(.ConstI64, i*BYTE_FIELD, mut f.num_vregs);
             field = f.num_vregs; f.num_vregs += 1;
             block.insts.push(LirInst.make(.ShiftRight, field, packed, shift, 320));
         }
@@ -146,43 +169,93 @@ fn byte_fold_input(f: LirFunc, pre: i64, base: u32, length: u32) bool {
     return true;
 }
 
-// A checked sum near MAX must take the original scalar path *before* any
-// partial update, preserving the failing iteration and source location.
+// A second load splits the body at its bounds check. Match the complete
+// sequences on each side so no other load, trap or live update is skipped.
+fn collect_byte_folds(f: LirFunc, part: []LirInst, x: u32, y: u32, folds: mut List[ByteFold]) bool {
+    var pos: i64 = 0;
+    while (pos < part.len()) {
+        let op = part[pos];
+        if (op.a == x && (op.op == .Mul || op.op == .BitXor) && pos+1 < part.len()) {
+            let add = part[pos+1];
+            if (add.a != add.dst || add.b != op.dst || add.imm != 64 || (add.op != .AddOvf && add.op != .Add)) { return false; }
+            var kind = BYTE_SQUARE;
+            if (op.op == .Mul && op.imm == 0) {
+                if (y != VREG_NONE && op.b == y) { kind = BYTE_DOT; }
+                else if (op.b != x) { return false; }
+            } else if (op.op == .BitXor && op.imm == 264 && y != VREG_NONE && op.b == y) {
+                kind = BYTE_DISTANCE;
+            } else { return false; }
+            folds.push(ByteFold{ kind = kind, acc = add.dst, checked = add.op == .AddOvf });
+            pos += 2;
+        } else {
+            let fold = match_byte_fold(f, part[pos..], x) ?? return false;
+            folds.push(fold);
+            pos += if (fold.key == VREG_NONE) 1 else 3;
+        }
+    }
+    return true;
+}
+
+fn byte_load_at(insts: []LirInst, index: u32) bool {
+    if (insts.len() < 2) { return false; }
+    let addr = insts[0];
+    let load = insts[1];
+    return addr.op == .Add && addr.b == index && addr.imm == 0 && load.op == .Load && load.a == addr.dst &&
+        load.imm == 0 && load.width == .Byte && !load.signed_load;
+}
+
+fn byte_span_guard(f: mut LirFunc, len: u32, capacity: u32, scalar: u32) {
+    let at = f.blocks.len() as u32;
+    var check = LirBlock.new(at);
+    check.term = .BrCond{ cond = .Ule, a = len, b = capacity, true_bb = at+1, false_bb = scalar };
+    f.blocks.push(move check);
+}
+
 fn try_byte_folds(f: mut LirFunc, preds: []List[i64], h: i64) bool {
     if (f.blocks[h].insts.len() != 0 || preds[h].len() != 2) { return false; }
     let edge = match (f.blocks[h].term) { BrCond(c) => c, _ => return false };
     let b = edge.true_bb as i64;
     let iv = edge.a;
-    if (edge.cond != .Slt || b == h || preds[b].len() != 1 || iv <= f.num_params) { return false; }
-    if let (.Br(back) = f.blocks[b].term) { if (back.target as i64 != h) { return false; } } else { return false; }
-    let pre = if (preds[h][0] == b) preds[h][1] else preds[h][0];
+    if (edge.cond != .Slt || b == h || preds[b].len() != 1 || iv <= f.num_params ||
+        !byte_load_at(f.blocks[b].insts[..], iv)) { return false; }
+    let base = f.blocks[b].insts[0].a;
+    let x = f.blocks[b].insts[1].dst;
+    var tail = b;
+    var rhs = VREG_NONE;
+    var y = VREG_NONE;
+    var blocks = List[i64].new(); blocks.push(b);
+    var folds = List[ByteFold].new();
+    if let (.BrCond(bound) = f.blocks[b].term) {
+        tail = bound.true_bb as i64;
+        if (bound.cond != .Ult || bound.a != iv || preds[tail].len() != 1 || tail == b ||
+            !byte_load_at(f.blocks[tail].insts[..], iv)) { return false; }
+        rhs = f.blocks[tail].insts[0].a;
+        y = f.blocks[tail].insts[1].dst;
+        if (rhs > f.num_params || !byte_fold_input(f, b, rhs, bound.b) ||
+            !collect_byte_folds(f, f.blocks[b].insts[2..], x, VREG_NONE, mut folds)) { return false; }
+        blocks.push(tail);
+    }
+    if let (.Br(back) = f.blocks[tail].term) { if (back.target as i64 != h) { return false; } } else { return false; }
+    let pre = if (preds[h][0] == tail) preds[h][1] else preds[h][0];
     if let (.Br(to) = f.blocks[pre].term) { if (to.target as i64 != h) { return false; } } else { return false; }
     if ((local_constant(f.blocks[pre], iv) ?? -1) != 0) { return false; }
-    let n = f.blocks[b].insts.len();
-    if (n < 6 || n > 13) { return false; }
-    let addr = f.blocks[b].insts[0];
-    let load = f.blocks[b].insts[1];
-    let one = f.blocks[b].insts[n-2];
-    let step = f.blocks[b].insts[n-1];
-    if (addr.op != .Add || addr.b != iv || addr.imm != 0 || load.op != .Load || load.a != addr.dst ||
-        load.imm != 0 || load.width != .Byte || load.signed_load || one.op != .ConstI64 || one.imm != 1 ||
-        step.b != one.dst || !count_unit_step(f, step, iv)) { return false; }
-    var folds = List[ByteFold].new();
-    var pos: i64 = 2;
-    while (pos < n-2) {
-        let fold = match_byte_fold(f, f.blocks[b].insts[pos..(n-2)], load.dst) ?? return false;
-        folds.push(fold);
-        pos += if (fold.key == VREG_NONE) 1 else 3;
-    }
-    let blocks = [_]i64{ b };
-    let fixed = [_]u32{ edge.b, addr.a };
-    if (folds.len() < 2 || folds.len() > 3 || !byte_folds_closed(f, blocks[..], iv, iv, fixed[..], folds[..])) { return false; }
-    if (!byte_fold_input(f, pre, addr.a, edge.b)) { return false; }
+    let n = f.blocks[tail].insts.len();
+    if (n < 5 || n > 13) { return false; }
+    let one = f.blocks[tail].insts[n-2];
+    let step = f.blocks[tail].insts[n-1];
+    if (one.op != .ConstI64 || one.imm != 1 || step.b != one.dst || !count_unit_step(f, step, iv) ||
+        !collect_byte_folds(f, f.blocks[tail].insts[2..(n-2)], x, y, mut folds)) { return false; }
+    var used = false;
+    for (fold in folds) { if (fold.kind == BYTE_DOT || fold.kind == BYTE_DISTANCE) { used = true; } }
+    let fixed = [_]u32{ edge.b, base };
+    if (used != (rhs != VREG_NONE) || folds.len() < 2 || folds.len() > 3 ||
+        !byte_folds_closed(f, blocks[..], iv, iv, fixed[..], folds[..]) || !byte_fold_input(f, pre, base, edge.b)) { return false; }
     let scalar = h as u32;
     f.blocks[pre].term = .Br{ target = f.blocks.len() as u32 };
     // For a subview prove the entire span once. A failed proof returns to
     // the original scalar loop; it does not introduce an eager bounds trap.
-    if (addr.a > f.num_params) {
+    if (rhs != VREG_NONE) { byte_span_guard(mut f, edge.b, rhs+1, scalar); }
+    if (base > f.num_params) {
         let add = f.blocks[pre].insts[0];
         let at = f.blocks.len() as u32;
         var start = LirBlock.new(at);
@@ -194,24 +267,31 @@ fn try_byte_folds(f: mut LirFunc, preds: []List[i64], h: i64) bool {
         span.term = .BrCond{ cond = .Ule, a = edge.b, b = capacity, true_bb = at+2, false_bb = scalar };
         f.blocks.push(move span);
     }
-    // Once the prefix runs out, stay in the original loop for the whole tail.
+    let guard = f.blocks.len() as u32;
+    let width = byte_width_guard(mut f, edge.b, iv, scalar);
+    emit_fold_step(mut f, guard as i64, scalar, base, rhs, iv, iv, width, folds[..]);
+    return true;
+}
+
+// Once the prefix runs out, stay in the original loop for the whole tail.
+fn byte_width_guard(f: mut LirFunc, length: u32, iv: u32, scalar: u32) u32 {
     let guard = f.blocks.len() as u32;
     var check = LirBlock.new(guard);
     let width = check.define(.ConstI64, 16, mut f.num_vregs);
     let left = f.num_vregs; f.num_vregs += 1;
-    check.insts.push(LirInst.make(.Sub, left, edge.b, iv, 0));
+    check.insts.push(LirInst.make(.Sub, left, length, iv, 0));
     check.term = .BrCond{ cond = .Uge, a = left, b = width, true_bb = guard+1, false_bb = scalar };
     f.blocks.push(move check);
-    emit_fold_step(mut f, guard as i64, scalar, addr.a, iv, iv, width, folds[..]);
-    return true;
+    return width;
 }
 
-fn emit_fold_step(f: mut LirFunc, h: i64, scalar: u32, base: u32, index: u32, iv: u32, width: u32, folds: []ByteFold) {
+fn emit_fold_step(f: mut LirFunc, h: i64, scalar: u32, base: u32, rhs: u32, index: u32, iv: u32, width: u32, folds: []ByteFold) {
     for (fold in folds) {
         if (!fold.checked) { continue; }
         let at = f.blocks.len() as u32;
         var safe = LirBlock.new(at);
-        let delta: i64 = if (fold.kind == BYTE_SUM) 16*255 else 16;
+        let delta: i64 = if (byte_product(fold.kind)) 16*255*255
+            else if (fold.kind == BYTE_SUM || fold.kind == BYTE_DISTANCE) 16*255 else 16;
         let limit = safe.define(.ConstI64, i64.MAX - delta, mut f.num_vregs);
         safe.term = .BrCond{ cond = .Sle, a = fold.acc, b = limit, true_bb = at+1, false_bb = scalar };
         f.blocks.push(move safe);
@@ -219,7 +299,12 @@ fn emit_fold_step(f: mut LirFunc, h: i64, scalar: u32, base: u32, index: u32, iv
     var vec = LirBlock.new(f.blocks.len() as u32);
     let ptr = f.num_vregs; f.num_vregs += 1;
     vec.insts.push(LirInst.make(.Add, ptr, base, index, 0));
-    emit_byte_folds(mut f, mut vec, ptr, folds);
+    var second = VREG_NONE;
+    if (rhs != VREG_NONE) {
+        second = f.num_vregs; f.num_vregs += 1;
+        vec.insts.push(LirInst.make(.Add, second, rhs, index, 0));
+    }
+    emit_byte_folds(mut f, mut vec, ptr, second, folds);
     vec.insts.push(LirInst.make(.Add, iv, iv, width, 64));
     vec.term = .Br{ target = h as u32 };
     f.blocks.push(move vec);
@@ -229,6 +314,7 @@ fn opt_byte_folds(f: mut LirFunc) {
     if (f.slice_len_params == 0 || f.asm_sites.len() != 0 || f.blocks.len() < 4 || f.blocks.len() > 256) { return; }
     let preds = lir_predecessors(f);
     for (h in 1..f.blocks.len()) {
-        if (try_byte_folds(mut f, preds[..], h) || try_indexed_byte_fold(mut f, preds[..], h)) { return; }
+        if (try_byte_folds(mut f, preds[..], h) || try_indexed_byte_fold(mut f, preds[..], h) ||
+            try_byte_store(mut f, preds[..], h)) { return; }
     }
 }

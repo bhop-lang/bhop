@@ -105,13 +105,18 @@ fn byte_stats(a: []u8, key: u8, limit: u8) (i64, i64, i64) {
 }
 ```
 
-For recognized pairs and triples, one 16-byte load supplies all the
-reductions. The helper packs each partial into 16 bits: at most 4,080 for a
-sum, 16 for a count, and 255 for min, max or XOR. The results are merged
-separately. A checked sum near `i64.MAX` falls back to the original scalar
-loop before updating **any** accumulator. Using the same counter twice,
-reading another accumulator's intermediate value, or adding a possibly
-trapping second load is not equivalent to independent reductions.
+For recognized pairs and triples, the compiler loads each input once per
+16-byte block. Alongside sums, counts, min, max and XOR, it recognizes sums
+of squares, dot products and sums of `x ^ b[i]`. Widen **before** multiplying:
+`dot += (x as i64) * (b[i] as i64);`. If `b` is shorter than `a`, the
+original loop runs from the beginning. An earlier overflow still takes
+precedence over a later bounds failure.
+
+Each partial occupies 20 bits. Even the largest dot product fits:
+`16 * 255 * 255 = 1,040,400`. The compiler guards each checked addition
+against its own maximum increment before updating **any** accumulator. A
+failed guard resumes the scalar loop at that block. Using the same counter
+twice or reading another accumulator's intermediate value is not independent.
 
 The same optimization works inside a checked subslice traversal, including
 an inlined helper. For indexed rows and windows the compiler also handles
@@ -120,6 +125,28 @@ the original checked address calculation and only takes a SIMD step when
 both the logical row and the underlying slice have room. The inclusive last
 iteration remains scalar. A counter carried across rows needs its own
 overflow guard: it need not be bounded by the current column number.
+
+## Forward byte stores and wrapping prefixes
+
+Use a forward traversal with the same index on the source and destination.
+The mapped value can be a copy, XOR, wrapping sum, or unsigned minimum.
+Either store it directly (`dst[i] = v;`) or accumulate an inclusive prefix:
+
+```c
+fn scan_xor(a: []u8, b: []u8, dst: []mut u8) {
+    for (i, x in a) {
+        let v = x ^ b[i];
+        dst[i] = if (i == 0) v else v +% dst[i-1];
+    }
+}
+```
+
+This computes a **wrapping sum of XORs**, not a prefix XOR. Four shift/add
+steps combine lanes at distances 1, 2, 4 and 8. The previous block's final
+byte is added to every lane; the scalar tail reads the last stored byte.
+The compiler checks both capacity and possible overlap before taking the
+vector path. Checked additions, arbitrary recurrences and scattered writes
+are not interchangeable with this scan.
 
 ## Generated usability corpus
 
@@ -140,34 +167,36 @@ report-capable compiler to record misses without relaxing correctness checks.
 
 ARM64 `--opt=3` results (functions with at least one reported SIMD prefix):
 
-| Family | Kernels | Intervals and complements (`e2259559`) | Shared reductions and inner loops |
-| --- | ---: | ---: | ---: |
-| Counts, five source forms | 100 | 49 | 49 |
-| First match, two source forms | 40 | 30 | 30 |
-| Inline and out-of-line predicate calls | 40 | 14 | 14 |
-| Dependent work, early exits and multiple passes | 64 | 4 | 4 |
-| Reverse, strided, gather and other access patterns | 48 | 0 | 0 |
-| Two live reductions | 66 | 0 | 15 |
-| Three live reductions | 220 | 0 | 20 |
-| Rectangular, triangular, ragged, tiled and window loops | 72 | 0 | 18 |
-| Outer functions calling one- or two-level loops | 24 | 1 | 1 |
-| Multi-result chunk loops, direct or through helpers | 12 | 0 | 8 |
-| Destination writes and prefix computations | 42 | 0 | 0 |
-| Seven non-byte element types | 35 | 0 | 0 |
-| **Total** | **763** | **98** | **159** |
+| Family | Kernels | `e2259559` | `a6ab7d86` | Products, maps and scans |
+| --- | ---: | ---: | ---: | ---: |
+| Counts, five source forms | 100 | 49 | 49 | 49 |
+| First match, two source forms | 40 | 30 | 30 | 30 |
+| Inline and out-of-line predicate calls | 40 | 14 | 14 | 14 |
+| Dependent work, early exits and multiple passes | 64 | 4 | 4 | 4 |
+| Reverse, strided, gather and other access patterns | 48 | 0 | 0 | 0 |
+| Two live reductions | 66 | 0 | 15 | 36 |
+| Three live reductions | 220 | 0 | 20 | 84 |
+| Rectangular, triangular, ragged, tiled and window loops | 72 | 0 | 18 | 18 |
+| Outer functions calling one- or two-level loops | 24 | 1 | 1 | 1 |
+| Multi-result chunk loops, direct or through helpers | 12 | 0 | 8 | 8 |
+| Destination writes and prefix computations | 42 | 0 | 0 | 8 |
+| Seven non-byte element types | 35 | 0 | 0 | 0 |
+| **Total** | **763** | **98** | **159** | **252** |
 
 The original 751 kernels went from 33 with SIMD (`c1d80553`) to 98 with
-intervals and complements. Both columns above include the 12 new chunk cases.
-The 24 nested-call **helper bodies** went from 10 to 12 with SIMD, and the
-eight chunk helpers from zero to eight, counted separately. A helper body can
+intervals and complements (`e2259559`). All three columns include the 12
+chunk cases. Shared reductions and inner loops (`a6ab7d86`) raised coverage
+to 159. The 24 nested-call **helper bodies** went from 10 to 12 with SIMD,
+and the eight chunk helpers from zero to eight, counted separately. A helper body can
 survive even if a call was inlined. A positive row for a function does not
 imply its outer loop or every pass vectorized.
 
-The runner requires SIMD in 103 primary cases and ten non-inlined helpers;
+The runner requires SIMD in 196 primary cases and ten non-inlined helpers;
 the rest are correctness and discovery cases. Missing observations are not
-proof of scalar code. The focused suite checks for a single vector load and
-all three reductions in two ARM64 and x86-64 examples. These counts do not
-measure speed.
+proof of scalar code. The focused suite checks ARM64 and x86-64 disassembly
+for shared loads, widening products and the four scan shifts. It also checks
+that the bounds-order and product-overflow fixtures contain vector paths.
+These counts do not measure speed.
 
 ## When explicit SIMD still helps
 
