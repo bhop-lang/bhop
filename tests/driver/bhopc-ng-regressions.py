@@ -162,6 +162,17 @@ def test_issue_67_test_discovery(compiler):
         assert "cannot stat entry" in r_dang.stderr, r_dang.stderr
 
 
+def test_derive_bare_filename(compiler):
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / 'd.bhop'
+        src.write_text('pub enum E: Eq, Clone { A(i64); B; }\n', encoding='utf-8')
+        subprocess.run([compiler, 'derive', src.name], cwd=td, check=True)
+        derived = src.with_name('d_derived.bhop')
+        first = derived.read_bytes()
+        subprocess.run([compiler, 'derive', './d.bhop'], cwd=td, check=True)
+        assert first == derived.read_bytes() and b'fn E.eq(' in first
+
+
 def test_issue_277_test_signatures(compiler):
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / 'sig_test.bhop'
@@ -990,6 +1001,7 @@ def main():
     test_issue_66_multibin_options(compiler)
     test_issue_67_test_discovery(compiler)
     test_issue_277_test_signatures(compiler)
+    test_derive_bare_filename(compiler)
     test_native_package_root(compiler)
     test_issue_69_lsp_module_context(compiler)
     test_issue_70_lsp_positions(compiler)
