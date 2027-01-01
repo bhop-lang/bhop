@@ -1,0 +1,172 @@
+// Late selection runs on non-SSA LIR. Follow only unique definitions,
+// never argument registers or a value assigned on multiple paths.
+struct A64ProductDef {
+    block: i64 = -1;
+    index: i64 = -1;
+}
+
+fn a64_product_defs(f: LirFunc) List[A64ProductDef] {
+    var defs = List[A64ProductDef].with_capacity(f.num_vregs as i64);
+    let incoming = if (f.param_c_abi.len() + 1 > (f.num_params as i64)) f.param_c_abi.len() + 1 else f.num_params as i64;
+    for (i in 0..f.num_vregs) {
+        // -3: incoming only; -2: reassigned; -1: no definition yet.
+        defs.push(A64ProductDef{ block = if ((i as i64) <= incoming) -3 else -1 });
+    }
+    for (bi, b in f.blocks) {
+        for (ii, x in b.insts) {
+            if (x.dst == VREG_NONE || !lir_op_has_dst(x.op)) { continue; }
+            let d = x.dst as i64;
+            defs[d] = A64ProductDef{ block = if (defs[d].block == -1) bi else -2, index = ii };
+        }
+    }
+    return move defs;
+}
+
+fn a64_product_def(f: LirFunc, defs: []A64ProductDef, v: u32) ?LirInst {
+    if ((v as i64) >= defs.len()) { return null; }
+    let d = defs[v as i64];
+    if (d.block < 0) { return null; }
+    return f.blocks[d.block].insts[d.index];
+}
+
+// Conservative bit mask, including significands assembled with an implicit bit.
+fn a64_possible_bits(f: LirFunc, defs: []A64ProductDef, v: u32, depth: i64) u64 {
+    if (depth == 0) { return u64.MAX; }
+    let x = a64_product_def(f, defs, v) ?? return u64.MAX;
+    if (x.op == .ConstI64) { return i64_bits(x.imm); }
+    if ((x.op != .BitAnd && x.op != .BitOr) || x.imm != 320) { return u64.MAX; }
+    let a = a64_possible_bits(f, defs, x.a, depth - 1);
+    let b = a64_possible_bits(f, defs, x.b, depth - 1);
+    return if (x.op == .BitAnd) a & b else a | b;
+}
+
+// ((x * (y >> 32)) << (32 - k)) + ((x * (y & 0xffffffff)) >> k)
+// = high64((x << (64 - k)) * y) if x < 2^k and 0 < k <= 32.
+// This also proves neither partial product loses any bits.
+fn a64_split_product(f: LirFunc, defs: []A64ProductDef, add: LirInst) ?(u32, u32, i64) {
+    let lhs = a64_product_def(f, defs, add.a) ?? return null;
+    let rhs = a64_product_def(f, defs, add.b) ?? return null;
+    if (lhs.op != .ShiftLeft || rhs.op != .ShiftRight || lhs.imm != 832 || rhs.imm != 832) { return null; }
+    let l = a64_product_def(f, defs, lhs.b) ?? return null;
+    let k = a64_product_def(f, defs, rhs.b) ?? return null;
+    if (l.op != .ConstI64 || k.op != .ConstI64 || k.imm < 1 || k.imm > 32 || l.imm != 32 - k.imm) { return null; }
+    let a = a64_product_def(f, defs, lhs.a) ?? return null;
+    let b = a64_product_def(f, defs, rhs.a) ?? return null;
+    if (a.op != .Mul || b.op != .Mul || a.imm != 320 || b.imm != 320 || a.a != b.a) { return null; }
+    let hi = a64_product_def(f, defs, a.b) ?? return null;
+    let lo = a64_product_def(f, defs, b.b) ?? return null;
+    if (hi.op != .ShiftRight || hi.imm != 832 || lo.op != .BitAnd || lo.imm != 320 || hi.a != lo.a) { return null; }
+    let shift = a64_product_def(f, defs, hi.b) ?? return null;
+    let mask = a64_product_def(f, defs, lo.b) ?? return null;
+    if (shift.op != .ConstI64 || shift.imm != 32 || mask.op != .ConstI64 || mask.imm != 0xffffffff) { return null; }
+    if (defs[hi.a as i64].block == -2 || a64_possible_bits(f, defs, a.a, 4) >> (k.imm as u64) != 0) { return null; }
+    return (a.a, hi.a, 64 - k.imm);
+}
+
+fn a64_product_constant(f: LirFunc, defs: []A64ProductDef, v: u32) ?u64 {
+    let x = a64_product_def(f, defs, v) ?? return null;
+    if (x.op != .ConstI64) { return null; }
+    return i64_bits(x.imm);
+}
+
+// Recognize x + (B - d) * (((x * m) >> s) & mask) in packed lanes.
+// Prove the scalar products and sums stay in-lane, and that the mask
+// keeps the full quotient but no bits from the next lane. Each result
+// then holds x % d and x / d in adjacent half-lanes of radix B.
+fn a64_lane_split(f: LirFunc, defs: []A64ProductDef, add: LirInst, width: u64, limit: u64) ?(u64, u64, u64) {
+    if (add.op != .Add || add.imm != 320) { return null; }
+    let prod = a64_product_def(f, defs, add.b) ?? return null;
+    if (prod.op != .Mul || prod.imm != 320) { return null; }
+    let scale = a64_product_constant(f, defs, prod.a) ?? return null;
+    let keep = a64_product_def(f, defs, prod.b) ?? return null;
+    if (keep.op != .BitAnd || keep.imm != 320) { return null; }
+    let mask = a64_product_constant(f, defs, keep.b) ?? return null;
+    let shr = a64_product_def(f, defs, keep.a) ?? return null;
+    if (shr.op != .ShiftRight || shr.imm != 832) { return null; }
+    let s = a64_product_constant(f, defs, shr.b) ?? return null;
+    let mul = a64_product_def(f, defs, shr.a) ?? return null;
+    if (mul.op != .Mul || mul.imm != 320 || mul.a != add.a) { return null; }
+    let m = a64_product_constant(f, defs, mul.b) ?? return null;
+    let base = (1 as u64) << (width / 2);
+    let sign = (1 as u64) << (width - 1);
+    if (s >= width || scale >= base || limit >= sign) { return null; }
+    let unit = (1 as u64) << s;
+    if (m >= unit || limit * m >= sign * 2) { return null; }
+    // For every v <= limit the reciprocal error is less than 1/d.
+    let d = base - scale;
+    if (m * d < unit || m * d >= 2 * unit || (m * d - unit) * limit >= unit) { return null; }
+    let q = limit / d;
+    if (q >= base) { return null; }
+    var needed: u64 = 0;
+    while (needed < q) { needed = needed * 2 + 1; }
+    for (i in 0..(64 / width)) {
+        let lane = (mask >> (i * width)) & (sign * 2 - 1);
+        if ((lane & needed) != needed || lane >= ((1 as u64) << (width - s))) { return null; }
+    }
+    // Both SQDMULH inputs are nonnegative signed lanes, so no saturation.
+    return (m << (width - 1 - s), scale, if (q > d - 1) q else d - 1);
+}
+
+fn a64_packed_split(f: LirFunc, defs: []A64ProductDef, add: LirInst) ?(u32, u64, u64) {
+    let first = a64_product_def(f, defs, add.a) ?? return null;
+    if (first.op != .Add) { return null; }
+    let bits = a64_possible_bits(f, defs, first.a, 2);
+    let lo = bits & 0xffffffff;
+    let hi = bits >> 32;
+    let (m, scale, limit) = a64_lane_split(f, defs, first, 32, if (hi > lo) hi else lo) ?? return null;
+    let (n, factor, _) = a64_lane_split(f, defs, add, 16, limit) ?? return null;
+    return (first.a, m | (scale << 32), n | (factor << 16));
+}
+
+fn a64_lower_products(f: mut LirFunc, simd: bool) {
+    if (f.asm_sites.len() != 0) { return; }
+    var defs = List[A64ProductDef].new();
+    var changed = false;
+    for (bi in 0..f.blocks.len()) {
+        var start: i64 = 0;
+        var out_v = List[LirInst].new();
+        for (ii in 0..f.blocks[bi].insts.len()) {
+            let x = f.blocks[bi].insts[ii];
+            if (x.op != .Add || x.imm != 320 || ii < 2) { continue; }
+            let prev = f.blocks[bi].insts[ii - 1].op;
+            if (prev != .ShiftRight && !(simd && prev == .Mul)) { continue; }
+            if (defs.len() == 0) { defs = a64_product_defs(f); }
+            // Keep the source location and result facts of the original add.
+            var result = x;
+            if (prev == .ShiftRight) {
+                let (m, y, shift) = a64_split_product(f, defs[..], x) ?? continue;
+                for (j in start..ii) { out_v.push(f.blocks[bi].insts[j]); }
+                let tmp = f.num_vregs; f.num_vregs += 1;
+                var left = LirInst.make(.ShlImm, tmp, m, VREG_NONE, shift);
+                left.location = x.location;
+                left.source_span = x.source_span;
+                out_v.push(left);
+                result.op = .UMulHigh; result.a = tmp; result.b = y; result.imm = 0;
+            } else {
+                let (src, lo, hi) = a64_packed_split(f, defs[..], x) ?? continue;
+                for (j in start..ii) { out_v.push(f.blocks[bi].insts[j]); }
+                var bytes = List[u8].with_capacity(16);
+                for (word in [_]u64{ lo, hi }) {
+                    for (i in 0..8) { bytes.push(((word >> ((i * 8) as u64)) & 255) as u8); }
+                }
+                result.op = .PackedSplit; result.a = src; result.b = VREG_NONE; result.imm = f.literals.len();
+                f.literals.push(move bytes);
+            }
+            out_v.push(result);
+            start = ii + 1;
+        }
+        if (start != 0) {
+            for (j in start..f.blocks[bi].insts.len()) { out_v.push(f.blocks[bi].insts[j]); }
+            f.blocks[bi].insts = move out_v;
+            defs.clear();
+            changed = true;
+        }
+    }
+    if (changed) {
+        var uses = List[u32].new();
+        for (_ in 0..12) {
+            lir_use_counts(f, mut uses);
+            if (!dce_round(mut f, uses[..])) { break; }
+        }
+    }
+}
