@@ -31,9 +31,14 @@ Logs, per-round CSVs and raw JSON outputs go to `build/bench/vs_rust/`
   without overflow checks. Compare `pkg/json` DOM and typed codecs on Canada,
   CITM Catalog and Twitter. Report median MB/s across three rounds, best of
   256 trials each, measuring input bytes for parse and output bytes for write.
-  The Rust harness has no simd-json typed writer. BunnyHopper decodes validated
-  `str`, can share string slices and encodes to a new string; Rust reads bytes
-  and reserves writer capacity before timing. Typed string IDs and colors are
+  Before **each** write trial, both sides reserve a fresh empty destination
+  with capacity for the input byte count (`StringBuilder` vs `Vec<u8>`).
+  Serialization and any further growth are timed; final buffer destruction
+  is not. Neither side uses a previous output's size to reserve space.
+  This differs from older BunnyHopper runs that timed allocation of a new
+  `str`. Parsing excludes destruction of the result on both sides. BunnyHopper
+  decodes validated `str` and can share string slices; Rust reads bytes.
+  The Rust harness has no simd-json typed writer. Typed string IDs and colors are
   strings rather than Rust's specialized types. Round trips allow f32 rounding
   and additional null-valued optional fields. Both JSON and web models use
   `build/bhopc derive` directly, with no postprocessing of generated code.

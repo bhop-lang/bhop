@@ -51,6 +51,8 @@ def main():
     ap.add_argument("--compiler", type=Path, default=ROOT / "build" / exe)
     ap.add_argument("--repeats", type=int, default=5)
     ap.add_argument("--batch-ms", type=float, default=250)
+    ap.add_argument("--rust-captures", choices=("reuse", "iterator"), default="reuse",
+                    help="reuse capture slots per search (default) or use the original captures_iter baseline")
     add_build_options(ap, default="native")
     args = ap.parse_args()
     backends = selected_backends(ap, args.backend)
@@ -81,7 +83,9 @@ def main():
         exes["rust"] = rust_exe
         cases = build_fixtures(work)
 
-        def invoke(lang, mode, pat, path, iters):
+        def invoke(lang, mode, pat, path, iters, *, iterator=False):
+            if lang == "rust" and mode == "captures_all" and not iterator and args.rust_captures == "reuse":
+                mode = "captures_reuse"
             p = subprocess.run(
                 [str(exes[lang]), mode, pat, str(path), str(iters)],
                 env=env, check=True, capture_output=True, text=True, timeout=60,
@@ -95,10 +99,14 @@ def main():
         for name, mode, pat, path in cases:
             probes = {lang: invoke(lang, mode, pat, path, 1) for lang in exes}
             checksums[name] = probes["rust"]["checksum"]
+            if mode == "captures_all" and args.rust_captures == "reuse":
+                reference = invoke("rust", mode, pat, path, 1, iterator=True)
+                if reference["checksum"] != checksums[name]:
+                    raise ValueError("Rust capture APIs disagree")
             for lang, probe in probes.items():
                 if probe["checksum"] != checksums[name]:
                     raise ValueError(f"{lang}/{name}: checksum mismatch")
-                # The first search builds lazy search state. Measure a batch
+                # Each process warms once. Measure a batch
                 # at the proposed size before accepting its duration.
                 n = 1
                 while probe["elapsed_ns"] < 0.9 * target_ns:
@@ -128,6 +136,7 @@ def main():
                     raise ValueError(f"{lang}/{name}: timed checksum mismatch")
                 samples[lang, name].append(d["elapsed_ns"] / n / 1e6)
 
+        print(f"Rust capture storage: {args.rust_captures}")
         print("Milliseconds/search, medians. >1 ratio means Rust regex is faster.")
         print("backend       case           mode          BunnyHopper ms     Rust ms  BunnyHopper/Rust")
         for name, mode, _, _ in cases:

@@ -63,8 +63,14 @@ def results(family, exe, work, env):
     if family == 'graph':
         return {case: run(case) for case in ('ring', 'hub')}
     if family == 'regex':
-        return {name: sample(mode, pattern, path, '3')
-                for name, mode, pattern, path in build_fixtures(work)}
+        out = {}
+        for name, mode, pattern, path in build_fixtures(work):
+            once = sample(mode, pattern, path, '1')
+            batch = sample(mode, pattern, path, '3')
+            if batch['checksum'] != 3 * once['checksum']:
+                raise ValueError(f'{exe}/{name}: warmup counted in the measured batch')
+            out[name] = batch
+        return out
     if family == 'kv':
         return replies(exe, env)
     if family == 'json':
