@@ -36,6 +36,8 @@ def suites(name, compiler):
     if name in DEVICE_PACKAGES:
         print(f'{name}: skipping device-only integration fixtures', flush=True)
         return
+    if name == 'pg':
+        yield [sys.executable, str(fixtures / 'check_vectors.py')]
     if name == 'datetime':
         yield [sys.executable, str(fixtures / 'run.py'), '--compiler', compiler]
         return
