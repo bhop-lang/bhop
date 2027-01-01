@@ -5837,7 +5837,7 @@ static TypeId check_method_on(Checker *k, NodeId e, NodeId callee, TypeId raw, T
                 kerr(k, targs_at, "type-argument-count", "`%s` has no type parameters", sym(k, cn->b));
                 return bad_call(k, e);
             }
-            if (type_fn_param_mode(c, im.type, 0) == PM_MUT && !(type_get(c, bt)->flags & TYF_MUT))
+            if (type_fn_param_mode(c, im.type, 0) == PM_MUT && !(type_get(c, bt)->flags & TYF_MUT) && place_status(k, cn->a, NULL) != PS_MUTABLE)
                 kerr(k, e, "mut-of-immutable", "`%s` changes its receiver, which `%s` cannot: only a "
                      "`dyn mut` value can", sym(k, cn->b), tname(k, bt));
             k->t->res[n->a] = (Res){ RES_DYN_METHOD, cn->b, 0 };
