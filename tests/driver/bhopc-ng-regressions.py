@@ -197,6 +197,33 @@ pub fn check() bool { return unsafe { getpid() > 0 && getppid() >= 0 }; }
                            'int main(void) { return lib_check() != 1; }\n')
 
 
+def test_library_linux_environment(compiler):
+    if platform.system() != 'Linux':
+        return
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / 'lib').mkdir()
+        (root / 'lib' / 'a.bhop').write_text('''import "std/os";
+@export("lib_env")
+pub fn read_env() i64 {
+    let name = "BHOP_C_HOST_TEST";
+    let value = os.env(name) ?? "";
+    let all = os.env_all();
+    return if (all.contains_key(name)) value.byte_len() else 0;
+}
+''', encoding='utf-8')
+        run_static_library(compiler, root, '''#include <stdint.h>
+#include <stdlib.h>
+int64_t lib_env(void);
+int main(void) {
+    if (clearenv() || lib_env() != 0) return 1;
+    if (setenv("BHOP_C_HOST_TEST", "first", 1) || lib_env() != 5) return 2;
+    if (setenv("BHOP_C_HOST_TEST", "next", 1) || lib_env() != 4) return 3;
+    return 0;
+}
+''')
+
+
 def test_derive_bare_filename(compiler):
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / 'd.bhop'
@@ -1038,6 +1065,7 @@ def main():
     test_issue_277_test_signatures(compiler)
     test_derive_bare_filename(compiler)
     test_library_private_symbols(compiler)
+    test_library_linux_environment(compiler)
     test_native_package_root(compiler)
     test_issue_69_lsp_module_context(compiler)
     test_issue_70_lsp_positions(compiler)
