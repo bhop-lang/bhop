@@ -167,9 +167,10 @@ def main():
                     raise
             hits = sum(r['vectorized'] for r in records[start:])
             summary = f'{family:14} {dtype:4} {hits:3}/{len(group)} vectorized'
-            if family == 'nested_call':
+            if family in ('nested_call', 'chunk'):
                 helpers = sum(r['helper_vectorized'] for r in records[start:])
-                summary += f'; {helpers}/{len(group)} helper bodies vectorized'
+                helper_count = sum(bool(c.helper) for c in group)
+                summary += f'; {helpers}/{helper_count} helper bodies vectorized'
             print(summary, flush=True)
     if args.json:
         args.json.write_text(json.dumps(records, indent=2) + '\n')

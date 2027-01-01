@@ -86,6 +86,41 @@ also handles a complemented union such as `x != p && x != q`, and outside
 or negated ranges. For complements, subtract the union population from 16;
 a search cannot just negate `any`, which would miss partially matching blocks.
 
+## Multiple results and inner loops
+
+Use independent variables, and keep each result live. For example, this
+combines a checked sum and two counts in one traversal:
+
+```c
+fn byte_stats(a: []u8, key: u8, limit: u8) (i64, i64, i64) {
+    var sum: i64 = 0;
+    var hits: i64 = 0;
+    var below: i64 = 0;
+    for (x in a) {
+        sum += x as i64;
+        if (x == key) { hits += 1; }
+        if (x < limit) { below += 1; }
+    }
+    return (sum, hits, below);
+}
+```
+
+For recognized pairs and triples, one 16-byte load supplies all the
+reductions. The helper packs each partial into 16 bits: at most 4,080 for a
+sum, 16 for a count, and 255 for min, max or XOR. The results are merged
+separately. A checked sum near `i64.MAX` falls back to the original scalar
+loop before updating **any** accumulator. Using the same counter twice,
+reading another accumulator's intermediate value, or adding a possibly
+trapping second load is not equivalent to independent reductions.
+
+The same optimization works inside a checked subslice traversal, including
+an inlined helper. For indexed rows and windows the compiler also handles
+single reductions at `a[row * stride + col]` or `a[offset + col]`. It keeps
+the original checked address calculation and only takes a SIMD step when
+both the logical row and the underlying slice have room. The inclusive last
+iteration remains scalar. A counter carried across rows needs its own
+overflow guard: it need not be bounded by the current column number.
+
 ## Generated usability corpus
 
 ```sh
@@ -94,7 +129,7 @@ python3 tests/driver/vector-corpus.py --case 'v_nested_call_*' --sources build/v
 python3 tests/driver/vector-corpus.py --list
 ```
 
-The [generator](../tests/driver/vector_cases.py) defines 751 scalar kernels.
+The [generator](../tests/driver/vector_cases.py) defines 763 scalar kernels.
 The [runner](../tests/driver/vector-corpus.py) compares 57 deterministic inputs
 per kernel with independent Python results. It checks every returned component
 and every destination byte, including guard bytes. Inputs cover empty slices,
@@ -105,27 +140,34 @@ report-capable compiler to record misses without relaxing correctness checks.
 
 ARM64 `--opt=3` results (functions with at least one reported SIMD prefix):
 
-| Family | Kernels | Before (`c1d80553`) | With intervals and complements |
+| Family | Kernels | Intervals and complements (`e2259559`) | Shared reductions and inner loops |
 | --- | ---: | ---: | ---: |
-| Counts, five source forms | 100 | 18 | 49 |
-| First match, two source forms | 40 | 6 | 30 |
-| Inline and out-of-line predicate calls | 40 | 4 | 14 |
+| Counts, five source forms | 100 | 49 | 49 |
+| First match, two source forms | 40 | 30 | 30 |
+| Inline and out-of-line predicate calls | 40 | 14 | 14 |
 | Dependent work, early exits and multiple passes | 64 | 4 | 4 |
 | Reverse, strided, gather and other access patterns | 48 | 0 | 0 |
-| Two / three live reductions | 66 / 220 | 0 / 0 | 0 / 0 |
-| Rectangular, triangular, ragged, tiled and window loops | 72 | 0 | 0 |
+| Two live reductions | 66 | 0 | 15 |
+| Three live reductions | 220 | 0 | 20 |
+| Rectangular, triangular, ragged, tiled and window loops | 72 | 0 | 18 |
 | Outer functions calling one- or two-level loops | 24 | 1 | 1 |
+| Multi-result chunk loops, direct or through helpers | 12 | 0 | 8 |
 | Destination writes and prefix computations | 42 | 0 | 0 |
 | Seven non-byte element types | 35 | 0 | 0 |
-| **Total** | **751** | **33** | **98** |
+| **Total** | **763** | **98** | **159** |
 
-The 24 nested-call **helper bodies** went from 4 to 10 with SIMD, counted
-separately. A helper body can survive even if a call was inlined. A positive
-row for a function does not imply its outer loop or every pass vectorized.
-The runner requires SIMD in 42 primary cases and five non-inlined helpers;
+The original 751 kernels went from 33 with SIMD (`c1d80553`) to 98 with
+intervals and complements. Both columns above include the 12 new chunk cases.
+The 24 nested-call **helper bodies** went from 10 to 12 with SIMD, and the
+eight chunk helpers from zero to eight, counted separately. A helper body can
+survive even if a call was inlined. A positive row for a function does not
+imply its outer loop or every pass vectorized.
+
+The runner requires SIMD in 103 primary cases and ten non-inlined helpers;
 the rest are correctness and discovery cases. Missing observations are not
-proof of scalar code. The byte-reduction totals above were also cross-checked
-against ARM64 `addv`/`umaxv` disassembly. No timing is inferred from them.
+proof of scalar code. The focused suite checks for a single vector load and
+all three reductions in two ARM64 and x86-64 examples. These counts do not
+measure speed.
 
 ## When explicit SIMD still helps
 

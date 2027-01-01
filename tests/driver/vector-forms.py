@@ -77,6 +77,19 @@ def main():
                     reference = rows
                 else:
                     assert rows == reference, 'report order depends on jobs'
+            for name in ('shared_counts', 'shared_extrema'):
+                arm_body = body_for(bodies, name)
+                x64_body = body_for(x64, name)
+                assert len(re.findall(r'\b(?:ldr|ldur)\s+q\d+', arm_body)) == 1, name
+                assert x64_body.count('movdqu') == 1, name
+                assert any(row['function'].endswith(name) and row['status'] == 'vectorized'
+                           and row['reason'].startswith('__bhop_simd_multi_') for row in rows), name
+                if name == 'shared_counts':
+                    assert 'uaddlv' in arm_body and arm_body.count('addv') == 2, name
+                    assert x64_body.count('psadbw') == 3 and 'pmaxub' in x64_body, name
+                else:
+                    assert 'uminv' in arm_body and 'umaxv' in arm_body and re.search(r'\beor\s+v', arm_body), name
+                    assert all(op in x64_body for op in ('pminub', 'pmaxub', 'pxor')), name
             assert any(row['status'] == 'scalar' for row in rows)
             assert any(row['status'] == 'explicit' for row in rows)
             assert all(row['function'] and row['path'] and row['reason'] for row in rows)

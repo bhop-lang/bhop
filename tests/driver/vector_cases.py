@@ -154,7 +154,8 @@ def nested():
         def reference(a, b, p, q, indices=indices, oracle=oracle):
             order = list(indices(len(a), 1 + q % 33))
             return oracle([a[i] for i in order], [b[i] for i in order], p, q)
-        yield Case('nested', shape + '_' + op, body, reference)
+        yield Case('nested', shape + '_' + op, body, reference,
+                   required=shape in ('rows', 'window', 'triangle') and op in ('sum', 'xor', 'min', 'max', 'hits', 'lower'))
 
     # An outer loop calls a function containing one or two loops. Attribute
     # the helper's SIMD separately; it says nothing about the outer loop.
@@ -178,7 +179,7 @@ def nested():
                 counts = [sum((len(row)-j if depth == 2 else 1) for j, x in enumerate(row) if test(x, p, q)) for row in chunks]
                 return sum(counts), max(counts, default=0)
             yield Case('nested_call', f'{mode}_depth{depth}_{key}', body, reference, 2, helper,
-                       helper_required=mode == 'noinline' and depth == 1 and key in REQUIRED)
+                       helper_required=mode == 'noinline' and (key == 'equal' or (depth == 1 and key in REQUIRED)))
 
 
 def chunk_work():
