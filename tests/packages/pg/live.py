@@ -49,6 +49,7 @@ def exercise(client, major, ca):
                     raise RuntimeError('PostgreSQL did not become ready')
                 time.sleep(0.25)
             subprocess.run([client, port, major, 'plain'], check=True, timeout=20)
+            subprocess.run([client, port, major, 'negotiated', ca], check=True, timeout=20)
             if major == '18':
                 subprocess.run([client, port, major, 'direct', ca], check=True, timeout=20)
         finally:
