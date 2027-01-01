@@ -12,7 +12,7 @@ import tempfile
 
 SRC = Path(__file__).with_suffix('.bhop')
 COUNTS = 'count_each count_pair count_range count_while count_if_expr count_mod count_control count_literal count_offset range_lt range_literal range_expr range_helper'.split()
-COUNTS += ['count_pair_keys', 'count_mixed', 'count_escape']
+COUNTS += ['count_pair_keys', 'count_mixed', 'count_escape', 'count_two_limits']
 SEARCHES = ['first_eq', 'first_escape', 'first_pair', 'first_mixed', 'first_space']
 # A positive SIMD result alone cannot distinguish three separate reductions
 # from a single OR of three lane masks.
@@ -88,6 +88,8 @@ def main():
                 assert len(re.findall(r'\borr\s+v\d+', body)) == FUSED[name] - 1, name
                 assert len(re.findall(r'\b(?:umaxv|addv)\b', body)) == 1, name
                 assert len(re.findall(r'\b(?:ldr|ldur)\s+q\d+', body)) == 1, name
+                if name in ('first_space', 'first_escape', 'count_escape'):
+                    assert not re.search(r'\bdup\s+v\d+\.16b,\s+w', body), name
             status = 'explicit' if name == 'vector_escape' else 'vectorized'
             assert any(row['function'].endswith(name) and row['status'] == status
                        for row in rows), name

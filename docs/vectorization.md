@@ -53,14 +53,27 @@ Add `--wasm` for the Node-based wasm64-web runtime check, or use
 run checks native results, ARM64 instructions, selected x86-64 unsigned
 comparisons, and deterministic reporting without changes to the ARM64 object.
 
-At `--opt=3` targeting ARM64, the baseline (`917aa03b`) emitted SIMD for 5 of
-13 count variants and neither search. The revised compiler emits SIMD for all
-13 counts and both searches. These are forms in a fixed suite, not a coverage
-estimate for arbitrary loops. It includes element, index/element, range and
-`while` loops, conditional expressions, an inlined comparison, literal and
-parameter keys, and a nonzero starting offset. Runtime checks vary lengths
-from 0 through 257, all byte keys and escape positions. A promoted key and a
-second live sum exercise cases where substituting a byte count alone is wrong.
+At `--opt=3` targeting ARM64, the original suite went from 5/13 counts and
+0/2 searches (`917aa03b`) to 13/13 and 2/2 (`efe38b39`). On the expanded
+suite, `efe38b39` vectorized 13/17 counts and 5/5 searches. With mask fusion
+all 17 counts and 5 searches vectorize. These are fixed examples, not a
+coverage estimate for arbitrary loops.
+
+The suite covers element, index/element, range and `while` loops, conditional
+expressions, an inlined comparison, literal and parameter keys, and a nonzero
+starting offset. Runtime checks vary lengths from 0 through 257, all byte keys
+and escape positions. Compound cases include all 16 starting alignments,
+multiple hits, duplicate keys, overlapping comparisons and two dynamic limits.
+A promoted key, a second live sum and a short-circuited access to an empty
+slice guard against unsafe substitutions.
+
+For recognized OR chains of up to four equality or unsigned less-than tests
+on the same byte, the compiler loads one 16-byte block and unions the masks
+before reducing. For example, `x < 32 || x == 9` must count a tab **once**.
+Multiple upper bounds collapse to their maximum. Search uses a zero/nonzero
+test; counting uses the number of matching lanes. The suite checks the ARM64
+load and reduction, and the x86-64 mask union and reduction, not just the
+presence of vector instructions.
 
 ## When explicit SIMD still helps
 
@@ -68,7 +81,7 @@ second live sum exercise cases where substituting a byte count alone is wrong.
 | --- | --- | --- |
 | Byte equality or unsigned less-than count | Checked scalar loop above, or `bitmask(v .< key).count_ones()` for a vector | Automatic matching is not a general predicate or multi-reduction optimizer. |
 | First matching byte | Return `i` on a match and `bytes.len()` on a miss | The automatic path checks whole readable 16-byte blocks, then replays the first possible hit and any tail in scalar order. It recognizes a short OR chain over one byte, not arbitrary callbacks or effects. |
-| Compound byte classification | Combine masks with `\|\|`, `&&` and `!`, then `any` or `bitmask` | The automatic search currently counts individual predicates separately. An explicit combined mask can do less work. |
+| Compound byte classification | Combine masks with `\|\|`, `&&` and `!`, then `any` or `bitmask` | Automatic fusion handles short OR chains, not arbitrary Boolean expressions or multiple input streams. |
 | First set lane | `bitmask(mask).trailing_zeros()` after testing nonempty | Bit zero represents lane zero. There is no need for a new first-lane builtin for this case. |
 | Selection and permutation | `blend`, `zip_lo`, `zip_hi`, short swizzles and lane indexing | No general wide byte-table permutation or mask-compress primitive in the vector API. |
 | Widening and horizontal arithmetic | Scalar reductions, explicit lane access and casts | The optimizer knows selected reductions such as byte dot products. The public vector API does not express a general widening horizontal reduction directly. |
@@ -79,7 +92,6 @@ The explicit scan guards `u8x16.load` with `bytes.len() - i >= 16` and keeps
 a scalar tail. Mask operators evaluate both sides; do not move a potentially
 trapping scalar short-circuit operand into a mask expression.
 
-For this suite, the first opportunity is to combine byte predicates into a
-single vector mask before reducing it, not to add syntax. Evaluate wider
-permutations, compression or widening reductions against separate workloads
-before proposing new language primitives.
+The automatic scan still replays a hit block. If early hits dominate, compare
+it against extracting the first lane from a packed mask. Measure both hit and
+miss distributions before choosing an explicit implementation.
