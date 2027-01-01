@@ -10,14 +10,10 @@ static KirOperand lower_arg(Lower *L, NodeId a, const Param *p)
     if (an->kind != N_MUT_ARG)
         return p->mode == PM_MOVE ? own(L, a, value(L, a)) : p->mode == PM_BORROW ? lent_value(L, a) : value(L, a);
     NodeId inner = an->a;
-    if (p->mode == PM_MUT && type_kind(c, p->type) == TY_DYN && type_kind(c, ntype(L, inner)) != TY_DYN) {
-        /* `mut x` for a `mut dyn I` parameter: a `dyn mut I` of x itself,
-         * passed by pointer like any `mut` argument. */
-        KirPlace pl = place_of(L, inner);
-        packed_ref(L, pl, pl.type, a);
-        KirRvalue dv = { .kind = KR_DYN, .type = p->type, .place = pl };
-        dv.aux = vtable(L, pl.type, type_elem(c, p->type), a);
-        KirOperand d = to_temp(L, dv, a);
+    if (p->mode == PM_MUT && type_kind(c, p->type) == TY_DYN) {
+        /* Borrow the original place, adjusting the vtable for a mutable
+         * subinterface before taking the address of the descriptor. */
+        KirOperand d = to_dyn(L, a, kir_copy(place_of(L, inner)), p->type);
         KirRvalue rv = { .kind = KR_REF, .flags = KRF_MUT, .type = type_borrow(c, p->type, true), .place = d.place };
         return to_temp(L, rv, a);
     }

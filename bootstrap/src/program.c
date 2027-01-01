@@ -3345,6 +3345,14 @@ static TypeId generated_type_rebind(Compiler *c, const ResolveEnv *env, TypeId t
     return t;
 }
 
+/* Keep declared parameters and written fn/do signatures identical: a
+ * `mut dyn I` parameter grants access to the interface's mut methods. */
+static TypeId param_mode_type(Compiler *c, TypeId type, uint8_t mode)
+{
+    return mode == PM_MUT && type_kind(c, type) == TY_DYN
+         ? type_dyn(c, type_elem(c, type), true) : type;
+}
+
 static TypeId resolve_node(Compiler *c, const ResolveEnv *env, const Ast *ast, NodeId node, int depth);
 
 /* The type written at node. `c_void` is only ever the target of a
@@ -3540,6 +3548,7 @@ static TypeId resolve_node(Compiler *c, const ResolveEnv *env, const Ast *ast, N
             const Node *fp = ast_node(ast, ast_list(ast, n->a)[i]);
             params[i] = resolve(c, env, ast, fp->b, depth + 1);
             modes[i] = fp->flags & NF_MUT ? PM_MUT : fp->flags & NF_MOVE ? PM_MOVE : fp->flags & NF_OUT ? PM_OUT : PM_BORROW;
+            params[i] = param_mode_type(c, params[i], modes[i]);
             err |= params[i] == TY_ERROR;
             /* A function type's parameters take modes, not reference
              * types, as declared parameters do (4.2). */
@@ -3636,6 +3645,7 @@ static TypeId resolve_node(Compiler *c, const ResolveEnv *env, const Ast *ast, N
             const Node *fp = ast_node(ast, ast_list(ast, n->a)[i]);
             params[i] = resolve(c, env, ast, fp->b, depth + 1);
             modes[i] = fp->flags & NF_MUT ? PM_MUT : fp->flags & NF_MOVE ? PM_MOVE : fp->flags & NF_OUT ? PM_OUT : PM_BORROW;
+            params[i] = param_mode_type(c, params[i], modes[i]);
             err |= params[i] == TY_ERROR;
         }
         if (err)
@@ -4273,10 +4283,7 @@ static void resolve_fn(Compiler *c, DeclId d)
                         "a `scoped` type parameter can only appear as a whole read or `mut` parameter");
                 prm.type = TY_ERROR;
             }
-            /* A `mut dyn I` parameter reaches the `mut self` methods of I
-             * (8.6): its type is `dyn mut I`. */
-            if (prm.mode == PM_MUT && type_kind(c, prm.type) == TY_DYN)
-                prm.type = type_dyn(c, type_elem(c, prm.type), true);
+            prm.type = param_mode_type(c, prm.type, prm.mode);
             /* A parameter-only type is read-only, except `mut dyn I`
              * (3.6, 4.2). */
             po_param_mode(c, ast, pnode->b, prm.type, prm.mode);
