@@ -1,19 +1,17 @@
-// The live region planner runs in the compiler namespace. Its inputs are
-// the actual program, not the serializable description of a reduction.
 import "std/io";
-import "pkg/compiler/regionopt";
 
-// Check source and KIR identity, but take ABI slots from host lowering.
-// Hidden parameters and aggregate returns need no second layout model.
-fn region_eligible(f: LirFunc, prog: Program, checked: CheckedProgram, kir: KirModule) bool {
-    let origin = f.origin ?? return false;
-    if ((origin.kir_index as i64) >= kir.bodies.len() || (origin.sym_id as i64) >= checked.syms.len() ||
-        f.export_name != null || f.retained || f.is_naked || f.asm_sites.len() != 0 || f.blocks.len() == 0) { return false; }
-    let sym = checked.syms[origin.sym_id as i64];
+// Check source identity once, while both the ASTs and KIR exist. The host
+// still checks ABI, escapes, and every incoming reference after pruning.
+fn internal_call_source(body: KirBody, prog: Program, checked: CheckedProgram) bool {
+    if ((body.sym_id as i64) >= checked.syms.len() || body.is_kernel || body.is_exported) { return false; }
+    let sym = checked.syms[body.sym_id as i64];
     if (sym.is_extern || sym.export_name != null || sym.retained || (sym.mod_id as i64) >= prog.modules.len()) { return false; }
-    if ((sym.file_idx as i64) >= prog.modules[sym.mod_id as i64].asts.len()) { return false; }
-    let body = &kir.bodies[origin.kir_index as i64];
-    if (body.sym_id != sym.id || body.mod_id != sym.mod_id || body.is_kernel || body.is_exported) { return false; }
+    return body.sym_id == sym.id && body.mod_id == sym.mod_id && (sym.file_idx as i64) < prog.modules[sym.mod_id as i64].asts.len();
+}
+
+fn can_specialize_inputs(f: LirFunc) bool {
+    if (!f.internal_source || f.origin == null || f.export_name != null || f.retained || f.is_naked ||
+        f.asm_sites.len() != 0 || f.blocks.len() == 0) { return false; }
     // Materializing on entry must never overwrite a loop-carried value.
     for (b in f.blocks) { if (branches_to(b.term, 0)) { return false; } }
     return true;
@@ -22,7 +20,7 @@ fn region_eligible(f: LirFunc, prog: Program, checked: CheckedProgram, kir: KirM
 // SCCP loses correlations between varying endpoints. Recover (base + k)
 // - base using SSA identity and full-word arithmetic only. The original
 // checked operations still execute; the equality holds on reaching the call.
-fn region_argument(s: LirSsa, index: SsaIndex, state: Sccp, v: u32) ?i64 {
+fn constant_argument(s: LirSsa, index: SsaIndex, state: Sccp, v: u32) ?i64 {
     let value = state.values[v as i64];
     if (value.kind is .Constant) { return value.bits; }
     let def = index.defs[ssa_peel_copy(s, index, v) as i64] ?? return null;
@@ -47,14 +45,14 @@ fn region_argument(s: LirSsa, index: SsaIndex, state: Sccp, v: u32) ?i64 {
 
 // Positions refer to the unchanged pre-pass LIR. SSA renaming preserves
 // block and instruction order, but value IDs must not escape an analysis.
-struct RegionDeferred { block: i64; pos: i64; slot: i64; target: i64; }
+struct DeferredArgument { block: i64; pos: i64; slot: i64; target: i64; }
 
 // Read caller SSA before changing a single body. Calls in skipped callers,
 // unvisited blocks, failed SSA conversions and ABI mismatches still count
 // as references but contribute no proofs. A direct argument can itself be
 // a formal of the caller; retain that dependency instead of losing it.
-fn region_call_edges(f: LirFunc, caller: i64, starts: []i64, masks: []u64,
-options: LirPipelineOptions, graph: mut regionopt.Arguments, pairs: mut RegionPairs, deferred: mut List[RegionDeferred]) {
+fn collect_call_edges(f: LirFunc, caller: i64, starts: []i64, masks: []u64,
+options: LirPipelineOptions, graph: mut CallArguments, pairs: mut CallPairs, deferred: mut List[DeferredArgument]) {
     if (!ssa_candidate(f, options.max_ssa_cells)) { return; }
     let preds = lir_predecessors(f);
     let idom = compute_idoms(preds[..]);
@@ -78,7 +76,7 @@ options: LirPipelineOptions, graph: mut regionopt.Arguments, pairs: mut RegionPa
             if (!state.live[arg.block]) { continue; }
             let x = s.blocks[arg.block].insts[arg.pos];
             let v = s.args[(x.extra_a as i64) + arg.slot];
-            if let (bits = region_argument(s, index, state, v)) {
+            if let (bits = constant_argument(s, index, state, v)) {
                 graph.literal(arg.target, bits);
                 _ = deferred.swap_remove(i);
             }
@@ -98,14 +96,14 @@ options: LirPipelineOptions, graph: mut regionopt.Arguments, pairs: mut RegionPa
                 bits &= bits - 1;
                 let v = s.args[(x.extra_a as i64) + slot];
                 let target = starts[dst] + slot;
-                if let (constant = region_argument(s, index, state, v)) {
+                if let (constant = constant_argument(s, index, state, v)) {
                     graph.literal(target, constant);
                 } else {
                     let source = ssa_peel_copy(s, index, v);
                     if (source > 0 && source <= f.num_params) {
                         graph.forward(starts[caller] + (source as i64) - 1, target);
                     } else if (masks[caller] != 0) {
-                        deferred.push(RegionDeferred{ block = bi, pos = pos, slot = slot, target = target });
+                        deferred.push(DeferredArgument{ block = bi, pos = pos, slot = slot, target = target });
                     }
                 }
             }
@@ -113,40 +111,38 @@ options: LirPipelineOptions, graph: mut regionopt.Arguments, pairs: mut RegionPa
     }
 }
 
-// This is the module-wide planning barrier, before function buckets are
-// distributed to workers. The solver is shared; all IR inspection and
-// mutation happens here, with normal access to the compiler's analyses.
-fn BackendPlan.plan_program_regions(self, prog: Program, checked: CheckedProgram, kir: KirModule,
-m: mut LirModule, options: LirPipelineOptions) {
+// Read the entire call graph before publishing inputs to parallel workers.
+fn infer_call_inputs(m: mut LirModule, options: LirPipelineOptions) {
+    if (options.memory_arch != .Aarch64 && options.memory_arch != .X86_64) { return; }
     let refs = collect_lir_references(m);
     let nf = m.fns.len();
     var incoming = List[i64].with_capacity(nf);
     for (_ in 0..nf) { incoming.push(0); }
     for (root in refs.roots) { if (root < nf) { incoming[root] += 1; } }
     for (edge in refs.edges) { if (edge < nf) { incoming[edge] += 1; } }
-    var graph = regionopt.Arguments.new();
+    var graph = CallArguments.new();
     var starts = List[i64].with_capacity(nf + 1);
     var masks = List[u64].with_capacity(nf);
     var owners = List[i64].new();
-    var deferred = List[List[RegionDeferred]].with_capacity(nf);
+    var deferred = List[List[DeferredArgument]].with_capacity(nf);
     starts.push(0);
     for (i, mut f in m.fns) {
-        let eligible = region_eligible(f, prog, checked, kir);
+        let eligible = can_specialize_inputs(f);
         let mask = if (eligible) f.slice_len_params | f.integer_params else 0;
-        f.region_collect = eligible && incoming[i] > 0 && (mask != 0 || f.num_params >= 2);
+        f.collect_contract = eligible && incoming[i] > 0 && (mask != 0 || f.num_params >= 2);
         masks.push(mask);
-        deferred.push(List[RegionDeferred].new());
+        deferred.push(List[DeferredArgument].new());
         for (_ in 0..f.num_params) { _ = graph.add(incoming[i]); owners.push(i); }
         starts.push(starts[i] + (f.num_params as i64));
     }
-    var pairs = RegionPairs{};
+    var pairs = CallPairs{};
     for (i, mask in masks) { pairs.add(mask, incoming[i]); }
     pairs.starts.push(pairs.pairs.len());
     for (i, f in m.fns) {
         for (k in refs.offsets[i]..refs.offsets[i + 1]) {
             let dst = refs.edges[k];
             if (dst >= nf || masks[dst] == 0) { continue; }
-            region_call_edges(f, i, starts[..], masks[..], options, mut graph, mut pairs, mut deferred[i]);
+            collect_call_edges(f, i, starts[..], masks[..], options, mut graph, mut pairs, mut deferred[i]);
             break;
         }
     }
@@ -167,7 +163,7 @@ m: mut LirModule, options: LirPipelineOptions) {
         while (work.len() != 0) {
             let i = work.pop()!;
             queued[i] = false;
-            region_call_edges(m.fns[i], i, starts[..], masks[..], options, mut graph, mut pairs, mut deferred[i]);
+            collect_call_edges(m.fns[i], i, starts[..], masks[..], options, mut graph, mut pairs, mut deferred[i]);
         }
     }
     pairs.graph.solve();
@@ -181,12 +177,10 @@ m: mut LirModule, options: LirPipelineOptions) {
             bits &= bits - 1;
             let constant = graph.value(starts[i] + slot) ?? continue;
             let reg = (slot + 1) as u32;
-            if (options.report_regions) {
+            if (options.report_policy()) {
                 io.eprint("[region-input] {} arg={} value={} references={}\n", f.name, reg, constant, incoming[i]);
             }
-            if (self.region_opt is .Apply) {
-                f.region_inputs.push(LirInst.make(.ConstI64, reg, VREG_NONE, VREG_NONE, constant));
-            }
+            f.call_inputs.push(LirInst.make(.ConstI64, reg, VREG_NONE, VREG_NONE, constant));
             assigned |= (1 as u64) << (slot as u8);
         }
         for (id in pairs.starts[i]..pairs.starts[i + 1]) {
@@ -194,12 +188,10 @@ m: mut LirModule, options: LirPipelineOptions) {
             let bit = (1 as u64) << ((p.hi - 1) as u8);
             if ((assigned & bit) != 0 || pairs.graph.value(id) == null) { continue; }
             assigned |= bit;
-            if (options.report_regions) {
+            if (options.report_policy()) {
                 io.eprint("[region-equal] {} arg={} source={} references={}\n", f.name, p.hi, p.lo, incoming[i]);
             }
-            if (self.region_opt is .Apply) {
-                f.region_inputs.push(LirInst.make(.Copy, p.hi, p.lo, VREG_NONE, 0));
-            }
+            f.call_inputs.push(LirInst.make(.Copy, p.hi, p.lo, VREG_NONE, 0));
         }
     }
 }
