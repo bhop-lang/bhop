@@ -118,7 +118,8 @@ def multi_work():
             work = ' '.join(r[1].replace('V', v) for v, r in zip(names, parts))
             body = f'{init}\n    for (i, x in a) {{ {work} }}\n    return ({", ".join(names)});'
             yield Case('dual' if arity == 2 else 'triple', '_'.join(keys), body,
-                       lambda a, b, p, q, parts=parts: tuple(r[2](a, b, p, q) for r in parts), arity)
+                       lambda a, b, p, q, parts=parts: tuple(r[2](a, b, p, q) for r in parts), arity,
+                       required=set(keys) <= {'sum', 'hits', 'lower', 'min', 'max', 'xor'})
 
 
 def nested():
@@ -178,6 +179,38 @@ def nested():
                 return sum(counts), max(counts, default=0)
             yield Case('nested_call', f'{mode}_depth{depth}_{key}', body, reference, 2, helper,
                        helper_required=mode == 'noinline' and depth == 1 and key in REQUIRED)
+
+
+def chunk_work():
+    # Reset several independent accumulators per row and consume all of them
+    # before advancing. An inlined body must vectorize in its caller.
+    for mode in ('direct', 'inline', 'noinline'):
+        for keys in [('hits', 'lower'), ('sum', 'max'), ('min', 'max', 'xor'), ('sum', 'hits', 'lower')]:
+            parts = [REDUCTIONS[k] for k in keys]
+            names = 'uvw'[:len(keys)]
+            init = ' '.join(f'var {v}: i64 = {r[0]};' for v, r in zip(names, parts))
+            work = ' '.join(r[1].replace('V', v) for v, r in zip(names, parts))
+            combine = ' + '.join(f'{v} * {weight}' for v, weight in zip(names, (1, 17, 311)))
+            local = f'{init} for (x in part) {{ {work} }}'
+            helper = ''
+            action = f'{local} let score = {combine};'
+            if mode != 'direct':
+                helper = f'@{mode} fn NAME(part: []u8, p: u8, q: u8) i64 {{ {local} return {combine}; }}'
+                action = 'let score = NAME(part, p, q);'
+            body = f'''var total: i64 = 0; var best: i64 = 0; var start: i64 = 0;
+    while (start < a.len()) {{
+        let stop = if (a.len() - start < 49) a.len() else start + 49;
+        {action.replace('part', 'a[start..stop]')}
+        total += score; if (score > best) {{ best = score; }} start = stop;
+    }}
+    return (total, best);'''
+
+            def reference(a, b, p, q, parts=parts):
+                scores = [sum(w*r[2](a[i:i+49], [], p, q) for w, r in zip((1, 17, 311), parts))
+                          for i in range(0, len(a), 49)]
+                return sum(scores), max(scores, default=0)
+            yield Case('chunk', mode + '_' + '_'.join(keys), body, reference, 2, helper,
+                       required=mode != 'noinline', helper_required=mode == 'noinline')
 
 
 def stores():
@@ -290,6 +323,7 @@ def cases():
     yield from pipelines()
     yield from access_patterns()
     yield from multi_work()
+    yield from chunk_work()
     yield from nested()
     yield from stores()
     yield from numeric()
