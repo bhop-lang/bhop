@@ -86,6 +86,15 @@ def main():
                                 stderr=sp.PIPE, text=True, check=True)
                 assert any(json.loads(line)['reason'] == '__bhop_simd_' + helper
                            for line in result.stderr.splitlines()), case
+            for name in ('total_i16', 'total_u16', 'total_i32', 'total_u32'):
+                assert ('sadalp' if '_i' in name else 'uadalp') in body_for(bodies, name), name
+                assert 'paddq' in body_for(x64, name), name
+            transitions = body_for(bodies, 'transitions')
+            assert 'umull2' in transitions and 'cmeq' in transitions and 'ext' in transitions
+            transitions = body_for(x64, 'transitions')
+            assert 'pmaddwd' in transitions and 'pcmpeqb' in transitions
+            assert 'bsl' in body_for(bodies, 'masked_xor')
+            assert 'pandn' in body_for(x64, 'masked_xor')
             products = body_for(bodies, 'shared_products')
             assert len(re.findall(r'\b(?:ldr|ldur)\s+q\d+', products)) == 2
             assert products.count('umull2') == 2 and 'uaddlv' in products

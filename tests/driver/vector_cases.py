@@ -119,7 +119,7 @@ def multi_work():
             body = f'{init}\n    for (i, x in a) {{ {work} }}\n    return ({", ".join(names)});'
             yield Case('dual' if arity == 2 else 'triple', '_'.join(keys), body,
                        lambda a, b, p, q, parts=parts: tuple(r[2](a, b, p, q) for r in parts), arity,
-                       required=set(keys) <= {'sum', 'hits', 'lower', 'min', 'max', 'xor', 'dot', 'moment', 'distance'})
+                       required='last' not in keys)
 
 
 def nested():
@@ -245,7 +245,7 @@ def stores():
                 return dst
             return out
         yield Case('store', layout + '_' + op, body, reference, 0,
-                   required=layout in ('forward', 'prefix') and op in ('copy', 'xor', 'wrap', 'min'))
+                   required=layout in ('forward', 'prefix', 'masked') and op in ('copy', 'xor', 'wrap', 'min'))
 
 
 def numeric():
@@ -261,7 +261,8 @@ def numeric():
             result = 's' if acc == 'i64' else 's as i64'
             body = f'var s: {acc} = 0; for (i, x in a) {{ s += {term}; }} return {result};'
             yield Case('numeric', dtype + '_' + op, body,
-                       lambda a, b, p, q, ref=ref: sum(ref(x, y) for x, y in zip(a, b)), dtype=dtype)
+                       lambda a, b, p, q, ref=ref: sum(ref(x, y) for x, y in zip(a, b)), dtype=dtype,
+                       required=op == 'sum' and dtype in ('i16', 'u16', 'i32', 'u32'))
 
 
 def pipelines():
