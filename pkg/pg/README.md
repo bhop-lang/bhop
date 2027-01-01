@@ -1,22 +1,47 @@
-# Native PostgreSQL client — test groundwork
+# Native PostgreSQL 3.0 wire client
 
-There is no importable driver yet. This milestone defines a PostgreSQL 3.0
-client profile and tests its offline peer, **not** client conformance. The
-planned runtime implementation is BunnyHopper, without a libpq dependency.
+`import "pkg/pg/wire";` provides a BunnyHopper codec and session state machine
+with no libpq dependency. It operates on a caller-supplied `io.Source` +
+`io.Sink` stream. It does not open a connection, negotiate TLS or answer
+password challenges. The supported subset is tested offline, not against a
+live server.
+
+## Session contract
+
+- Pair `wire.Session.new()` with one stream. Pass `wire.startup(user, database)`
+  to `session.exchange(mut stream, request)` first. Startup accepts only
+  `AuthenticationOk`. `wire.Session.established()` skips startup **only** for
+  an already-idle UTF-8 session with no unread input.
+- Send one operation at a time. Use `wire.extended(sql, params)` with `$1`,
+  `$2`, … and `[]?str` text parameters. `null` is SQL NULL, not an empty string.
+  `wire.simple(sql)` supports a single result; never interpolate untrusted
+  values. Multiple results, binary formats, COPY and pipelining are unsupported.
+- `wire.Reply` owns its text rows, column names and type OIDs. It also reports
+  command tags, DML counts, notices, notifications and parameter updates.
+  Responses are buffered, not streamed. Limits are 10,000 bytes for startup,
+  16 MiB per frame length field and 64 MiB of wire bytes per response.
+- On ordinary SQL errors, `exchange` drains through `ReadyForQuery` before
+  returning `Error.Server`. Read `session.state()` for `Idle`, `Transaction`
+  or `Failed`; a failed transaction can issue `ROLLBACK`. An invalid operation
+  for the current state fails before writing. Protocol or transport failure,
+  unsupported messages, startup failure and fatal errors leave the session
+  `Closed`. Discard that stream. `wire.terminate()` also ends the session,
+  without waiting for a response.
 
 ## Run the offline suite
 
 From the repository root, with a built compiler (`make -j4 compiler`):
 
 ```sh
-python3 tests/packages/pg/check_vectors.py
-python3 tests/run.py --compiler ./build/bhopc --jobs 1 tests/packages/pg
+python3 .github/package_tests.py --packages '["pg"]' --compiler ./build/bhopc
 ```
 
-The first command reconstructs the expected frames from the declared calls
-and results using Python's network-order packing. The second runs the native
-`io.Source` / `io.Sink` peer and its self-tests. Neither needs a socket,
-PostgreSQL, libpq, credentials, Docker or third-party Python packages.
+This reconstructs the expected frames from the declared calls and results
+using Python's network-order packing, then runs the native client against the
+scripted peer. Neither step needs a socket, PostgreSQL, libpq, credentials,
+Docker or third-party Python packages. After editing the package, rebuild the
+compiler bundle or set `BHOPC_STD="$PWD/lib/std"` and `BHOPC_RUNTIME="$PWD/runtime"`
+in the command environment to test the checkout directly.
 
 ## Transcript contract
 
@@ -44,16 +69,18 @@ Parse/Bind/Describe-portal/Execute-all/Sync in one batch. The error cases
 require recovery before the next request. The simple query path is a protocol
 exercise, not a recommendation to interpolate SQL values.
 
-## Connecting a driver
+## What the tests check
 
-For each limit (1, 7, 65536), load `scripts(limit)`. Dispatch each
-`turn.request` through the same client state with `mut turn.peer` as its
-transport. Pass the independently observed outcome to `turn.accepts`.
-A successful turn requires matching bytes, complete consumption, no prior
-transport errors and a matching JSON result. Validate that the client has
-processed all buffered responses too: transport delivery alone does not
-establish protocol synchronization. The current `exercise` function only
-checks the peer; never give the driver the expected results or request bytes.
+The suite runs 10 scenarios (15 turns) at transfer caps of 1, 7 and 65,536
+bytes. `client.bhop` builds packets from the declared calls, not the expected
+bytes. `outcomes.bhop` normalizes decoded replies, errors and session state
+without consulting `want`. The peer checks the outgoing bytes and requires
+complete delivery; the result comparison checks what the client decoded.
+Recovery cases reuse the same session through the next query.
+
+`boundaries.bhop` separately checks malformed and truncated responses, failed
+writes, unsupported authentication, rejection of closed-session reuse and a
+9,000-byte value that must survive buffer growth and a subsequent query.
 
 Live PostgreSQL interoperability, TLS, authentication challenges, cancellation,
 COPY and pipelining need separate coverage. Protocol references:
