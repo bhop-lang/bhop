@@ -56,7 +56,12 @@ make -j4 compiler
 for model in json web; do
     mkdir -p "/tmp/$model"
     cp "/bench/$model.bhop" "/tmp/$model/"
-    build/bhopc derive "/tmp/$model/$model.bhop"
+    if [[ $model == json ]]; then
+        cp /bench/json_models.bhop /tmp/json/
+        build/bhopc derive /tmp/json/json_models.bhop
+    else
+        build/bhopc derive "/tmp/$model/$model.bhop"
+    fi
 done
 build/bhopc build --opt=3 /bench/brc.bhop -o /w/bin/brc
 build/bhopc build --opt=3 /tmp/json -o /w/bin/json

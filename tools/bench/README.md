@@ -259,8 +259,9 @@ python3 tools/bench/json_bench.py
 python3 tools/bench/json_bench.py --repeats 5 --batch-ms 500 --json > /tmp/json-results.json
 ```
 
-The inputs are deterministic JSON documents: lists of short integers, escaped
-UTF-8 strings, and nested records containing booleans. `--elements` is the record
+The default inputs are deterministic JSON documents: lists of short integers,
+escaped UTF-8 strings, long strings and nested records containing booleans.
+`--elements` is the record
 count (default 4,000); the number and string counts are 30 and 4 times that count.
 
 Each document is decoded and encoded in two representations:
@@ -268,10 +269,40 @@ Each document is decoded and encoded in two representations:
 - **Typed:** a `List[T]`, where the element type is known to the program.
 - **Dynamic:** `json.Value`, a tree that can represent any JSON value.
 
-Three documents × two representations × two operations produce **12 cells**
-(rows of results). Before timing, all six decoded representations must encode a
+Four generated lists × two representations × two operations produce **16 cells**
+per implementation. Before timing, every decoded representation must encode a
 complete round trip matching Python's parsed values **and types**; `true` cannot
 pass as `1`.
+
+### Canada, CITM Catalog and Twitter (no Docker)
+
+Use `--real-world` to replace the generated lists with three fixed documents.
+The standalone runner needs no Rust toolchain. For the comparison, fetch the
+locked Cargo dependencies once as described [below](#compare-with-rust-serde_json).
+
+```sh
+python3 tools/bench/json_bench.py --real-world
+make bench BENCH=json BENCH_ARGS='--real-world'
+# Offline alternative: point at an existing directory of the three original files.
+make bench BENCH=json BENCH_ARGS='--fixture-dir /path/to/data'
+# C backend: build with the bootstrap compiler, derive with build/bhopc.
+make bench BENCH=json BENCH_BACKEND=c BENCH_ARGS='--real-world --compiler bootstrap/build/bhopc'
+```
+
+On first use, `--real-world` downloads `canada.json`, `citm_catalog.json` and
+`twitter.json` from `serde-rs/json-benchmark` at
+`17b13dd2d7a5e5fdd5594e847077932f955b5e2b` into `build/bench/json-data/`.
+`--fixture-dir` implies `--real-world` and never downloads. Both paths verify
+SHA-256 before using the original bytes. `--elements` does not resize them;
+only the baseline style is supported. `bench-build` needs no fixtures.
+
+Each implementation measures 12 cells: typed structs and dynamic trees, decode
+and encode, for all three inputs. Decode checksums count `features`, `performances`
+or `statuses`; encode checksums count output bytes. Typed validation allows absent
+optional fields to serialize as null and checks coordinates and `completed_in`
+at `f32` precision. The models are shared with `vs_rust/`, but timing follows the
+local suite: median batches including allocation and destruction, not best-of-N
+with a pre-reserved output buffer.
 
 ### Read the results
 
@@ -298,8 +329,9 @@ onto a combined implementation.
 ## Compare with Rust `serde_json`
 
 `json_compare.py` uses the same inputs and BunnyHopper program, adding an owned Rust
-`serde_json` baseline. You also need Rust/Cargo and the locked dependencies. Only
-the fetch below needs network access; the harness builds offline and locked.
+`serde_json` baseline. You also need Rust/Cargo and the locked dependencies.
+The harness builds offline and locked; only the fetch below and uncached
+`--real-world` inputs need network access.
 
 ```sh
 cargo fetch --locked --manifest-path tools/bench/serde_json_bench/Cargo.toml
@@ -308,8 +340,8 @@ python3 tools/bench/json_compare.py --elements 8 --repeats 1 --batch-ms 5
 python3 tools/bench/json_compare.py --repeats 7 --batch-ms 500 --json > /tmp/json-comparison.json
 ```
 
-The BunnyHopper program is the `json_codec/` module. Its checked-in explicit record
-codecs are generated with:
+The default BunnyHopper program is the `json_codec/` module. Its checked-in
+record codecs are generated with:
 
 ```sh
 build/bhopc derive tools/bench/json_codec/main.bhop
