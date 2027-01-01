@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -11,22 +12,31 @@ import uuid
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(HERE.parent / 'http'))
+from tls_loopback import make_certs
 
 
 def docker(*args):
     return subprocess.check_output(['docker', *args], text=True, timeout=60).strip()
 
 
-def exercise(client, major):
+def exercise(client, major, ca):
     # No host mounts or published non-loopback ports. Keep other containers off
     # the trust-authenticated server's network and remove anonymous PGDATA too.
     network = 'bhop-pg-' + uuid.uuid4().hex
     docker('network', 'create', network)
     try:
-        container = docker('run', '--pull=never', '-d', '--network', network,
+        container = docker('create', '--pull=never', '--network', network,
                            '-p', '127.0.0.1::5432', '-e', 'POSTGRES_HOST_AUTH_METHOD=trust',
-                           '-e', 'POSTGRES_INITDB_ARGS=--encoding=UTF8', 'postgres:' + major)
+                           '-e', 'POSTGRES_INITDB_ARGS=--encoding=UTF8', '--entrypoint', 'sh',
+                           'postgres:' + major, '-ec',
+                           'chown postgres /tmp/leaf.key; chmod 600 /tmp/leaf.key; '
+                           'exec docker-entrypoint.sh postgres -c ssl=on '
+                           '-c ssl_cert_file=/tmp/leaf.pem -c ssl_key_file=/tmp/leaf.key')
         try:
+            for name in ('leaf.key', 'leaf.pem'):
+                docker('cp', ca.parent / name, container + ':/tmp/' + name)
+            docker('start', container)
             address = docker('port', container, '5432/tcp')
             host, port = address.rsplit(':', 1)
             if host != '127.0.0.1' or not port.isdecimal():
@@ -38,7 +48,9 @@ def exercise(client, major):
                 if time.monotonic() >= deadline:
                     raise RuntimeError('PostgreSQL did not become ready')
                 time.sleep(0.25)
-            subprocess.run([client, port, major], check=True, timeout=20)
+            subprocess.run([client, port, major, 'plain'], check=True, timeout=20)
+            if major == '18':
+                subprocess.run([client, port, major, 'direct', ca], check=True, timeout=20)
         finally:
             docker('rm', '-fv', container)
     finally:
@@ -58,8 +70,9 @@ def main():
         shutil.copyfile(HERE / 'live.bhop.in', source)
         subprocess.run([args.compiler, 'build', '--opt=' + args.opt, source, '-o', client],
                        check=True, env=env)
+        _, ca = make_certs(tmp)
         for major in args.major or ['16', '18']:
-            exercise(client, major)
+            exercise(client, major, ca)
 
 
 if __name__ == '__main__':
