@@ -2116,6 +2116,14 @@ uint8_t fnv_mode(Cgen *g, TypeId ft, uint32_t i)
     return lower_fn_type_by_ref(c, ft, i) ? SIG_BYREF : SIG_BYPTR;
 }
 
+/* Qualify the held value, not its pointee: borrowing a shared T (T *)
+ * takes a T * const *, not a const T **. */
+static void emit_byptr_ctype(Cgen *g, TypeId t)
+{
+    emit_held_ctype(g, t);
+    emit(g, " const *");
+}
+
 /* `R (*)(void *, P...)`: the code pointer of a function value of type ft,
  * whose `mut` and borrowed parameters are pointers (fnv_mode). */
 void emit_fn_ptr_type(Cgen *g, TypeId ft)
@@ -2125,10 +2133,15 @@ void emit_fn_ptr_type(Cgen *g, TypeId ft)
     emit(g, " (*)(void *");
     for (uint32_t i = 0; i < type_fn_param_count(c, ft); i++) {
         uint8_t m = fnv_mode(g, ft, i);
-        emit(g, m == SIG_BYPTR ? ", const " : ", ");
-        emit_held_ctype(g, type_fn_param(c, ft, i));
-        if (m)
-            emit(g, " *");
+        emit(g, ", ");
+        TypeId pt = type_fn_param(c, ft, i);
+        if (m == SIG_BYPTR) {
+            emit_byptr_ctype(g, pt);
+        } else {
+            emit_held_ctype(g, pt);
+            if (m)
+                emit(g, " *");
+        }
     }
     emit(g, ")");
 }
@@ -5023,9 +5036,7 @@ static void emit_proto(Cgen *g, const FnSig *s, const char *name)
         if (i == 0 && s->env) {
             emit(g, "void *");
         } else if (s->mode[i] == SIG_BYPTR) {
-            emit(g, "const ");
-            emit_held_ctype(g, s->p[i]);
-            emit(g, " *");
+            emit_byptr_ctype(g, s->p[i]);
         } else {
             emit_held_ctype(g, s->p[i]);
         }
@@ -5120,9 +5131,8 @@ static void emit_signature(Cgen *g, const KirBody *b, const char *name)
             continue;
         }
         if (body_byptr(g, b, i)) {
-            emit(g, "const ");
-            emit_held_ctype(g, b->locals.items[i].type);
-            emit(g, " *bhop_p%u", i);
+            emit_byptr_ctype(g, b->locals.items[i].type);
+            emit(g, "bhop_p%u", i);
             continue;
         }
         emit_held_ctype(g, b->locals.items[i].type);
@@ -8999,10 +9009,9 @@ static void gen_tramp(Cgen *g, uint32_t idx)
         emit_ctype(g, s.ret);
         emit(g, " %s(void *env", name);
         for (uint32_t i = 0; i < s.n; i++) {
-            emit(g, vm[i] == SIG_BYPTR ? ", const " : ", ");
+            emit(g, ", ");
             if (vm[i] == SIG_BYPTR) {
-                emit_held_ctype(g, s.p[i]);
-                emit(g, " *");
+                emit_byptr_ctype(g, s.p[i]);
             } else {
                 emit_ctype(g, s.p[i]);
             }
