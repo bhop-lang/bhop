@@ -77,6 +77,15 @@ def main():
                     reference = rows
                 else:
                     assert rows == reference, 'report order depends on jobs'
+            # Panic tests must retain the fast path they are intended to guard.
+            for case, helper in [('multi-input-order', 'multi_sd'), ('multi-product-overflow', 'multi_sd'),
+                                 ('scan-bounds', 'scan_x')]:
+                fixture = SRC.parents[1] / 'conformance' / '05-expressions' / f'byte-{case}.bhop'
+                result = sp.run([args.compiler, 'build', str(fixture), '--opt=3', '--verify-lir',
+                                 '--target=aarch64-linux', '--optimization-report=json', '--emit-obj', obj],
+                                stderr=sp.PIPE, text=True, check=True)
+                assert any(json.loads(line)['reason'] == '__bhop_simd_' + helper
+                           for line in result.stderr.splitlines()), case
             products = body_for(bodies, 'shared_products')
             assert len(re.findall(r'\b(?:ldr|ldur)\s+q\d+', products)) == 2
             assert products.count('umull2') == 2 and 'uaddlv' in products
