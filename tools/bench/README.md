@@ -55,6 +55,27 @@ and KV runners default to Rust plus BunnyHopper C. Their output label `bhop` den
 per invocation. The KV family requires local loopback sockets. Algorithm runs
 need only Python 3.10+, rustc and bhopc. JSON, regex and KV also use Cargo.
 
+### Allocation and timing boundaries
+
+| Family | Outside timing | Inside timing |
+|---|---|---|
+| Algorithms | Sequence fixtures | Per-solve arrays, heap tables, initialization and cleanup |
+| BFS | Maze, adjacency lists and trace solve | Fresh parent table, queue and path per solve, including cleanup |
+| Digest | Input chunk | Hasher construction, updates, finalization and hex output; the hex string lives through printing |
+| Graph | Build and validation | Whole process, including startup, allocation and teardown |
+| JSON | Input loading, encode source and one warmup | Fresh decode result or encoded string and its destruction per iteration |
+| Regex | Input, pattern, reusable cache and one complete search | Repeated searches, including per-search capture storage |
+| KV | Server startup, database preload and request payloads | Same client timing connections, requests and replies against each server |
+
+These boundaries match the work requested, not the underlying allocator calls.
+For example, unescaped JSON strings can share the input in BunnyHopper while
+Rust deserializes owned strings. For the nonempty regex capture fixture, both
+sides reuse capture slots across matches within a search. The runner checks
+Rust's `captures_read_at` result against `captures_iter` before timing. Use
+`python3 tools/bench/suite.py regex --rust-captures iterator` to measure the
+original per-match Rust iterator instead. Older regex results also included
+first-search setup and are not directly comparable.
+
 ### External Rust comparisons
 
 For [1BRC, serde-rs/json-benchmark and TechEmpower Axum](vs_rust/README.md),
