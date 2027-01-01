@@ -77,6 +77,66 @@ not a case for adding an ARM64 peephole that guesses two loads are equal.
   cycle. Neither an unconditional second SSA region nor another whole-pipeline
   iteration follows from that difference.
 
+### Self-hosted SSA: load availability versus motion
+
+Ranges and load PRE build the same `SsaMemory` snapshot on their respective
+SSA revisions. `prev` links dominating accesses, including reads. `version`
+skips reads and names the last write, barrier or join. For a join, follow
+predecessor exit versions back to the immediate dominator's exit. Every
+path, including backedges, must be clean for the requested bytes. Disjoint
+writes can pass; unknown aliases, barriers or exhausted work lose the proof.
+Only a dominating matching read or an exact full-width store supplies a value.
+A query visits at most 512 nodes, subject to `max_memory_work` per snapshot.
+
+Ranges can replace a load by a copy without changing memory. PRE queries
+individual predecessor exits and preserves the original result name with a
+phi. It can insert a missing read only on a live, single-successor edge and
+never before a retained load or another possible trap. A predecessor slot
+alone is not evidence of an edge: folded branches keep their phi slots until
+SCCP repairs them. Neither snapshot survives cleanup or CFG restructuring.
+
+### Self-hosted SSA: loop facts and placement
+
+`SsaFacts` owns a lazy `SsaLoops` forest for the phi-aligned CFG. Value
+cleanup and pending edge folds preserve it. SCCP graph repair and successful
+jump threading invalidate it. Reverse dominator order lets each outer loop
+contract already-discovered inner loops; subtree intervals represent
+membership without a block set per header. Dominated exit tails are not
+members. Irreducible cycles can remain inside a natural loop, so element
+growth proofs still check acyclicity after accounting for bounded children.
+
+Induction reads the entry phi slot, not the first predecessor visited.
+`ssa_unit_step` recognizes an update, not termination: a narrow update must
+fit before and after the step, and trip bounds require evidence on every
+latch. A self-edge predicate says nothing about another latch.
+
+At a loop header, load PRE can move a read to the end of the unique outside
+predecessor only if its live successor is exactly the header. The address
+must be available there, the read must precede any retained fault or effect,
+and the header memory join must be transparent for its bytes on every path.
+This preserves first-iteration fault order, including zero-trip loops. The
+original SSA name moves with the read. Count this as `loop_loads_moved`,
+not `gvn_reused`. No body-only read is speculated onto the entry path.
+
+### Self-hosted SSA: facts at a use
+
+`scalar_edge` decodes the condition that actually holds on a transfer. SCCP
+can project a literal onto a single executable phi input without changing the
+lattice value at other uses. The literal must follow from the edge and an
+immutable definition: consulting another evolving SCCP value would require
+another scheduling dependency. Range transfer, phi hulls and loop nonzero
+proofs use the same decoder.
+
+The range walk inherits predicates from the immediate dominator and adds a
+guard only on single-predecessor entry. For a pair of SSA values, equality
+and the four possible combinations of signed and unsigned order form five
+outcomes. Intersect the outcomes allowed by matching guards and unsigned
+slack facts. A bounded lookup can lose precision but never exclude a real
+outcome. `ICmp`, `Select` and `BrCond` ask the same question after operand
+canonicalization, including substitutions proven by the memory graph. A
+known select becomes a copy; cleanup must still retain checked producers of
+the unchosen value.
+
 ### Native code: consume proofs before losing them
 
 * Bootstrap `lir_liveness.c`, `arm64_regalloc.c` and `arm64_emit.c` use
@@ -91,6 +151,23 @@ not a case for adding an ARM64 peephole that guesses two loads are equal.
   regions. Both native `Select` implementations already carry comparison
   operands and emit CMP with CSEL or CMOV. Do not copy the bootstrap sinking
   pass for that representation. Check AOT, not the separate JIT emitters.
+
+### Native addresses: identity, availability and encoding
+
+The advanced native pipeline legalizes addresses after load PRE, before
+phi destruction. `SsaFacts` can reuse PRE's address snapshot if the SSA
+revision is unchanged. Value cleanup, renaming or graph repair invalidates
+it. A memory identity is not always an operand: two `SlotAddr` definitions
+can name the same bytes without dominating one another. Keep slot placement
+with the frame machinery. For ordinary pointers, substitute a dominating
+base only when the immediate producer is a single-use full-width `Add` and
+the combined displacement is encodable. Preserve checked operations.
+
+ARM64 folding and scalar emission both use `a64_mem_immediate`. Prefer
+unsigned imm12 scaled by access size, then signed imm9 in bytes. For an
+eight-byte transfer, +32760 is directly encodable but +4095 is not. Test
+again after adding a rematerialized frame offset. x86-64 accepts signed
+disp32. These decisions are independent of SIMD enablement and ALU immediates.
 
 ## Removal experiment: competing ways to avoid a copy
 
@@ -217,6 +294,14 @@ This constant-space hint can miss interleaved candidates or match sibling
 blocks. It never authorizes reuse: `prove_ranges` rechecks dominance, load
 shape and memory barriers on the repacked SSA body. A skipped refresh
 needs no new def/use index. No refresh rebuilds the dominator tree.
+
+The current scheduler instead records load expressions in GVN's existing
+dominator scope. The key includes the numbered base, full displacement,
+width and extension; the entry records the original base, **not** a load
+result. A match with a different original base requests reanalysis even
+when only one address changed. Siblings cannot match. A match says nothing
+about intervening writes: the memory graph must still prove availability
+after cleanup.
 
 On ARM64, 20 checksum-checked samples per build gave median capture times
 of 0.555 ms at `73bdafe`, 0.521 ms selective and 0.520 ms with unconditional

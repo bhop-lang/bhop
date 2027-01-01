@@ -1,9 +1,19 @@
-# Third-party data and benchmark notices
+# Third-party notices
 
 Keep the upstream copyright and license text with imported or derived data.
 Record the upstream revision when known and identify local changes to the
 data. When distributing binaries that contain this data, include the
 applicable notices in the accompanying documentation or materials.
+
+## Żmij floating-point formatting
+
+`lib/std/fmt/shortest.bhop` adapts candidate selection and packed decimal
+conversion from David Tolnay's [Rust zmij 1.0.23](https://github.com/dtolnay/zmij/tree/1.0.23),
+a port of Victor Zverovich's Żmij. BunnyHopper generates the power tables
+independently, uses portable integer lanes, supports two half formats, and
+retains its own output notation. The upstream `LICENSE-MIT` contains the
+same permission and warranty text as [LICENSE-MIT](LICENSE-MIT) without
+the BunnyHopper copyright line.
 
 ## Gonum linear algebra fixtures
 

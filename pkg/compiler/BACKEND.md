@@ -17,11 +17,12 @@ functions default to the host. A different plan cannot reuse checked bodies.
 `Program` (source and ASTs) and its matching `CheckedProgram` (types, symbols,
 resolved expressions and selected bodies) to `BackendPlan.compile_owned_host_object`
 when there are no device requests. After initial KIR construction and optional
-verification, this path drops the checked file tables and module ASTs before
-flow analysis. The remaining `Program` supports source diagnostics, debug
-locations and linking, not another check, even if a later phase fails.
+verification, this path drops the checked file tables and module
+ASTs before flow analysis. The remaining `Program` supports source diagnostics,
+debug locations and linking, not another check, even if a later phase fails.
+A source eligibility bit carried from KIR into LIR allows call-site analysis
+without retaining the ASTs or borrowing the entire KIR during lowering.
 
-Keep later host passes independent of ASTs and per-file semantic tables.
 `compile_host` and `compile_host_object` borrow reusable inputs; device jobs
 also retain the full frontend. All paths share the same initial lowering and
 flow elaboration in `backend.bhop`:
@@ -67,6 +68,166 @@ default (`--opt=1`) runs `Propagate`, `SimplifyCfg`, `Licm`, `LocalCse`,
 bypasses KIR and LIR optimization passes, not flow checks, drops or language
 semantics. `lir_oracle_test.bhop` provides a bounded scalar LIR execution oracle
 to verify pass-by-pass semantic equivalence.
+
+With the advanced pipeline, `--verbose` enables `LirPipelineOptions.loop_census`
+at two separate snapshots. Counts need not match across scalar rewrites.
+
+At `Ranges` input, `lir_loop_proofs.bhop` selects leaf loops with a contiguous
+access. During range transfer it records the upper bound on **header visits**
+(including an exit test, not an exact trip count) and binary integer add,
+subtract and multiply sites. `checked` means a check survived, `discharged`
+means scalar transfer proved it unnecessary, and `modular` means the input
+LIR operation had no overflow check, including address arithmetic. The last
+group does not imply either source-level wrapping syntax or no overflow.
+
+Each record retains the original mode and operand intervals at that site,
+before a successful check can refine later operations. `exact_in` requires
+inputs and mathematical result to fit both the original and proposed lane
+domains. It does not prove a reordered reduction safe. Only aggregate counts
+survive the traversal; do not reuse site proofs after rewriting the region.
+`max_loop_proofs` caps records per function. Incomplete regions count only
+as `exhausted`, without aborting scalar optimization.
+
+Just before SSA address legalization, `lir_loop_summary.bhop` visits natural
+loops inside out. It counts each access relative to its innermost loop, so an
+outer index in a sub-slice base is invariant during the inner traversal.
+`stream-nests` counts top-level non-leaf loops containing at least one leaf
+with a contiguous scalar access. Leaf counts overlap: a loop may contain a
+contiguous access (either direction), another nonzero stride, an unknown
+address difference, calls and overflow-checked arithmetic. Unsupported or
+budget-exhausted address expressions stay unknown.
+
+These are static counts over committed SSA regions, including imported code;
+regions above `max_loop_blocks` or with pending edge folds are omitted. They
+are not execution frequencies or SIMD legality proofs. A contiguous stream
+can still have loop-carried dependencies, conditional execution or traps.
+
+## Adaptive optimization policy
+
+`--region-opt` is the compatibility spelling for the native budget policy.
+`off` (default) runs the ordinary optimizer, including interprocedural facts,
+whole-tile and exclusive reductions, copy elimination, scans and dispatch.
+`observe` reports the proposed adaptive policy but emits the same code as
+`off`. `apply` spends extra effort on hot code using the same passes. The
+mode never changes legality, target support, debug optimization level or
+explicit unroll/vectorization restrictions. Use `--jobs=1` for reproducible
+report order. JSON and Xcode diagnostic modes suppress text reports only.
+
+On optimized AArch64 and x86-64 hosts, `optimization_policy.bhop` sets
+profitability budgets, not legality. KIR uses its loop membership analysis
+at each call site: the normal loop benefit multiplier is 2, adaptive 3.
+This does not change `@noinline`, feature, stack or pressure checks.
+`[policy-kir]` reports effective and suggested multipliers.
+
+`lir_frequency.bhop` supplies the allocator and the candidate evaluator with
+the same block order, nesting and execution weights (1, 16, 256, 4096).
+These are static estimates. For functions up to 512 blocks and 4096 vregs,
+repeated loads at the same base and offset across loop blocks can justify
+one extra extended-basic-block CSE and propagation trial before late
+optimization. This is a search hint, not proof of availability. `[policy]`
+reports the suggested budget. The EBB pass handles clobbers as usual.
+
+`lir_call_inputs.bhop` runs after
+SROA and before refinement sealing on the advanced pipeline, or before the
+local pipeline at level 1. Host lowering identifies integer and slice-length
+slots among the first 64 ABI words. `[region-input]` reports a constant only
+when every reference to the callee supplies the same bits. Roots, address
+uses, unexamined calls, unresolved cycles and disagreements block publication.
+
+The worklist propagates copies and re-runs SCCP on affected callers to
+resolve computed arguments. Full-width differences with the same SSA base
+also recover lengths of shifted slices. Each call slot contributes at most
+once. `[region-equal]` reports pairs of equal incoming words among the
+first eight eligible ABI positions (slots 1–8). A second worklist proves
+these from shared SSA values, equal literals and forwarded pairs, even
+when the common value differs across calls. No pointer equality is assumed.
+
+On the advanced pipeline, `lir_call_contract.bhop` also listens to the
+read-only SSA walk used for refinement sealing. It uses caller facts at
+**the call**, not facts at a block exit or speculative callee requirements.
+Among ABI words 1–8 it joins signed intervals (`[region-range]`) and keeps
+the minimum proven slack `lhs + gap <=u rhs` (`[region-order]`) across all
+calls. The hulls alone need not imply the order. The candidate seeds the
+ordinary range and order tables; signed comparisons can use unsigned order
+only within one half of the word. Unknown and unvisited references cannot
+certify a contract. This is a single caller-to-callee transfer, not a
+recursive assumption or general path-sensitive call graph analysis.
+
+`[region-memory]` certifies disjoint byte prefixes of two incoming words.
+Both must resolve to caller-owned storage on every call. Clip to both
+remaining object sizes and, for two fields in one slot, their distance.
+`lir_memory_copies.bhop` checks both full accesses before looking past a store
+in the SSA memory graph. It can also omit a repeated or reverse block-local
+copy of an unchanged disjoint range, retaining the first access. Unknown
+writes, partial overlap, fences and opaque calls kill that equality. These
+proofs do not imply heap uniqueness, non-nullness or permission to speculate.
+
+Call analysis queues entry definitions without editing code. Refinement
+sealing sees the same unspecialized LIR. `lir_candidates.bhop` forks the
+ordinary pass schedule only where it diverges: at entry for input facts,
+or before late optimization for a local trial. Both alternatives use the
+same passes. A guarded copy can use a length literal defined at its bounds
+check: `last < len` and `offset < len - last` bound every index from `k`
+through `last`. Disjointness, overflow and fallback checks still apply.
+
+`[policy-choice]` compares completed alternatives. The shared selector
+protects packed and bulk coverage, gives limited credit for gaining it,
+and charges frequency-weighted work plus one eighth of static work. At
+equal coverage within 32 weighted work units (64 or 128 with adaptive
+loop budgets), including ties, the AArch64 allocator scores both versions.
+A compacted spill slot costs eight work units. `spills=-1` means allocation
+was skipped. This is not a dynamic spill count or cycle prediction. Ties
+keep the incumbent. Only winning pass statistics are counted. The alternate
+body owns all mutable pass state, including argument and extern pools and
+value bounds. Signatures and caller-side traps are unchanged.
+
+`[region-scan]` uses the same selector after layout.
+On AArch64 it tries one natural-loop exit per function: `any(m)` branches
+to a unique hit block consuming `bitmask(m).trailing_zeros()` on the same
+16-byte mask. No other use of either scalar or intervening write is allowed.
+The alternative carries four bits per lane over the edge (CMTST, SHRN,
+FMOV), then counts trailing zeros and divides by four only on a hit. It
+trades one extra instruction on a promoted no-hit iteration for a shorter
+hit path. Both process the same packed lanes. The ordinary exit remains
+available. No assumption about JSON, byte values,
+trip count or padding is required.
+
+To capture and replay the **local sum choice** from the repo root:
+
+```sh
+build/bhopc build --opt=3 --jobs=1 --verify-lir --region-opt=observe \
+  --emit-obj build/tiles.o tools/bench/refinement_tiles.bhop 2>build/tiles.capture
+build/bhopc build --opt=2 -o build/replay pkg/compiler/regionopt/cmd/replay
+build/replay build/tiles.capture 1
+build/replay build/tiles.capture
+build/bhopc run --opt=3 --verify-lir --region-opt=apply tools/bench/refinement_tiles.bhop
+```
+
+`pkg/compiler/optpolicy` contains the cost model and sum policy. The replay
+command retains its historical path. A `sum-v1` record describes an existing packed prefix with a
+scalar final iteration; `sum-s1` describes a scalar incumbent. Both contain
+target (1 NEON, 2 SSE2), input and result widths, signed-load, modular-add,
+safe-exit, zero-start and zero-seed flags, then an exact count or -1.
+`[region]` identifies the site and local decision. Its `applied` flag
+refers to the proposed body; `[policy-choice]` can still reject that body.
+Replay ignores diagnostics and rejects malformed or unknown sum records.
+It does not rerun program analysis or authorize rewrites. The live pass
+additionally budgets guard branches: for unknown-length equality loops
+with a packed prefix, the two extra wrap and residual guards fit the
+adaptive budget but not the ordinary budget.
+
+Budget 0 keeps the incumbent. Budget 1 can pack an additional 64-byte
+chunk, or try a guarded prefix for unknown lengths. This is a heuristic:
+extra guards need not pay off. Budget 2 (default) can remove the guards
+and tail for a proven positive multiple with zero start and seed. A typed
+merge normalizes narrow results.
+
+`lir_opt_sum.bhop` checks the current CFG after rotation, including
+liveness of skipped results. For equality latches a wrapped count falls
+back to the scalar loop. For exclusive self-latches the entry guard must
+prove the same strict order; zero trips bypass the new code. Only a
+nonempty residual enters the scalar tail. Failed validation retains
+ordinary lowering, including overflow protection for checked sums.
 
 ## Information that must survive
 

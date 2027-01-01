@@ -1,0 +1,197 @@
+import "std/io";
+
+// Check source identity once, while both the ASTs and KIR exist. The host
+// still checks ABI, escapes, and every incoming reference after pruning.
+fn internal_call_source(body: KirBody, prog: Program, checked: CheckedProgram) bool {
+    if ((body.sym_id as i64) >= checked.syms.len() || body.is_kernel || body.is_exported) { return false; }
+    let sym = checked.syms[body.sym_id as i64];
+    if (sym.is_extern || sym.export_name != null || sym.retained || (sym.mod_id as i64) >= prog.modules.len()) { return false; }
+    return body.sym_id == sym.id && body.mod_id == sym.mod_id && (sym.file_idx as i64) < prog.modules[sym.mod_id as i64].asts.len();
+}
+
+fn can_specialize_inputs(f: LirFunc) bool {
+    if (!f.internal_source || f.origin == null || f.export_name != null || f.retained || f.is_naked ||
+        f.asm_sites.len() != 0 || f.blocks.len() == 0) { return false; }
+    // Materializing on entry must never overwrite a loop-carried value.
+    for (b in f.blocks) { if (branches_to(b.term, 0)) { return false; } }
+    return true;
+}
+
+// SCCP loses correlations between varying endpoints. Recover (base + k)
+// - base using SSA identity and full-word arithmetic only. The original
+// checked operations still execute; the equality holds on reaching the call.
+fn constant_argument(s: LirSsa, index: SsaIndex, state: Sccp, v: u32) ?i64 {
+    let value = state.values[v as i64];
+    if (value.kind is .Constant) { return value.bits; }
+    let def = index.defs[ssa_peel_copy(s, index, v) as i64] ?? return null;
+    if (def.position == 0) { return null; }
+    let sub = s.blocks[def.block].insts[def.position - 1];
+    if ((sub.op != .Sub && sub.op != .SubOvf) || (sub.imm != 0 && (sub.imm & 255) != 64)) { return null; }
+    let base = ssa_peel_copy(s, index, sub.b);
+    let end = ssa_peel_copy(s, index, sub.a);
+    if (base == end) { return 0; }
+    let pos = index.defs[end as i64] ?? return null;
+    if (pos.position == 0) { return null; }
+    let add = s.blocks[pos.block].insts[pos.position - 1];
+    if (add.op == .AddImmOvf && ssa_peel_copy(s, index, add.a) == base) { return add.imm; }
+    if ((add.op != .Add && add.op != .AddOvf) || (add.imm != 0 && (add.imm & 255) != 64)) { return null; }
+    var offset = VREG_NONE;
+    if (ssa_peel_copy(s, index, add.a) == base) { offset = add.b; }
+    else if (ssa_peel_copy(s, index, add.b) == base) { offset = add.a; }
+    else { return null; }
+    let k = state.values[offset as i64];
+    return if (k.kind is .Constant) k.bits else null;
+}
+
+// Positions refer to the unchanged pre-pass LIR. SSA renaming preserves
+// block and instruction order, but value IDs must not escape an analysis.
+struct DeferredArgument { block: i64; pos: i64; slot: i64; target: i64; }
+
+// Read caller SSA before changing a single body. Calls in skipped callers,
+// unvisited blocks, failed SSA conversions and ABI mismatches still count
+// as references but contribute no proofs. A direct argument can itself be
+// a formal of the caller; retain that dependency instead of losing it.
+fn collect_call_edges(f: LirFunc, caller: i64, starts: []i64, masks: []u64,
+options: LirPipelineOptions, graph: mut CallArguments, pairs: mut CallPairs, deferred: mut List[DeferredArgument]) {
+    if (!ssa_candidate(f, options.max_ssa_cells)) { return; }
+    let preds = lir_predecessors(f);
+    let idom = compute_idoms(preds[..]);
+    let s = build_ssa(f, preds[..], idom[..]) ?? return;
+    let index = index_ssa(s, f.num_params, preds[..], idom[..]) catch return;
+    var entry = List[SccpValue].new();
+    if (deferred.len() != 0) {
+        for (id in starts[caller]..starts[caller + 1]) {
+            if let (bits = graph.value(id)) { entry.push(known(bits)); }
+            else { entry.push(varying()); }
+        }
+    }
+    let state = solve_sccp_inputs(s, f.num_params, preds[..], index, options.max_sccp_work, entry[..]) ?? return;
+    if (deferred.len() != 0) {
+        // Retry only unresolved arguments. A successful visit consumes
+        // that call's vote, even if another input arrives in a later wave.
+        var i = deferred.len();
+        while (i > 0) {
+            i -= 1;
+            let arg = deferred[i];
+            if (!state.live[arg.block]) { continue; }
+            let x = s.blocks[arg.block].insts[arg.pos];
+            let v = s.args[(x.extra_a as i64) + arg.slot];
+            if let (bits = constant_argument(s, index, state, v)) {
+                graph.literal(arg.target, bits);
+                _ = deferred.swap_remove(i);
+            }
+        }
+        return;
+    }
+    for (bi, b in s.blocks) {
+        if (!state.live[bi]) { continue; }
+        for (pos, x in b.insts) {
+            if (x.op != .CallDirect || x.imm < 0 || x.imm >= masks.len()) { continue; }
+            let dst = x.imm;
+            if (masks[dst] == 0 || (x.extra_b as i64) != starts[dst + 1] - starts[dst]) { continue; }
+            pairs.call(caller, dst, s, index, state, x.extra_a as i64);
+            var bits = masks[dst];
+            while (bits != 0) {
+                let slot = bits.trailing_zeros() as i64;
+                bits &= bits - 1;
+                let v = s.args[(x.extra_a as i64) + slot];
+                let target = starts[dst] + slot;
+                if let (constant = constant_argument(s, index, state, v)) {
+                    graph.literal(target, constant);
+                } else {
+                    let source = ssa_peel_copy(s, index, v);
+                    if (source > 0 && source <= f.num_params) {
+                        graph.forward(starts[caller] + (source as i64) - 1, target);
+                    } else if (masks[caller] != 0) {
+                        deferred.push(DeferredArgument{ block = bi, pos = pos, slot = slot, target = target });
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Read the entire call graph before publishing inputs to parallel workers.
+fn infer_call_inputs(m: mut LirModule, options: LirPipelineOptions) {
+    if (options.memory_arch != .Aarch64 && options.memory_arch != .X86_64) { return; }
+    let refs = collect_lir_references(m);
+    let nf = m.fns.len();
+    var incoming = List[i64].with_capacity(nf);
+    for (_ in 0..nf) { incoming.push(0); }
+    for (root in refs.roots) { if (root < nf) { incoming[root] += 1; } }
+    for (edge in refs.edges) { if (edge < nf) { incoming[edge] += 1; } }
+    var graph = CallArguments.new();
+    var starts = List[i64].with_capacity(nf + 1);
+    var masks = List[u64].with_capacity(nf);
+    var owners = List[i64].new();
+    var deferred = List[List[DeferredArgument]].with_capacity(nf);
+    starts.push(0);
+    for (i, mut f in m.fns) {
+        let eligible = can_specialize_inputs(f);
+        let mask = if (eligible) f.slice_len_params | f.integer_params else 0;
+        f.collect_contract = eligible && incoming[i] > 0 && (mask != 0 || f.num_params >= 2);
+        masks.push(mask);
+        deferred.push(List[DeferredArgument].new());
+        for (_ in 0..f.num_params) { _ = graph.add(incoming[i]); owners.push(i); }
+        starts.push(starts[i] + (f.num_params as i64));
+    }
+    var pairs = CallPairs{};
+    for (i, mask in masks) { pairs.add(mask, incoming[i]); }
+    pairs.starts.push(pairs.pairs.len());
+    for (i, f in m.fns) {
+        for (k in refs.offsets[i]..refs.offsets[i + 1]) {
+            let dst = refs.edges[k];
+            if (dst >= nf || masks[dst] == 0) { continue; }
+            collect_call_edges(f, i, starts[..], masks[..], options, mut graph, mut pairs, mut deferred[i]);
+            break;
+        }
+    }
+    // Propagate copy chains in one wave, then re-evaluate affected callers
+    // once per wave. Every retry consumes a new fact, even on cycles.
+    var queued = flow_bits(nf);
+    var work = List[i64].new();
+    var cursor: i64 = 0;
+    while (cursor < graph.published.len()) {
+        graph.solve();
+        while (cursor < graph.published.len()) {
+            let i = owners[graph.published[cursor]];
+            cursor += 1;
+            if (queued[i] || deferred[i].len() == 0) { continue; }
+            queued[i] = true;
+            work.push(i);
+        }
+        while (work.len() != 0) {
+            let i = work.pop()!;
+            queued[i] = false;
+            collect_call_edges(m.fns[i], i, starts[..], masks[..], options, mut graph, mut pairs, mut deferred[i]);
+        }
+    }
+    pairs.graph.solve();
+    for (i, mut f in m.fns) {
+        // Prefer constants. Equalities only copy towards higher registers;
+        // each destination receives at most one entry definition.
+        var assigned: u64 = 0;
+        var bits = masks[i];
+        while (bits != 0) {
+            let slot = bits.trailing_zeros() as i64;
+            bits &= bits - 1;
+            let constant = graph.value(starts[i] + slot) ?? continue;
+            let reg = (slot + 1) as u32;
+            if (options.report_policy()) {
+                io.eprint("[region-input] {} arg={} value={} references={}\n", f.name, reg, constant, incoming[i]);
+            }
+            f.call_inputs.push(LirInst.make(.ConstI64, reg, VREG_NONE, VREG_NONE, constant));
+            assigned |= (1 as u64) << (slot as u8);
+        }
+        for (id in pairs.starts[i]..pairs.starts[i + 1]) {
+            let p = pairs.pairs[id];
+            let bit = (1 as u64) << ((p.hi - 1) as u8);
+            if ((assigned & bit) != 0 || pairs.graph.value(id) == null) { continue; }
+            assigned |= bit;
+            if (options.report_policy()) {
+                io.eprint("[region-equal] {} arg={} source={} references={}\n", f.name, p.hi, p.lo, incoming[i]);
+            }
+            f.call_inputs.push(LirInst.make(.Copy, p.hi, p.lo, VREG_NONE, 0));
+        }
+    }
+}

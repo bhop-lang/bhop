@@ -343,13 +343,25 @@ fn hoist_latch_step(f: mut LirFunc, head: i64, last: i64, latch: i64) {
 // only iterations strictly before last, leaving the original loop to compute
 // the final element, all live-outs and any short tail. Checked sums take
 // a separately guarded path; never unroll them as modular arithmetic.
-fn opt_unroll_reductions(f: mut LirFunc, simd: ReductionSimd, prune: mut bool) {
+fn opt_unroll_reductions(f: mut LirFunc, simd: ReductionSimd, prune: mut bool, options: LirPipelineOptions) {
     if (f.asm_sites.len() != 0) { return; }
     let nb = f.blocks.len();
     let factor: i64 = f.codegen_limits.unroll as i64;
     if (factor != 2 && factor != 4 && factor != 8) { return; }
     for (bi in (1 as i64)..nb) {
-        let n = f.blocks[bi].insts.len();
+        var n = f.blocks[bi].insts.len();
+        var exclusive: ?VecLoop = null;
+        if (factor == 4 && (simd is .Neon || simd is .Sse2) && n >= 4 && n <= 6) {
+            // Iterators and indexed ranges can differ only in the latch.
+            // Peel the increment from the view, not from the scalar body.
+            if let (lp = vec_match_loop(f, bi, nb, false, true, false)) {
+                if (lp.step_idx != n - 1 || lp.exit_bb == (bi as u32)) { continue; }
+                n -= 1;
+                let c = f.blocks[bi].insts[n - 1];
+                if (c.op == .ConstI64 && c.dst == lp.step_v && c.imm == 1) { n -= 1; }
+                exclusive = lp;
+            }
+        }
         if (n != 3 && n != 4) { continue; }
         let addr = f.blocks[bi].insts[n - 3];
         let load = f.blocks[bi].insts[n - 2];
@@ -382,17 +394,28 @@ fn opt_unroll_reductions(f: mut LirFunc, simd: ReductionSimd, prune: mut bool) {
         } else if (shift != 0) { continue; }
         var last = VREG_NONE;
         var latch = VREG_NONE;
-        if let (.BrCond(b) = f.blocks[bi].term) {
-            if (b.cond != .Eq || b.a != idx) { continue; }
-            last = b.b;
-            latch = b.false_bb;
-        } else { continue; }
-        hoist_latch_step(mut f, bi, bi, latch as i64);
-        if (f.blocks[latch as i64].insts.len() != 1) { continue; }
-        if let (.Br(b) = f.blocks[latch as i64].term) {
-            if (b.target != bi as u32) { continue; }
-        } else { continue; }
-        let inc = f.blocks[latch as i64].insts[0];
+        var exit = VREG_NONE;
+        var step_index: i64 = 0;
+        if let (lp = exclusive) {
+            if (lp.iv != idx || sum.op != .Add) { continue; }
+            last = lp.bound;
+            exit = lp.exit_bb;
+            latch = bi as u32;
+            step_index = lp.step_idx;
+        } else {
+            if let (.BrCond(b) = f.blocks[bi].term) {
+                if (b.cond != .Eq || b.a != idx) { continue; }
+                last = b.b;
+                latch = b.false_bb;
+                exit = b.true_bb;
+            } else { continue; }
+            hoist_latch_step(mut f, bi, bi, latch as i64);
+            if (f.blocks[latch as i64].insts.len() != 1) { continue; }
+            if let (.Br(b) = f.blocks[latch as i64].term) {
+                if (b.target != bi as u32) { continue; }
+            } else { continue; }
+        }
+        let inc = f.blocks[latch as i64].insts[step_index];
         if (inc.op != .Add || (inc.imm != 0 && inc.imm != 64 && inc.imm != 320 && inc.imm != 576 && inc.imm != 832) || inc.a != idx || inc.dst != idx) { continue; }
         // Require independent temporaries, accumulator and invariant inputs.
         let regs = [_]u32{ idx, last, inc.b, addr.a, scaled, addr.dst, load.dst, sum.dst };
@@ -401,6 +424,13 @@ fn opt_unroll_reductions(f: mut LirFunc, simd: ReductionSimd, prune: mut bool) {
             for (j in 0..i) { if (regs[j] == v) { separate = false; } }
         }
         if (!separate) { continue; }
+        let bits = if (sum.imm == 0) 64 else sum.imm & 255;
+        if let (lp = exclusive) {
+            if (inc.b == lp.step_v) {
+                lower_exclusive_sum(mut f, lp, addr.a, load, sum, bits, options, simd, mut prune);
+            }
+            continue;
+        }
         // Only redirect an edge on which the increment is known to be one.
         var pre = nb;
         for (pi in 0..nb) {
@@ -413,9 +443,18 @@ fn opt_unroll_reductions(f: mut LirFunc, simd: ReductionSimd, prune: mut bool) {
             }
         }
         if (pre == nb) { continue; }
-        let bits = if (sum.imm == 0) 64 else sum.imm & 255;
         let same_width = bits == (8 << shift);
         let vector = factor == 4 && !(simd is .None);
+        var inclusive = false;
+        if (vector && (sum.op == .Add || sum.op == .AddOvf)) {
+            let (plan, count) = plan_simd_sum(f, options, simd, pre, bi, exit, idx, last, load, sum, bits, false);
+            if (plan is .Whole) {
+                lower_whole_sum(mut f, pre, exit, idx, addr.a, count, load, sum, bits);
+                prune = true;
+                continue;
+            }
+            inclusive = plan is .Inclusive;
+        }
         if (sum.op == .AddOvf) {
             if (!vector || simd is .Sse2 || shift > 1) { continue; }
             let term = unsigned_load_range_with_bounds(load, f.value_bounds[..]) ?? continue;
@@ -444,7 +483,11 @@ fn opt_unroll_reductions(f: mut LirFunc, simd: ReductionSimd, prune: mut bool) {
         // Keep the cheaper scalar unroll for that widening case.
         let costly = simd is .Sse2 && load.signed_load && shift == 2 && bits == 64;
         if (vector && !costly && (same_width || (bits > (8 << shift) && (bits == 16 || bits == 32 || bits == 64)))) {
-            entry = simd_reduce_prefix(mut f, pre, idx, addr.a, remaining, load, sum, bits, VREG_NONE, false);
+            if (inclusive) {
+                entry = inclusive_sum_prefix(mut f, pre, bi, exit, idx, addr.a, remaining, inc.b, load, sum, bits);
+            } else {
+                entry = simd_reduce_prefix(mut f, pre, idx, addr.a, remaining, load, sum, bits, VREG_NONE, false);
+            }
         }
         let batch = f.blocks.len() as u32;
         f.blocks[entry].term = .BrCond{ cond = .Uge, a = remaining, b = step, true_bb = batch, false_bb = bi as u32 };
@@ -1508,8 +1551,17 @@ fn opt_copy_loop_to_memcpy(f: mut LirFunc) {
         if (dst_off != VREG_NONE && (dst_off as i64) < loop_def.len() && loop_def[dst_off as i64]) { continue; }
         if ((last as i64) < loop_def.len() && loop_def[last as i64]) { continue; }
         var len_inv = true;
+        var literal = [3]?i64{};
         for (ci in 0..n_chk) {
-            if ((chk_len[ci] as i64) < loop_def.len() && loop_def[chk_len[ci] as i64]) { len_inv = false; break; }
+            let len = chk_len[ci] as i64;
+            if (len >= loop_def.len() || !loop_def[len]) { continue; }
+            // Specialization may sink a literal into the loop. Each body
+            // block before the equality exit contributes one check, then
+            // optionally the latch. Demand a literal at that exact test,
+            // not a constant from a different path or a later iteration.
+            let check = if (ci < n_body - 1) body_bbs[ci] else latch;
+            literal[ci] = local_constant(f.blocks[check], chk_len[ci]);
+            if (literal[ci] == null) { len_inv = false; break; }
         }
         if (!len_inv) { continue; }
 
@@ -1577,6 +1629,30 @@ fn opt_copy_loop_to_memcpy(f: mut LirFunc) {
         for (ci in 0..n_chk) {
             let len_v = chk_len[ci];
             let off_v = chk_off[ci];
+            if let (bits = literal[ci]) {
+                // k <= last already holds. Bound the largest index instead
+                // of guarding count, start and addition independently:
+                // last < len && off < len - last. Neither can wrap.
+                var covered = false;
+                for (j in 0..ci) { if (literal[j] == bits) { covered = true; } }
+                let limit = f.num_vregs; f.num_vregs += 1;
+                f.blocks[cur_b as i64].insts.push(LirInst.make(.ConstI64, limit, VREG_NONE, VREG_NONE, bits));
+                if (!covered) {
+                    let next = f.blocks.len() as u32;
+                    f.blocks.push(LirBlock.new(next));
+                    f.blocks[cur_b as i64].term = .BrCond{ cond = .Ult, a = last, b = limit, true_bb = next, false_bb = h as u32 };
+                    cur_b = next;
+                }
+                if (off_v != VREG_NONE) {
+                    let room = f.num_vregs; f.num_vregs += 1;
+                    f.blocks[cur_b as i64].insts.push(LirInst.make(.Sub, room, limit, last, 0));
+                    let next = f.blocks.len() as u32;
+                    f.blocks.push(LirBlock.new(next));
+                    f.blocks[cur_b as i64].term = .BrCond{ cond = .Ult, a = off_v, b = room, true_bb = next, false_bb = h as u32 };
+                    cur_b = next;
+                }
+                continue;
+            }
             let b_c1 = f.blocks.len() as u32;
             f.blocks.push(LirBlock.new(b_c1));
             // Check `count <= len_v`.

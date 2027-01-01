@@ -362,7 +362,9 @@ int main(int argc, char **argv)
         vec_push(&arena, &dependencies, src);
         add_blob(join("debug", debug_files[i]), src);
     }
-    {
+    // Only the legacy C driver launches Python. The self-hosted binary
+    // compiles pkg/compiler/derive directly into its command line.
+    if (!binary) {
         char *dsrc = join("../tools/derive", "derive.py");
         vec_push(&arena, &dependencies, dsrc);
         add_blob("tools/derive.py", dsrc);

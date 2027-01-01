@@ -150,6 +150,7 @@ typedef struct LocalInfo {
     uint8_t kind;           /* LocalKind */
     bool mutable_;          /* `var`, a `mut` parameter, a `for (mut x ...)` */
     bool is_workgroup;      /* `@workgroup var` inside a `kernel fn` (12.5) */
+    bool loan_input;        /* every retained edge originates in a borrowed input */
     bool lexical_ref;       /* explicit local handle, not a parameter borrow */
     bool is_param;
     bool is_out_param;      /* `out` placement parameter (7.2) */
@@ -252,6 +253,9 @@ typedef struct ClosureInfo {
  * `each_move` (node_res of the loop) with the body as a block (6.5 rule
  * 3): node_res of the body is RES_CLOSURE of its block. */
 #define NODE_BLOCK_LOOP (1u << 14)
+/* Preserve a counted owner across a read loan or a forwarded reference
+ * handle across its temporary suspension. */
+#define NODE_KEEP_OWNER (1u << 15)
 #define UNWRAP_MAX_LAYERS 4
 
 typedef struct Unwrap {

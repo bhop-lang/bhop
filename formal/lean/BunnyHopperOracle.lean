@@ -8,6 +8,8 @@ Lean-proved** Core-O, Core-T, KernelTile, and KernelUniform checkers and
 evaluators:
 - `(core-o <stmt>...)` → runs `BunnyHopper.CoreO.checkBlock [] [] 0 stmts` and, if
   accepted, `BunnyHopper.CoreO.evalBlock 0 { slots := [], heap := [] } stmts`.
+- `(projected <roots> <pool> <body> <observations>)` → proposed lexical loans,
+  including named forwarding. See `formal/core-o-projected.md`.
 - `(core-t <expected-ty|none> <expr>)` → runs `BunnyHopper.CoreT.checkExpr`.
 - `(kernel-tile <rows> <cols> <transposed> <off> <str> <vr> <vc> <len>)` → runs
   `BunnyHopper.KernelTile.transferFitsU64` (and cross-checks `transferFitsSplit32`).
@@ -264,11 +266,128 @@ private def kernelCallProbe (wrapped : Bool) (x cap : Int32) : Option Int32 :=
   if wrapped then BunnyHopper.KernelSpecialize.eval f .wrap x cap (.call .kernel chain (.apply .arg))
   else BunnyHopper.KernelSpecialize.eval f .checked x cap chain
 
+/-! ### Proposed projected Core-O (separate from the whole-slot oracle) -/
+namespace ProjectedOracle
+open BunnyHopper.CoreO BunnyHopper.CoreO.Projected
+
+private def mode : SExpr → Option Bool
+  | .atom "mut" => some true
+  | .atom "ro" => some false
+  | _ => none
+
+private def projection : SExpr → Option Projection
+  | .list [.atom "field", i] => do return .field (← parseNat i)
+  | .list [.atom "element", i] => do return .element (← parseNat i)
+  | .atom "box" => some .box
+  | .atom "shared" => some .shared
+  | .atom "unwrap" => some .unwrap
+  | _ => none
+
+private def place : SExpr → Option Place
+  | .list (x :: ps) => do return ⟨← parseNat x, ← ps.mapM projection⟩
+  | _ => none
+
+private def field : SExpr → Option Field
+  | .list [m, p] => do return ⟨← place p, ← mode m⟩
+  | _ => none
+
+-- A payload can only refer to earlier allocations. Do not silently use the
+-- total ghost pool's default value for a missing handle.
+private partial def obj (limit : Nat) : SExpr → Option Obj
+  | .atom n => n.toInt?.map Obj.scalar
+  | .list [.atom "handle", i] => do
+    let a ← parseNat i
+    guard (a < limit)
+    return .handle a
+  | .list [.atom "box", v] => do return .node .box [← obj limit v]
+  | .list [.atom "some", v] => do return .node .optional [← obj limit v]
+  | .list [.atom "none"] => some (.node .optional [])
+  | .list (.atom "fields" :: vs) => do return .node .fields (← vs.mapM (obj limit))
+  | .list (.atom "buffer" :: vs) => do return .node .buffer (← vs.mapM (obj limit))
+  | _ => none
+
+private def root (limit : Nat) : SExpr → Option (Bool × Obj)
+  | .list [m, v] => do return (← mode m, ← obj limit v)
+  | _ => none
+
+private partial def block (limit : Nat) : SExpr → Option Block
+  | .list (.atom "seq" :: bs) => do
+    return (← bs.mapM (block limit)).foldr Block.seq .done
+  | .list [.atom "scope", .list fs, b] => do return .scope (← fs.mapM field) (← block limit b)
+  | .list [.atom "reborrow", i, m, b] => do return .reborrow (← parseNat i) (← mode m) (← block limit b)
+  | .list [.atom "read", i] => do return .read (← parseNat i)
+  | .list [.atom "write", i, n] => do return .write (← parseNat i) (.scalar (← parseInt n))
+  | .list [.atom "set", p, v] => do return .replace (← place p) (← obj limit v)
+  | _ => none
+
+private def named : SExpr → Option (Nat × Field)
+  | .list [x, f] => do return (← parseNat x, ← field f)
+  | _ => none
+
+private def arg : SExpr → Option Forwarding.Arg
+  | .list [.atom "receiver", x] => do return .receiver (← parseNat x)
+  | .list (.atom "scoped" :: xs) => do return .scoped (← xs.mapM parseNat)
+  | .atom "ordinary" => some .ordinary
+  | _ => none
+
+private def resultField : SExpr → Option Forwarding.Return
+  | .list (x :: y :: m :: ps) => do return ⟨← parseNat x, ← parseNat y, ← ps.mapM projection, ← mode m⟩
+  | _ => none
+
+private def namedBody : Block → Option Forwarding.Body
+  | .done => some .done
+  | .seq a b => do return .seq (← namedBody a) (← namedBody b)
+  | .read x => some (.read x)
+  | .write x v => some (.write x v)
+  | .replace p v => some (.replace p v)
+  | _ => none
+
+-- Outer none denotes malformed input; inner none denotes static rejection.
+private def evaluate (limit : Nat) (wr : Nat → Bool) (H : Pool) (v : Obj) : SExpr → Option (Option Result)
+  | .list [.atom "forward", .list inputs, .list args, .list fields, src] => do
+    let xs ← inputs.mapM named
+    let actuals ← args.mapM arg
+    let returns ← fields.mapM resultField
+    let body ← namedBody (← block limit src)
+    -- capture pushes onto the head; reverse once to keep names parallel.
+    let fs := (xs.map Prod.snd).reverse
+    let some loans := capture wr 1 [] fs | return none
+    let some code := Forwarding.compile wr (xs.map Prod.fst) loans actuals returns body | return none
+    if !fs.all (fun f => (get H v (route f.place)).isSome) then return some .trap
+    return some (run H v [] code)
+  | src => do
+    let b ← block limit src
+    if !check wr 0 [] [] b then return none
+    return some (run H v [] b)
+
+private def observe (H : Pool) (v : Obj) (p : Place) : Option String := do
+  let .scalar n ← get H v (route p) | none
+  return toString n
+
+def query (roots pool : List SExpr) (src : SExpr) (obs : List SExpr) : Option String := do
+  let heap ← pool.zipIdx.mapM fun (v, i) => obj i v
+  let vars ← roots.mapM (root heap.length)
+  let observations ← obs.mapM place
+  let H : Pool := fun a => heap[a]?.getD (.scalar 0)
+  let wr := fun i : Nat => (vars[i]?.map Prod.fst).getD false
+  let v := Obj.node .fields (vars.map Prod.snd)
+  match ← evaluate heap.length wr H v src with
+  | none => return "REJECT"
+  | some .stuck => return "STUCK"
+  | some .trap => return "TRAP"
+  | some (.ok final) =>
+    let some values := observations.mapM (observe H final) | return "BAD_OBSERVATION"
+    return String.intercalate " " ("OK" :: values)
+
+end ProjectedOracle
+
 def handleLine (line : String) : String :=
   if (tokenize line).isEmpty then ""
   else
     match parseLine line with
     | none => "PARSE_ERROR"
+    | some (.list [.atom "projected", .list roots, .list pool, src, .list obs]) =>
+        (ProjectedOracle.query roots pool src obs).getD "PARSE_ERROR"
     | some (.list (.atom "core-o" :: ss)) =>
         match ss.mapM parseStmt with
         | none => "PARSE_ERROR"

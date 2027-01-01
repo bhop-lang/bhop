@@ -6,6 +6,8 @@ import BunnyHopper.CoreO.Checker
 import BunnyHopper.CoreO.Safety
 import BunnyHopper.CoreO.Preservation
 import BunnyHopper.CoreO.Soundness
+import BunnyHopper.CoreO.Bridge
+import BunnyHopper.CoreO.ReadStability
 
 /-!
 # BunnyHopper.CoreO — Core-O Formalization Umbrella
@@ -24,4 +26,12 @@ Exports all Core-O definitions and theorems (`docs/formal-core.md` Part II, Rev 
 - `popDepth_preserves_storeOk`, `evalRVal_sound` (block-exit & rvalue preservation)
 - `coreO_stmt_sound`, `coreO_block_sound` (**Theorem O1**: full statement & block progress + preservation)
 - `coreO_e2e_sound` (**End-to-End Core-O Soundness**: Theorems O1 + O2 composed from empty store)
+
+Separate projected fragment (see `formal/core-o-projected.md` for assumptions):
+- `Projected.block_sound`, `Projected.projected_e2e_sound` (fixed frame, resolved paths)
+- `Projected.reserve_storeOk`, `Projected.input_outlives` (typed acquisition boundary)
+- `Projected.HeapView.write_ref`, `move_root`, `exit_scope` (concrete typed store)
+- `Projected.Counted.loan_backed`, `drain_exact` (nested handles and final release)
+- `Projected.Forwarding.sound` (named return lowering and parent restoration)
+- `Projected.Bridge.named_sound` (combined typed write and RC simulation)
 -/

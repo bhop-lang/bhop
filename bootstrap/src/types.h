@@ -154,6 +154,7 @@ typedef enum TypeMemo {
     TM_ERR_BOXED,                                      /* type_error_boxed (types.c) */
     TM_PO_BAD,                                         /* type_po_bad (types.c) */
     TM_SCOPED,                                         /* type_is_scoped (types.c) */
+    TM_EXCLUSIVE_REF,
     TM_COUNT
 } TypeMemo;
 
@@ -366,6 +367,7 @@ bool type_po_bad(const Compiler *c, TypeId t, bool param);
 /* Scoped types (3.1, 7.10): lexical references `&T`/`&mut T`, `scoped` type
  * parameters, and any composite type that transitively contains one. */
 bool type_is_scoped(const Compiler *c, TypeId t);
+bool type_has_exclusive_ref(const Compiler *c, TypeId t);
 bool type_is_scoped_param(const Compiler *c, TypeId t);
 bool type_has_scoped_param(const Compiler *c, TypeId t);
 

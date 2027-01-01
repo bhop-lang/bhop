@@ -187,54 +187,76 @@ pub fn emit_arm64_aot_with_jobs(m: LirModule, target: TargetSpec, jobs: i64) AOT
     return move obj;
 }
 
-fn emit_arm64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: LirFunc, target: TargetSpec) Arm64FnEmit {
-    var asmb = Arm64Asm.new();
-    var dw_lines = List[DwarfLineEntry].new();
-    var dw_vars = List[DwarfVar].new();
-    var dw_last_file: u32 = 0;
-    var dw_last_line: u32 = 0;
-    var dw_returns = List[u32].new();
-    let fn_start: i64 = 0;
-    var source_offset: ?i64 = null;
+// Reciprocal multipliers only become visible during instruction selection,
+// too late for LIR CSE or LICM. Use a spare preserved register for the most
+// repeated one. Never displace an allocated value or introduce a spill.
+struct A64Reciprocal { mul: u64 = 0; reg: u32 = 10; }
 
-    if (f.is_naked) {
-        let empty_ra = RegAllocResult{
-            xmm_spans = List[XmmSpan].new(), block_first = List[i64].new(),
-            freg = List[u8].new(), preg = List[u8].new(), spill_slot = List[u32].new(),
-            remat_const = List[?i64].new(), remat_slot = List[?LirSlotRemat].new(), remat_slot_off = List[?i64].new(),
-            num_spill_slots = 0, used_callee_saved = List[u8].new(), resident_vregs = List[u32].new(),
-        };
+fn a64_shared_reciprocal(f: LirFunc, ra: mut RegAllocResult) A64Reciprocal {
+    if (f.asm_sites.len() != 0 || ra.used_callee_saved.len() == 10) { return . {}; }
+    var counts = Map[u64, i64].new();
+    var best: u64 = 0;
+    var uses: i64 = 2; // Pay for the prologue load and save/restore.
+    for (blk in f.blocks) {
+        if (blk.term is .Unreachable) { continue; }
+        for (inst in blk.insts) {
+            if (inst.op != .SDiv && inst.op != .SRem) { continue; }
+            let d = ra.remat_const[inst.b as i64] ?? continue;
+            if (d < 2) { continue; }
+            let mode = scalar_arithmetic_mode(inst);
+            let width = mode & 255;
+            if (width != 64 && width != 32) { continue; }
+            let mul = if ((mode & 256) != 0)(lir_magic_u64(d as u64) ?? continue).mul
+            else (lir_magic_s64(d as u64) ?? continue).mul;
+            let n = (counts.get(mul) ?? 0) + 1;
+            _ = counts.insert(mul, n);
+            if (n > uses) { uses = n; best = mul; }
+        }
+    }
+    if (best == 0) { return . {}; }
+    for (reg in 19..29 as u8) {
+        var taken = false;
+        for (r in ra.used_callee_saved) { if (r == reg) { taken = true; break; } }
+        if (!taken) {
+            ra.used_callee_saved.push(reg);
+            return A64Reciprocal{ mul = best, reg = reg as u32 };
+        }
+    }
+    return . {};
+}
+
+fn a64_single_def_constants(f: LirFunc) List[?i64] {
+    // Collect guaranteed single-def ConstI64 vregs for immediate folding (shifts, rotates, add/sub/cmp).
+    let nv = f.num_vregs as i64;
+    var def_cnt = List[u8].with_capacity(nv);
+    var const_val = List[?i64].with_capacity(nv);
+    for (_ in 0..nv) { def_cnt.push(0); const_val.push(null); }
+    let max_p = if (f.param_c_abi.len() + 2 > (f.num_params as i64) + 1) f.param_c_abi.len() + 2 else (f.num_params as i64) + 1;
+    for (p in 0..max_p) { if (p < nv) { def_cnt[p] = 2; } }
+    if (f.asm_sites.len() == 0) {
         for (blk in f.blocks) {
+            if (blk.term is .Unreachable) { continue; }
             for (inst in blk.insts) {
-                if (inst.op == .Assembly) {
-                    asmb.emit_inline_asm(target, f, inst.imm as i64, inst.source_span, empty_ra);
+                if (inst.dst != VREG_NONE && (inst.dst as i64) < nv) {
+                    let d = inst.dst as i64;
+                    if (def_cnt[d] < 2) { def_cnt[d] += 1; }
+                    if (inst.op == .ConstI64 && def_cnt[d] == 1) {
+                        const_val[d] = inst.imm;
+                    } else {
+                        const_val[d] = null;
+                    }
                 }
             }
         }
-        let nsym = AOTSymbol{
-            name = native_symbol(f),
-            section = 0,
-            offset = 0,
-            size = asmb.byte_pos(),
-            is_global = !f.internal,
-            defined = true,
-        };
-        return Arm64FnEmit{
-            alignment = 16,
-            words = move asmb.words,
-            relocs = move asmb.relocs,
-            extra_syms = move asmb.extra_syms,
-            asm_errors = move asmb.asm_errors,
-            sym = nsym,
-            placement = f.placement,
-            retained = f.retained,
-            dw_lines = move dw_lines,
-            dw_fn_sym = null,
-            dw_vars = move dw_vars,
-        };
     }
+    return move const_val;
+}
+
+// Shared by the native emitter and the bounded region competition. Never
+// estimate register pressure from a second, approximate register pool.
+fn a64_allocate_gprs(f: LirFunc, scalar_fp: bool, fn_is_leaf: mut bool) RegAllocResult {
     var caller_pool = List[u8].new();
-    var fn_is_leaf = false;
+    fn_is_leaf = false;
     caller_pool.push(14);
     caller_pool.push(15);
     if (f.param_c_abi.len() == 0 && !f.sret_x8 && f.asm_sites.len() == 0) {
@@ -296,30 +318,81 @@ fn emit_arm64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: LirF
         }
     }
 
+    return allocate_regs_with_fp(
+        f,
+        [_]u8{ 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 } [..],
+        caller_pool[..],
+        false, true, scalar_fp, [_]u8{} [..],
+    );
+}
+
+fn emit_arm64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: LirFunc, target: TargetSpec) Arm64FnEmit {
+    var asmb = Arm64Asm.new();
+    var dw_lines = List[DwarfLineEntry].new();
+    var dw_vars = List[DwarfVar].new();
+    var dw_last_file: u32 = 0;
+    var dw_last_line: u32 = 0;
+    var dw_returns = List[u32].new();
+    let fn_start: i64 = 0;
+    var source_offset: ?i64 = null;
+
+    if (f.is_naked) {
+        let empty_ra = RegAllocResult{
+            xmm_spans = List[XmmSpan].new(), block_first = List[i64].new(),
+            freg = List[u8].new(), preg = List[u8].new(), spill_slot = List[u32].new(),
+            remat_const = List[?i64].new(), remat_slot = List[?LirSlotRemat].new(), remat_slot_off = List[?i64].new(),
+            num_spill_slots = 0, used_callee_saved = List[u8].new(), resident_vregs = List[u32].new(),
+        };
+        for (blk in f.blocks) {
+            for (inst in blk.insts) {
+                if (inst.op == .Assembly) {
+                    asmb.emit_inline_asm(target, f, inst.imm as i64, inst.source_span, empty_ra);
+                }
+            }
+        }
+        let nsym = AOTSymbol{
+            name = native_symbol(f),
+            section = 0,
+            offset = 0,
+            size = asmb.byte_pos(),
+            is_global = !f.internal,
+            defined = true,
+        };
+        return Arm64FnEmit{
+            alignment = 16,
+            words = move asmb.words,
+            relocs = move asmb.relocs,
+            extra_syms = move asmb.extra_syms,
+            asm_errors = move asmb.asm_errors,
+            sym = nsym,
+            placement = f.placement,
+            retained = f.retained,
+            dw_lines = move dw_lines,
+            dw_fn_sym = null,
+            dw_vars = move dw_vars,
+        };
+    }
     var total_lir_insts: i64 = 0;
     for (blk in f.blocks) { total_lir_insts += blk.insts.len() + 1; }
     asmb.long_branches = total_lir_insts > 8000;
 
     // V16..V31 are caller-saved and shared with promoted Q slots.
     var scalar_fp = !target.no_simd;
-    var packed_half = false;
+    var extra_scratch = false;
     for (cn in f.extern_names) {
-        if (cn.starts_with("__bhop_simd_fp_") && cn.ends_with("_f16")) { packed_half = true; }
+        if (cn.starts_with("__bhop_simd_sum_64bytes_") || (cn.starts_with("__bhop_simd_fp_") && cn.ends_with("_f16")) ||
+            (cn.starts_with(MULTI_PREFIX) && byte_second(cn.slice_bytes(MULTI_PREFIX.len(), cn.len())))) { extra_scratch = true; }
         if (cn.starts_with("__bhop_simd_") || cn.starts_with("__bhop_a64_")) { scalar_fp = false; }
     }
-    var ra = allocate_regs_with_fp(
-        f,
-        [_]u8{ 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 } [..],
-        caller_pool[..],
-        false, true, scalar_fp, [_]u8{} [..],
-    );
+    var fn_is_leaf = false;
+    var ra = a64_allocate_gprs(f, scalar_fp, mut fn_is_leaf);
 
     // 16-byte aligned stack frame for compacted spill slots (8 bytes each), colored LirSlots, scratch, and saved callee-saved regs.
     var slot_qreg_hi = List[u8].new();
     let a64_q_pool = [_]u8{ 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 3, 4, 5, 6, 7 };
     let empty_q_pool = [_]u8{};
-    // Packed half widening needs V2..V5 in addition to the V0/V1 inputs.
-    let pool_len: i64 = if (packed_half) 16 else a64_q_pool.len();
+    // Packed half widening uses V2..V5, two-input folds V3, and chunk sums V0..V7.
+    let pool_len: i64 = if (extra_scratch) 16 else a64_q_pool.len();
     let slot_qreg = a64_allocate_q_slots(f, ra, fn_is_leaf, if (target.no_simd || scalar_fp) empty_q_pool[..] else a64_q_pool[..pool_len], true, mut slot_qreg_hi);
     let sc = color_stack_slots(m, f, slot_qreg);
     let raw_bytes = ra.num_spill_slots * 8;
@@ -340,6 +413,7 @@ fn emit_arm64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: LirF
     }
     let scratch_start = (slot_cursor + 15) & (~(15 as u32));
     let save_base = (scratch_start + f.scratch_bytes + 15) & (~(15 as u32));
+    let reciprocal = a64_shared_reciprocal(f, mut ra);
     let cs_bytes = (ra.used_callee_saved.len() as u32) * 8;
     var fp_count: u32 = 0;
     for (r in ra.freg) {
@@ -362,6 +436,7 @@ fn emit_arm64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: LirF
         asmb.adjust_sp(frame_sz, true);
     }
     asmb.preserve(ra.used_callee_saved[..], fp_count, false);
+    if (reciprocal.mul != 0) { asmb.mov_imm64(reciprocal.reg, reciprocal.mul); }
 
     // Store incoming args into vreg slots 1..num_params
     if (f.param_c_abi.len() > 0 || f.sret_x8) {
@@ -511,29 +586,8 @@ fn emit_arm64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: LirF
         }
     }
 
-    // Collect guaranteed single-def ConstI64 vregs for immediate folding (shifts, rotates, add/sub/cmp).
     let nv = f.num_vregs as i64;
-    var def_cnt = List[u8].with_capacity(nv);
-    var const_val = List[?i64].with_capacity(nv);
-    for (_ in 0..nv) { def_cnt.push(0); const_val.push(null); }
-    let max_p = if (f.param_c_abi.len() + 2 > (f.num_params as i64) + 1) f.param_c_abi.len() + 2 else (f.num_params as i64) + 1;
-    for (p in 0..max_p) { if (p < nv) { def_cnt[p] = 2; } }
-    if (f.asm_sites.len() == 0) {
-        for (blk in f.blocks) {
-            if (blk.term is .Unreachable) { continue; }
-            for (inst in blk.insts) {
-                if (inst.dst != VREG_NONE && (inst.dst as i64) < nv) {
-                    let d = inst.dst as i64;
-                    if (def_cnt[d] < 2) { def_cnt[d] += 1; }
-                    if (inst.op == .ConstI64 && def_cnt[d] == 1) {
-                        const_val[d] = inst.imm;
-                    } else {
-                        const_val[d] = null;
-                    }
-                }
-            }
-        }
-    }
+    let const_val = a64_single_def_constants(f);
 
     // Create block labels and out-of-line literal labels
     var b_lbls = List[Label].with_capacity(f.blocks.len());
@@ -643,8 +697,7 @@ fn emit_arm64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: LirF
             for (inst in f.blocks[bi].insts) {
                 if (inst.op == .CallExternal && (inst.imm as i64) < f.extern_names.len() && inst.extra_b == 3) {
                     let cn = f.extern_names[inst.imm as i64];
-                    if (cn == "__bhop_simd_u8x16_eq_s" || cn == "__bhop_simd_u8x32_eq_s" ||
-                        cn == "__bhop_simd_u8x16_lt_s" || cn == "__bhop_simd_u8x32_lt_s") {
+                    if (lir_byte_splat_width(cn) != 0) {
                         let sc_vr = f.call_args[(inst.extra_a as i64) + 2];
                         let cs: ?i64 = if ((sc_vr as i64) < nv) const_val[sc_vr as i64] else null;
                         if (cs != null && cs! >= 0 && cs! <= 255) {
@@ -818,9 +871,9 @@ fn emit_arm64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: LirF
         var fused_m_a = List[u32].with_capacity(nbi);
         var fused_m_b = List[u32].with_capacity(nbi);
         var fused_m_c = List[u32].with_capacity(nbi);
-        var fused_add_base = List[u32].with_capacity(nbi);
-        var fused_add_idx = List[u32].with_capacity(nbi);
-        var fused_add_sh = List[u32].with_capacity(nbi);
+        var shift_rn = List[u32].with_capacity(nbi);
+        var shift_rm = List[u32].with_capacity(nbi);
+        var shift_op = List[u32].with_capacity(nbi);
         for (_ in 0..nbi) {
             skip_inst.push(false);
             fused_base.push(VREG_NONE);
@@ -831,9 +884,9 @@ fn emit_arm64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: LirF
             fused_m_a.push(VREG_NONE);
             fused_m_b.push(VREG_NONE);
             fused_m_c.push(VREG_NONE);
-            fused_add_base.push(VREG_NONE);
-            fused_add_idx.push(VREG_NONE);
-            fused_add_sh.push(0);
+            shift_rn.push(VREG_NONE);
+            shift_rm.push(VREG_NONE);
+            shift_op.push(0);
         }
         if (f.asm_sites.len() == 0 && nbi >= 2) {
             for (ii in 1..nbi) {
@@ -1060,14 +1113,17 @@ fn emit_arm64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: LirF
                         break;
                     }
                 }
-                // Per-block ARM64 shifted-register ADD fusion: `Add(base, ShiftLeft(idx, k))` -> `ADD rd, base, idx, LSL #k`.
-                if (!skip_inst[ii] && fused_m_a[ii] == VREG_NONE && li.op == .Add &&
+                // Single-use shifted registers or unsigned field extraction.
+                // Share the same intervening-register and spill-slot checks.
+                if (!skip_inst[ii] && fused_m_a[ii] == VREG_NONE && fused_not_rn[ii] == VREG_NONE &&
+                    (li.op == .Add || li.op == .BitOr || li.op == .BitAnd) &&
                     (li.imm == 0 || li.imm == 64 || li.imm == 320 || li.imm == 832) &&
                     (li.a as i64) < nv && (li.b as i64) < nv) {
                     for (side in 0..(2 as i64)) {
                         let cand_sh = if (side == 0) li.b else li.a;
                         let cand_base = if (side == 0) li.a else li.b;
                         if (a64_vuses[cand_sh as i64] != 1) { continue; }
+                        if (li.op == .BitAnd && const_val[cand_base as i64] == null) { continue; }
                         var sh_ii: i64 = -1;
                         var j = ii;
                         while (j > 0) {
@@ -1080,7 +1136,18 @@ fn emit_arm64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: LirF
                         let si = f.blocks[bi].insts[sh_ii as i64];
                         var c_idx: u32 = VREG_NONE;
                         var c_sh: u32 = 0;
-                        if (si.op == .ShiftLeft && (si.imm == 0 || si.imm == 64 || si.imm == 320 || si.imm == 832) &&
+                        var opcode: u32 = if (li.op == .Add) 0x8B000000 else 0xAA000000;
+                        if (li.op == .BitAnd) {
+                            // (u64 >> k) & ((1 << w) - 1) = UBFX #k,#w.
+                            if (si.op != .ShiftRight || si.imm != 832 || li.imm != 320) { continue; }
+                            let k = const_val[si.b as i64] ?? continue;
+                            let mask = const_val[cand_base as i64]!;
+                            if (k < 1 || k > 63 || mask <= 0 || (mask & (mask +% 1)) != 0) { continue; }
+                            let width = 64 - (i64_bits(mask).leading_zeros() as i64);
+                            if (width > 64 - k) { continue; }
+                            opcode = 0xD3400000 | ((k as u32) << 16) | (((k + width - 1) as u32) << 10);
+                            c_idx = si.a;
+                        } else if (si.op == .ShiftLeft && (si.imm == 0 || si.imm == 64 || si.imm == 320 || si.imm == 832) &&
                             (si.a as i64) < nv && (si.b as i64) < nv && const_val[si.b as i64] != null) {
                             let k = const_val[si.b as i64]!;
                             if (k >= 1 && k <= 63) { c_idx = si.a; c_sh = k as u32; }
@@ -1105,9 +1172,9 @@ fn emit_arm64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: LirF
                         }
                         if (clob) { continue; }
                         skip_inst[sh_ii as i64] = true;
-                        fused_add_base[ii] = cand_base;
-                        fused_add_idx[ii] = c_idx;
-                        fused_add_sh[ii] = c_sh;
+                        shift_rn[ii] = if (li.op == .BitAnd) c_idx else cand_base;
+                        if (li.op != .BitAnd) { shift_rm[ii] = c_idx; }
+                        shift_op[ii] = opcode | (c_sh << 10);
                         break;
                     }
                 }
@@ -1143,13 +1210,13 @@ fn emit_arm64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: LirF
             } else {
                 a64_emit_non_call_op(
                     mut asmb, m, f, target, ra, slot_qreg[..], slot_qreg_hi[..],
-                    fp_count, frame_sz, const_val[..], is_w32[..], lit_lbls[..],
+                    fp_count, frame_sz, const_val[..], reciprocal, is_w32[..], lit_lbls[..],
                     mut lit_used, src_lbl, mut src_used,
                     slot_offsets[..], scratch_start,
                     overflow, mut uses_overflow, mut overflow_span,
                     mut traps, bi, ii, nbi, inst, arithmetic,
                     fused_not_rm[..], fused_not_rn[..], fused_m_a[..], fused_m_b[..], fused_m_c[..],
-                    fused_add_base[..], fused_add_idx[..], fused_add_sh[..],
+                    shift_rn[..], shift_rm[..], shift_op[..],
                     fused_base[..], fused_idx[..], fused_scaled[..],
                     mut skip_inst,
                     hoisted_const_val, hoisted_var_vr, hoisted_is_32, hoisted_n,
@@ -1183,6 +1250,9 @@ fn emit_arm64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: LirF
                     if (cb != null && cb! == 0 && (bc.cond == .Eq || bc.cond == .Ne)) {
                         let z_bb = if (bc.cond == .Eq) bc.true_bb else bc.false_bb;
                         let nz_bb = if (bc.cond == .Eq) bc.false_bb else bc.true_bb;
+                        if (f.dense_branches && bc.cond == .Eq && asmb.dispatch(f, bi, rn, b_lbls[nz_bb as i64], b_lbls[..], a64_vuses[..], const_val[..])) {
+                            continue;
+                        }
                         if ((z_bb as i64) == next_bi) {
                             asmb.cbnz(rn, b_lbls[nz_bb as i64]);
                         } else {
@@ -1219,6 +1289,9 @@ fn emit_arm64_single_fn(m: NativeEmissionContext, sources: []SourceFile, f: LirF
                         }
                     } else {
                         let rn = asmb.vreg_in(9, bz.a, ra);
+                        if (f.dense_branches && asmb.dispatch(f, bi, rn, b_lbls[bz.nonzero_bb as i64], b_lbls[..], a64_vuses[..], const_val[..])) {
+                            continue;
+                        }
                         if ((bz.zero_bb as i64) == next_bi) {
                             asmb.cbnz(rn, b_lbls[bz.nonzero_bb as i64]);
                         } else {

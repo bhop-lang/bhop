@@ -1,0 +1,154 @@
+// Sparse memory snapshot for one SSA revision. Zero denotes live-on-entry.
+// A read is a use, not a new memory definition: it participates in the
+// availability chain but not the clobber chain. Pure blocks need no nodes.
+enum MemoryKind { Entry; Join; Read; Write; Barrier; }
+
+struct MemoryAccess {
+    kind: MemoryKind;
+    prev: i64 = 0; // previous dominating access, including reads
+    version: i64 = 0; // most recent definition at this access's exit
+    block: i64 = 0; // join inputs are exits[p] in phi predecessor order
+    location: SsaLocation = SsaLocation{ base = VREG_NONE, off = 0, width = .Byte, slot = VREG_NONE };
+    value: u32 = VREG_NONE;
+    signed_load: bool = false;
+}
+
+struct SsaMemory {
+    separate: List[CallSeparation] = List[CallSeparation].new();
+    nodes: List[MemoryAccess] = List[MemoryAccess].new();
+    exits: List[i64] = List[i64].new();
+    before: List[i64] = List[i64].new(); // by original load result
+    remaining: i64;
+    seen: List[i64] = List[i64].new();
+    work: List[i64] = List[i64].new();
+}
+
+fn SsaMemory.new(s: LirSsa, preds: []List[i64], idom: []i32, addresses: []SsaAddress, extern_names: []str, budget: i64) SsaMemory {
+    var g = SsaMemory{ remaining = budget };
+    g.nodes.push(MemoryAccess{ kind = .Entry });
+    g.exits.reserve(s.blocks.len());
+    for (_ in s.blocks) { g.exits.push(0); }
+    g.before.reserve(s.next as i64);
+    for (_ in 0..s.next) { g.before.push(0); }
+    // Visit immediate dominators first. Join inputs are resolved through
+    // exits only at query time, so backedges need no patching or iteration.
+    let tree = dom_children(idom);
+    var stack = List[i64].new();
+    stack.push(0);
+    while (stack.len() != 0) {
+        let bi = stack.pop()!;
+        var tail = g.exits[idom[bi] as i64];
+        if (preds[bi].len() > 1) {
+            let join = g.nodes.len();
+            g.nodes.push(MemoryAccess{ kind = .Join, prev = tail, version = join, block = bi });
+            tail = join;
+        }
+        for (x in s.blocks[bi].insts) {
+            let n = g.nodes.len();
+            if (x.op == .Load) {
+                g.before[x.dst as i64] = tail;
+                let version = g.nodes[tail].version;
+                g.nodes.push(MemoryAccess{ kind = .Read, prev = tail, version = version,
+                location = addresses[x.a as i64].location(x), value = x.dst, signed_load = x.signed_load });
+            } else if (x.op == .Store) {
+                g.nodes.push(MemoryAccess{ kind = .Write, prev = tail, version = n,
+                location = addresses[x.a as i64].location(x), value = x.b });
+            } else if (x.invalidates_memory()) {
+                if (x.op == .CallExternal && ssa_readonly_intrinsic(x, extern_names)) { continue; }
+                g.nodes.push(MemoryAccess{ kind = .Barrier, prev = tail, version = n });
+            } else { continue; }
+            tail = n;
+        }
+        g.exits[bi] = tail;
+        var child = tree.first[bi];
+        while (child != 0) { stack.push(child); child = tree.sibling[child]; }
+    }
+    g.seen.reserve(g.nodes.len());
+    for (_ in g.nodes) { g.seen.push(0); }
+    return move g;
+}
+
+// A join is transparent for this location only if every path back to the
+// immediate dominator's exit is clean. Visit definitions, not instructions.
+// A loop revisit ends that path, not the proof: all its inputs are queued.
+// In particular never select a branch-local read or a loop's own result.
+fn SsaMemory.transparent(mut self, join: i64, key: SsaLocation, preds: []List[i64], floor: i64) bool {
+    let stop = self.nodes[self.nodes[join].prev].version;
+    // remaining decreases on each visit; reuse it as a unique traversal tag.
+    let tag = self.remaining;
+    self.work.clear();
+    self.work.push(join);
+    while (self.work.len() != 0) {
+        if (self.remaining <= floor) { return false; }
+        self.remaining -= 1;
+        let n = self.work.pop()!;
+        if (n == stop || self.seen[n] == tag) { continue; }
+        self.seen[n] = tag;
+        let node = self.nodes[n];
+        if (node.kind is .Join) {
+            // Charge even duplicate or immediately clean incoming edges.
+            if (preds[node.block].len() > self.remaining - floor - self.work.len()) { return false; }
+            for (p in preds[node.block]) {
+                self.work.push(self.nodes[self.exits[p]].version);
+            }
+        } else if (node.kind is .Write && self.disjoint(node.location, key)) {
+            self.work.push(self.nodes[node.prev].version);
+        } else { return false; }
+    }
+    return true;
+}
+
+// A header read sees the same bytes on entry and every later visit if
+// its incoming memory version is the header join and that join is clean.
+// A read inserted after this snapshot has no such proof. The caller must
+// separately establish address availability and execution order.
+fn SsaMemory.invariant_at_header(mut self, h: i64, load: LirInst, key: SsaLocation, preds: []List[i64]) bool {
+    if ((load.dst as i64) >= self.before.len()) { return false; }
+    let join = self.nodes[self.before[load.dst as i64]].version;
+    if (!(self.nodes[join].kind is .Join) || self.nodes[join].block != h) { return false; }
+    let floor = if (self.remaining > 512) self.remaining - 512 else 0;
+    return self.transparent(join, key, preds, floor);
+}
+
+// Look for an available value at an access or predecessor exit. Neither a
+// clobber nor exhausted work permits reuse. Bound both a single adversarial
+// query and the aggregate cost across the entire revision.
+fn SsaMemory.available(mut self, start: i64, key: SsaLocation, signed_load: bool, preds: []List[i64]) u32 {
+    let floor = if (self.remaining > 512) self.remaining - 512 else 0;
+    var n = start;
+    while (n != 0 && self.remaining > floor) {
+        self.remaining -= 1;
+        let node = self.nodes[n];
+        match (node.kind) {
+            .Read => {
+                if (node.signed_load == signed_load && node.location.same_bytes(key)) { return node.value; }
+            },
+            .Write => {
+                if (key.width == .Double && node.location.same_bytes(key)) { return node.value; }
+                if (!self.disjoint(node.location, key)) { return VREG_NONE; }
+            },
+            .Join => {
+                if (!self.transparent(n, key, preds, floor)) { return VREG_NONE; }
+            },
+            .Barrier, .Entry => return VREG_NONE,
+        }
+        n = node.prev;
+    }
+    return VREG_NONE;
+}
+
+fn SsaMemory.before_load(mut self, load: LirInst, key: SsaLocation, preds: []List[i64]) u32 {
+    let start = self.before[load.dst as i64];
+    return self.available(start, key, load.signed_load, preds);
+}
+
+// Unknown calls, including intrinsics with an output pointer, are barriers.
+// Direct calls already carry their KIR effect summary in invalidates_memory.
+fn ssa_readonly_intrinsic(x: LirInst, names: []str) bool {
+    if (x.imm < 0 || x.imm >= names.len()) { return false; }
+    let name = names[x.imm];
+    return name == "bhop_popcnt64_fn" || name == "bhop_clz64_fn" || name == "bhop_ctz64_fn" ||
+        name == "bhop_bswap_fn" || name == "sqrt" || name == "__bhop_rol32" || name == "__bhop_ror32" ||
+        name == "__bhop_rol64" || name == "__bhop_ror64" ||
+        (name.starts_with("__bhop_simd_") && (name.ends_with("_any") || name.ends_with("_all") || name.ends_with("_bitmask")));
+}

@@ -1,4 +1,5 @@
 import BunnyHopper.CoreO.Syntax
+import BunnyHopper.CoreO.Places
 
 /-!
 # Core-O: Lexical Loan Stack and Conflict Rules
@@ -14,7 +15,10 @@ structure Loan where
   owner : Nat
   isMut : Bool
   depth : Nat
+  path : Path := []
   deriving DecidableEq, Repr
+
+def Loan.place (l : Loan) : Place := ⟨l.owner, l.path⟩
 
 /-- Stack of active lexical loans (`Λ`). -/
 abbrev LoanStack := List Loan
@@ -34,6 +38,42 @@ def canRead (Λ : LoanStack) (x : Nat) : Bool := !hasMutLoan Λ x
 
 /-- Write / move / `&mut` / destroy is permitted iff no loan covers `x` (`spec 7.10`). -/
 def canWrite (Λ : LoanStack) (x : Nat) : Bool := !hasAnyLoan Λ x
+
+/-- Direct access through the owner. For an access through a reference the
+    parent permission must instead be used, not acquired a second time. -/
+def permits (Λ : LoanStack) (p : Place) (write : Bool) : Bool :=
+  !Λ.any (fun l => l.place.overlap p && (write || l.isMut))
+
+theorem permits_iff {Λ : LoanStack} {p : Place} {write : Bool} :
+    permits Λ p write = true ↔ ∀ l ∈ Λ, write = true ∨ l.isMut = true →
+      l.place.overlap p = false := by
+  simp [permits, List.any_eq_false]
+  grind
+
+@[simp] theorem permits_root_write (Λ : LoanStack) (x : Nat) :
+    Λ.permits ⟨x, []⟩ true = Λ.canWrite x := by
+  unfold permits canWrite hasAnyLoan
+  congr 2
+  funext l
+  simp [Loan.place, Place.overlap, show Path.overlap l.path [] = true by cases l.path <;> rfl]
+
+@[simp] theorem permits_root_read (Λ : LoanStack) (x : Nat) :
+    Λ.permits ⟨x, []⟩ false = Λ.canRead x := by
+  unfold permits canRead hasMutLoan
+  congr 2
+  funext l
+  simp [Loan.place, Place.overlap, show Path.overlap l.path [] = true by cases l.path <;> rfl]
+
+/-- Moves, destruction, reallocation and assignment at any owning ancestor
+    are writes. In particular a counted last use cannot consume the root. -/
+theorem protects_ancestor {Λ : LoanStack} {l : Loan} (hl : l ∈ Λ)
+    {p rest : Path} (hp : l.path = p ++ rest) :
+    Λ.permits ⟨l.owner, p⟩ true = false := by
+  apply Bool.eq_false_iff.mpr
+  intro h
+  have hdis := permits_iff.mp h l hl (.inl rfl)
+  rw [Place.overlap_symm] at hdis
+  simp [Place.overlap, Loan.place, hp] at hdis
 
 /-- Pop all loans created at depth `≥ d` when exiting a lexical block of depth `d`. -/
 def popAt (d : Nat) (Λ : LoanStack) : LoanStack :=

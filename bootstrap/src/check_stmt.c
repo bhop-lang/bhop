@@ -213,7 +213,7 @@ static const char *lexical_context(Checker *k, bool is_mut)
         return "a collection loop";
     if (is_mut) {
         for (uint32_t i = 0; i < k->mframes.len; i++) {
-            if (!k->mframes.items[i].scoped_if_let)
+            if (!k->mframes.items[i].scoped_if_let && !k->mframes.items[i].match_result)
                 return "a pattern arm";
         }
     }
@@ -226,38 +226,6 @@ static const char *lexical_context(Checker *k, bool is_mut)
     if (k->scope_has_defer.items[k->scope_has_defer.len - 1])
         return "a block with a deferred statement";
     return NULL;
-}
-
-/* Walks projection nodes (fields, tuple indices, element indexing, `!`, `*`, and
- * std's `builtin.buf_slice`/`buf_slice_mut`) down to the owning base node. */
-static NodeId unwrap_borrow_base(Checker *k, NodeId e, bool *reborrow)
-{
-    for (int guard = 0; guard < 128; guard++) {
-        const Node *n = ast_node(k->ast, e);
-        if (n->kind == N_PAREN || n->kind == N_MEMBER || n->kind == N_TUPLE_INDEX
-            || n->kind == N_INDEX || n->kind == N_UNWRAP) {
-            e = n->a;
-            continue;
-        }
-        if (n->kind == N_UNARY && n->op == UOP_DEREF) {
-            if (reborrow)
-                *reborrow = true;
-            e = n->a;
-            continue;
-        }
-        if (n->kind == N_CALL && ast_list_len(k->ast, n->b) >= 1) {
-            const Node *cn = ast_node(k->ast, n->a);
-            if (cn->kind == N_MEMBER) {
-                const char *mn = sym(k, cn->b);
-                if (strcmp(mn, "buf_slice") == 0 || strcmp(mn, "buf_slice_mut") == 0) {
-                    e = ast_list(k->ast, n->b)[0];
-                    continue;
-                }
-            }
-        }
-        break;
-    }
-    return e;
 }
 
 TypeId check_lexical_loan(Checker *k, NodeId e)
@@ -274,86 +242,33 @@ TypeId check_lexical_loan(Checker *k, NodeId e)
         kerr(k, e, "lexical-reference-use", "cannot start a lexical borrow inside %s", context);
         return TY_ERROR;
     }
-    const Node *operand = ast_node(k->ast, init->a);
-    bool reborrow = operand->kind == N_UNARY && operand->op == UOP_DEREF;
-    NodeId root_node = reborrow ? operand->a : init->a;
-    while (ast_node(k->ast, root_node)->kind == N_PAREN)
-        root_node = ast_node(k->ast, root_node)->a;
-    NodeId base_node = root_node;
-    bool slice_borrow = false;
-    {
-        const Node *rn = ast_node(k->ast, root_node);
-        if (!reborrow && rn->kind == N_INDEX && ast_list_len(k->ast, rn->b) == 1
-            && ast_node(k->ast, ast_list(k->ast, rn->b)[0])->kind == N_RANGE) {
-            slice_borrow = true;
-            base_node = rn->a;
-        }
-    }
-    base_node = unwrap_borrow_base(k, base_node, &reborrow);
-    const Node *name = ast_node(k->ast, base_node);
-    uint32_t id;
-    bool self = name->kind == N_SELF_VALUE && k->self_local;
-    if (self)
-        id = k->self_local - 1;
-    else if (name->kind != N_NAME || name->flags || !lookup_local(k, name->a, &id)) {
-        kerr(k, e, "lexical-reference-use", "expected a named local, parameter, or reference reborrow");
-        return TY_ERROR;
-    }
-    LocalInfo owner = k->body->locals.items[id];
-    if (reborrow) {
-        bool ref_ok = owner.lexical_ref || type_is_scoped(c, owner.type);
-        if (!ref_ok) {
-            kerr(k, e, "lexical-reference-use", "a reborrow requires a scoped reference");
-            return TY_ERROR;
-        }
-    } else if (is_mut) {
-        bool mutable_parameter = owner.kind == LK_MUT_PARAM && owner.is_param
-                                 && !type_po_bad(c, owner.type, false)
-                                 && !type_is_scoped(c, owner.type);
-        bool mutable_slice_param = slice_borrow && type_kind(c, owner.type) == TY_SLICE
-                                   && (type_get(c, owner.type)->flags & TYF_MUT);
-        bool mutable_owner = owner.mutable_ && owner.kind == LK_VALUE && !owner.is_param
-                             && !owner.of_borrowed && !owner.loop_lent;
-        if (!mutable_owner && !mutable_parameter && !mutable_slice_param) {
-            kerr(k, e, "lexical-reference-use",
-                 "a `&mut` referent must be a mutable owning local or a storable `mut` parameter");
-            return TY_ERROR;
-        }
-    }
+    const Node *operand = ast_node(k->ast, ast_unparen(k->ast, init->a));
+    bool slice_borrow = operand->kind == N_INDEX && ast_list_len(k->ast, operand->b) == 1
+        && ast_node(k->ast, ast_list(k->ast, operand->b)[0])->kind == N_RANGE;
     bool saved_mut = k->in_mut_arg;
+    NodeId saved_use = k->lexical_use;
+    k->lexical_use = ast_unparen(k->ast, init->a);
     k->in_mut_arg = is_mut;
     TypeId t = find_type(k, check_expr(k, init->a, TY_NONE));
     note_value_use(k, init->a, MU_BORROW);
     k->in_mut_arg = saved_mut;
+    k->lexical_use = saved_use;
     if (t == TY_ERROR)
         return TY_ERROR;
-    if (reborrow && is_mut) {
-        TypeId rt = find_type(k, k->t->type[operand->a]);
-        if (type_kind(c, rt) == TY_BORROW && !(type_get(c, rt)->flags & TYF_MUT)) {
-            kerr(k, e, "lexical-reference-use", "cannot take a `&mut` reborrow through a read-only `&` reference");
-            return TY_ERROR;
-        }
+    /* Immutable module storage outlives every block. A task-local read
+     * may feed a call but cannot supply a retained scoped result. */
+    Res source = k->t->res[ast_unparen(k->ast, init->a)];
+    if (!is_mut && source.kind == RES_DECL) {
+        DeclKind kind = decl_get(c, source.id)->kind;
+        if (kind == DK_LET || kind == DK_CONST || kind == DK_ONCE_LET
+            || (kind == DK_TASK_LOCAL && k->short_borrow == e))
+            return set_type(k, e, type_borrow(c, t, false));
     }
-    Sym loan_field = 0;
-    {
-        NodeId cur = init->a;
-        while (cur) {
-            const Node *cn = ast_node(k->ast, cur);
-            if (cn->kind == N_PAREN) { cur = cn->a; continue; }
-            if (cn->kind == N_MEMBER) {
-                loan_field = cn->b;
-                cur = cn->a;
-                continue;
-            }
-            if (cn->kind == N_INDEX || cn->kind == N_TUPLE_INDEX || (cn->kind == N_UNARY && cn->op == UOP_DEREF)) {
-                loan_field = 0;
-                cur = cn->a;
-                continue;
-            }
-            break;
-        }
-    }
-    vec_push(&c->arena, &k->lexical_loans, ((LexicalLoan){ .local = id, .depth = k->scope_ids.len, .is_mut = is_mut, .field = loan_field }));
+    PlaceStatus ps = place_status(k, init->a, NULL);
+    if (is_mut && ps == PS_IMMUTABLE)
+        kerr(k, e, "mut-of-immutable", "an exclusive reference requires a mutable place");
+    else
+        lexical_reserve(k, init->a, is_mut, false);
     if (slice_borrow && type_kind(c, t) == TY_SLICE) {
         TypeId st = is_mut ? type_slice(c, type_elem(c, t), true) : t;
         k->t->type[init->a] = st;
@@ -362,12 +277,22 @@ TypeId check_lexical_loan(Checker *k, NodeId e)
     return set_type(k, e, type_borrow(c, t, is_mut));
 }
 
-static void bind_lexical_handle(Checker *k, NodeId name, TypeId t)
+static bool input_loans(Checker *k, uint32_t mark)
+{
+    for (uint32_t i = mark; i < k->lexical_loans.len; i++)
+        if (!k->lexical_loans.items[i].from_input)
+            return false;
+    return mark < k->lexical_loans.len;
+}
+
+static void bind_lexical_handle(Checker *k, NodeId name, TypeId t, uint32_t mark)
 {
     bind_pattern(k, name, t, false, 0);
     Res r = k->t->res[name];
-    if (r.kind == RES_LOCAL && t != TY_ERROR)
+    if (r.kind == RES_LOCAL && t != TY_ERROR) {
         k->body->locals.items[r.id].lexical_ref = true;
+        k->body->locals.items[r.id].loan_input = input_loans(k, mark);
+    }
 }
 
 static bool type_contains_tile_rec(Compiler *c, TypeId t, int depth)
@@ -430,6 +355,7 @@ static void check_binding(Checker *k, NodeId s)
     Compiler *c = k->c;
     const Node *n = ast_node(k->ast, s);
     const Node *init = n->c ? ast_node(k->ast, n->c) : NULL;
+    uint32_t mark = k->lexical_loans.len;
     if (init && init->kind == N_UNARY && (init->op == UOP_LEXICAL_MUT || init->op == UOP_LEXICAL_REF)) {
         if (!lexical_binding(k, n, BK_LET)) {
             kerr(k, n->c, "lexical-reference-use", "an explicit borrow must initialize an unannotated local `let` name");
@@ -437,7 +363,7 @@ static void check_binding(Checker *k, NodeId s)
         }
         TypeId t = check_lexical_loan(k, n->c);
         if (t != TY_ERROR)
-            bind_lexical_handle(k, n->a, t);
+            bind_lexical_handle(k, n->a, t, mark);
         return;
     }
     TypeId declared = n->b ? resolve_local_type(k, n->b) : TY_NONE;
@@ -543,7 +469,7 @@ static void check_binding(Checker *k, NodeId s)
             kerr(k, n->a, "lexical-reference-use", "a `scoped` type parameter cannot be stored in a local binding");
         }
         if (ft != TY_ERROR && type_kind(c, ft) == TY_BORROW) {
-            bind_lexical_handle(k, n->a, ft);
+            bind_lexical_handle(k, n->a, ft, mark);
             return;
         }
         writer_init = ft != TY_ERROR && type_is_scoped(c, ft);
@@ -580,6 +506,16 @@ static void check_binding(Checker *k, NodeId s)
     Res r = k->t->res[n->a];
     if (ast_node(k->ast, n->a)->kind == N_BIND_NAME && r.kind == RES_LOCAL
         && r.id < k->body->locals.len) {
+        if (writer_init) {
+            /* A whole-struct move keeps the original loans alive, with no
+             * new loan against the now-consumed source slot. */
+            NodeId src = scoped_source(k, n->c);
+            Res from = k->t->res[src];
+            bool moved = type_kind(c, find_type(k, t)) == TY_STRUCT && from.kind == RES_LOCAL
+                && ast_node(k->ast, src)->kind == N_NAME;
+            k->body->locals.items[r.id].loan_input = moved
+                ? k->body->locals.items[from.id].loan_input : input_loans(k, mark);
+        }
         if (declared)
             k->body->locals.items[r.id].type_node = n->b;
         if (n->flags & NF_WORKGROUP)
@@ -1625,20 +1561,6 @@ static void check_defer(Checker *k, NodeId s)
  * a scoped parameter (`&T`, `&mut T`, or a scoped struct/composite) or a
  * `self` / `mut self` method receiver — never from a local, a `move`
  * parameter, or an ordinary non-receiver call-scoped read/`mut` parameter. */
-static bool scoped_param_source(Checker *k, uint32_t id)
-{
-    Compiler *c = k->c;
-    const LocalInfo *li = &k->body->locals.items[id];
-    if (!li->is_param)
-        return false;
-    if (type_is_scoped(c, li->type))
-        return true;
-    if (k->fn && li->param_index == 0 && decl_get(c, k->fn)->count > 0
-        && decl_param(c, k->fn, 0)->is_self && decl_param(c, k->fn, 0)->mode != PM_MOVE)
-        return true;
-    return false;
-}
-
 static bool check_scoped_return_expr(Checker *k, NodeId e)
 {
     if (!e)
@@ -1653,34 +1575,17 @@ static bool check_scoped_return_expr(Checker *k, NodeId e)
     switch (n->kind) {
     case N_NULL_LIT:
         return true;
-    case N_NAME: case N_SELF_VALUE: {
-        Res r = k->t->res[e];
-        if (r.kind == RES_LOCAL && scoped_param_source(k, r.id))
+    case N_NAME: case N_SELF_VALUE: case N_MEMBER: case N_TUPLE_INDEX: case N_INDEX:
+        if (lexical_input(k, e, true))
             return true;
-        kerr(k, e, "lexical-reference-signature",
-             "a returned scoped value may only borrow from scoped/reference parameters");
-        return false;
-    }
+        break;
+    case N_BLOCK:
+        return check_scoped_return_expr(k, n->b);
     case N_UNARY:
-        if (n->op == UOP_LEXICAL_MUT || n->op == UOP_LEXICAL_REF) {
-            NodeId inner = n->a;
-            while (ast_node(k->ast, inner)->kind == N_PAREN)
-                inner = ast_node(k->ast, inner)->a;
-            if (ast_node(k->ast, inner)->kind == N_UNARY && ast_node(k->ast, inner)->op == UOP_DEREF)
-                inner = ast_node(k->ast, inner)->a;
-            inner = unwrap_borrow_base(k, inner, NULL);
-            Res r = k->t->res[inner];
-            if (r.kind == RES_LOCAL && scoped_param_source(k, r.id))
-                return true;
-            if (r.kind == RES_DECL && n->op == UOP_LEXICAL_REF) {
-                DeclKind dk = (DeclKind)decl_get(c, r.id)->kind;
-                if (dk == DK_LET || dk == DK_CONST || dk == DK_ONCE_LET)
-                    return true;
-            }
-            kerr(k, e, "lexical-reference-signature",
-                 "cannot return a reference to a local variable or non-scoped parameter");
-            return false;
-        }
+        if (n->op == UOP_MOVE)
+            return check_scoped_return_expr(k, n->a);
+        if ((n->op == UOP_LEXICAL_MUT || n->op == UOP_LEXICAL_REF) && lexical_input(k, n->a, false))
+            return true;
         break;
     case N_DOT_LIT: case N_COMPOSITE: {
         ListId list = n->kind == N_DOT_LIT ? n->a : n->b;
@@ -1723,14 +1628,7 @@ static bool check_scoped_return_expr(Checker *k, NodeId e)
         if (ast_node(k->ast, cn)->kind == N_INDEX)
             cn = ast_node(k->ast, cn)->a;
         if (ast_node(k->ast, cn)->kind == N_MEMBER && k->t->res[n->a].kind == RES_METHOD) {
-            NodeId recv = ast_node(k->ast, cn)->a;
-            while (ast_node(k->ast, recv)->kind == N_PAREN)
-                recv = ast_node(k->ast, recv)->a;
-            if (ast_node(k->ast, recv)->kind == N_UNARY && ast_node(k->ast, recv)->op == UOP_DEREF)
-                recv = ast_node(k->ast, recv)->a;
-            recv = unwrap_borrow_base(k, recv, NULL);
-            Res r = k->t->res[recv];
-            if (!(r.kind == RES_LOCAL && scoped_param_source(k, r.id))) {
+            if (!lexical_input(k, ast_node(k->ast, cn)->a, false)) {
                 kerr(k, ast_node(k->ast, cn)->a, "lexical-reference-signature",
                      "a returned scoped value may only borrow from scoped/reference parameters or `self`");
                 ok = false;
@@ -1775,7 +1673,9 @@ static void check_return(Checker *k, NodeId s)
         NodeId saved_ret = k->ret_operand;
         k->in_scoped_init = true;
         k->ret_operand = n->a;
+        uint32_t mark = k->lexical_loans.len;
         TypeId got = check_expect(k, n->a, k->ret);
+        k->lexical_loans.len = mark;
         k->in_scoped_init = saved_init;
         k->ret_operand = saved_ret;
         if (got != TY_ERROR) {
@@ -2496,22 +2396,45 @@ static bool end_unreachable(Checker *k, NodeId s)
     return w.found;
 }
 
+/* Collect the result before its arm scope closes. The next arm must
+ * see only the loans that were live on entry to the match. */
+static TypeId check_block_result(Checker *k, NodeId e, TypeId expected, BranchLoans *arm)
+{
+    if (!arm)
+        return check_expr(k, e, expected);
+    uint32_t mark = k->lexical_loans.len, frame = k->mframes.len - 1;
+    NodeId m = k->mframes.items[frame].node;
+    NodeId saved_use = k->lexical_use, saved_init = k->lexical_init;
+    NodeId result = ast_unparen(k->ast, e);
+    if (ast_node(k->ast, result)->kind == N_NAME)
+        k->lexical_use = result;
+    if (m == saved_init || m == k->ret_operand)
+        k->lexical_init = result;
+    k->mframes.items[frame].match_result = true;
+    TypeId t = check_expr(k, e, expected);
+    k->lexical_init = saved_init;
+    k->lexical_use = saved_use;
+    lexical_collect(k, arm, e, mark);
+    k->mframes.items[frame].match_result = false;
+    return t;
+}
+
 /* A block with a value: the block of an `unsafe` expression (6.10), or
  * the block body of an arm of a `match` expression (`arm`), which without
  * a final expression has type `never` when its end is unreachable and
  * `void` otherwise (5.12). */
-TypeId check_value_block(Checker *k, NodeId block, TypeId expected, bool arm)
+TypeId check_value_block(Checker *k, NodeId block, TypeId expected, BranchLoans *arm)
 {
     const Node *n = ast_node(k->ast, block);
     if (n->kind != N_BLOCK)
-        return check_expr(k, block, expected);
+        return check_block_result(k, block, expected, arm);
     TrySave ts = try_suspend(k);
     scope_open(k);
     for (uint32_t i = 0; i < ast_list_len(k->ast, n->a); i++)
         check_stmt(k, ast_list(k->ast, n->a)[i]);
     TypeId t = TY_VOID;
     if (n->b)
-        t = check_expr(k, n->b, expected);
+        t = check_block_result(k, n->b, expected, arm);
     else if (arm && end_unreachable(k, block))
         t = TY_NEVER;
     scope_close(k);
@@ -2662,6 +2585,10 @@ static CheckedBody *check_body_(Compiler *c, DeclId fn, const TypeId *args, Type
         b->locals.items[l].is_param = true;
         b->locals.items[l].is_out_param = p->mode == PM_OUT;
         b->locals.items[l].lexical_ref = type_kind(c, pt) == TY_BORROW;
+        /* Use the source mode: the ABI also calls ordinary reference
+         * parameters PM_MOVE because it passes the pointer by value. */
+        b->locals.items[l].loan_input = !(ast_node(ast, p->node)->flags & NF_MOVE)
+            && (p->is_self || type_is_scoped(c, pt));
         b->locals.items[l].param_index = i;
         k.t->res[p->node] = (Res){ RES_LOCAL, l, 0 };
         if (p->is_self)

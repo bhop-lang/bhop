@@ -186,6 +186,9 @@ together. It includes returning error unions in separate registers (spec 9.1).
 
 ## 7. Testing the optimizer
 
+For loop SIMD, see [checking native loop vectorization](vectorization.md)
+for `--optimization-report=json`, the codegen suite and explicit vector alternatives.
+
 An optimizer bug is a miscompilation: a correct program that does the wrong
 thing. The test strategy follows the contract in
 [test-contract.md](test-contract.md), with oracles suited to

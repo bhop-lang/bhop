@@ -8,7 +8,7 @@ through the public `Decode` interface and `std/encoding` schemas. Import it with
 exiting. `cli.parse_args[T](args)` instead takes an explicit argument sequence,
 including the program name at index zero, and returns `T ! cli.Error` without
 printing or exiting. This form is useful for tests and embedded command runners.
-The parsed type's `decode` method can be generated with `tools/derive`.
+The parsed type's `decode` method can be generated with `bhopc derive`.
 
 The complete option, help, schema and error contracts remain in
 [the command-line arguments section](../../docs/std.md#command-line-arguments).

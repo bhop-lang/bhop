@@ -1,17 +1,19 @@
-# tools/derive
+# `bhopc derive`
 
-The compiler generates no methods (spec 8.3). `derive.py` writes the
-methods of `Eq`, `Ord`, `Hash`, `Clone`, `Format`, `Encode` and `Decode`
-as ordinary BunnyHopper source, for the structs and enums that list those
-interfaces. Python 3, standard library only.
+Listing an interface checks conformance; builds do not generate methods
+implicitly (spec 8.3). The self-hosted compiler's explicit `derive` command
+writes `Eq`, `Ord`, `Hash`, `Clone`, `Format`, `Encode` and `Decode` as
+ordinary BunnyHopper source. `pkg/compiler/derive` uses the compiler parser
+and ships in `bhopc`; no Python or source checkout is required. The legacy
+Python script is retained for the bootstrap driver only.
 
 ```
-python3 tools/derive/derive.py FILE.bhop [FILE.bhop ...] [--check] [--stdout]
+bhopc derive FILE.bhop [FILE.bhop ...] [--check | --stdout]
 ```
 
 - For `dir/name.bhop` it writes `dir/name_derived.bhop`, in the same module.
-  The file starts with a header naming its input and the command that
-  regenerates it; do not edit it.
+  The header names its input. Do not edit the generated file. An existing
+  file without a recognized generator header is never overwritten or removed.
 - A method that another file of the module declares by hand
   (`fn Type.format(...)`, `fn Type[T].eq(...)`) is not written, so a type
   can list `Format` and write its own `format` while the rest is derived.
@@ -31,13 +33,25 @@ Distinct types have no conformance list. A comment `// derive: Eq, Hash`
 on the line before `type T = distinct U;` asks for methods that use the
 underlying type's: `(self as U).eq(other as U)`.
 
-Tests: `python3 tools/derive/test_derive.py`. They regenerate each
-`testdata/<stem>.bhop` and compare with `testdata/<stem>_derived.bhop`,
-parse both with the grammar of spec/A-grammar.md, and check that each
-`testdata/errors/*.bhop` is rejected at the expected line. After changing
-the generator, regenerate the goldens with
-`python3 tools/derive/derive.py tools/derive/testdata/*.bhop` and review
-the diff.
+Tests: `python3 tools/derive/test_derive.py` runs `build/bhopc` (override with
+`BHOPC`) with an empty PATH for generation. It checks goldens, syntax,
+diagnostics and executable examples. Regenerate the goldens with
+`build/bhopc derive tools/derive/testdata/*.bhop` and review the diff.
+The large `shapes` fixture tests syntax, not conformance: `Box.new` and float
+byte conversions are not pure, and `Plain` alone does not guarantee a zero
+value for generic array decoding.
+
+## Record specialization
+
+`RecordLayout.visit_writer` supplies a statically typed traversal. Known
+integers, floats, booleans, strings, nested layouts and lists of integers,
+strings or derived records use scoped writer operations. An optional emits
+one of those operations or `field_none`; a format may omit the null but must
+still consume its schema slot. Only records generated in the same file with
+no handwritten override can use the direct child layout. Other fields use
+`FieldWriter`, preserving their own codec. `visit_fields` remains available
+for event-based formats and tagged payloads. Updating a custom `RecordWriter`
+requires implementing the new scalar, null, and list operations.
 
 ## What it writes
 

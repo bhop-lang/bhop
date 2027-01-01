@@ -1,6 +1,6 @@
 // An adjacent sequence of value transforms shares one temporary SSA body.
 // A round trip is an explicit test boundary, not a transform to fuse.
-fn LirPass.ssa_transform(self) bool { return self is .Sccp || self is .Ranges || self is .Gvn || self is .LoadPre || self is .RefreshLoads || self is .RefreshBranches; }
+fn LirPass.ssa_transform(self) bool { return self is .Sccp || self is .Ranges || self is .Gvn || self is .LoadPre || self is .RefreshLoads || self is .RefreshBranches || self is .Legalize; }
 
 // The outer facts own the input CFG until conversion succeeds. Move that
 // snapshot into the region; even a late rollback cannot leave a stale graph
@@ -9,42 +9,60 @@ fn run_ssa_region(f: mut LirFunc, facts: mut LirFacts, steps: []LirPass, options
     let candidate = build_ssa(f, facts.preds[..], facts.idom[..]);
     var s = move candidate ?? return false;
     facts.graph_valid = false;
-    var preds = take(mut facts.preds);
-    var idom = take(mut facts.idom);
-    var index = try index_ssa(s, f.num_params, preds[..], idom[..]);
+    var a = try SsaFacts.new(s, f.num_params, take(mut facts.preds), take(mut facts.idom));
     var hits: i64 = 0;
+    var moved: i64 = 0;
+    var folded: i64 = 0;
     var ranges = RangeStats{};
+    var census = LirLoopCensus{};
+    var loop_proofs = LoopProofStats{};
     var refresh_loads = false;
     var comparisons_changed = false;
-    var index_dirty = false;
     for (si, step in steps) {
         // Only the preceding GVN can request a refresh. Defer reindexing
         // until a step actually runs, especially for a skipped final step.
         if (step is .RefreshLoads && !refresh_loads) { continue; }
         if (step is .RefreshBranches && !comparisons_changed) { continue; }
+        if (step is .Legalize) {
+            if (options.loop_census && s.blocks.len() <= options.max_loop_blocks && !a.pending_edges) {
+                try a.require_index(s);
+                a.require_loops();
+                census.collect(s, a.index, a.loops!);
+            }
+            if (options.memory_arch != .Aarch64 && options.memory_arch != .X86_64) { continue; }
+        }
         refresh_loads = false;
-        if (index_dirty) {
-            index = try index_ssa(s, f.num_params, preds[..], idom[..]);
-            index_dirty = false;
+        // End the current naming epoch only if sparse IDs would exceed a
+        // dense analysis budget. Never increase the actual allocation limit.
+        if (step is .Ranges || step is .RefreshLoads) {
+            let nv = s.next as i64;
+            if (nv > options.max_ssa_cells / s.blocks.len() || (nv > ELEMENT_MAX_VALUES && f.slots.len() != 0 && s.blocks.len() <= ELEMENT_MAX_BLOCKS)) {
+                a.compact(mut s);
+            }
+        }
+        if (step is .Sccp || step is .RefreshBranches || step is .Ranges || step is .RefreshLoads) {
+            try a.require_index(s);
         }
         stats.passes += 1;
         var step_changed = true;
         match (step) {
             .SsaRoundTrip => continue,
             .Sccp, .RefreshBranches => {
-                let result = solve_sccp(s, f.num_params, preds[..], index, options.max_sccp_work);
+                let result = solve_sccp(s, f.num_params, a.preds[..], a.index, options.max_sccp_work);
                 let state = move result ?? return false;
-                step_changed = state.rewrite(mut s, preds[..]);
+                step_changed = state.rewrite(mut s, a.preds[..]);
                 // Filtering edges and renumbering blocks invalidate all graph facts.
                 // Range analysis can also fold a branch before SCCP runs.
                 if (step_changed || comparisons_changed) {
-                    preds = block_predecessors(s.blocks[..]);
-                    idom = compute_idoms(preds[..]);
-                    stats.dominance_builds += 1;
+                    a.rebuild_graph(s, mut stats);
                 }
                 comparisons_changed = false;
             },
             .Ranges, .RefreshLoads => {
+                if (step is .Ranges && elide_redundant_copies(mut s, f.slots[..], f.call_contract)) {
+                    a.invalidate_values();
+                    try a.require_index(s);
+                }
                 let empty = List[LirFunc].new();
                 var unused = List[CallProofs].new();
                 let np = if (f.sealed_lengths) f.length_pairs.len() else 0;
@@ -78,10 +96,19 @@ fn run_ssa_region(f: mut LirFunc, facts: mut LirFacts, steps: []LirPass, options
                         entry_buf.push(iv);
                     }
                 }
-                let proofs = prove_ranges(mut s, mut preds, mut idom, index, options.max_ssa_cells,
-                f.slots[..], f.extern_names[..], if (entry_buf.len() != 0) entry_buf[..] else if (f.sealed_params) f.refinement_bounds[..] else entry_buf[..], mut f.value_bounds, f.positive_params, f.length_pairs[..np], empty[..], mut unused[..]) ?? return false;
+                a.require_loops();
+                var evidence = LoopProofs{};
+                if (options.loop_census && step is .Ranges && !a.pending_edges && s.blocks.len() <= options.max_loop_blocks) {
+                    evidence = LoopProofs.select_streams(s, a.index, a.loops!, options.max_loop_proofs);
+                }
+                let proofs = prove_ranges(mut s, mut a.preds, mut a.idom, a.index, a.loops!, options.max_ssa_cells, options.max_memory_work,
+                f.slots[..], f.extern_names[..], if (entry_buf.len() != 0) entry_buf[..] else if (f.sealed_params) f.refinement_bounds[..] else entry_buf[..], mut f.value_bounds, f.positive_params, f.length_pairs[..np], empty[..], mut unused[..], mut evidence, f.call_contract) ?? return false;
+                // The snapshot describes the input sites, not the rewritten CFG.
+                if (evidence.regions.len() != 0) { loop_proofs.collect(evidence); }
+                if (proofs.folded_edges) { a.pending_edges = true; }
                 if (proofs.comparisons != 0) { comparisons_changed = true; }
                 if (proofs.threaded != 0) {
+                    a.loops = null;
                     comparisons_changed = true;
                     stats.dominance_builds += 1;
                 }
@@ -92,26 +119,42 @@ fn run_ssa_region(f: mut LirFunc, facts: mut LirFacts, steps: []LirPass, options
             .Gvn => {
                 // Replacing a definition by a copy preserves all edges.
                 let watch_loads = si + 1 < steps.len() && steps[si + 1] is .RefreshLoads;
-                let result = gvn_ssa(mut s, idom[..], options.max_gvn_work, watch_loads) ?? return false;
+                let result = gvn_ssa(mut s, a.idom[..], options.max_gvn_work, watch_loads) ?? return false;
                 hits += result.hits;
                 refresh_loads = result.refresh_loads;
                 step_changed = result.hits != 0;
             },
             .LoadPre => {
-                let elim = load_pre_ssa(mut s, f.num_params, preds[..], idom[..]);
-                hits += elim;
-                step_changed = elim != 0;
+                a.require_loops();
+                a.require_addresses(s);
+                let placement = load_pre_ssa(mut s, f.num_params, a.preds[..], a.idom[..], a.loops!, mut a.addresses, f.extern_names[..], options.max_memory_work);
+                hits += placement.eliminated;
+                moved += placement.moved;
+                step_changed = placement.eliminated != 0 || placement.moved != 0;
+            },
+            .Legalize => {
+                try a.require_index(s);
+                a.require_addresses(s);
+                let count = legalize_ssa_addresses(mut s, a.index, a.addresses[..], options);
+                folded += count;
+                step_changed = count != 0;
             },
             _ => panic("mutable LIR pass inside SSA region"),
         }
-        // These transforms can introduce aliases. Packing changes value IDs,
+        // These transforms can introduce aliases. Cleanup changes instruction positions,
         // so discard all old def/use information before running another step.
         if (si == 0 || step_changed) {
-            cleanup_ssa(mut s, f.num_params);
-            index_dirty = true;
+            cleanup_ssa(mut s);
+            a.invalidate_values();
+        }
+        if (options.verify_each) {
+            try a.verify_graph(s);
+            try a.require_index(s);
         }
     }
-    if (!destroy_ssa(mut s, preds[..])) { return false; }
+    a.compact(mut s);
+    if (options.verify_each) { try a.require_index(s); }
+    if (!destroy_ssa(mut s, a.preds[..])) { return false; }
     f.blocks = take(mut s.blocks);
     f.call_args = take(mut s.args);
     f.num_vregs = s.next;
@@ -119,5 +162,11 @@ fn run_ssa_region(f: mut LirFunc, facts: mut LirFacts, steps: []LirPass, options
     stats.range_checks_removed += ranges.checks;
     stats.range_comparisons_folded += ranges.comparisons;
     stats.gvn_reused += hits;
+    stats.loop_loads_moved += moved;
+    stats.addresses_folded += folded;
+    if (options.loop_census) {
+        stats.loops.add_assign(census);
+        stats.loop_proofs.add_assign(loop_proofs);
+    }
     return true;
 }

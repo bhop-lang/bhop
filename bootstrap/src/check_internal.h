@@ -166,12 +166,25 @@ typedef struct ScopeEntry {
     uint32_t scope;             /* the id of the block that declares it */
 } ScopeEntry;
 
+typedef struct LexicalPlace {
+    uint32_t root;             /* local + 1, or zero for a non-local */
+    NodeId leaf;
+    uint32_t depth;            /* normalized projection count */
+} LexicalPlace;
+
 typedef struct LexicalLoan {
-    uint32_t local;            /* owning local, or the suspended parent's handle */
+    LexicalPlace place;
     uint32_t depth;            /* scope depth at creation */
-    bool is_mut;               /* true: exclusive (&mut), false: shared read (&) */
-    Sym field;                 /* first projected field on local, or 0 for whole local */
+    bool is_mut;
+    bool from_input;
 } LexicalLoan;
+
+/* A conditional or match retains only loans made by result expressions, never loans
+ * from guards or statements local to a block arm. */
+typedef struct BranchLoans {
+    uint32_t first_local;
+    Vec(LexicalLoan) results;
+} BranchLoans;
 
 typedef struct IntegerFact {
     uint32_t local;
@@ -253,6 +266,7 @@ typedef struct MoveFrame {
     NodeId node, operand;
     uint32_t lits;              /* lits.len where it began */
     bool scoped_if_let;         /* `if let` over a fresh scoped value (loans tracked in lexical_loans) */
+    bool match_result;          /* checking the result expression, not a guard or local statement */
     Vec(uint32_t) cands;
 } MoveFrame;
 
@@ -300,7 +314,9 @@ typedef struct Checker {
     Vec(uint8_t) scope_has_defer;
     Vec(LexicalLoan) lexical_loans; /* in lexical creation order */
     Vec(IntegerFact) integer_facts; /* flow-sensitive refinement facts */
-    Sym lexical_field;              /* field being projected on base local, or 0 */
+    U32Map loan_errors;         /* already diagnosed places */
+    uint32_t call_floor;        /* first pending call loan + 1 */
+    NodeId short_borrow;        /* direct operand of a non-scoped call */
     uint32_t collection_loops; /* enclosing for bodies that may lend a collection */
     NodeId lexical_use;      /* sole expression allowed to name the handle */
     NodeId lexical_receiver;    /* direct method receiver or forwarded scoped arg */
@@ -697,7 +713,7 @@ void check_block(Checker *k, NodeId block, bool new_scope);
  * its index in body->closures, or UINT32_MAX. */
 uint32_t check_block_body(Checker *k, NodeId owner, NodeId body, TypeId bt, const uint32_t *pnodes, uint32_t np,
                           bool is_for);
-TypeId check_value_block(Checker *k, NodeId block, TypeId expected, bool arm);
+TypeId check_value_block(Checker *k, NodeId block, TypeId expected, BranchLoans *arm);
 void check_stmt(Checker *k, NodeId s);
 /* Checks the body of fn: its declaration (args NULL; a generic function's
  * against its constraints), or an instantiation with type arguments
@@ -719,6 +735,14 @@ void enqueue_instance(Checker *k, NodeId at, DeclId fn, const TypeId *args, uint
 void check_enqueue_use(Compiler *c, DeclId fn, const TypeId *args, uint32_t n, uint32_t file, NodeId at);
 /* Locals and scopes. */
 TypeId check_lexical_loan(Checker *k, NodeId e);
+bool lexical_base(Checker *k, NodeId site, NodeId e);
+bool lexical_input(Checker *k, NodeId e, bool forwarding);
+void lexical_access(Checker *k, NodeId e, bool writing);
+void lexical_reserve(Checker *k, NodeId e, bool writing, bool forwarding);
+NodeId scoped_source(Checker *k, NodeId e);
+void lexical_collect(Checker *k, BranchLoans *arms, NodeId e, uint32_t mark);
+void lexical_join(Checker *k, const BranchLoans *arms);
+void lexical_forward(Checker *k, NodeId e, TypeId t, bool writing);
 void scope_open(Checker *k);
 void scope_close(Checker *k);
 void assume_condition(Checker *k, NodeId id, bool truth, uint32_t depth);

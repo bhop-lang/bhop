@@ -1,0 +1,119 @@
+// Recover a relational bound that independent header intervals lose:
+// at entry to iteration i, a zero-seeded counter incremented at most once
+// per iteration is <= i. The *exit* counter can be i64.MAX, but the update
+// executes only for i < length. Do this before if-conversion and rotation.
+struct CountDomain {
+    iv: u32;
+    init: i64;
+    scratch: u32 = VREG_NONE;
+    last: u32 = VREG_NONE;
+}
+
+fn count_domain(f: LirFunc, preds: []List[i64], loops: SsaLoops, h: i64, pre: i64, latch: i64) ?CountDomain {
+    let edge = match (f.blocks[h].term) { BrCond(c) => c, _ => return null };
+    if (edge.cond == .Slt && f.blocks[h].insts.len() == 0 && loops.contains(h, edge.true_bb as i64) &&
+        !loops.contains(h, edge.false_bb as i64)) {
+        return CountDomain{ iv = edge.a, init = pre };
+    }
+    // Half-open range lowered to `if (i < n) { last = n-1; do ... }`.
+    if (edge.cond != .Eq || edge.false_bb as i64 != latch || loops.contains(h, edge.true_bb as i64) ||
+        preds[pre].len() != 1 || f.blocks[pre].insts.len() != 2) { return null; }
+    let init = preds[pre][0];
+    let guard = match (f.blocks[init].term) { BrCond(c) => c, _ => return null };
+    let one = f.blocks[pre].insts[0];
+    let sub = f.blocks[pre].insts[1];
+    if (guard.cond != .Slt || guard.true_bb as i64 != pre || guard.false_bb == guard.true_bb || guard.a != edge.a ||
+        one.op != .ConstI64 || one.imm != 1 || one.dst == guard.a || one.dst == guard.b ||
+        sub.op != .Sub || sub.imm != 64 || sub.dst != edge.b || sub.a != guard.b || sub.b != one.dst || sub.dst == guard.a) { return null; }
+    return CountDomain{ iv = edge.a, init = init, last = edge.b, scratch = one.dst };
+}
+
+fn count_unit_step(f: LirFunc, x: LirInst, v: u32) bool {
+    return x.op == .Add && (x.imm == 0 || x.imm == 64) && x.dst == v && x.a == v && vec_is_const(f, x.b, 1);
+}
+
+// A checked subslice can put its pointer/length and IV setup in a new
+// block after the counter's initialization. Only cross a unique incoming
+// edge, and never look through a write (including a nonconstant one).
+fn count_zero_seed(f: LirFunc, preds: []List[i64], init: i64, acc: u32) bool {
+    for (x in f.blocks[init].insts) {
+        if (x.dst == acc) { return (local_constant(f.blocks[init], acc) ?? -1) == 0; }
+    }
+    return init != 0 && preds[init].len() == 1 && (local_constant(f.blocks[preds[init][0]], acc) ?? -1) == 0;
+}
+
+fn prove_count(f: mut LirFunc, preds: []List[i64], h: i64, loops: SsaLoops, domain: CountDomain, latch: i64, bi: i64, pos: i64) bool {
+    let x = f.blocks[bi].insts[pos];
+    let acc = x.dst;
+    if (x.imm != 64 || x.a != acc || acc == domain.iv || acc == domain.last || acc == domain.scratch ||
+        !count_zero_seed(f, preds, domain.init, acc)) { return false; }
+    let begin = loops.members.start[h];
+    var stepped = false;
+    for (j in begin..(begin + loops.members.size[h])) {
+        let block = loops.members.blocks[j];
+        for (k, c in f.blocks[block].insts) {
+            if (c.dst == acc && (block != bi || k != pos)) { return false; }
+            if (domain.last != VREG_NONE && c.dst == domain.last) { return false; }
+            if (c.dst == domain.iv) {
+                if (block != latch || stepped || !count_unit_step(f, c, domain.iv)) { return false; }
+                stepped = true;
+            }
+        }
+    }
+    if (!stepped) { return false; }
+    if (vec_is_const(f, x.b, 1)) {
+        f.blocks[bi].insts[pos].op = .Add;
+        return true;
+    }
+    // Normalize acc += select(p, 1, 0) to select(p, acc+1, acc).
+    // Keep the predicate's operands live and don't overwrite a shared value.
+    if (pos == 0) { return false; }
+    let sel = f.blocks[bi].insts[pos - 1];
+    if (sel.op != .Select || sel.dst != x.b || !vec_is_const(f, sel.extra_a, 1) || !vec_is_const(f, sel.extra_b, 0)) { return false; }
+    var uses = List[u32].new();
+    lir_use_counts(f, mut uses);
+    if (uses[sel.dst as i64] != 1) { return false; }
+    let next = f.num_vregs; f.num_vregs += 1;
+    f.blocks[bi].insts[pos - 1] = LirInst.make(.Add, next, acc, sel.extra_a, 64);
+    var choose = sel;
+    choose.dst = acc;
+    choose.extra_a = next;
+    choose.extra_b = acc;
+    f.blocks[bi].insts[pos] = choose;
+    return true;
+}
+
+fn opt_checked_counts(f: mut LirFunc) bool {
+    if (f.blocks.len() < 3 || f.blocks.len() > 256 || f.asm_sites.len() != 0) { return false; }
+    var candidates = false;
+    var budget: i64 = 1024;
+    for (b in f.blocks) {
+        budget -= b.insts.len();
+        if (budget < 0) { return false; }
+        for (x in b.insts) { if (x.op == .AddOvf && x.imm == 64 && x.dst == x.a) { candidates = true; } }
+    }
+    if (!candidates) { return false; }
+    let preds = lir_predecessors(f);
+    if (preds[0].len() != 0) { return false; }
+    let idom = compute_idoms(preds[..]);
+    for (d in idom) { if (d < 0) { return false; } }
+    let loops = SsaLoops.new(preds[..], idom[..]);
+    var changed = false;
+    for (h in 1..f.blocks.len()) {
+        let slot = loops.inputs[h].single_entry_latch() ?? continue;
+        let pre = preds[h][slot];
+        let latch = preds[h][1 - slot];
+        if (latch == h || !loops.acyclic_body(preds[..], h, -1)) { continue; }
+        let domain = count_domain(f, preds[..], loops, h, pre, latch) ?? continue;
+        if ((local_constant(f.blocks[domain.init], domain.iv) ?? -1) != 0) { continue; }
+        if (domain.last != VREG_NONE && f.blocks[pre].insts[0].dst == domain.last) { continue; }
+        let begin = loops.members.start[h];
+        for (j in begin..(begin + loops.members.size[h])) {
+            let bi = loops.members.blocks[j];
+            for (k in 0..f.blocks[bi].insts.len()) {
+                if (f.blocks[bi].insts[k].op == .AddOvf && prove_count(mut f, preds[..], h, loops, domain, latch, bi, k)) { changed = true; }
+            }
+        }
+    }
+    return changed;
+}

@@ -146,7 +146,10 @@ The uses of `x` are:
   a part of it, also in a later iteration of an enclosing loop;
 - an argument of the same call that is fixed before the copy and overlaps
   `x` (7.3), which the call uses until it returns;
-- a deferred statement (6.8) that names `x`, at each exit from its block.
+- a deferred statement (6.8) that names `x`, at each exit from its block;
+- an outstanding lexical loan (7.10) of `x` or any part of it, through the
+  end of the loan. A permitted copy during that loan must not transfer the
+  original owner's storage, even if later accesses use only a reference.
 
 Destroying `x` at the end of its scope is not a use. Inside an expression,
 "after" follows the evaluation order of 5.1, so in `f(x, x)` with two
@@ -589,16 +592,28 @@ Soundness rests on one structural invariant:
 `&x` creates a shared read reference of type `&T`; `&mut x` creates an
 exclusive mutable reference of type `&mut T`.
 
-- **Eligible referents.** `x` must be a named place: a local binding, a
-  parameter (including `self` / `mut self`), a field, tuple-element, index or
-  unwrap projection of one (borrowing the entire owning local for the enclosing
-  lexical block), or a reborrow `*r` / `*s.f` through an existing reference
+- **Eligible referents.** `x` must name a local binding or parameter
+  (including `self` / `mut self`), or a place reached from one by field,
+  tuple-element, index, unwrap, `Box`, `shared` or reference projections
   (`lexical-reference-use` otherwise). Temporary expressions cannot be borrowed
-  directly. `&mut x` requires a mutable place (`var` local, `mut` parameter, or
-  `&mut` reborrow).
-- **Lexical duration.** A loan begins at the `&` / `&mut` expression and
-  remains active until execution leaves the enclosing lexical block, even
-  after its last use.
+  directly. `&mut x` requires a mutable place (`mut-of-immutable` otherwise).
+  A path through a `shared` payload or read reference is read-only.
+- **Projected loans.** A loan reserves the selected path, using the prefix
+  overlap rule of 7.3. An unwrap selects the payload. For example, borrowing
+  `(*b).left.x` permits access to `(*b).left.y`, but prevents replacing `b`
+  or `(*b).left`. Different indices do not establish disjointness. Borrowing
+  through a shared handle protects that handle, not other handles to the same
+  object, and does not itself increment the reference count.
+- **Lexical duration.** A loan begins at the `&` / `&mut` expression. A
+  binding retains its loans until execution leaves its enclosing lexical
+  block, even after its last use. A reference passed only as a call operand
+  is fixed through the call (7.3); a scoped result can extend that reservation
+  as described below.
+- **Alternative results.** A scoped `if` or `match` result retains the union
+  of the loans of its value-producing branches. Alternatives do not borrow
+  simultaneously: two arms may each yield `&mut x`. No result may retain a
+  loan of a pattern binding or a local declared inside its arm
+  (`lexical-reference-use`).
 - **Borrow conflicts.** While an exclusive (`&mut`) loan of a place is active,
   any other access overlapping that place—read, write, move, destruction or a
   second borrow—is `lexical-borrow-conflict`. While a read (`&`) loan is
@@ -606,8 +621,11 @@ exclusive mutable reference of type `&mut T`.
   place is `lexical-borrow-conflict`; additional reads and read borrows are
   allowed.
 - **Reborrowing.** `&mut *r` or `&*r` reborrows through an existing reference
-  `r` (or reference field `s.f`). An exclusive reborrow suspends use of `r`
-  until the inner block exits without ending `r`'s own outer loan.
+  `r` (or reference field `s.f`). The reborrow can select a further
+  projection but cannot increase permission. An exclusive child suspends
+  overlapping accesses through the parent; a read child prevents overlapping
+  writes. On exit only the child's reservation ends. The parent continues
+  to protect its original source throughout.
 - **Dereference is a place.** `*r` and `*s.f` are places under 7.3 whose path
   begins at `r` / `s.f`. Calling `f(mut *r, mut *r)` or
   `f(mut *s.dst, mut *s.dst)` is therefore rejected as `overlapping-arguments`.
@@ -671,7 +689,9 @@ exclusivity:
    read (`w: Writer`), by `mut` (`w: mut Writer`, allowing mutation of
    non-reference fields and dereferencing of reference fields without
    reassigning `w` or its reference fields), or moved downward into a later
-   binding in the same or an inner block or into a `move` parameter.
+   binding in the same or an inner block or into a `move` parameter. A
+   whole-struct move, whether explicit or implicit, transfers the original
+   loans rather than borrowing the moved-from binding.
 
 ### Returning scoped values
 
@@ -684,7 +704,12 @@ boundary rules:
    function (`&T`, `&mut T`, or a scoped struct/composite) or from a `self` /
    `mut self` method receiver—never from a function-local variable, a `move`
    parameter, or an ordinary non-receiver call-scoped read or `mut` parameter
-   (`lexical-reference-signature`). Returning a reference to module-level
+   (`lexical-reference-signature`). A non-receiver scoped parameter lends
+   its referents, not its own storage. For example, given `p: &T`, returning
+   `p` or `&*p` is allowed, but returning `&p` is not. Likewise, a scoped
+   struct parameter `w` permits `&*w.out` through a reference field, not
+   `&w.out` or `&w.count` into the parameter itself. A borrowed receiver
+   can also lend its own storage. Returning a reference to module-level
    read-only (`const` / `let` / `once let`) data is allowed for `&T`.
 2. **No borrowing from temporaries at the call site.** At any call whose
    result type is scoped, every `&` / `&mut` argument must name a place (a
@@ -696,14 +721,20 @@ boundary rules:
    treats a returned scoped value as borrowing *every* scoped / reference
    argument of the call until the caller's enclosing lexical block ends,
    preserving each argument's access mode: `&T` arguments incur read loans,
-   and `&mut T` arguments incur exclusive loans. Ordinary non-scoped
+   and `&mut T` arguments incur exclusive loans. A borrowed receiver is also
+   reserved in its declared mode: `self` for reading, `mut self` exclusively,
+   even if the returned reference is read-only. These reservations include
+   inputs not selected by the callee. Ordinary non-receiver, non-scoped
    arguments (such as `sep: str` or `offset: i64`) cannot feed the return and
    incur no lexical loan.
 
 A function whose result type is scoped cannot be called in a context where the
 result is discarded or stored outside a local binding initialized directly by
 the call (or returned directly by an enclosing function obeying rule 1), nor
-used as a first-class function value (`lexical-reference-use`).
+used as a first-class function value (`lexical-reference-use`). A call that
+supplies the value of a `match` arm directly, including as the final
+expression of a block arm, inherits the binding or return context of the
+`match`.
 
 ### Scoped generic parameters
 

@@ -122,7 +122,7 @@ fn literals() {
 ```
 
 - Listing `: Eq`, `Ord`, `Hash`, `Clone`, `Format`, `Encode`, or `Decode` only **checks**
-  that the type declares the methods (`eq`, `cmp`, `clone` are `pure fn`). Write them or use `tools/derive`.
+  that the type declares the methods (`eq`, `cmp`, `clone` are `pure fn`). Write them or use `bhopc derive`.
 - Tuples, arrays, and optionals have no methods and conform to no interface.
 
 ## Functions, modes, and moves
@@ -323,7 +323,7 @@ fn concurrency(a: []u8, d: Doc) {
 ```
 
 - Shared data is deeply immutable. Use `Slab` (`bhopc info pkg/collections`) for graphs and handle tables, and `Box[dyn I]` for owned polymorphism.
-- More in `bhopc info`: `formatting`, `scoped`, `concurrency` (`select`, `sync.spsc`, `par.map`, `parallel`), `kernels`, `c-interop`, `directives` (`@when`, `@embed_*`, `tools/derive`).
+- More in `bhopc info`: `formatting`, `scoped`, `concurrency` (`select`, `sync.spsc`, `par.map`, `parallel`), `kernels`, `c-interop`, `directives` (`@when`, `@embed_*`, `bhopc derive`).
 
 ## Mistakes
 
@@ -348,7 +348,7 @@ fn concurrency(a: []u8, d: Doc) {
 | `List.new()`, `max(a, b)` | `List[i32].new()`, `math.max[i32](a, b)` |
 | `a == b` on structs, lists, tuples | `a.eq(b)`; `a.cmp(b) == .Less` |
 | `h.x`, `b.m()` on `shared` or `Box` | `(*h).x`, `(*b).m()` |
-| `#[derive(Eq)]`, `: Eq` generating `eq` | write `eq`, or run `tools/derive` |
+| `#[derive(Eq)]`, `: Eq` generating `eq` | write `eq`, or run `bhopc derive` |
 | `?` / `.into()` converting error types | `catch (e) fail Error.from[E](e)` |
 | `A => x = 1,` or `A => f();` as a match arm | `A => { x = 1; },` and `A => f(),` |
 | `fn mk() fn() i32`, a field `f: fn()` | `shared fn() i32`, `f: shared fn()` |
