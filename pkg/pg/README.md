@@ -1,16 +1,46 @@
-# Native PostgreSQL 3.0 wire client
+# Native PostgreSQL client
 
-`import "pkg/pg/wire";` provides a BunnyHopper codec and session state machine
-with no libpq dependency. It operates on a caller-supplied `io.Source` +
-`io.Sink` stream. It does not open a connection, negotiate TLS or answer
-password challenges. The supported subset is tested offline, not against a
-live server.
+`pkg/pg` implements protocol 3.0 in BunnyHopper, without libpq. Connections
+own a stream and a session. Use a `task_scope` deadline around network I/O.
 
-## Session contract
+```c
+import "pkg/pg";
+import "pkg/pg/wire";
+
+fn lookup(host: str, password: []u8, id: str) wire.Reply ! wire.Error {
+    var conn = try pg.connect_scram(host, 5432, "app", "app", password, .{});
+    let rows = try conn.query("SELECT name FROM users WHERE id = $1", [_]?str{ id });
+    try conn.close();
+    return move rows;
+}
+```
+
+- `connect_scram` requires both verified TLS and SCRAM-SHA-256. It rejects
+  unchallenged success, cleartext password or MD5 challenges, an invalid server
+  signature, and iteration counts outside 4,096–1,000,000. Passwords must be
+  1–1,024 printable ASCII bytes. No SASLprep or SCRAM-SHA-256-PLUS yet.
+  The client borrows the password during startup and does not store it in
+  the connection. Cryptographic operations use [pkg/crypto](../crypto/README.md).
+- `connect_tls(host, port, user, database, options)` verifies the server but
+  expects no password challenge. Both TLS functions use [pkg/tls](../tls/README.md)
+  with system trust or a single private DER CA passed in `root_der`. The
+  default sends SSLRequest; `direct = true` selects direct TLS with mandatory
+  `postgresql` ALPN on PostgreSQL 17+. Neither mode falls back to plaintext.
+- `connect_plain(addr, user, database)` is **unencrypted**, for isolated,
+  trusted transports only. It never answers password challenges.
+- `conn.query` binds text parameters. `conn.simple` sends one simple query.
+  Inspect `conn.state()` after errors; drop a closed connection. `conn.close()`
+  consumes the connection, sending Terminate if synchronized. Dropping it
+  releases the stream without protocol I/O or replay.
+
+## Low-level session contract
+
+`pkg/pg/wire` also operates directly on a supplied `io.Source` + `io.Sink`.
 
 - Pair `wire.Session.new()` with one stream. Pass `wire.startup(user, database)`
-  to `session.exchange(mut stream, request)` first. Startup accepts only
-  `AuthenticationOk`. `wire.Session.established()` skips startup **only** for
+  to `session.exchange(mut stream, request)` for passwordless startup or use
+  `session.start_scram(mut stream, request, password)` with a verified TLS
+  stream. `wire.Session.established()` skips startup **only** for
   an already-idle UTF-8 session with no unread input.
 - Send one operation at a time. Use `wire.extended(sql, params)` with `$1`,
   `$2`, … and `[]?str` text parameters. `null` is SQL NULL, not an empty string.
@@ -82,8 +112,28 @@ Recovery cases reuse the same session through the next query.
 writes, unsupported authentication, rejection of closed-session reuse and a
 9,000-byte value that must survive buffer growth and a subsequent query.
 
-Live PostgreSQL interoperability, TLS, authentication challenges, cancellation,
-COPY and pipelining need separate coverage. Protocol references:
+## Opt-in live tests
+
+```sh
+python3 tests/packages/pg/live.py
+python3 tests/packages/pg/live.py --opt 3 --major 18
+```
+
+Requires Docker with local `postgres:16` and `postgres:18` images (or select
+one `--major`) and `/usr/bin/openssl`. No images are pulled. Run only on a
+trusted development machine: the disposable trust-authenticated server is
+reachable by local processes on a random loopback port. The harness also
+starts a separate SCRAM server, creates temporary credentials and a private
+CA, and removes the containers, anonymous volumes, networks and files on exit.
+It does not connect to an existing database or use its credentials.
+
+The native executable checks `pg_stat_ssl`, startup errors, prepared text
+parameters, a 20 KB result, constraint diagnostics and transaction recovery.
+Both versions run SSLRequest and 18 also runs direct TLS. The required-SCRAM
+client must reject the trust-only server. The offline tests separately check
+the RFC 7677 transcript, malformed challenges and incorrect server signatures.
+
+Protocol references:
 [flow](https://www.postgresql.org/docs/18/protocol-flow.html),
 [message formats](https://www.postgresql.org/docs/18/protocol-message-formats.html),
 [error fields](https://www.postgresql.org/docs/18/protocol-error-fields.html).
