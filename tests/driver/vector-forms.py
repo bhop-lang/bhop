@@ -77,6 +77,13 @@ def main():
                     reference = rows
                 else:
                     assert rows == reference, 'report order depends on jobs'
+            products = body_for(bodies, 'shared_products')
+            assert len(re.findall(r'\b(?:ldr|ldur)\s+q\d+', products)) == 2
+            assert products.count('umull2') == 2 and 'uaddlv' in products
+            products = body_for(x64, 'shared_products')
+            assert products.count('movdqu') == 2 and products.count('pmaddwd') == 4
+            assert body_for(x64, 'scan_xor').count('pslldq') == 4
+            assert len(re.findall(r'\bext\b', body_for(bodies, 'scan_xor'))) == 4
             for name in ('shared_counts', 'shared_extrema'):
                 arm_body = body_for(bodies, name)
                 x64_body = body_for(x64, name)

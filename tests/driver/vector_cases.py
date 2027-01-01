@@ -119,7 +119,7 @@ def multi_work():
             body = f'{init}\n    for (i, x in a) {{ {work} }}\n    return ({", ".join(names)});'
             yield Case('dual' if arity == 2 else 'triple', '_'.join(keys), body,
                        lambda a, b, p, q, parts=parts: tuple(r[2](a, b, p, q) for r in parts), arity,
-                       required=set(keys) <= {'sum', 'hits', 'lower', 'min', 'max', 'xor'})
+                       required=set(keys) <= {'sum', 'hits', 'lower', 'min', 'max', 'xor', 'dot', 'moment', 'distance'})
 
 
 def nested():
@@ -244,7 +244,8 @@ def stores():
                 for y, v in zip(b, out): dst[y % len(a)] = v
                 return dst
             return out
-        yield Case('store', layout + '_' + op, body, reference, 0)
+        yield Case('store', layout + '_' + op, body, reference, 0,
+                   required=layout in ('forward', 'prefix') and op in ('copy', 'xor', 'wrap', 'min'))
 
 
 def numeric():
