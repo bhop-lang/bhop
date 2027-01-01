@@ -6,6 +6,9 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{error::Error, hint::black_box, io::Write, time::Instant};
 
+#[cfg(feature = "documents")]
+mod documents;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Serialize, Deserialize)]
@@ -36,6 +39,17 @@ impl<T> ArrayLen for Vec<T> {
 
 impl ArrayLen for serde_json::Value {
     fn array_len(&self) -> usize {
+        #[cfg(feature = "documents")]
+        if self.is_object() {
+            // Each pinned object has one top-level array.
+            return self
+                .as_object()
+                .unwrap()
+                .values()
+                .find_map(Self::as_array)
+                .unwrap()
+                .len();
+        }
         self.as_array()
             .expect("expected top-level JSON array")
             .len()
@@ -102,7 +116,9 @@ fn run() -> Result<()> {
         return Err("args: case representation mode path iterations".into());
     }
     let (case, representation, mode) = (args[1].as_str(), args[2].as_str(), args[3].as_str());
-    if !matches!(case, "numbers" | "strings" | "records") {
+    if !(matches!(case, "numbers" | "strings" | "records")
+        || cfg!(feature = "documents") && matches!(case, "canada" | "citm_catalog" | "twitter"))
+    {
         return Err("unknown case".into());
     }
     if !matches!(mode, "emit" | "decode" | "encode") {
@@ -122,6 +138,12 @@ fn run() -> Result<()> {
             "numbers" => bench::<Vec<i64>>(&source, mode, iterations),
             "strings" => bench::<Vec<String>>(&source, mode, iterations),
             "records" => bench::<Vec<Record>>(&source, mode, iterations),
+            #[cfg(feature = "documents")]
+            "canada" => bench::<documents::Canada>(&source, mode, iterations),
+            #[cfg(feature = "documents")]
+            "citm_catalog" => bench::<documents::Catalog>(&source, mode, iterations),
+            #[cfg(feature = "documents")]
+            "twitter" => bench::<documents::Twitter>(&source, mode, iterations),
             _ => unreachable!(),
         },
         _ => Err("unknown representation".into()),

@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tempfile
 
+import json_documents as docs
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -45,6 +47,33 @@ def fixtures(n):
     }
 
 
+def prepare_inputs(work, args):
+    if args.real_world:
+        documents = docs.documents(args.fixture_dir)
+        values = {case: json.loads(raw) for case, raw in documents.items()}
+    else:
+        values = fixtures(args.elements)
+    manifest = {}
+    for case, value in values.items():
+        if args.real_world:
+            raw = documents[case]
+            count = len(value[docs.ARRAY_KEYS[case]])
+        else:
+            raw = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+            count = len(value)
+        (work / f"{case}.json").write_bytes(raw)
+        manifest[case] = {"bytes": len(raw), "elements": count,
+                          "sha256": hashlib.sha256(raw).hexdigest()}
+    return values, manifest
+
+
+def valid_output(case, representation, value, raw):
+    result = json.loads(raw)
+    if case in docs.HASHES:
+        return docs.matches(value, result, representation == "typed")
+    return same_json(result, value)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--compiler", type=Path, default=ROOT / "build/bhopc")
@@ -54,7 +83,9 @@ def main():
     ap.add_argument("--batch-ms", type=float, default=250)
     ap.add_argument("--cpu", type=int, help="optional Linux CPU affinity, inherited by children")
     ap.add_argument("--json", action="store_true", help="emit metadata and samples as JSON")
+    docs.add_options(ap)
     args = ap.parse_args()
+    args.real_world = args.real_world or args.fixture_dir is not None
     if args.elements < 1 or args.repeats < 1 or not math.isfinite(args.batch_ms) or args.batch_ms <= 0:
         ap.error("elements, repeats and batch-ms must be positive and finite")
     compiler = args.compiler.resolve()
@@ -71,23 +102,18 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bhop-json-") as directory:
         work = Path(directory)
         exe = work / "json-bench"
-        subprocess.run([str(compiler), "build", str(Path(__file__).with_name("json_codec")),
-                        "-o", str(exe), f"--cache={work / 'cache'}"],
+        source = docs.derive(compiler, work, env) if args.real_world else Path(__file__).with_name("json_codec")
+        subprocess.run([str(compiler), "build", str(source), "-o", str(exe), f"--cache={work / 'cache'}"],
                        env=env, check=True, capture_output=True, timeout=300)
-        values = fixtures(args.elements)
-        manifest, output_bytes = {}, {}
-        for case, value in values.items():
-            raw = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
-            (work / f"{case}.json").write_bytes(raw)
-            manifest[case] = {"bytes": len(raw), "elements": len(value),
-                              "sha256": hashlib.sha256(raw).hexdigest()}
+        values, manifest = prepare_inputs(work, args)
+        output_bytes = {}
 
         def invoke(case, representation, mode, iterations):
             result = subprocess.run([str(exe), codec_case(case), representation, mode,
                                      str(work / f"{case}.json"), str(iterations)],
                                     env=env, check=True, capture_output=True, timeout=120)
             if mode == "emit":
-                if not same_json(json.loads(result.stdout), values[case]):
+                if not valid_output(case, representation, values[case], result.stdout):
                     raise ValueError(f"{case}/{representation}: round-trip type/value mismatch")
                 output_bytes[case, representation] = len(result.stdout)
                 return

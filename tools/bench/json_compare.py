@@ -17,7 +17,8 @@ import time
 
 from backends import styled_source, add_build_options, benchmark_directory, bhop_commands, selected_backends
 
-from json_bench import ROOT, codec_case, fixtures, same_json
+import json_documents as docs
+from json_bench import ROOT, codec_case, prepare_inputs, valid_output
 
 
 def sha256(path):
@@ -64,7 +65,11 @@ def main():
     parser.add_argument("--seed", type=int, default=1796)
     parser.add_argument("--json", action="store_true")
     add_build_options(parser, default="native")
+    docs.add_options(parser)
     args = parser.parse_args()
+    args.real_world = args.real_world or args.fixture_dir is not None
+    if args.real_world and args.style != "baseline":
+        parser.error("--real-world supports only --style=baseline")
     backends = selected_backends(parser, args.backend)
     if args.elements < 1 or args.repeats < 1 or not math.isfinite(args.batch_ms) or args.batch_ms <= 0:
         parser.error("elements, repeats and batch-ms must be positive and finite")
@@ -89,6 +94,9 @@ def main():
     selected = styled_source("json", source, args.style)
     inputs = sorted(selected.glob("*.bhop")) if selected.is_dir() else [selected, *sorted((selected.parent / "model").glob("*.bhop"))]
     rust_root = Path(__file__).with_name("serde_json_bench")
+    if args.real_world:
+        inputs = [*docs.SOURCES, rust_root / "src/documents.rs"]
+    inputs.append(Path(__file__).with_name("json_documents.py"))
     std_hash, runtime_hash = tree_hash(env["BHOPC_STD"]), tree_hash(env["BHOPC_RUNTIME"])
     packages_root = (Path(env["BHOPC_STD"]) / "../../pkg").resolve()
     packages_hash = tree_hash(packages_root)
@@ -116,12 +124,18 @@ def main():
     suffix = ".exe" if windows else ""
     with benchmark_directory("json", args.build_only) as work:
         env["CARGO_TARGET_DIR"] = str(work / "rust-target")
+        if args.real_world:
+            selected = docs.derive(compiler, work, env)
+            metadata["derived_sha256"] = sha256(selected / "json_models_derived.bhop")
         bhop_builds = bhop_commands(compiler, selected, work, backends, args.bhop_opt)
         build_commands = {
             **bhop_builds,
             "serde_json": ["cargo", "build", "--offline", "--locked", "--release",
                            "--manifest-path", str(rust_root / "Cargo.toml")],
         }
+        if args.real_world:
+            build_commands["serde_json"].extend(["--features", "documents"])
+            metadata["fixture_revision"] = docs.REV
         # Compile serially, outside all codec timers.
         for name, command in build_commands.items():
             print(f"Building {name}...", file=sys.stderr, flush=True)
@@ -137,20 +151,15 @@ def main():
         executables = {name: work / (name + suffix) for name in bhop_builds}
         executables["serde_json"] = work / ("rust-target/release/serde-json-bench" + suffix)
         metadata["executable_sha256"] = {name: sha256(exe) for name, exe in executables.items()}
-        values = fixtures(args.elements)
-        manifest, output_bytes = {}, {}
-        for case, value in values.items():
-            raw = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
-            (work / f"{case}.json").write_bytes(raw)
-            manifest[case] = {"bytes": len(raw), "elements": len(value),
-                              "sha256": hashlib.sha256(raw).hexdigest()}
+        values, manifest = prepare_inputs(work, args)
+        output_bytes = {}
 
         def invoke(language, case, representation, mode, iterations, *, probe=False):
             result = subprocess.run([str(executables[language]), codec_case(case), representation, mode,
                                      str(work / f"{case}.json"), str(iterations)],
                                     env=env, check=True, capture_output=True, timeout=180)
             if mode == "emit":
-                if not same_json(json.loads(result.stdout), values[case]):
+                if not valid_output(case, representation, values[case], result.stdout):
                     raise ValueError(f"{language}/{case}/{representation}: round-trip type/value mismatch")
                 output_bytes[language, case, representation] = len(result.stdout)
                 return
@@ -171,7 +180,7 @@ def main():
             for case in values:
                 for representation in ("typed", "dynamic"):
                     invoke(language, case, representation, "emit", 1)
-        print("All round trips match Python values and types; calibrating...", file=sys.stderr, flush=True)
+        print("All round trips validated; calibrating...", file=sys.stderr, flush=True)
         iterations = {}
         for cell in cells:
             n = 1
