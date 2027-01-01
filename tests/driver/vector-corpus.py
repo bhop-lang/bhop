@@ -120,9 +120,12 @@ def observe(args, batch, root, index):
         reports[name].append({k: row[k] for k in ('header', 'status', 'reason')})
     for case in batch:
         rows = reports[case.name]
+        helper = reports[case.name + '_inner']
         yield dict(name=case.name, family=case.family, required=case.required,
                    vectorized=any(r['status'] == 'vectorized' for r in rows),
-                   observations=rows, helper=reports[case.name + '_inner'])
+                   helper_required=case.helper_required,
+                   helper_vectorized=any(r['status'] == 'vectorized' for r in helper),
+                   observations=rows, helper=helper)
 
 
 def main():
@@ -163,11 +166,18 @@ def main():
                     print(f'Failed batch: {batch[0].name} .. {batch[-1].name}', file=sys.stderr)
                     raise
             hits = sum(r['vectorized'] for r in records[start:])
-            print(f'{family:14} {dtype:4} {hits:3}/{len(group)} vectorized', flush=True)
+            summary = f'{family:14} {dtype:4} {hits:3}/{len(group)} vectorized'
+            if family == 'nested_call':
+                helpers = sum(r['helper_vectorized'] for r in records[start:])
+                summary += f'; {helpers}/{len(group)} helper bodies vectorized'
+            print(summary, flush=True)
     if args.json:
         args.json.write_text(json.dumps(records, indent=2) + '\n')
     missed = [r['name'] for r in records if r['required'] and not r['vectorized']]
-    print(f'{len(records)} kernels x {len(list(samples()))} inputs passed; {len(missed)} required SIMD misses')
+    missed.extend(r['name'] + '_inner' for r in records if r['helper_required'] and not r['helper_vectorized'])
+    total = sum(r['vectorized'] for r in records)
+    print(f'{len(records)} kernels x {len(list(samples()))} inputs passed; '
+          f'{total} kernels with reported SIMD; {len(missed)} required SIMD misses')
     if missed:
         print(' '.join(missed))
         if not args.baseline:

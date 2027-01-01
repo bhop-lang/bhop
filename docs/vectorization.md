@@ -56,7 +56,8 @@ comparisons, and deterministic reporting without changes to the ARM64 object.
 At `--opt=3` targeting ARM64, the original suite went from 5/13 counts and
 0/2 searches (`917aa03b`) to 13/13 and 2/2 (`efe38b39`). On the expanded
 suite, `efe38b39` vectorized 13/17 counts and 5/5 searches. With mask fusion
-all 17 counts and 5 searches vectorize. These are fixed examples, not a
+all 17 counts and 5 searches vectorize. The interval and complement checks
+bring this to 18 counts and 7 searches. These are fixed examples, not a
 coverage estimate for arbitrary loops.
 
 The suite covers element, index/element, range and `while` loops, conditional
@@ -75,13 +76,64 @@ test; counting uses the number of matching lanes. The suite checks the ARM64
 load and reduction, and the x86-64 mask union and reduction, not just the
 presence of vector instructions.
 
+The same four-comparison budget allows one unsigned interval and up to two
+alternative equality keys. Both `x >= lo && x < hi` and `lo <= x && x <= hi`
+work, including reversed bounds and an inclusive `hi` of 255. The masks are
+intersected before unioning keys, so an overlapping key still counts once.
+The two failed comparisons must resume at the same alternative. No call,
+second load or potentially trapping operation may be speculated. The matcher
+also handles a complemented union such as `x != p && x != q`, and outside
+or negated ranges. For complements, subtract the union population from 16;
+a search cannot just negate `any`, which would miss partially matching blocks.
+
+## Generated usability corpus
+
+```sh
+python3 tests/driver/vector-corpus.py --wasm --json build/vector-results.json
+python3 tests/driver/vector-corpus.py --case 'v_nested_call_*' --sources build/vector-src
+python3 tests/driver/vector-corpus.py --list
+```
+
+The [generator](../tests/driver/vector_cases.py) defines 751 scalar kernels.
+The [runner](../tests/driver/vector-corpus.py) compares 57 deterministic inputs
+per kernel with independent Python results. It checks every returned component
+and every destination byte, including guard bytes. Inputs cover empty slices,
+vector boundaries, 16 offsets, repeated keys, alternating hits and late hits.
+Numeric tests use small exactly representable values, not a floating-point
+accuracy or exceptional-value suite. Use `--baseline --compiler PATH` with a
+report-capable compiler to record misses without relaxing correctness checks.
+
+ARM64 `--opt=3` results (functions with at least one reported SIMD prefix):
+
+| Family | Kernels | Before (`c1d80553`) | With intervals and complements |
+| --- | ---: | ---: | ---: |
+| Counts, five source forms | 100 | 18 | 49 |
+| First match, two source forms | 40 | 6 | 30 |
+| Inline and out-of-line predicate calls | 40 | 4 | 14 |
+| Dependent work, early exits and multiple passes | 64 | 4 | 4 |
+| Reverse, strided, gather and other access patterns | 48 | 0 | 0 |
+| Two / three live reductions | 66 / 220 | 0 / 0 | 0 / 0 |
+| Rectangular, triangular, ragged, tiled and window loops | 72 | 0 | 0 |
+| Outer functions calling one- or two-level loops | 24 | 1 | 1 |
+| Destination writes and prefix computations | 42 | 0 | 0 |
+| Seven non-byte element types | 35 | 0 | 0 |
+| **Total** | **751** | **33** | **98** |
+
+The 24 nested-call **helper bodies** went from 4 to 10 with SIMD, counted
+separately. A helper body can survive even if a call was inlined. A positive
+row for a function does not imply its outer loop or every pass vectorized.
+The runner requires SIMD in 42 primary cases and five non-inlined helpers;
+the rest are correctness and discovery cases. Missing observations are not
+proof of scalar code. The byte-reduction totals above were also cross-checked
+against ARM64 `addv`/`umaxv` disassembly. No timing is inferred from them.
+
 ## When explicit SIMD still helps
 
 | Task | Existing expression | Remaining limitation |
 | --- | --- | --- |
 | Byte equality or unsigned less-than count | Checked scalar loop above, or `bitmask(v .< key).count_ones()` for a vector | Automatic matching is not a general predicate or multi-reduction optimizer. |
 | First matching byte | Return `i` on a match and `bytes.len()` on a miss | The automatic path checks whole readable 16-byte blocks, then replays the first possible hit and any tail in scalar order. It recognizes a short OR chain over one byte, not arbitrary callbacks or effects. |
-| Compound byte classification | Combine masks with `\|\|`, `&&` and `!`, then `any` or `bitmask` | Automatic fusion handles short OR chains, not arbitrary Boolean expressions or multiple input streams. |
+| Compound byte classification | Combine masks with `\|\|`, `&&` and `!`, then `any` or `bitmask` | Automatic fusion handles short unions, one interval and whole-mask complements, not arbitrary Boolean expressions or multiple input streams. |
 | First set lane | `bitmask(mask).trailing_zeros()` after testing nonempty | Bit zero represents lane zero. There is no need for a new first-lane builtin for this case. |
 | Selection and permutation | `blend`, `zip_lo`, `zip_hi`, short swizzles and lane indexing | No general wide byte-table permutation or mask-compress primitive in the vector API. |
 | Widening and horizontal arithmetic | Scalar reductions, explicit lane access and casts | The optimizer knows selected reductions such as byte dot products. The public vector API does not express a general widening horizontal reduction directly. |

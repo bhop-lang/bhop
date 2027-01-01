@@ -20,6 +20,7 @@ class Case:
     helper: str = ''  # NAME is replaced with this case's private helper name
     dtype: str = 'u8'
     required: bool = False
+    helper_required: bool = False
 
     @property
     def name(self):
@@ -86,7 +87,8 @@ def predicates():
             yield Case('calls', mode + '_' + key, body, count, helper=helper)
 
 
-REQUIRED = {'equal', 'lower', 'pair', 'between', 'closed', 'digit', 'printable', 'space', 'range_key', 'key_range'}
+REQUIRED = {'equal', 'lower', 'pair', 'between', 'closed', 'digit', 'printable', 'space',
+            'range_key', 'key_range', 'different', 'except', 'outside', 'negated'}
 
 
 # Each recurrence has its own live-out. Never combine independent outputs
@@ -174,7 +176,8 @@ def nested():
                 chunks = [a[i:i+31] for i in range(0, len(a), 31)]
                 counts = [sum((len(row)-j if depth == 2 else 1) for j, x in enumerate(row) if test(x, p, q)) for row in chunks]
                 return sum(counts), max(counts, default=0)
-            yield Case('nested_call', f'{mode}_depth{depth}_{key}', body, reference, 2, helper)
+            yield Case('nested_call', f'{mode}_depth{depth}_{key}', body, reference, 2, helper,
+                       helper_required=mode == 'noinline' and depth == 1 and key in REQUIRED)
 
 
 def stores():
