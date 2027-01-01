@@ -620,6 +620,48 @@ def test_x64_packed_vectors(compiler):
                 assert (opcode in code) == packed, (option, name, "expected" if packed else "unexpected")
 
 
+def test_x64_values_stay_in_registers(compiler):
+    """An optimized default build, which has debug information, must not keep locals in memory for the
+    debugger, and operations on u32x8 must not go through stack slots."""
+    source = (
+        '@export("turned") fn turned(rounds: i64) f32 {\n'
+        "    var sum: f32 = 0.0;\n"
+        "    var px: f32 = 1.0;\n"
+        "    var pz: f32 = 2.0;\n"
+        "    for (_ in 0..rounds) {\n"
+        "        let slope = px * 0.25 + pz;\n"
+        "        sum += slope;\n"
+        "        let nx = 1.6 * px + 1.2 * pz;\n"
+        "        pz = 1.6 * pz - 1.2 * px;\n"
+        "        px = nx;\n"
+        "    }\n"
+        "    return sum;\n"
+        "}\n"
+        '@export("mixed") fn mixed(v: *u32x8) {\n'
+        "    unsafe {\n"
+        "        let a = *v *% 0x85EBCA77;\n"
+        "        let b = a +% (a ^ (a >> 15));\n"
+        "        *v = ((b ^ (b >> 13)) -% a) | (b & a);\n"
+        "    }\n"
+        "}\n"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "main.bhop").write_text(source, encoding="utf-8")
+        obj = d / "out.o"
+        r = subprocess.run([
+            str(compiler), "build", "--target=x86_64-none", "--opt=3", "--allow-simd", "--stats=json",
+            "--emit-obj", str(obj), str(d / "main.bhop"),
+        ], cwd=str(d), capture_output=True, text=True)
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        # MOVQ r64, xmm (REX.W may have register bits): only the result may leave the SSE registers.
+        moved = sum(len(re.findall(rb"\x66[\x48-\x4f]\x0f\x7e", code)) for code in elf64_functions(obj.read_bytes()))
+        assert moved <= 1, ("f32 locals in general registers", moved)
+        frames = {fn["name"]: fn["stack_bytes"] for fn in json.loads(r.stderr)["functions"]}
+        frame = next(size for name, size in frames.items() if name.endswith("mixed"))
+        assert frame <= 64, ("u32x8 in stack slots", frame)
+
+
 def test_parallel_uses_thread_pool(compiler):
     """Spec 11.6: a hosted `parallel` statement runs on the runtime thread pool.
 
@@ -939,6 +981,7 @@ def main():
     test_bench_stats_and_profiler(compiler)
     test_no_simd_machine_code(compiler)
     test_x64_packed_vectors(compiler)
+    test_x64_values_stay_in_registers(compiler)
     test_parallel_uses_thread_pool(compiler)
     test_gles_kernels(compiler)
     test_unevaluated_constant(compiler)
