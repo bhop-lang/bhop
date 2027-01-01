@@ -149,6 +149,12 @@ another input or too many live partials can require a second reduction
 on the same block. For the change count, lane zero compares against itself
 on the first block and against the actual preceding byte thereafter.
 
+To track the last qualifying index alongside other reductions, use
+`if (x >= key) { last = i; }` with a `u8` key. The highest matching lane
+is encoded as 1–16, leaving zero for an empty mask. Only nonempty blocks
+replace `last`, so a seed such as `-1` survives if nothing matches. This
+is not an early exit: later blocks and the scalar tail can replace it.
+
 ## Forward byte stores and wrapping prefixes
 
 Use a forward traversal with the same index on the source and destination.
@@ -205,36 +211,38 @@ report-capable compiler to record misses without relaxing correctness checks.
 
 ARM64 `--opt=3` results (functions with at least one reported SIMD prefix):
 
-| Family | Kernels | `e2259559` | `a6ab7d86` | `24edebea` | Positions, masks and wide sums |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Counts, five source forms | 100 | 49 | 49 | 49 | 49 |
-| First match, two source forms | 40 | 30 | 30 | 30 | 30 |
-| Inline and out-of-line predicate calls | 40 | 14 | 14 | 14 | 14 |
-| Dependent work, early exits and multiple passes | 64 | 4 | 4 | 4 | 4 |
-| Reverse, strided, gather and other access patterns | 48 | 0 | 0 | 0 | 0 |
-| Two live reductions | 66 | 0 | 15 | 36 | 55 |
-| Three live reductions | 220 | 0 | 20 | 84 | 165 |
-| Rectangular, triangular, ragged, tiled and window loops | 72 | 0 | 18 | 18 | 18 |
-| Outer functions calling one- or two-level loops | 24 | 1 | 1 | 1 | 1 |
-| Multi-result chunk loops, direct or through helpers | 12 | 0 | 8 | 8 | 8 |
-| Destination writes and prefix computations | 42 | 0 | 0 | 8 | 12 |
-| Seven non-byte element types | 35 | 0 | 0 | 0 | 4 |
-| **Total** | **763** | **98** | **159** | **252** | **360** |
+| Family | Kernels | `e2259559` | `a6ab7d86` | `24edebea` | `bce4bd76` | Last index |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Counts, five source forms | 100 | 49 | 49 | 49 | 49 | 49 |
+| First match, two source forms | 40 | 30 | 30 | 30 | 30 | 30 |
+| Inline and out-of-line predicate calls | 40 | 14 | 14 | 14 | 14 | 14 |
+| Dependent work, early exits and multiple passes | 64 | 4 | 4 | 4 | 4 | 4 |
+| Reverse, strided, gather and other access patterns | 48 | 0 | 0 | 0 | 0 | 0 |
+| Two live reductions | 66 | 0 | 15 | 36 | 55 | 66 |
+| Three live reductions | 220 | 0 | 20 | 84 | 165 | 220 |
+| Rectangular, triangular, ragged, tiled and window loops | 72 | 0 | 18 | 18 | 18 | 18 |
+| Outer functions calling one- or two-level loops | 24 | 1 | 1 | 1 | 1 | 1 |
+| Multi-result chunk loops, direct or through helpers | 12 | 0 | 8 | 8 | 8 | 8 |
+| Destination writes and prefix computations | 42 | 0 | 0 | 8 | 12 | 12 |
+| Seven non-byte element types | 35 | 0 | 0 | 0 | 4 | 4 |
+| **Total** | **763** | **98** | **159** | **252** | **360** | **426** |
 
 The original 751 kernels went from 33 with SIMD (`c1d80553`) to 98 with
-intervals and complements (`e2259559`). All four columns include the 12
+intervals and complements (`e2259559`). All five columns include the 12
 chunk cases. Shared reductions and inner loops (`a6ab7d86`) raised coverage
-to 159; products, maps and scans (`24edebea`) raised it to 252. The 24
+to 159; products, maps and scans (`24edebea`) raised it to 252. Positions, masks and
+wide sums (`bce4bd76`) brought it to 360. Last-index reductions added all
+66 remaining pairs and triples. The 24
 nested-call **helper bodies** went from 10 to 12 with SIMD, and the eight
 chunk helpers from zero to eight, counted separately. A helper body can
 survive even if a call was inlined. A positive row for a function does not
 imply its outer loop or every pass vectorized.
 
-The runner requires SIMD in 304 primary cases and ten non-inlined helpers;
+The runner requires SIMD in 370 primary cases and ten non-inlined helpers;
 the rest are correctness and discovery cases. Missing observations are not
 proof of scalar code. The focused suite checks ARM64 and x86-64 disassembly
-for shared loads, widened sums and products, adjacent comparisons, masked
-selection and the four scan shifts. It also checks that the bounds-order
+for shared loads, widened sums and products, adjacent comparisons, last-index
+selection, masked writes and the four scan shifts. It also checks that the bounds-order
 and overflow fixtures contain vector paths.
 These counts do not measure speed.
 
