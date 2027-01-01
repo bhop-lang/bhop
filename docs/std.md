@@ -301,6 +301,7 @@ are sliced read-only as those of a `List[u8]` are, `sb[..]` (spec 3.6).
 | Method | Result |
 |---|---|
 | `StringBuilder.new() StringBuilder` | an empty builder, which is also its zero value (spec 4.1) |
+| `reserve(mut self, extra: i64)` | makes room for at least `extra` more bytes without changing the text or length; negative `extra` panics with `invalid-argument` |
 | `push_str(mut self, s: str)` | copies `s` into the builder |
 | `push_byte(mut self, b: u8)` | appends an ASCII byte (`b < 0x80`); panics on non-ASCII bytes |
 | `push_parts(mut self, first: str, middle: str, last: str)` | appends the three strings in order, reserving space for them together |
@@ -2922,6 +2923,8 @@ fn examples(text: str, w: mut dyn io.Write, r: mut dyn io.Read, users: List[User
 | `json.decode_bytes[T: Decode](b: move List[u8], o: Options) T ! DecodeError` | consumes and validates bytes once, adopts the allocation as `str`, then decodes; invalid UTF-8 is `Syntax` at a zero-based byte offset |
 | `json.read[T: Decode](r: mut dyn io.Read, o: Options) T ! DecodeError` | decode one value from a stream; leaves the reader after it |
 | `json.encode[T: Encode](v: T, o: Options) str ! EncodeError` | encode to a new string |
+| `json.append[T: Encode](dst: mut StringBuilder, v: T, o: Options) void ! EncodeError` | append one value directly to the builder, without a separator; an error may leave a partially written value |
+| `json.append_value(dst: mut StringBuilder, value: Value, o: Options) void ! EncodeError` | append a dynamic document with the same error behavior, using the direct writer for compact output |
 | `json.decode_ints(text: str, o: Options) List[i64] ! DecodeError` | decode a complete JSON array of signed 64-bit integers |
 | `json.encode_ints(items: []i64, o: Options) str ! EncodeError` | encode a signed integer slice directly as an array; no `Encode` implementation is needed |
 | `json.decode_value(text: str, o: Options) Value ! DecodeError` | parse a complete dynamic JSON document |
