@@ -13,7 +13,7 @@
 typedef enum FactType { F_BAD, F_BOOL, F_INT, F_OS, F_ARCH, F_ENDIAN, F_CASE } FactType;
 typedef struct Fact { FactType type; uint64_t value; Sym name; } Fact;
 static const char *const os_cases[] = { "Linux", "Macos", "Windows", "Freebsd", NULL };
-static const char *const arch_cases[] = { "X86_64", "Aarch64", "Riscv64", NULL };
+static const char *const arch_cases[] = { "X86_64", "Aarch64", "Riscv64", "Wasm64", NULL };
 static const char *const endian_cases[] = { "Little", "Big", NULL };
 static bool named(Compiler *c, Sym name, const char *text)
 {

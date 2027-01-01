@@ -87,7 +87,7 @@ struct Pair[A, B] { first: A; second: B; }
 
 fn sum[T: Number](xs: []T) T { ... }
 
-struct Matrix[T: Number, R: usize, C: usize] { data: [R][C]T; }
+struct Matrix[T: Number, R: i64, C: i64] { data: [R][C]T; }
 ```
 
 Type parameters are written in square brackets after the name. Each has an
@@ -105,7 +105,7 @@ constraint on its own parameter: `struct Set[T: Eq + Hash]`.
 
 ### Constant parameters
 
-A parameter declared with an integer type (`R: usize`) is a constant parameter.
+A parameter declared with an integer type (`R: i64`) is a constant parameter.
 Constant parameters must have integer types: a parameter declared with
 another primitive type (3.2), such as `[N: f32]` or `[B: bool]`, is
 `type-mismatch`, at that type.
@@ -124,10 +124,10 @@ parameter is that parameter alone, `[N]u8` or `vec[T, N]`, and `[N + 1]u8`
 or `[(N * 2)]u8` is `constant-parameter-arithmetic`. So two sizes are the
 same when they are the same parameter or the same value. Elsewhere in a
 body, a constant parameter standing alone is a constant expression of its
-type, so `const K: usize = N;` is valid. An expression that computes with
+type, so `const K: i64 = N;` is valid. An expression that computes with
 it, such as the index `N - 1`, is evaluated as any other expression, at
 run time; it is not a constant expression (5.9), so
-`const K: usize = N - 1;` is `non-constant-initializer`.
+`const K: i64 = N - 1;` is `non-constant-initializer`.
 
 `sizeof(T)` and `alignof(T)` of a type that mentions no type parameter
 are constant expressions, and so arguments of a constant parameter:
@@ -142,7 +142,7 @@ Generic types and generic functions used as values take written type
 arguments, as in `List[i32]` and `max[u8]`. A method or associated
 function of a generic type takes the type's arguments from the receiver
 or the qualified type. Write the remaining arguments as in
-`max[i32](a, b)` and `xs.map[usize](f)`, or omit them all in a direct
+`max[i32](a, b)` and `xs.map[i64](f)`, or omit them all in a direct
 call to infer them from the value arguments.
 
 Inference proceeds left to right. A parameter whose type still contains
@@ -188,7 +188,7 @@ types of module-level declarations are written out. A `let` or `var`
 without a type takes the type of its initializer, and an untyped constant
 there takes its default type at once (2.7): `var i = 0;` is an `i64`,
 whatever later uses of `i` would need, so a counter compared with
-`xs.len()` is declared `var i: usize = 0;`. An initializer that has no
+a `u32` is declared `var i: u32 = 0;`. An initializer that has no
 type of its own, such as `null`, `.Red` or `.new()`, needs a written
 type: `let xs: List[u8] = .new();`.
 
@@ -207,7 +207,7 @@ literals (5.11).
    gives `.V` the type of `x`, and is then whatever `+` on that type is,
    `invalid-operand-type` for an enum (5.3). A condition (of `if`, `while`
    or a guard) gives an expected type too, `bool`, and so does an index
-   or a slice bound, `usize`. An argument's expected type is its
+   or a slice bound, `i64`. An argument's expected type is its
    parameter's type, with the call's type arguments put in:
    `max[u8](1, 2)` gives each constant the type `u8`, and
    `sort.sort_by[i64](mut xs, fn(a, b) => b.cmp(a))` gives the literal's
@@ -224,7 +224,7 @@ literals (5.11).
    `>>` when the right operand is not an untyped constant (5.3).
 3. An expected `?T` or `T ! E` passes `T` on in the same way, looking
    through both layers, and the value then converts (3.10): in a function
-   returning `?(Tok, usize)`, `return (.LParen, 1);` is valid.
+   returning `?(Tok, i64)`, `return (.LParen, 1);` is valid.
 
 An expected type only gives a type to these forms and decides the
 implicit conversions of 3.10. It never chooses a type argument, and an
@@ -340,14 +340,14 @@ interface method. The methods std 3 marks `pure` are pure, and those it
 marks `hermetic` hermetic; those of 5.7, 5.13 and 3.6 are pure, since they
 only read their receiver, except a range's `next`. The byte methods are
 declared for `[]u8`, so a `[]mut u8` does not conform through them. So
-with `interface Sized { fn len(self) usize; }`, `str`, `[4]u8`, `[]u8`
+with `interface Sized { fn len(self) i64; }`, `str`, `[4]u8`, `[]u8`
 and `List[i32]` all conform to `Sized`, and with
-`interface Finder { fn find(self, sub: str) ?usize; }`, `str` conforms to
+`interface Finder { fn find(self, sub: str) ?i64; }`, `str` conforms to
 `Finder` while `[]u8`, whose `find` takes a `[]u8`, does not:
 
 ```c
-fn size[T: Sized](x: T) usize { return x.len(); }
-fn first(f: dyn Finder, sub: str) usize { return f.find(sub) ?? 0; }
+fn size[T: Sized](x: T) i64 { return x.len(); }
+fn first(f: dyn Finder, sub: str) i64 { return f.find(sub) ?? 0; }
 
 fn sizes(s: str, xs: List[i32], b: []u8) {
     io.print("{} {} {} {}\n", size[str](s), size[List[i32]](xs), first(s, "l"), b.len());
@@ -468,7 +468,7 @@ exceptions, each reported at the uses, outside every generic body, whose
 instances need it. First, a lane count given by a constant
 parameter, such as `N` in `vec[T, N]`, is checked when the generic is
 instantiated, and a count outside 2 to 64 is an error
-(`invalid-builtin-type-argument`): with `fn outer[N: usize]() { _ =
+(`invalid-builtin-type-argument`): with `fn outer[N: i64]() { _ =
 zero[N](); }`, at `outer[70]()`. A count that no constant parameter
 supplies, such as the `70` of `zero[70]()` written in a generic body, is
 checked where it is written, as outside every generic body; so is a type
@@ -625,7 +625,7 @@ valid; `x as char` and `true as T` are not (`invalid-conversion`).
 | `Hash` | integer types, `bool`, `char`, `str`, and types with `hermetic fn hash(self, h: mut Hasher)` | use as `Map` keys |
 | `Clone` | types that are copied implicitly, plain and counted (3.1), and types with `pure fn clone(self) Self` | `.clone()`, which on a type that declares no `clone` copies the value |
 | `Format` | primitive types, `str`, vector, matrix and complex types, and types with `fn format(self, f: mut Formatter)` | printing |
-| `Len` | arrays, slices, ranges, `str`, and types with `pure fn len(self) usize`, such as `List`, `Map`, `Set` and `StringBuilder` | `x.len()`, the number of elements, values or bytes |
+| `Len` | arrays, slices, ranges, `str`, and types with `pure fn len(self) i64`, such as `List`, `Map`, `Set` and `StringBuilder` | `x.len()`, the number of elements, values or bytes |
 | `Contains[T]` | arrays and slices whose element type `T` has `==` (5.4), ranges of `T`, `str` (with `T` = `str`), and types with `pure fn contains(self, x: T) bool` | `x.contains(v)`, whether `v` occurs in `x`: an element of a collection, a value of a range, a substring of a `str` |
 | `Cancel` | types with `fn cancelled() Self`, such as `IoError`, `runtime.Cancelled` and `Error` | the error of a cancelled `select` (11.5) |
 | `Encode` | primitive types, `str`, and types with `fn encode[E: Encoder](self, e: mut E) void ! EncodeError` | serialization to any format (8.8) |
@@ -645,7 +645,7 @@ without an import. `AllocError` is the predeclared
 error type of fallible allocation (5.10), with no fields. `Utf8Error` is the
 predeclared error of `str.from_utf8`
 ([std 3](../docs/std.md#strings)),
-`struct Utf8Error: Eq, Format { pub valid_up_to: usize; }`, whose methods
+`struct Utf8Error: Eq, Format { pub valid_up_to: i64; }`, whose methods
 are predeclared, where `valid_up_to` is the length of the longest valid
 prefix.
 
@@ -719,7 +719,7 @@ Vector and matrix types do not satisfy `Number`, `Integer` or `Float`
 the lane count as parameters:
 
 ```c
-fn lerp[T: Float, N: usize](a: vec[T, N], b: vec[T, N], t: T) vec[T, N] {
+fn lerp[T: Float, N: i64](a: vec[T, N], b: vec[T, N], t: T) vec[T, N] {
     return a + (b - a) * t;
 }
 ```

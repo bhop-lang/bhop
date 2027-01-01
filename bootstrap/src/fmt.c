@@ -191,14 +191,14 @@ static bool is_word_like(TokKind k)
 static bool is_control_kw(TokKind k)
 {
     return k == T_IF || k == T_WHILE || k == T_FOR || k == T_MATCH ||
-           k == T_SELECT || k == T_CATCH || k == T_SCOPE || k == T_PARALLEL;
+           k == T_SELECT || k == T_CATCH || k == T_TASK_SCOPE || k == T_PARALLEL;
 }
 
 static bool is_decl_or_block_kw(TokKind k)
 {
     return k == T_STRUCT || k == T_ENUM || k == T_UNION || k == T_INTERFACE ||
            k == T_FN || k == T_IF || k == T_ELSE || k == T_WHILE || k == T_FOR ||
-           k == T_MATCH || k == T_SELECT || k == T_SCOPE || k == T_PARALLEL ||
+           k == T_MATCH || k == T_SELECT || k == T_TASK_SCOPE || k == T_PARALLEL ||
            k == T_UNSAFE || k == T_DEFER || k == T_ERRDEFER || k == T_CATCH || k == T_DO;
 }
 
@@ -235,7 +235,7 @@ static bool is_prefix_context(TokKind prev)
     case T_MOVE: case T_MUT: case T_SHARED: case T_DYN: case T_AS:
     case T_IS: case T_ELSE: case T_DO: case T_ASSERT: case T_CONST:
     case T_LET: case T_VAR: case T_FN: case T_PUB: case T_PURE:
-    case T_HERMETIC: case T_KERNEL: case T_STRUCT: case T_ENUM:
+    case T_HERMETIC: case T_STRUCT: case T_ENUM:
     case T_UNION: case T_INTERFACE: case T_TYPE: case T_DISTINCT:
         return true;
     default:
@@ -394,7 +394,7 @@ static bool need_space_between(const Token *toks, uint32_t ntoks, uint32_t prev_
         if (in_header)
             return true;
         if (prev == T_RPAREN || prev == T_FAT_ARROW || prev == T_ELSE || prev == T_UNSAFE ||
-            prev == T_DEFER || prev == T_ERRDEFER || prev == T_SCOPE || prev == T_PARALLEL ||
+            prev == T_DEFER || prev == T_ERRDEFER || prev == T_TASK_SCOPE || prev == T_PARALLEL ||
             prev == T_SELECT || prev == T_CATCH || prev == T_DO || prev == T_TRY)
             return true;
         if (prev == T_IDENT || prev == T_RBRACKET || prev == T_SELF_TYPE)
@@ -463,7 +463,9 @@ static bool need_space_between(const Token *toks, uint32_t ntoks, uint32_t prev_
     }
 
     /* `kernel? fn` contextual optional-kernel marker: no space between `kernel` and `?`. */
-    if (prev == T_KERNEL && cur == T_QUEST)
+    if (prev == T_IDENT && cur == T_QUEST && cur_idx + 1 < ntoks &&
+        (toks[cur_idx + 1].kind == T_FN || toks[cur_idx + 1].kind == T_UNSAFE ||
+         toks[cur_idx + 1].kind == T_PURE || toks[cur_idx + 1].kind == T_HERMETIC))
         return false;
 
     /* Binary operators always take spaces on both sides. */

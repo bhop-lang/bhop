@@ -1,0 +1,221 @@
+import "std/io";
+import "std/math";
+import "std/time";
+import "pkg/compute";
+import "pkg/vulkan";
+import "pkg/ptx";
+
+// Hardware Tensor Core FP16 -> FP32 GEMM using BunnyHopper's portable `tile` API.
+// Compiled identically to Vulkan `SPV_KHR_cooperative_matrix` and NVIDIA PTX `mma.sync`.
+kernel fn coop_gemm_f16(a: []f16, b: []f16, c: []mut f32, n: i64) {
+    let r0 = workgroup.id_y() * 16;
+    let c0 = workgroup.id_x() * 16;
+    var acc = tile[f32, 16, 16].zero();
+    var k: i64 = 0;
+    while (k < n) {
+        let ta = tile[f16, 16, 16].load(a, r0 * n + k, n);
+        let tb = tile[f16, 16, 16].load(b, k * n + c0, n);
+        acc = subgroup.mma(ta, tb, acc);
+        k += 16;
+    }
+    acc.store(c, r0 * n + c0, n);
+}
+
+// Single-block causal FlashAttention tile (16 queries x 16 keys x 16 head_dim):
+// Exercises load_or, load_t_or, mma, scale, mask_causal, row_max, sub_rows,
+// exp, row_sum, cast_f16, mul_rows, and store_bounds on Vulkan Tensor Cores.
+kernel fn flash_attn_tile(q: []f16, k: []f16, v: []f16, out_v: []mut f32, seq_len: i64, scale: f32) {
+    let q0 = workgroup.id_x() * 16;
+    let vr = if (q0 < seq_len) seq_len - q0 else 0;
+    let tq = tile[f16, 16, 16].load_or(q, q0 * 16, 16, vr, 16, 0.0 as f16);
+    let tk = tile[f16, 16, 16].load_t_or(k, 0, 16, 16, seq_len, 0.0 as f16);
+    let tv = tile[f16, 16, 16].load_or(v, 0, 16, seq_len, 16, 0.0 as f16);
+    var scores = tile[f32, 16, 16].zero();
+    scores = subgroup.mma(tq, tk, scores);
+    scores = scores.scale(scale);
+    scores = scores.mask_causal(q0, 0, seq_len, -1e9);
+    let rm = scores.row_max();
+    let p = scores.sub_rows(rm).exp();
+    let rs = p.row_sum();
+    var inv = [16]f32{};
+    var r: i64 = 0;
+    while (r < 16) {
+        inv[r] = 1.0 / rs[r];
+        r += 1;
+    }
+    let p16 = p.cast_f16();
+    var o = tile[f32, 16, 16].zero();
+    o = subgroup.mma(p16, tv, o);
+    o = o.mul_rows(inv);
+    o.store_bounds(out_v, q0 * 16, 16, vr, 16);
+}
+
+fn pack_u64(v: u64) [8]u8 {
+    return [8]u8{
+        (v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8, ((v >> 24) & 0xFF) as u8,
+        ((v >> 32) & 0xFF) as u8, ((v >> 40) & 0xFF) as u8, ((v >> 48) & 0xFF) as u8, ((v >> 56) & 0xFF) as u8,
+    };
+}
+
+fn test_coop_gemm(label: str, dev: vulkan.Device) void ! vulkan.DeviceError {
+    let caps = dev.capabilities();
+    let has_cm = dev.has_cooperative_matrix();
+    io.print("\n[{}] {} (sg_size={}, coop_matrix={})\n", label, dev.name(), caps.subgroup_min, has_cm);
+    if (!has_cm) {
+        io.print("  skipping: device does not expose VK_KHR_cooperative_matrix\n");
+        return;
+    }
+
+    let n: i64 = 64;
+    var ha = List[f16].with_capacity(n * n);
+    var hb = List[f16].with_capacity(n * n);
+    for (r in 0..n) {
+        for (c in 0..n) {
+            ha.push(((((r + c) % 7) as f32) * 0.25) as f16);
+            hb.push(((((r * 3 + c) % 5) as f32) * 0.5) as f16);
+        }
+    }
+    let da = try dev.upload[f16](ha[..]);
+    let db = try dev.upload[f16](hb[..]);
+    let dc = try dev.zeros[f32](n * n);
+    let sg_w = if (caps.subgroup_min > 0) caps.subgroup_min else 32;
+    let k_gemm = try dev.prepare("coop_gemm_f16", compute.KernelConfig{ workgroup = [3]u32{ sg_w, 1, 1 } });
+    let p_n = pack_u64(n as u64);
+    try k_gemm.dispatch_groups([_]vulkan.Slice{ da.slice(), db.slice(), dc.slice() }[..], p_n[..], (n / 16) as u32, (n / 16) as u32, 1);
+
+    var hc = List[f32].with_capacity(n * n);
+    for (_ in 0..(n * n)) { hc.push(0.0); }
+    try dc.download(mut hc[..]);
+    var max_err: f32 = 0.0;
+    for (r in 0..n) {
+        for (c in 0..n) {
+            var want: f32 = 0.0;
+            for (k in 0..n) { want += (ha[r * n + k] as f32) * (hb[k * n + c] as f32); }
+            let diff = math.abs(hc[r * n + c] - want);
+            if (diff > max_err) { max_err = diff; }
+        }
+    }
+    assert(max_err < 1e-2);
+    io.print("  coop_gemm_f16 (64x64 FP16->FP32 Tensor Core): PASS (max_err={})\n", max_err);
+
+    // Causal FlashAttention tile test (seq_len=13, head_dim=16 -> tests non-multiple-of-16 bounds!)
+    let seq: i64 = 13;
+    let d: i64 = 16;
+    let scale: f32 = 0.25;
+    var hq = List[f16].with_capacity(seq * d);
+    var hk = List[f16].with_capacity(seq * d);
+    var hv = List[f16].with_capacity(seq * d);
+    for (r in 0..seq) {
+        for (c in 0..d) {
+            hq.push(((((r * 3 + c) % 7) as f32 - 3.0) * 0.25) as f16);
+            hk.push(((((r + c * 5) % 7) as f32 - 3.0) * 0.25) as f16);
+            hv.push(((((r * 2 + c) % 5) as f32) * 0.5) as f16);
+        }
+    }
+    let dq = try dev.upload[f16](hq[..]);
+    let dk = try dev.upload[f16](hk[..]);
+    let dv = try dev.upload[f16](hv[..]);
+    let do_buf = try dev.zeros[f32](seq * d);
+    let k_fa = try dev.prepare("flash_attn_tile", compute.KernelConfig{ workgroup = [3]u32{ sg_w, 1, 1 } });
+    let sbits = unsafe { bitcast[u32](scale) };
+    let p_fa = [12]u8{
+        (seq & 0xFF) as u8, ((seq >> 8) & 0xFF) as u8, 0, 0, 0, 0, 0, 0,
+        (sbits & 0xFF) as u8, ((sbits >> 8) & 0xFF) as u8, ((sbits >> 16) & 0xFF) as u8, ((sbits >> 24) & 0xFF) as u8,
+    };
+    try k_fa.dispatch_groups([_]vulkan.Slice{ dq.slice(), dk.slice(), dv.slice(), do_buf.slice() }[..], p_fa[..], 1, 1, 1);
+    var ho = List[f32].with_capacity(seq * d);
+    for (_ in 0..(seq * d)) { ho.push(0.0); }
+    try do_buf.download(mut ho[..]);
+    var fa_err: f32 = 0.0;
+    for (qr in 0..seq) {
+        var sc = [16]f32{};
+        var mx: f32 = -1e30;
+        for (kc in 0..seq) {
+            var dot: f32 = 0.0;
+            for (j in 0..d) { dot += (hq[qr * d + j] as f32) * (hk[kc * d + j] as f32); }
+            let val = if (kc > qr) -1e9 else dot * scale;
+            sc[kc] = val;
+            if (val > mx) { mx = val; }
+        }
+        var sum_e: f32 = 0.0;
+        var probs = [16]f32{};
+        for (kc in 0..seq) {
+            probs[kc] = math.exp(sc[kc] - mx);
+            sum_e += probs[kc];
+        }
+        for (j in 0..d) {
+            var want: f32 = 0.0;
+            for (kc in 0..seq) { want += (probs[kc] / sum_e) * (hv[kc * d + j] as f32); }
+            let diff = math.abs(ho[qr * d + j] - want);
+            if (diff > fa_err) { fa_err = diff; }
+        }
+    }
+    assert(fa_err < 2e-2);
+    io.print("  flash_attn_tile (causal QK^T->softmax->PV, seq=13): PASS (max_err={})\n", fa_err);
+}
+
+fn bench_coop_vs_ptx(dev_idx: u32) void ! vulkan.DeviceError {
+    let vk_dev = try vulkan.Device.open_index(dev_idx);
+    if (!vk_dev.has_cooperative_matrix()) { return; }
+
+    let n: i64 = 2048;
+    let reps: u32 = 20;
+    var ha = List[f16].with_capacity(n * n);
+    var hb = List[f16].with_capacity(n * n);
+    for (i in 0..(n * n)) {
+        ha.push((((i & 31) as f32) * 0.01) as f16);
+        hb.push(((((i * 7) & 31) as f32) * 0.01) as f16);
+    }
+
+    let va = try vk_dev.upload[f16](ha[..]);
+    let vb = try vk_dev.upload[f16](hb[..]);
+    let vc = try vk_dev.zeros[f32](n * n);
+    let vk_k = try vk_dev.prepare("coop_gemm_f16", compute.KernelConfig{ workgroup = [3]u32{ 32, 1, 1 } });
+    let p_n = pack_u64(n as u64);
+    let ng = (n / 16) as u32;
+
+    try vk_k.dispatch_groups_repeat([_]vulkan.Slice{ va.slice(), vb.slice(), vc.slice() }[..], p_n[..], ng, ng, 1, 3);
+    let t0 = time.now();
+    try vk_k.dispatch_groups_repeat([_]vulkan.Slice{ va.slice(), vb.slice(), vc.slice() }[..], p_n[..], ng, ng, 1, reps);
+    let vk_ns = t0.elapsed() as i64;
+    let flops = 2.0 * (n as f64) * (n as f64) * (n as f64) * (reps as f64);
+
+    io.print("\n=== Tensor Core FP16->FP32 GEMM 2048^3 on {} (wg=32) ===\n", vk_dev.name());
+    io.print("  Vulkan SPV_KHR_cooperative_matrix: {:.3} ms/matmul ({:.2} TFLOP/s)\n",
+        (vk_ns as f64) / (1e6 * (reps as f64)), flops / ((vk_ns as f64) * 1000.0));
+
+    if (ptx.available()) {
+        let sess = ptx.Session.open_device(dev_idx) catch return;
+        let pa = sess.upload_static[f16](ha[..]) catch return;
+        let pb = sess.upload_static[f16](hb[..]) catch return;
+        var hz = List[f32].with_capacity(n * n);
+        for (_ in 0..(n * n)) { hz.push(0.0); }
+        let pc = sess.upload_static[f32](hz[..]) catch return;
+        let pbufs = [_]ptx.Transfer{ pa.bind(), pb.bind(), pc.bind() };
+        let pcfg = compute.KernelConfig{ workgroup = [3]u32{ 32, 1, 1 } };
+        for (_ in 0..3 as u32) {
+            unsafe { sess.launch_groups("coop_gemm_f16", pbufs[..], p_n[..], [3]u32{ ng, ng, 1 }, pcfg) catch return; }
+        }
+        let pt0 = time.now();
+        for (_ in 0..reps) {
+            unsafe { sess.launch_groups("coop_gemm_f16", pbufs[..], p_n[..], [3]u32{ ng, ng, 1 }, pcfg) catch return; }
+        }
+        let ptx_ns = pt0.elapsed() as i64;
+        io.print("  PTX    mma.sync                  : {:.3} ms/matmul ({:.2} TFLOP/s)  [sm_{}]\n",
+            (ptx_ns as f64) / (1e6 * (reps as f64)), flops / ((ptx_ns as f64) * 1000.0), sess.compute_capability());
+    }
+}
+
+pub fn main() void ! vulkan.DeviceError {
+    let cpu = try vulkan.Device.open_cpu();
+    try test_coop_gemm("CPU/llvmpipe", cpu);
+
+    let gpu0 = try vulkan.Device.open_index(0);
+    try test_coop_gemm("GPU0", gpu0);
+
+    let gpu1 = try vulkan.Device.open_index(1);
+    try test_coop_gemm("GPU1", gpu1);
+
+    try bench_coop_vs_ptx(0);
+    try bench_coop_vs_ptx(1);
+}

@@ -40,16 +40,18 @@ Contextual keywords (2.5) appear in this grammar either as quoted tokens
 positions where the grammar uses them, or as `IDENT`s whose spelling the
 compiler checks (`cancelled`, and the options of `spawn` and
 `scope`). In a type, `once` is a qualifier only when the next token is `fn`;
-otherwise it remains an identifier.
+otherwise it remains an identifier. In a generic parameter list `scoped`
+is a qualifier only before a parameter name. In a view type `rank` is a
+keyword after `[` only when followed by an integer literal.
 
 ## A.2 Modules and declarations
 
 ```ebnf
-module          = item* ;
+module          = ( attribute* ( import module | item ( attribute* item )* ) )? ;
 
 import          = "import" STRING ( "as" IDENT )? ";" ;
 
-item            = attribute* ( import | "pub"? declaration ) ;
+item            = "pub"? declaration ;
 
 declaration     = function
                 | extern_function
@@ -75,7 +77,7 @@ binding_name    = IDENT | "(" binding_name ( "," binding_name )+ ")" ;
 ```
 
 Imports, including conditional imports, precede non-import declarations in each
-source file. The common item production permits attributes before either form;
+source file. Attributes may precede either form;
 imports accept only `@when` (4.7). The `@IDENT(...)` primary is parsed so misplaced
 or malformed compiler input operations can receive a diagnostic: `@define`,
 `@embed_str` and `@embed_bytes` may initialize a module-level `const` (4.1);
@@ -85,14 +87,15 @@ or malformed compiler input operations can receive a diagnostic: `@define`,
 ### Functions
 
 ```ebnf
-function        = fn_modifier* "fn" function_name
+function        = fn_modifier* ( ( "pure" | "hermetic" ) fn_modifier* )?
+                  "fn" function_name
                   "(" params? ")" return_type?
                   ( block | ";" ) ;
 
 return_type     = type_prefix* base_type ( "!" error_type )?
                 | type_prefix* function_type ;
 
-fn_modifier     = "unsafe" | "kernel" "?"? | "pure" | "hermetic" ;
+fn_modifier     = "unsafe" | "kernel" "?"? ;
 
 function_name   = IDENT generic_params? ( "." IDENT generic_params? )?
                   ( ":" ":" type_args )? ;
@@ -101,9 +104,9 @@ params          = param ( "," param )* ;
 param           = ( "mut" | "move" )? "self"
                 | IDENT ":" mode? type
                 | IDENT ":" ".." "dyn" type ;
-mode            = "mut" | "move" | "out" ;
+mode            = "mut" | "move" | "uninit" ;
 
-extern_function = "extern" "fn" IDENT
+extern_function = "extern" "kernel"? "fn" IDENT
                   "(" ( param ( "," param )* ( "," ".." )? | ".." )? ")"
                   return_type? ";" ;
 
@@ -115,9 +118,10 @@ generic_params  = "[" generic_param ( "," generic_param )* "]" ;
 generic_param   = "scoped"? IDENT ( ":" type ( "+" type )* )? ;
 ```
 
-A function without a body (`;`) is allowed only in an interface (A.7). An
+A non-extern function without a body (`;`) is allowed only in an interface (A.7). An
 `extern fn` declaration names a C function and never has a body; a final
-`..` marks a C variadic function (13.4).
+`..` marks a C variadic function (13.4). An `extern kernel fn` declares a
+non-variadic external kernel helper (12.5), also without a body.
 
 ### Types and interfaces
 
@@ -168,7 +172,7 @@ type_segment    = IDENT type_args? ;
 type_args       = "[" type_arg ( "," type_arg )* "]" ;
 type_arg        = type \ "("
                 | tuple_expr "!" error_type
-                | expr \ ( IDENT | "Self" | "fn" | "[" | "*" | "&" ) ;
+                | expr \ ( IDENT | "Self" | "fn" | "pure" | "hermetic" | "[" | "*" | "&" ) ;
 
 function_type   = ( "extern" | "pure" | "hermetic" | "once" )? "fn" "(" ( fn_param ( "," fn_param )* )? ")"
                   type? ;
@@ -235,7 +239,7 @@ select_arms     = ( select_head arm_expr "," | select_head value_block ","? )*
                   ( select_head arm_expr )? ;
 select_head     = ( IDENT "=" )? expr "=>" ;
 
-scope_stmt      = "scope" options? block ;
+scope_stmt      = "task_scope" options? block ;
 options         = "(" option ( "," option )* ")" ;
 option          = IDENT ( "=" expr )? ;
 
@@ -244,12 +248,10 @@ parallel_bind   = "mut" IDENT "in" expr ;
 
 asm_stmt        = "asm" IDENT? "(" STRING ( "," asm_clause )* ","? ")" ";" ;
 asm_clause      = "in" "(" asm_reg ")" expr
-                | "out" "(" asm_reg ")" asm_operand
                 | "const" expr
                 | IDENT "=" asm_named_rhs
                 | IDENT "(" asm_reg ")" asm_operand? ;
 asm_named_rhs   = "in" "(" asm_reg ")" expr
-                | "out" "(" asm_reg ")" asm_operand
                 | "const" expr
                 | IDENT "(" asm_reg ")" asm_operand ;
 asm_operand     = "mut" expr
@@ -319,7 +321,7 @@ postfix_op      = postfix "." IDENT
                 | primary ;
 tuple_expr      = "(" index_arg "," index_arg ( "," index_arg )* ")" ;
 
-argument        = ( "mut" | "out" ) expr
+argument        = ( "mut" | "uninit" ) expr
                 | ".." bit_or
                 | index_arg \ ".." ;
 index_arg       = expr | type_only ;
@@ -409,6 +411,8 @@ than a syntax error:
   attribute; only the last argument of a call to a function whose last
   parameter is an argument pack may be a spread, and it is then the pack's
   only argument (4.2).
+- **Named attribute arguments** parse on any attribute, but only `@optimize`
+  and `@expect_codegen` accept them (`invalid-attribute-argument`, 4.7).
 - **Named and positional initializers** may be mixed in the grammar; a literal
   must use one or the other.
 - **Parameters of function types, block types, function literals and
@@ -436,8 +440,11 @@ than a syntax error:
   share a rule; only a `var` may omit it (4.1). Likewise `once const` parses
   and is rejected.
 - **Modifiers** (`unsafe`, `kernel`, `pure`, `hermetic`) may be combined
-  and placed on any function; chapters 12–14 say which combinations are valid.
-  One of them is a syntactic check: a function declares at most one of `pure`
+  on a non-extern function; chapters 12–14 say which combinations are valid.
+  An external function permits only `extern fn` or `extern kernel fn` in
+  that order. The latter parses with `..` or an omitted result but rejects
+  either during signature checking (`invalid-extern`, 12.5).
+  The grammar permits at most one of `pure`
   and `hermetic`, once (`syntax-error`, 14.1).
 - **Options** of `spawn` and `scope` are any names, each with an optional
   value, in any number; the compiler checks the names and values, and that
@@ -468,7 +475,8 @@ encodes all of them.
    and the final expression of a block with a value, cannot begin with
    `unsafe` or `match`; parenthesize the expression if needed.
 6. **Type arguments in types.** Inside the brackets of a type, an argument that
-   begins like a type (with a name, `fn`, `do`, `[`, `*` or `&`) is a type. A
+   begins like a type (including `pure fn` and `hermetic fn`) is a type,
+   except for the parenthesized forms in rule 11. A
    constant argument that begins with a name must be parenthesized:
    `vec[f32, (W * 2)]` for a constant `W`. A plain constant name such as
    `vec[f32, N]` needs no parentheses; the compiler reads it as a constant.

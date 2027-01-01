@@ -1,0 +1,566 @@
+// Muse Glimmer 1.5 Vision Encoder + Multimodal Projector (`mmproj-Muse-Glimmer-1.5-30B-*.gguf`).
+// 50-layer ViT (d=1536, d_ff=8960, nh=16, hd=96) with 2D RoPE, sparse 32x32 window + global attention,
+// 2x2 pixel-shuffle downsample, and 3-layer BF16 MLP projector (6144 -> 4096 -> 4096 -> 6656).
+
+import "std/fmt";
+import "std/math";
+
+import "pkg/gguf";
+import "pkg/llmserve/common" as cm;
+@when(target.OS == .Macos)
+import "pkg/metal" as gpu;
+@when(target.OS != .Macos)
+import "pkg/ptx" as gpu;
+
+// Dedicated workspace IDs for Vision Encoder (runs in its own gpu.Batch).
+const VIS_W_X: cm.GpuView = cm.GpuView{ id = 50 }; // [n_tok * d_emb] f32
+const VIS_W_Q8: cm.GpuView = cm.GpuView{ id = 51 }; // FlatQ8Tile128 for [n_tok, max(d_emb, d_ff)]
+const VIS_W_Q: cm.GpuView = cm.GpuView{ id = 52 }; // [n_tok * d_emb] f32
+const VIS_W_K: cm.GpuView = cm.GpuView{ id = 53 }; // [n_tok * d_emb] f32
+const VIS_W_V: cm.GpuView = cm.GpuView{ id = 54 }; // [n_tok * d_emb] f32
+const VIS_W_ATTN: cm.GpuView = cm.GpuView{ id = 55 }; // [n_tok * d_emb] f32
+const VIS_W_PROJ: cm.GpuView = cm.GpuView{ id = 56 }; // [n_tok * d_emb] f32
+const VIS_W_FF: cm.GpuView = cm.GpuView{ id = 57 }; // [n_tok * d_ff] f32
+const VIS_W_SHUF: cm.GpuView = cm.GpuView{ id = 58 }; // [n_out * (d_emb * 4)] f32
+const VIS_W_H1: cm.GpuView = cm.GpuView{ id = 59 }; // [n_out * 4096] f32
+const VIS_W_H2: cm.GpuView = cm.GpuView{ id = 60 }; // [n_out * 4096] f32
+const VIS_W_OUT: cm.GpuView = cm.GpuView{ id = 61 }; // [n_out * projection_dim] f32
+const VIS_W_PIX: cm.GpuView = cm.GpuView{ id = 62 }; // [3 * dst_h * dst_w] f32
+const VIS_W_RTMP: cm.GpuView = cm.GpuView{ id = 63 }; // [src_h * dst_w * 3] f32
+
+pub struct MgVisionConfig {
+    pub n_layer: i64;
+    pub d_emb: i64;
+    pub d_ff: i64;
+    pub n_heads: i64;
+    pub head_dim: i64;
+    pub patch_size: i64;
+    pub spatial_merge: i64;
+    pub projection_dim: i64;
+    pub image_size: i64;
+    pub max_tokens: i64;
+    pub sparse_factor: i64;
+    pub ln_eps: f32;
+    pub rope_theta: f32;
+    pub mean: [3]f32;
+    pub std_v: [3]f32;
+    pub pos_grid: i64; // sqrt(1024) = 32
+}
+
+struct MgVisGpuLayer {
+    ln1_w: cm.GpuSliceRef;
+    ln1_b: cm.GpuSliceRef;
+    wq_w: cm.GpuSliceRef;
+    wq_b: cm.GpuSliceRef;
+    wk_w: cm.GpuSliceRef;
+    wk_b: cm.GpuSliceRef;
+    wv_w: cm.GpuSliceRef;
+    wv_b: cm.GpuSliceRef;
+    wo_w: cm.GpuSliceRef;
+    wo_b: cm.GpuSliceRef;
+    ln2_w: cm.GpuSliceRef;
+    ln2_b: cm.GpuSliceRef;
+    ff_up_w: cm.GpuSliceRef;
+    ff_up_b: cm.GpuSliceRef;
+    ff_dn_w: cm.GpuSliceRef;
+    ff_dn_b: cm.GpuSliceRef;
+    wq_is_q8: bool;
+    wk_is_q8: bool;
+    wv_is_q8: bool;
+    wo_is_q8: bool;
+    ff_up_is_q8: bool;
+    ff_dn_is_q8: bool;
+}
+
+pub struct MgVisionModel {
+    pub cfg: MgVisionConfig;
+    blob: gpu.StaticBuffer;
+    patch_w: cm.GpuSliceRef;
+    pos_embd_w: cm.GpuSliceRef;
+    pre_ln_w: cm.GpuSliceRef;
+    pre_ln_b: cm.GpuSliceRef;
+    post_ln_w: cm.GpuSliceRef;
+    post_ln_b: cm.GpuSliceRef;
+    mm0_w: cm.GpuSliceRef;
+    mm1_w: cm.GpuSliceRef;
+    mm2_w: cm.GpuSliceRef;
+    mm0_out: i64;
+    mm1_out: i64;
+    layers: List[MgVisGpuLayer];
+}
+
+pub struct MgEncodedImage {
+    pub embeds: List[f32]; // [n_tokens * projection_dim]
+    pub n_tokens: i64;
+    pub grid_w: i64; // output token grid width (after 2x2 merge)
+    pub grid_h: i64; // output token grid height (after 2x2 merge)
+}
+
+fn vis_upload_tensor(
+    f: gguf.GgufFile,
+    name: str,
+    buf: mut List[u8]
+)(cm.GpuSliceRef, gguf.GgmlType, [4]i64) ! cm.InklingError {
+    let info = f.tensor_info(name) ?? fail .MissingTensor;
+    let w = try cm.req_weight(f, name);
+    let r = cm.pack_weight_raw(f, w, mut buf);
+    return (r, info.ggml_type, info.dims);
+}
+
+pub fn MgVisionModel.open(
+    gguf_path: str,
+    stage: MgGpuStage
+) MgVisionModel ! cm.InklingError {
+    let f = gguf.GgufFile.open(gguf_path) catch (e) { fail .Gguf(e); };
+    let proj_type = f.get_str("clip.vision.projector_type") catch (_) "";
+    if (proj_type != "muse-glimmer" && proj_type != "muse-glimmer-1.5") {
+        fail .InvalidModel;
+    }
+
+    let n_layer = (f.get_u32("clip.vision.block_count") catch (_) 50) as i64;
+    let d_emb = (f.get_u32("clip.vision.embedding_length") catch (_) 1536) as i64;
+    let d_ff = (f.get_u32("clip.vision.feed_forward_length") catch (_) 8960) as i64;
+    let n_heads = (f.get_u32("clip.vision.attention.head_count") catch (_) 16) as i64;
+    let head_dim = d_emb / n_heads;
+    let patch_size = (f.get_u32("clip.vision.patch_size") catch (_) 14) as i64;
+    let spatial_merge = (f.get_u32("clip.vision.spatial_merge_size") catch (_) 2) as i64;
+    let projection_dim = (f.get_u32("clip.vision.projection_dim") catch (_) 6656) as i64;
+    let image_size = (f.get_u32("clip.vision.image_size") catch (_) 896) as i64;
+    let ln_eps = f.get_f32("clip.vision.attention.layer_norm_epsilon") catch (_) 1.0e-5;
+
+    let pos_info = f.tensor_info("v.position_embd.weight") ?? fail .MissingTensor;
+    let n_pos_pts = pos_info.dims[1];
+    let pos_grid = (math.sqrt[f64](n_pos_pts as f64) + 0.5) as i64;
+
+    let cfg = MgVisionConfig{
+        n_layer = n_layer,
+        d_emb = d_emb,
+        d_ff = d_ff,
+        n_heads = n_heads,
+        head_dim = head_dim,
+        patch_size = patch_size,
+        spatial_merge = spatial_merge,
+        projection_dim = projection_dim,
+        image_size = image_size,
+        max_tokens = pos_grid * pos_grid, // 32 * 32 = 1024 output tokens (up to 64x64 patches)
+        sparse_factor = 4,
+        ln_eps = ln_eps,
+        rope_theta = 10000.0,
+        mean = [3]f32{ 0.5, 0.5, 0.5 },
+        std_v = [3]f32{ 0.5, 0.5, 0.5 },
+        pos_grid = pos_grid,
+    };
+
+    var raw = List[u8].new();
+    let (patch_w, _, _) = try vis_upload_tensor(f, "v.patch_embd.weight", mut raw);
+    let (pos_embd_w, _, _) = try vis_upload_tensor(f, "v.position_embd.weight", mut raw);
+    let (pre_ln_w, _, _) = try vis_upload_tensor(f, "v.pre_ln.weight", mut raw);
+    let (pre_ln_b, _, _) = try vis_upload_tensor(f, "v.pre_ln.bias", mut raw);
+    let (post_ln_w, _, _) = try vis_upload_tensor(f, "v.post_ln.weight", mut raw);
+    let (post_ln_b, _, _) = try vis_upload_tensor(f, "v.post_ln.bias", mut raw);
+    let (mm0_w, _, mm0_dims) = try vis_upload_tensor(f, "mm.0.weight", mut raw);
+    let (mm1_w, _, mm1_dims) = try vis_upload_tensor(f, "mm.1.weight", mut raw);
+    let (mm2_w, _, _) = try vis_upload_tensor(f, "mm.2.weight", mut raw);
+    let mm0_out = mm0_dims[1] as i64;
+    let mm1_out = mm1_dims[1] as i64;
+
+    var layers = List[MgVisGpuLayer].with_capacity(n_layer);
+    for (li in 0..n_layer) {
+        let p = fmt.str("v.blk.{}", li);
+        let (ln1_w, _, _) = try vis_upload_tensor(f, fmt.str("{}.ln1.weight", p), mut raw);
+        let (ln1_b, _, _) = try vis_upload_tensor(f, fmt.str("{}.ln1.bias", p), mut raw);
+        let (wq_w, wq_t, _) = try vis_upload_tensor(f, fmt.str("{}.attn_q.weight", p), mut raw);
+        let (wq_b, _, _) = try vis_upload_tensor(f, fmt.str("{}.attn_q.bias", p), mut raw);
+        let (wk_w, wk_t, _) = try vis_upload_tensor(f, fmt.str("{}.attn_k.weight", p), mut raw);
+        let (wk_b, _, _) = try vis_upload_tensor(f, fmt.str("{}.attn_k.bias", p), mut raw);
+        let (wv_w, wv_t, _) = try vis_upload_tensor(f, fmt.str("{}.attn_v.weight", p), mut raw);
+        let (wv_b, _, _) = try vis_upload_tensor(f, fmt.str("{}.attn_v.bias", p), mut raw);
+        let (wo_w, wo_t, _) = try vis_upload_tensor(f, fmt.str("{}.attn_out.weight", p), mut raw);
+        let (wo_b, _, _) = try vis_upload_tensor(f, fmt.str("{}.attn_out.bias", p), mut raw);
+        let (ln2_w, _, _) = try vis_upload_tensor(f, fmt.str("{}.ln2.weight", p), mut raw);
+        let (ln2_b, _, _) = try vis_upload_tensor(f, fmt.str("{}.ln2.bias", p), mut raw);
+        let (ff_up_w, ff_up_t, _) = try vis_upload_tensor(f, fmt.str("{}.ffn_up.weight", p), mut raw);
+        let (ff_up_b, _, _) = try vis_upload_tensor(f, fmt.str("{}.ffn_up.bias", p), mut raw);
+        let (ff_dn_w, ff_dn_t, _) = try vis_upload_tensor(f, fmt.str("{}.ffn_down.weight", p), mut raw);
+        let (ff_dn_b, _, _) = try vis_upload_tensor(f, fmt.str("{}.ffn_down.bias", p), mut raw);
+        layers.push(MgVisGpuLayer{
+            ln1_w = ln1_w, ln1_b = ln1_b,
+            wq_w = wq_w, wq_b = wq_b, wk_w = wk_w, wk_b = wk_b,
+            wv_w = wv_w, wv_b = wv_b, wo_w = wo_w, wo_b = wo_b,
+            ln2_w = ln2_w, ln2_b = ln2_b,
+            ff_up_w = ff_up_w, ff_up_b = ff_up_b, ff_dn_w = ff_dn_w, ff_dn_b = ff_dn_b,
+            wq_is_q8 = (wq_t == .Q8_0), wk_is_q8 = (wk_t == .Q8_0),
+            wv_is_q8 = (wv_t == .Q8_0), wo_is_q8 = (wo_t == .Q8_0),
+            ff_up_is_q8 = (ff_up_t == .Q8_0), ff_dn_is_q8 = (ff_dn_t == .Q8_0),
+        });
+    }
+
+    let blob = stage.session.upload_static[u8](raw[..]) catch (e) { fail .Ptx(e); };
+    return MgVisionModel{
+        cfg = cfg,
+        blob = move blob,
+        patch_w = patch_w,
+        pos_embd_w = pos_embd_w,
+        pre_ln_w = pre_ln_w, pre_ln_b = pre_ln_b,
+        post_ln_w = post_ln_w, post_ln_b = post_ln_b,
+        mm0_w = mm0_w, mm1_w = mm1_w, mm2_w = mm2_w,
+        mm0_out = mm0_out, mm1_out = mm1_out,
+        layers = move layers,
+    };
+}
+
+// Replicates llama.cpp `muse_glimmer_grid_size` (aspect-ratio preserving target dimensions).
+fn vis_grid_size(img_w: i64, img_h: i64, patch_hw: i64, max_tokens: i64)(i64, i64) {
+    var i_nph = (img_h as f64) / (patch_hw as f64);
+    var i_npw = (img_w as f64) / (patch_hw as f64);
+    let ratio = if (i_nph > 0.0)(i_npw / i_nph) else 1.0;
+    if (i_nph * i_npw > (max_tokens as f64)) {
+        i_nph = math.sqrt[f64]((max_tokens as f64) / ratio);
+        i_npw = i_nph * ratio;
+    }
+    let h0 = math.floor[f64](i_nph) as i64;
+    let h1 = math.ceil[f64](i_nph) as i64;
+    let w0 = math.floor[f64](i_npw) as i64;
+    let w1 = math.ceil[f64](i_npw) as i64;
+    let hs = [2]i64{ h0, h1 };
+    let ws = [2]i64{ w0, w1 };
+    let target_ar = (img_h as f64) / (img_w as f64);
+    var best_nph: i64 = -1;
+    var best_npw: i64 = -1;
+    var best_d: f64 = 0.0;
+    for (a in 0..2 as i64) {
+        for (b in 0..2 as i64) {
+            let nph = hs[a];
+            let npw = ws[b];
+            if (nph < 1 || npw < 1 || nph * npw > (max_tokens as i64)) { continue; }
+            let diff = (nph as f64) / (npw as f64) - target_ar;
+            let d = if (diff < 0.0) - diff else diff;
+            let n_tok = nph * npw;
+            let best_n = best_nph * best_npw;
+            if (best_nph < 0 || d < best_d || (d == best_d && n_tok > best_n)) {
+                best_nph = nph;
+                best_npw = npw;
+                best_d = d;
+            }
+        }
+    }
+    if (best_nph < 0) {
+        let rh = (i_nph + 0.5) as i64;
+        let rw = (i_npw + 0.5) as i64;
+        best_nph = if (rh < 1) 1 else rh;
+        best_npw = if (rw < 1) 1 else rw;
+    }
+    return ((best_npw as i64) * patch_hw, (best_nph as i64) * patch_hw);
+}
+
+fn lanczos3(x: f64) f64 {
+    let ax = if (x < 0.0) - x else x;
+    if (ax < 1.0e-8) { return 1.0; }
+    if (ax >= 3.0) { return 0.0; }
+    let pi: f64 = 3.14159265358979323846;
+    let px = pi * ax;
+    let px3 = px / 3.0;
+    return (math.sin[f64](px) / px) * (math.sin[f64](px3) / px3);
+}
+
+struct LanczosTable {
+    lo: List[u32];
+    cnt: List[u32];
+    weights: List[f32];
+    max_taps: i64;
+}
+
+fn vis_build_lanczos_table(src_len: i64, dst_len: i64) LanczosTable {
+    let scale = (src_len as f64) / (dst_len as f64);
+    let filt = if (scale > 1.0) scale else 1.0;
+    let rad = 3.0 * filt;
+    let max_taps = ((2.0 * rad) as i64) + 3;
+    var lo = List[u32].with_capacity(dst_len);
+    var cnt = List[u32].with_capacity(dst_len);
+    var weights = List[f32].with_capacity(dst_len * max_taps);
+    for (_ in 0..(dst_len * max_taps)) { weights.push(0.0); }
+    for (d in 0..dst_len) {
+        let center = ((d as f64) + 0.5) * scale - 0.5;
+        var s_lo = math.ceil[f64](center - rad) as i64;
+        var s_hi = math.floor[f64](center + rad) as i64;
+        if (s_lo < 0) { s_lo = 0; }
+        if (s_hi >= (src_len as i64)) { s_hi = (src_len as i64) - 1; }
+        let n = if (s_hi >= s_lo)((s_hi - s_lo + 1) as i64) else 0;
+        lo.push(s_lo as u32);
+        cnt.push(n as u32);
+        var wsum: f64 = 0.0;
+        for (k in 0..n) {
+            wsum += lanczos3((((s_lo + (k as i64)) as f64) - center) / filt);
+        }
+        let inv_w = if (wsum != 0.0)(1.0 / wsum) else 1.0;
+        let base = d * max_taps;
+        for (k in 0..n) {
+            weights[base + k] = (lanczos3((((s_lo + (k as i64)) as f64) - center) / filt) * inv_w) as f32;
+        }
+    }
+    return LanczosTable{ lo = move lo, cnt = move cnt, weights = move weights, max_taps = max_taps };
+}
+
+fn vis_record_linear(
+    b: mut gpu.Batch,
+    blob: gpu.StaticBuffer,
+    w_ref: cm.GpuSliceRef,
+    bias_ref: cm.GpuSliceRef,
+    is_q8: bool,
+    x_q8: cm.GpuView,
+    out_v: cm.GpuView,
+    rows: i64,
+    cols: i64,
+    n_tok: i64
+) void ! cm.InklingError {
+    let w_t = try mg_gslice(blob, w_ref);
+    let b_t = try mg_gslice(blob, bias_ref);
+    let n_tiles = cols >> 7;
+    let x_f32 = mg_q8_f32_len(cols, n_tok);
+    let gx = (n_tok + 127) / 128;
+    let gy = (rows + 63) / 64;
+    let kname = if (is_q8) "mg_vis_q8_0_imma" else "mg_vis_q4_1_imma";
+    cm.record_wg(mut b, kname, [4]gpu.Transfer{
+        move w_t, move b_t, x_q8.buf(x_f32), out_v.buf(n_tok * rows)
+    } [..], [3]i64{ n_tiles, rows, n_tok } [..], [0]f32{} [..],
+    cm.dims(gx, gy, 1), cm.dims(256, 1, 1));
+}
+
+/// Encodes an RGB u8 image `[height, width, 3]` into projected Muse Glimmer 1.5 embeddings `[n_tokens, 6656]`.
+pub fn MgVisionModel.encode_rgb(
+    self,
+    stage: MgGpuStage,
+    rgb: []u8,
+    width: i64,
+    height: i64
+) MgEncodedImage ! cm.InklingError {
+    let c = self.cfg;
+    let patch_hw = c.patch_size * c.spatial_merge;
+    let (dst_w, dst_h) = vis_grid_size(width, height, patch_hw, c.max_tokens);
+    let grid_w = dst_w / c.patch_size;
+    let grid_h = dst_h / c.patch_size;
+    let n_tok = grid_w * grid_h;
+    let out_w = grid_w / c.spatial_merge;
+    let out_h = grid_h / c.spatial_merge;
+    let n_out = out_w * out_h;
+
+    // Build sparse window permutation, inverse permutation, 1-indexed 2D RoPE positions, and per-token window bounds.
+    let win = c.pos_grid;
+    let nwin_h = (grid_h + win - 1) / win;
+    let nwin_w = (grid_w + win - 1) / win;
+    var sp_perm = List[u32].with_capacity(n_tok);
+    var win_bounds = List[u32].with_capacity(n_tok * 2);
+    for (wy in 0..nwin_h) {
+        for (wx in 0..nwin_w) {
+            let w_start = sp_perm.len() as u32;
+            for (hh in 0..win) {
+                for (ww in 0..win) {
+                    let gy = wy * win + hh;
+                    let gx = wx * win + ww;
+                    if (gy < grid_h && gx < grid_w) {
+                        sp_perm.push((gy * grid_w + gx) as u32);
+                    }
+                }
+            }
+            let w_end = sp_perm.len() as u32;
+            var k = w_start;
+            while (k < w_end) {
+                win_bounds.push(w_start);
+                win_bounds.push(w_end);
+                k += 1;
+            }
+        }
+    }
+    var rpos_w = List[u32].with_capacity(n_tok);
+    var rpos_h = List[u32].with_capacity(n_tok);
+    var inv_perm = List[u32].with_capacity(n_tok);
+    for (_ in 0..n_tok) { inv_perm.push(0); }
+    for (i in 0..n_tok) {
+        let orig = sp_perm[i] as i64;
+        rpos_w.push(((orig % grid_w) + 1) as u32);
+        rpos_h.push(((orig / grid_w) + 1) as u32);
+        inv_perm[orig] = i as u32;
+    }
+
+    // Combined pixel-shuffle gather in sparse-permuted order: sp_of_ds[o*4 + s] = inv_perm[ds_perm[o*4 + s]].
+    var sp_of_ds = List[u32].with_capacity(n_tok);
+    let f_ds = c.spatial_merge;
+    for (oy in 0..out_h) {
+        for (ox in 0..out_w) {
+            for (ry in 0..f_ds) {
+                for (rx in 0..f_ds) {
+                    let orig = (oy * f_ds + ry) * grid_w + (ox * f_ds + rx);
+                    sp_of_ds.push(inv_perm[orig]);
+                }
+            }
+        }
+    }
+
+    var out_embeds = List[f32].with_capacity(n_out * c.projection_dim);
+    for (_ in 0..(n_out * c.projection_dim)) { out_embeds.push(0.0); }
+
+    let d = c.d_emb;
+    let d_ff = c.d_ff;
+    let x_q8_f32 = mg_q8_f32_len(d, n_tok);
+    let ff_q8_f32 = mg_q8_f32_len(d_ff, n_tok);
+
+    var b = gpu.Batch.new();
+
+    // 0. GPU Image Resize (Separable Lanczos-3) + CHW Normalization
+    let plane = dst_h * dst_w;
+    let inv_s0 = 1.0 / (255.0 * c.std_v[0]);
+    let inv_s1 = 1.0 / (255.0 * c.std_v[1]);
+    let inv_s2 = 1.0 / (255.0 * c.std_v[2]);
+    let off0 = -c.mean[0] / c.std_v[0];
+    let off1 = -c.mean[1] / c.std_v[1];
+    let off2 = -c.mean[2] / c.std_v[2];
+    var tx_lo = List[u32].new();
+    var tx_cnt = List[u32].new();
+    var tx_w = List[f32].new();
+    var ty_lo = List[u32].new();
+    var ty_cnt = List[u32].new();
+    var ty_w = List[f32].new();
+    if (width == dst_w && height == dst_h) {
+        cm.record_wg(mut b, "mg_vis_rgb_to_chw", [2]gpu.Transfer{
+            gpu.input[u8](rgb), VIS_W_PIX.buf(3 * plane)
+        } [..], [1]i64{ plane } [..], [6]f32{ inv_s0, inv_s1, inv_s2, off0, off1, off2 } [..],
+        cm.dims((plane + 255) / 256, 1, 1), cm.dims(256, 1, 1));
+    } else {
+        let tx = vis_build_lanczos_table(width, dst_w);
+        let ty = vis_build_lanczos_table(height, dst_h);
+        tx_lo = move tx.lo; tx_cnt = move tx.cnt; tx_w = move tx.weights;
+        ty_lo = move ty.lo; ty_cnt = move ty.cnt; ty_w = move ty.weights;
+        cm.record_wg(mut b, "mg_vis_resize_h", [5]gpu.Transfer{
+            gpu.input[u8](rgb), gpu.input[u32](tx_lo[..]), gpu.input[u32](tx_cnt[..]),
+            gpu.input[f32](tx_w[..]), VIS_W_RTMP.buf(height * dst_w * 3)
+        } [..], [4]i64{ width, height, dst_w, tx.max_taps } [..], [0]f32{} [..],
+        cm.dims((height * dst_w + 255) / 256, 1, 1), cm.dims(256, 1, 1));
+        cm.record_wg(mut b, "mg_vis_resize_v_chw", [5]gpu.Transfer{
+            VIS_W_RTMP.buf(height * dst_w * 3), gpu.input[u32](ty_lo[..]), gpu.input[u32](ty_cnt[..]),
+            gpu.input[f32](ty_w[..]), VIS_W_PIX.buf(3 * plane)
+        } [..], [3]i64{ dst_w, dst_h, ty.max_taps } [..], [6]f32{ inv_s0, inv_s1, inv_s2, off0, off1, off2 } [..],
+        cm.dims((plane + 255) / 256, 1, 1), cm.dims(256, 1, 1));
+    }
+
+    // 1. Patch Conv2D (FP16 HMMA) + GPU Bilinear PosEmbd + Sparse Window Permute
+    let pw_t = try mg_gslice(self.blob, self.patch_w);
+    let pe_t = try mg_gslice(self.blob, self.pos_embd_w);
+    cm.record_wg(mut b, "mg_vis_patch_embed", [5]gpu.Transfer{
+        VIS_W_PIX.buf(3 * plane), move pw_t, move pe_t,
+        gpu.input[u32](sp_perm[..]), VIS_W_X.buf(n_tok * d)
+    } [..], [7]i64{ n_tok, grid_w, grid_h, dst_w, dst_h, d, c.pos_grid } [..], [0]f32{} [..],
+    cm.dims((n_tok + 63) / 64, (d + 63) / 64, 1), cm.dims(256, 1, 1));
+
+    // 2. pre_ln (in-place LayerNorm on residual stream)
+    let plw = try mg_gslice(self.blob, self.pre_ln_w);
+    let plb = try mg_gslice(self.blob, self.pre_ln_b);
+    cm.record_wg(mut b, "mg_vis_pre_ln", [3]gpu.Transfer{
+        VIS_W_X.buf(n_tok * d), move plw, move plb
+    } [..], [1]i64{ d } [..], [1]f32{ c.ln_eps } [..],
+    cm.dims(n_tok, 1, 1), cm.dims(256, 1, 1));
+
+    // 3. 50 ViT Layers
+    for (li in 0..c.n_layer) {
+        let gl = self.layers[li];
+        let is_global: i64 = if (li == c.n_layer - 1 || ((li + 1) % c.sparse_factor) == 0) 1 else 0;
+
+        // 3a. ln1 -> FlatQ8Tile128 (layer 0 uses mg_vis_ln_q8; layers 1..49 fuse previous ffn_down residual add!)
+        let ln1_w = try mg_gslice(self.blob, gl.ln1_w);
+        let ln1_b = try mg_gslice(self.blob, gl.ln1_b);
+        if (li == 0) {
+            cm.record_wg(mut b, "mg_vis_ln_q8", [4]gpu.Transfer{
+                VIS_W_X.buf(n_tok * d), move ln1_w, move ln1_b, VIS_W_Q8.buf(x_q8_f32)
+            } [..], [2]i64{ d, n_tok } [..], [1]f32{ c.ln_eps } [..],
+            cm.dims(n_tok, 1, 1), cm.dims(256, 1, 1));
+        } else {
+            cm.record_wg(mut b, "mg_vis_add_ln_q8", [5]gpu.Transfer{
+                VIS_W_X.buf(n_tok * d), VIS_W_PROJ.buf(n_tok * d), move ln1_w, move ln1_b, VIS_W_Q8.buf(x_q8_f32)
+            } [..], [2]i64{ d, n_tok } [..], [1]f32{ c.ln_eps } [..],
+            cm.dims(n_tok, 1, 1), cm.dims(256, 1, 1));
+        }
+
+        // 3b. Q, K, V projections
+        try vis_record_linear(mut b, self.blob, gl.wq_w, gl.wq_b, gl.wq_is_q8, VIS_W_Q8, VIS_W_Q, d, d, n_tok);
+        try vis_record_linear(mut b, self.blob, gl.wk_w, gl.wk_b, gl.wk_is_q8, VIS_W_Q8, VIS_W_K, d, d, n_tok);
+        try vis_record_linear(mut b, self.blob, gl.wv_w, gl.wv_b, gl.wv_is_q8, VIS_W_Q8, VIS_W_V, d, d, n_tok);
+
+        // 3c. 2D RoPE on Q and K
+        cm.record_wg(mut b, "mg_vis_rope_2d", [4]gpu.Transfer{
+            VIS_W_Q.buf(n_tok * d), VIS_W_K.buf(n_tok * d),
+            gpu.input[u32](rpos_w[..]), gpu.input[u32](rpos_h[..])
+        } [..], [2]i64{ c.n_heads, c.head_dim } [..], [1]f32{ c.rope_theta } [..],
+        cm.dims(n_tok, 1, 1), cm.dims(256, 1, 1));
+
+        // 3d. Bidirectional FlashAttention (sparse window or global)
+        cm.record_wg(mut b, "mg_vis_attn_mma", [5]gpu.Transfer{
+            VIS_W_Q.buf(n_tok * d), VIS_W_K.buf(n_tok * d), VIS_W_V.buf(n_tok * d),
+            gpu.input[u32](win_bounds[..]), VIS_W_ATTN.buf(n_tok * d)
+        } [..], [3]i64{ n_tok, c.n_heads, is_global } [..], [0]f32{} [..],
+        cm.dims((n_tok + 63) / 64, c.n_heads, 1), cm.dims(128, 1, 1));
+
+        // 3e. Quantize attn output -> FlatQ8Tile128, then O projection
+        let attn_nblk = d >> 5;
+        cm.record_wg(mut b, "mg_quantize_q8_flat128", [2]gpu.Transfer{
+            VIS_W_ATTN.buf(n_tok * d), VIS_W_Q8.buf(x_q8_f32)
+        } [..], [2]i64{ attn_nblk, n_tok } [..], [0]f32{} [..],
+        cm.dims((n_tok * attn_nblk + 3) / 4, 1, 1), cm.dims(128, 1, 1));
+        try vis_record_linear(mut b, self.blob, gl.wo_w, gl.wo_b, gl.wo_is_q8, VIS_W_Q8, VIS_W_PROJ, d, d, n_tok);
+
+        // 3f. Fused residual add `x += O` + ln2 -> FlatQ8Tile128
+        let ln2_w = try mg_gslice(self.blob, gl.ln2_w);
+        let ln2_b = try mg_gslice(self.blob, gl.ln2_b);
+        cm.record_wg(mut b, "mg_vis_add_ln_q8", [5]gpu.Transfer{
+            VIS_W_X.buf(n_tok * d), VIS_W_PROJ.buf(n_tok * d), move ln2_w, move ln2_b, VIS_W_Q8.buf(x_q8_f32)
+        } [..], [2]i64{ d, n_tok } [..], [1]f32{ c.ln_eps } [..],
+        cm.dims(n_tok, 1, 1), cm.dims(256, 1, 1));
+
+        // 3g. FFN: up -> erf-GELU+Q8 -> down
+        try vis_record_linear(mut b, self.blob, gl.ff_up_w, gl.ff_up_b, gl.ff_up_is_q8, VIS_W_Q8, VIS_W_FF, d_ff, d, n_tok);
+        cm.record_wg(mut b, "mg_vis_gelu_q8", [2]gpu.Transfer{
+            VIS_W_FF.buf(n_tok * d_ff), VIS_W_Q8.buf(ff_q8_f32)
+        } [..], [2]i64{ d_ff, n_tok } [..], [0]f32{} [..],
+        cm.dims(n_tok, 1, 1), cm.dims(256, 1, 1));
+        try vis_record_linear(mut b, self.blob, gl.ff_dn_w, gl.ff_dn_b, gl.ff_dn_is_q8, VIS_W_Q8, VIS_W_PROJ, d, d_ff, n_tok);
+    }
+
+    // 4. Final residual add + post_ln + inv_perm + pixel-shuffle downsample ([n_tok, 1536] -> [n_out, 6144])
+    cm.record(mut b, "mg_vis_add_inplace", [2]gpu.Transfer{
+        VIS_W_X.buf(n_tok * d), VIS_W_PROJ.buf(n_tok * d)
+    } [..], [1]i64{ n_tok * d } [..], [0]f32{} [..], cm.dims(n_tok * d, 1, 1));
+
+    let polw = try mg_gslice(self.blob, self.post_ln_w);
+    let polb = try mg_gslice(self.blob, self.post_ln_b);
+    let d_shuf = d * 4;
+    cm.record_wg(mut b, "mg_vis_post_shuffle", [5]gpu.Transfer{
+        VIS_W_X.buf(n_tok * d), move polw, move polb,
+        gpu.input[u32](sp_of_ds[..]), VIS_W_SHUF.buf(n_out * d_shuf)
+    } [..], [1]i64{ d } [..], [1]f32{ c.ln_eps } [..],
+    cm.dims(n_out, 1, 1), cm.dims(256, 1, 1));
+
+    // 5. 3-Layer BF16 MLP Projector: 6144 -> 4096 (GELU) -> 4096 (GELU) -> 6656
+    let mm0_t = try mg_gslice(self.blob, self.mm0_w);
+    cm.record_wg(mut b, "mg_vis_bf16_gemm_hmma", [3]gpu.Transfer{
+        move mm0_t, VIS_W_SHUF.buf(n_out * d_shuf), VIS_W_H1.buf(n_out * self.mm0_out)
+    } [..], [4]i64{ self.mm0_out, d_shuf, n_out, 1 } [..], [0]f32{} [..],
+    cm.dims((n_out + 63) / 64, (self.mm0_out + 63) / 64, 1), cm.dims(256, 1, 1));
+
+    let mm1_t = try mg_gslice(self.blob, self.mm1_w);
+    cm.record_wg(mut b, "mg_vis_bf16_gemm_hmma", [3]gpu.Transfer{
+        move mm1_t, VIS_W_H1.buf(n_out * self.mm0_out), VIS_W_H2.buf(n_out * self.mm1_out)
+    } [..], [4]i64{ self.mm1_out, self.mm0_out, n_out, 1 } [..], [0]f32{} [..],
+    cm.dims((n_out + 63) / 64, (self.mm1_out + 63) / 64, 1), cm.dims(256, 1, 1));
+
+    let mm2_t = try mg_gslice(self.blob, self.mm2_w);
+    cm.record_wg(mut b, "mg_vis_bf16_gemm_hmma", [3]gpu.Transfer{
+        move mm2_t, VIS_W_H2.buf(n_out * self.mm1_out), gpu.output[f32](mut out_embeds[..])
+    } [..], [4]i64{ c.projection_dim, self.mm1_out, n_out, 0 } [..], [0]f32{} [..],
+    cm.dims((n_out + 63) / 64, (c.projection_dim + 63) / 64, 1), cm.dims(256, 1, 1));
+
+    unsafe { b.run(stage.session) catch (e) { fail .Ptx(e); }; }
+    return MgEncodedImage{
+        embeds = move out_embeds,
+        n_tokens = n_out,
+        grid_w = out_w,
+        grid_h = out_h,
+    };
+}

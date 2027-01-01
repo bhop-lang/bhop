@@ -17,7 +17,7 @@ def generate(n):
         'import "std/runtime";',
         "fn pump() i64 ! runtime.Cancelled {",
         "    var total: i64 = 0;",
-        "    var keep: usize = 0;",
+        "    var keep: i64 = 0;",
     ]
     for i in range(n):
         out.append(f"    var l{i} = List[i64].new();")

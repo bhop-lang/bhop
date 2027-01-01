@@ -3172,18 +3172,18 @@ static void emit_assign(Cgen *g, const KirStmt *st)
         const KirOperand *lo = op_at(g, rv->first_op, 0), *hi = op_at(g, rv->first_op, 1);
         TypeId bt = repr(g, rv->place.type);
         bool arr = type_kind(c, bt) == TY_ARRAY;
-        emit(g, "    if (");
+        emit(g, "    if ((uint64_t)(");
         emit_operand(g, lo);
-        emit(g, " > ");
+        emit(g, ") > (uint64_t)(");
         emit_operand(g, hi);
-        emit(g, " || ");
+        emit(g, ") || (uint64_t)(");
         emit_operand(g, hi);
         if (arr) {
-            emit(g, " > UINT64_C(%" PRIu64 ")", type_get(c, bt)->n);
+            emit(g, ") > UINT64_C(%" PRIu64 ")", type_get(c, bt)->n);
         } else {
-            emit(g, " > ");
+            emit(g, ") > (uint64_t)(");
             emit_place(g, &rv->place);
-            emit(g, ".len");
+            emit(g, ".len)");
         }
         emit_check(g, st->span, "index-out-of-bounds", "slice bounds out of range");
         emit(g, "    ");
@@ -3262,11 +3262,15 @@ static void emit_assign(Cgen *g, const KirStmt *st)
             emit(g, " };\n");
             return;
         case KB_RAW_SLICE: {
-            /* The pointer, unless it is null with a length (13.1). */
+            /* The pointer, unless it is null with a length, or length is negative (13.1). */
             const KirOperand *p = op_at(g, rv->first_op, 1), *n = op_at(g, rv->first_op, 2);
             emit(g, "(");
             emit_ctype(g, pt);
-            emit(g, "){ (");
+            emit(g, "){ (int64_t)(");
+            emit_operand(g, n);
+            emit(g, ") < 0 ? (bhop_panic(\"invalid-argument\", \"negative slice length\", ");
+            emit_loc(g, st->span);
+            emit(g, "), (void *)0) : ((");
             emit_operand(g, p);
             emit(g, ") || !(");
             emit_operand(g, n);
@@ -3274,9 +3278,9 @@ static void emit_assign(Cgen *g, const KirStmt *st)
             emit_operand(g, p);
             emit(g, ") : (bhop_panic(\"invalid-argument\", \"a null pointer with a nonzero length\", ");
             emit_loc(g, st->span);
-            emit(g, "), (void *)0), ");
+            emit(g, "), (void *)0)), (uint64_t)(");
             emit_operand(g, n);
-            emit(g, " };\n");
+            emit(g, ") };\n");
             return;
         }
         case KB_ADDR:
@@ -3328,6 +3332,14 @@ static void emit_assign(Cgen *g, const KirStmt *st)
             emit(g, ").ptr, (");
             emit_operand(g, o0);
             emit(g, ").len);\n");
+            return;
+        case KB_STR_CONCAT:
+            emit(g, "bhop_str_concat((const bhop_str[]){ ");
+            for (uint32_t i = 0; i < rv->nops; i++) {
+                if (i) emit(g, ", ");
+                emit_operand(g, op_at(g, rv->first_op, i));
+            }
+            emit(g, " }, %uULL);\n", rv->nops);
             return;
         case KB_FMT_STR: {
             const KirOperand *o1 = op_at(g, rv->first_op, 1);
@@ -4156,11 +4168,11 @@ static void emit_stmt_inner(Cgen *g, const KirStmt *st)
         }
         break;
     case KS_CHECK_BOUNDS:
-        emit(g, "    if (!(");
+        emit(g, "    if (!((uint64_t)(");
         emit_operand(g, op_at(g, st->first_op, 0));
-        emit(g, " < ");
+        emit(g, ") < (uint64_t)(");
         emit_operand(g, op_at(g, st->first_op, 1));
-        emit(g, ")");
+        emit(g, "))");
         emit_check(g, st->span, "index-out-of-bounds", "index out of bounds");
         break;
     case KS_CHECK_SOME:
@@ -8115,9 +8127,10 @@ static void emit_body(Cgen *g, const KirBody *b, const char *name, bool owned)
         const KirOperand *o = &b->operands.items[i];
         if (!hoisted_const(g, o))
             continue;
-        emit(g, "    static const ");
+        /* Qualify the constant itself, not the pointee of a pointer. */
+        emit(g, "    static ");
         emit_ctype(g, o->type);
-        emit(g, " bhop_c%u = ", i);
+        emit(g, " const bhop_c%u = ", i);
         emit_const_in(g, o->type, &b->consts.items[o->konst], true);
         emit(g, ";\n");
     }

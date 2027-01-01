@@ -156,6 +156,96 @@ fn primes() -> i32 {
     composite[2..].iter().filter(|&&x| x == 0).count() as i32
 }
 
+const WHEEL_RES: [usize; 8] = [1, 7, 11, 13, 17, 19, 23, 29];
+const WHEEL_MASK: [u8; 30] = [
+    0, 1, 0, 0, 0, 0, 0, 2, 0, 0,
+    0, 4, 0, 8, 0, 0, 0, 16, 0, 32,
+    0, 0, 0, 64, 0, 0, 0, 0, 0, 128,
+];
+
+fn wheel_mark_dense(flags: &mut [u8], masks: &mut [u8; 4096], p: usize) {
+    let span = 64 * p;
+    masks[..p].fill(0);
+    for &r in &WHEEL_RES {
+        let prod = p * r;
+        masks[prod / 30] |= WHEEL_MASK[prod % 30];
+    }
+    let mut copied = p;
+    while copied < span {
+        masks.copy_within(0..copied, copied);
+        copied *= 2;
+    }
+    let end = flags.len();
+    let mut offset = 0;
+    while offset + span <= end {
+        let dst = &mut flags[offset..offset + span];
+        for (d, &m) in dst.iter_mut().zip(&masks[..span]) {
+            *d |= m;
+        }
+        offset += span;
+    }
+    let rem = end - offset;
+    for (d, &m) in flags[offset..end].iter_mut().zip(&masks[..rem]) {
+        *d |= m;
+    }
+    flags[p / 30] ^= WHEEL_MASK[p % 30];
+}
+
+fn primes_wheel() -> i32 {
+    const LIMIT: usize = 1_000_000;
+    let nbytes = LIMIT / 30 + 1;
+    let mut bits = vec![0u8; nbytes];
+    let mut masks = [0u8; 4096];
+    bits[0] = 1;
+    'outer: for b in 0..nbytes {
+        let base_n = 30 * b;
+        if (base_n + 1) * (base_n + 1) > LIMIT {
+            break;
+        }
+        for k in 0..8 {
+            if (bits[b] & (1u8 << k)) != 0 {
+                continue;
+            }
+            let r_p = WHEEL_RES[k];
+            let p = base_n + r_p;
+            if p * p > LIMIT {
+                break 'outer;
+            }
+            if p < 64 {
+                wheel_mark_dense(&mut bits, &mut masks, p);
+            } else {
+                for &r_q in &WHEEL_RES {
+                    let q = if r_q >= r_p { base_n + r_q } else { base_n + 30 + r_q };
+                    let prod = p * q;
+                    if prod > LIMIT {
+                        continue;
+                    }
+                    let mask = WHEEL_MASK[prod % 30];
+                    let mut idx = prod / 30;
+                    while idx < nbytes {
+                        bits[idx] |= mask;
+                        idx += p;
+                    }
+                }
+            }
+        }
+    }
+    let mut count = 3i32;
+    let full = nbytes - 1;
+    for &bv in &bits[..full] {
+        count += 8 - bv.count_ones() as i32;
+    }
+    let bv = bits[full];
+    let base_n = 30 * full;
+    for k in 0..8 {
+        let n = base_n + WHEEL_RES[k];
+        if n <= LIMIT && (bv & (1u8 << k)) == 0 {
+            count += 1;
+        }
+    }
+    count
+}
+
 fn queens(cols: u32, left: u32, right: u32) -> i32 {
     const FULL: u32 = 4095;
     if cols == FULL {
@@ -320,6 +410,7 @@ fn main() {
         "matrix-chain" => matrix_chain(),
         "held-karp" => held_karp(),
         "primes" => primes(),
+        "primes-wheel" => primes_wheel(),
         "n-queens" => queens(0, 0, 0),
         "md5" => md5_hash(),
         _ => panic!("unknown workload"),

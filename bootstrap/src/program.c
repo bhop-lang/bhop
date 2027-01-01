@@ -688,7 +688,7 @@ static void check_import_cycles(Compiler *c)
 /* The predeclared types that are ordinary declarations (8.5). */
 static const char prelude_text[] =
     "pub enum Ordering { Less; Equal; Greater; }\n"
-    "pub struct Utf8Error: Eq, Format { pub valid_up_to: usize; }\n"
+    "pub struct Utf8Error: Eq, Format { pub valid_up_to: i64; }\n"
     "pub pure fn Utf8Error.eq(self, o: Utf8Error) bool { return self.valid_up_to == o.valid_up_to; }\n"
     "pub fn Utf8Error.format(self, f: mut Formatter) {\n"
     "    f.write(\"Utf8Error{ valid_up_to = \");\n"
@@ -698,7 +698,7 @@ static const char prelude_text[] =
     "pub struct AllocError: Eq, Format {}\n"
     "pub pure fn AllocError.eq(self, o: AllocError) bool { return true; }\n"
     "pub fn AllocError.format(self, f: mut Formatter) { f.write(\"AllocError{}\"); }\n"
-    "pub enum ParseError: Eq, Format { Empty; Invalid { at: usize; } Overflow; }\n"
+    "pub enum ParseError: Eq, Format { Empty; Invalid { at: i64; } Overflow; }\n"
     "pub pure fn ParseError.eq(self, o: ParseError) bool {\n"
     "    match (self) {\n"
     "        Empty => return o is .Empty,\n"
@@ -893,6 +893,7 @@ static const struct { const char *name; uint32_t targets; } attr_table[] = {
     { "optimize", ATB(AT_FN) },
     { "expect_codegen", ATB(AT_FN) },
     { "deprecated", AT_ANY },
+    { "suggest_for", AT_ANY },
     { "extensible", ATB(AT_ENUM) },
     { "key", ATB(AT_FIELD) | ATB(AT_PAYLOAD_FIELD) | ATB(AT_VARIANT) },
     { "alias", ATB(AT_FIELD) | ATB(AT_PAYLOAD_FIELD) | ATB(AT_VARIANT) },
@@ -902,6 +903,8 @@ static const struct { const char *name; uint32_t targets; } attr_table[] = {
     { "bytes", ATB(AT_FIELD) | ATB(AT_PAYLOAD_FIELD) },
     { "proof", ATB(AT_FN) },
     { "track_caller", ATB(AT_FN) },
+    { "workgroup", ATB(AT_FN) },
+    { "subgroup", ATB(AT_FN) },
     { "workgroup_size", ATB(AT_FN) },
     { "target_feature", ATB(AT_FN) },
     { "device", ATB(AT_FN) },
@@ -1034,6 +1037,19 @@ static uint16_t check_attributes_ex(Compiler *c, const Ast *ast, NodeId item, At
                 diag_at(c, ast, an, "invalid-attribute-argument",
                         "`@deprecated` takes no argument or one string literal");
             flags |= DA_DEPRECATED;
+        } else if (strcmp(name, "suggest_for") == 0) {
+            if (nargs == 0) {
+                diag_at(c, ast, an, "invalid-attribute-argument",
+                        "`@suggest_for` requires at least one non-empty string literal");
+            } else {
+                for (uint32_t j = 0; j < nargs; j++) {
+                    const Node *arg = ast_node(ast, args[j]);
+                    if (arg->kind != N_STRING_LIT || arg->op != SK_PLAIN) {
+                        diag_at(c, ast, args[j], "invalid-attribute-argument",
+                                "`@suggest_for` arguments must be non-empty string literals");
+                    }
+                }
+            }
         } else if (strcmp(name, "align") == 0) {
             if (nargs != 1 || ast_node(ast, args[0])->kind == N_MUT_ARG) {
                 diag_at(c, ast, an, "invalid-attribute-argument", "`@align` takes one argument");
@@ -1105,6 +1121,13 @@ static uint16_t check_attributes_ex(Compiler *c, const Ast *ast, NodeId item, At
         } else if (strcmp(name, "track_caller") == 0) {
             /* A panic in the body is reported at the call (4.7). */
             flags |= DA_TRACK_CALLER;
+        } else if (!strcmp(name, "workgroup") || !strcmp(name, "subgroup")) {
+            if ((ast_node(ast, it->b)->flags & (NF_KERNEL | NF_EXTERN)) != (NF_KERNEL | NF_EXTERN))
+                diag_at(c, ast, an, "misplaced-attribute", "collective participation requires an extern kernel fn");
+            else if (nargs || (flags & (DA_KERNEL_WG | DA_KERNEL_SG)))
+                diag_at(c, ast, an, "invalid-attribute-argument", "use one argument-free participation attribute");
+            else
+                flags |= !strcmp(name, "workgroup") ? DA_KERNEL_WG : DA_KERNEL_SG;
         } else if (strcmp(name, "workgroup_size") == 0) {
             if ((ast_node(ast, it->b)->flags & NF_KERNEL) == 0) {
                 diag_at(c, ast, an, "misplaced-attribute",
@@ -1145,7 +1168,7 @@ static uint16_t check_attributes_ex(Compiler *c, const Ast *ast, NodeId item, At
         } else if (strcmp(name, "device") == 0) {
             const Node *fn = ast_node(ast, it->b);
             FnRecord fr = ast_fn_record(ast, it->b);
-            bool ok_k = (fn->flags & NF_KERNEL) != 0 && (fn->flags & NF_KERNEL_POLY) == 0
+            bool ok_k = (fn->flags & NF_KERNEL) != 0 && (fn->flags & (NF_KERNEL_POLY | NF_EXTERN)) == 0
                         && ast_list_len(ast, fr.generics) == 0 && ast_list_len(ast, fr.receiver_generics) == 0;
             if (!ok_k) {
                 diag_at(c, ast, an, "misplaced-attribute",
@@ -1156,9 +1179,9 @@ static uint16_t check_attributes_ex(Compiler *c, const Ast *ast, NodeId item, At
                 const Node *arg = ast_node(ast, args[j]);
                 const char *tn = arg->kind == N_NAME ? sym_text(&c->names, arg->a) : "";
                 if (strcmp(tn, "metal") != 0 && strcmp(tn, "ptx") != 0
-                    && strcmp(tn, "d3d12") != 0 && strcmp(tn, "ane") != 0) {
+                    && strcmp(tn, "d3d12") != 0 && strcmp(tn, "ane") != 0 && strcmp(tn, "vulkan") != 0) {
                     diag_at(c, ast, args[j], "invalid-attribute-argument",
-                            "unknown device target in `@device` (expected `metal`, `ptx`, `d3d12`, or `ane`)");
+                            "unknown device target in `@device` (expected `metal`, `ptx`, `d3d12`, `ane`, or `vulkan`)");
                 }
             }
         }
@@ -2359,6 +2382,19 @@ static bool const_tparam_named(Compiler *c, const ResolveEnv *env, const Ast *as
     return decl_get(c, env->generic)->tparams[*i].const_type != 0;
 }
 
+TypeId array_length_param(Compiler *c, const ResolveEnv *env, NodeId node)
+{
+    const Ast *ast = file_ast(c, env->file);
+    uint32_t ti;
+    if (!const_tparam_named(c, env, ast, node, &ti))
+        return TY_NONE;
+    if (decl_get(c, env->generic)->tparams[ti].const_type != TY_I64) {
+        diag_at(c, ast, node, "type-mismatch", "an array length must have type `i64` (3.3)");
+        return TY_ERROR;
+    }
+    return env->subst ? env->subst[ti] : type_param(c, env->generic, ti);
+}
+
 /* ---- Counts computed from constant parameters (8.2) ------------------------- */
 
 /* The count `expr` of an array, vector or matrix type in generic
@@ -2464,8 +2500,8 @@ static TypeId generic_vector(Compiler *c, const ResolveEnv *env, const Ast *ast,
     }
     if (computed)
         return type_vector_plen(c, elem, computed);
-    if (decl_get(c, env->generic)->tparams[ti].const_type != TY_USIZE) {
-        not_implemented(c, ast, count, "a vector lane count of a constant parameter that is not `usize`");
+    if (decl_get(c, env->generic)->tparams[ti].const_type != TY_I64) {
+        not_implemented(c, ast, count, "a vector lane count of a constant parameter that is not `i64`");
         return TY_ERROR;
     }
     TypeId len = env->subst ? env->subst[ti] : type_param(c, env->generic, ti);
@@ -2490,8 +2526,8 @@ static TypeId generic_matrix(Compiler *c, const ResolveEnv *env, const Ast *ast,
     for (uint32_t i = 0; i < 2; i++) {
         uint32_t ti;
         if (const_tparam_named(c, env, ast, dims[i], &ti)) {
-            if (decl_get(c, env->generic)->tparams[ti].const_type != TY_USIZE) {
-                not_implemented(c, ast, dims[i], "a matrix size of a constant parameter that is not `usize`");
+            if (decl_get(c, env->generic)->tparams[ti].const_type != TY_I64) {
+                not_implemented(c, ast, dims[i], "a matrix size of a constant parameter that is not `i64`");
                 return TY_ERROR;
             }
             size[i] = env->subst ? env->subst[ti] : type_param(c, env->generic, ti);
@@ -2507,7 +2543,7 @@ static TypeId generic_matrix(Compiler *c, const ResolveEnv *env, const Ast *ast,
             continue;
         if (!const_arg(c, env, dims[i], "invalid-builtin-type-argument", &n))
             return TY_ERROR;
-        size[i] = type_constarg(c, TY_USIZE, n);
+        size[i] = type_constarg(c, TY_I64, n);
     }
     if (size[0] == TY_ERROR || size[1] == TY_ERROR)
         return TY_ERROR;
@@ -3442,7 +3478,6 @@ static TypeId resolve_node(Compiler *c, const ResolveEnv *env, const Ast *ast, N
         if (!n->a)
             return e == TY_ERROR ? TY_ERROR : type_slice(c, e, (n->flags & NF_MUT) != 0);
         uint64_t len;
-        uint32_t ti;
         const Node *ln = ast_node(ast, n->a);
         if (ln->kind == N_NAME && sym_len(&c->names, ln->a) == 1 && sym_text(&c->names, ln->a)[0] == '_') {
             /* `_` is a length only in an array literal (3.3, 5.8). */
@@ -3450,11 +3485,9 @@ static TypeId resolve_node(Compiler *c, const ResolveEnv *env, const Ast *ast, N
                     "the length `_` is allowed only in an array literal; write the length");
             return TY_ERROR;
         }
-        if (const_tparam_named(c, env, ast, n->a, &ti)) {
-            if (e == TY_ERROR)
-                return TY_ERROR;
-            return type_array_plen(c, e, env->subst ? env->subst[ti] : type_param(c, env->generic, ti));
-        }
+        TypeId param = array_length_param(c, env, n->a);
+        if (param != TY_NONE)
+            return type_array_plen(c, e, param);
         if (mentions_tparam(c, env, ast, n->a, 0)) {
             TypeId count = param_count(c, env, n->a);
             if (!env->subst && type_kind(c, count) == TY_CONSTARG && e != TY_ERROR)    /* `[(N - N + 4)]u8` */
@@ -3818,7 +3851,8 @@ static TypeId resolve_refinement_decl(Compiler *c, DeclId d, TypeId t, NodeId pr
         return TY_ERROR;
     if (!is_distinct && type_kind(c, t) == TY_SLICE) {
         IntegerInterval bounds;
-        IntegerInterval dom = ii_domain(c, TY_USIZE);
+        IntegerInterval dom = ii_domain(c, TY_I64);
+        dom.lo = 0;
         if (!predicate_bounds(c, ast, pred, dom, 0, 1, &bounds) || bounds.lo > bounds.hi || bounds.lo < 0) {
             diag_at(c, ast, pred, "invalid-refinement", "invalid slice length refinement predicate");
             return TY_ERROR;
@@ -3869,7 +3903,9 @@ static TypeId resolve_refinement_decl(Compiler *c, DeclId d, TypeId t, NodeId pr
     }
     if (u == TY_STR) {
         IntegerInterval bounds;
-        if (!predicate_bounds(c, ast, pred, ii_domain(c, TY_USIZE), 0, 2, &bounds) || bounds.lo > bounds.hi) {
+        IntegerInterval str_dom = ii_domain(c, TY_I64);
+        str_dom.lo = 0;
+        if (!predicate_bounds(c, ast, pred, str_dom, 0, 2, &bounds) || bounds.lo > bounds.hi) {
             diag_at(c, ast, pred, "invalid-refinement", "invalid `str` refinement predicate");
             return TY_ERROR;
         }
@@ -3978,7 +4014,7 @@ static TypeId resolve_alias(Compiler *c, DeclId d)
             t = resolve_refinement_decl(c, d, t, pred, false);
         } else if (type_kind(c, t) == TY_SLICE) {
             DeclId td = alias_target_decl(c, dp->file, ast_node(ast, dp->node)->b);
-            if (td && decl_get(c, td)->kind == DK_ALIAS && decl_get(c, td)->refinement.base == TY_USIZE) {
+            if (td && decl_get(c, td)->kind == DK_ALIAS && decl_get(c, td)->refinement.base == TY_I64) {
                 dp = decl_get(c, d);
                 dp->refinement = decl_get(c, td)->refinement;
                 dp->is_refinement = true;
@@ -4013,28 +4049,56 @@ static void resolve_fields(Compiler *c, DeclId d, uint32_t first, uint32_t count
 }
 
 /* The signature of `@export` function d (13.5), whose parameters are the
- * last ones in Program.params: C-compatible types, passed by value. A
- * method, a generic function and a `mut` or `move` parameter have no C
- * signature that the spec fixes. */
+ * last ones in Program.params: C-compatible types, passed by value. Exporting a
+ * method or generic function is not yet implemented. */
 static void check_export_signature(Compiler *c, DeclId d, const Ast *ast, FnRecord r, TypeId ret)
 {
     const Decl *dp = decl_get(c, d);
-    if (dp->owner || dp->ntparams) {
-        not_implemented(c, ast, dp->node, dp->owner ? "exporting a method" : "exporting a generic function");
-        return;
-    }
     uint32_t np = ast_list_len(ast, r.params);
     const Param *ps = c->prog->params.items + c->prog->params.len - np;
+    bool invalid_mode = false;
     for (uint32_t i = 0; i < np; i++) {
         if (ps[i].mode != PM_BORROW) {
-            not_implemented(c, ast, ps[i].node, "a `mut` or `move` parameter of an exported function");
-            continue;
+            diag_at(c, ast, ps[i].node, "invalid-extern", "C parameters are passed by value");
+            invalid_mode = true;
         }
+    }
+    if (dp->owner || dp->ntparams) {
+        if (!invalid_mode)
+            not_implemented(c, ast, dp->node, dp->owner ? "exporting a method" : "exporting a generic function");
+        return;
+    }
+    for (uint32_t i = 0; i < np; i++) {
+        if (ps[i].mode != PM_BORROW) continue;
         const Node *pn = ast_node(ast, ps[i].node);
         require_c_compatible(c, dp->file, ast, pn->b, ps[i].type, false, false);
     }
     if (r.return_type)
         require_c_compatible(c, dp->file, ast, r.return_type, ret, true, false);
+}
+
+static bool kernel_extern_scalar(TypeId t)
+{
+    return t == TY_I8 || t == TY_U8 || t == TY_I16 || t == TY_U16 || t == TY_F16 || t == TY_BF16 ||
+           t == TY_U32 || t == TY_I32 || t == TY_F32 || t == TY_U64 || t == TY_I64 || t == TY_F64 || t == TY_USIZE;
+}
+
+static bool kernel_extern_value(Compiler *c, TypeId t, bool parameter)
+{
+    TypeKind k = type_kind(c, t);
+    if (k == TY_TILE) {
+        TypeId e = type_elem(c, t);
+        uint32_t m = type_tile_rows(c, t), n = type_tile_cols(c, t);
+        if (e == TY_I8 && m == 16 && n == 32) return true;
+        if (n != 8 && n != 16) return false;
+        if (e == TY_I8) return m == 16 || m == 32;
+        return m == 16 && (e == TY_F16 || e == TY_F32 || e == TY_I32);
+    }
+    if (parameter && k == TY_SLICE) {
+        t = type_elem(c, t);
+        k = type_kind(c, t);
+    }
+    return kernel_extern_scalar(t) || (k == TY_VECTOR && kernel_extern_scalar(type_elem(c, t)));
 }
 
 /* The signature of `extern fn` d (13.4), whose parameters are the last
@@ -4045,6 +4109,19 @@ static void check_extern_signature(Compiler *c, DeclId d, const Ast *ast, FnReco
     const Decl *dp = decl_get(c, d);
     uint32_t np = ast_list_len(ast, r.params);
     const Param *ps = c->prog->params.items + c->prog->params.len - np;
+
+    uint32_t flags = ast_node(ast, dp->node)->flags;
+    if (flags & NF_KERNEL) {
+        bool valid = !(flags & NF_VARIADIC) && (ret == TY_VOID || kernel_extern_value(c, ret, false));
+        bool tile_sig = type_kind(c, ret) == TY_TILE;
+        for (uint32_t i = 0; i < np; i++) {
+            valid &= ps[i].mode == PM_BORROW && kernel_extern_value(c, ps[i].type, true);
+            tile_sig |= type_kind(c, ps[i].type) == TY_TILE;
+        }
+        if (tile_sig && !(dp->attrs & DA_KERNEL_SG)) valid = false;
+        if (!valid) diag_at(c, ast, dp->node, "invalid-extern", "expected fixed numeric or vector values, borrowed slice arguments or void result; tiles require @subgroup and a supported matrix fragment shape");
+        return;
+    }
     for (uint32_t i = 0; i < np; i++) {
         if (ps[i].mode != PM_BORROW) {
             diag_at(c, ast, ps[i].node, "invalid-extern",
@@ -4243,7 +4320,8 @@ static void resolve_fn(Compiler *c, DeclId d)
         IntegerInterval *pbounds = np ? arena_alloc(&c->arena, np * sizeof *pbounds) : NULL;
         uint32_t *proot = np ? arena_alloc(&c->arena, np * sizeof *proot) : NULL;
         for (uint32_t i = 0; i < np; i++) {
-            pbounds[i] = ii_domain(c, TY_USIZE);
+            pbounds[i] = ii_domain(c, TY_I64);
+            pbounds[i].lo = 0;
             proot[i] = i;
             if (type_kind(c, params[i].type) == TY_SLICE && type_get(c, params[i].type)->n > 0)
                 pbounds[i].lo = (__int128)type_get(c, params[i].type)->n;
@@ -4267,7 +4345,9 @@ static void resolve_fn(Compiler *c, DeclId d)
                     continue;
                 }
                 IntegerInterval b;
-                if (predicate_bounds(c, ast, cid, ii_domain(c, TY_USIZE), 0, 1, &b)) {
+                IntegerInterval sdom = ii_domain(c, TY_I64);
+                sdom.lo = 0;
+                if (predicate_bounds(c, ast, cid, sdom, 0, 1, &b)) {
                     cur = ii_intersect(cur, b);
                     continue;
                 }
@@ -4812,7 +4892,7 @@ static void finish_record_rules(Compiler *c)
                 break;
             }
             if (r->len_kind == 1) {
-                if (r->rhs == UINT32_MAX || base_fty != TY_USIZE) { valid = false; break; }
+                if (r->rhs == UINT32_MAX || base_fty != TY_I64) { valid = false; break; }
                 TypeId st_ty = decl_field(c, owner_id, r->rhs)->type;
                 if (type_kind(c, st_ty) != TY_ARRAY || (type_get(c, st_ty)->flags & TYF_PLEN)) {
                     valid = false; break;
@@ -4820,7 +4900,7 @@ static void finish_record_rules(Compiler *c)
                 r->constant = (__int128)type_get(c, st_ty)->n;
                 r->rhs = UINT32_MAX;
             } else if (r->len_kind == 2) {
-                if (r->rhs == UINT32_MAX || base_fty != TY_USIZE) { valid = false; break; }
+                if (r->rhs == UINT32_MAX || base_fty != TY_I64) { valid = false; break; }
                 TypeId rty = decl_field(c, owner_id, r->rhs)->type;
                 if (type_underlying(c, rty) != TY_STR) { valid = false; break; }
                 r->constant = 0;

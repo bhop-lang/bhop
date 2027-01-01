@@ -106,8 +106,14 @@ to either API. Both APIs are available to ordinary BunnyHopper packages.
 
 ## Notes
 
-- A record's member names are matched through the perfect-hash table of
-  its `encoding.Record` (`RecordInfo.field_index`), on the unescaped name.
+- Ordinary records predict the next canonical field in schema order and
+  compare plain names directly with the input. On a miss, the decoder
+  looks up the unescaped name or alias with `RecordInfo.field_index` and
+  resumes prediction from the matched index. Both paths check duplicates.
+  Tagged records always use the general lookup so the tag can occur anywhere.
+- The decoder reuses frame slots across sibling containers, releasing each
+  object's schema and duplicate tracking when it closes. Only active frames
+  contribute to JSON pointers.
 - An enum with `@tag` whose tag member is not first is found by skipping
   the members before it; the members are then read again from the start,
   skipping the tag. Each enclosing such object scans its contents again.

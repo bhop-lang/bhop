@@ -194,7 +194,7 @@ Any other operand, a `str` included, is `not-iterable`, and so is a
 declared type without the method that the written form calls, or one whose
 method's last parameter is not a block type with as many parameters as the
 loop has names, with `mut` parameters where names are written `mut`. A
-`str` is iterated through `s.bytes()`, a view expression that gives its
+`str` is iterated through `s.as_bytes()`, a view expression that gives its
 bytes as a `[]u8` (3.6), or through `s.chars()`, which gives a value of
 the library type `Chars`, whose `each` method passes each `char` to the
 block (rule 3, [std 3](../docs/std.md)). A parameter of a
@@ -202,7 +202,7 @@ block that its block type declares `mut` but whose name is not written
 `mut` is read-only in the body.
 
 `for (i, x in e)` over a range or a built-in sequence also binds `i`, of
-type `usize`, to the number of iterations completed before this one: for
+type `i64`, to the number of iterations completed before this one: for
 `for (i, x in 3..6)` that is `(0, 3)`, `(1, 4)` and `(2, 5)`. Over a
 declared type, the two names are the two parameters of the block (rule 3).
 

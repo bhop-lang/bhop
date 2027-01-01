@@ -181,7 +181,7 @@ def main() -> int:
             'pub fn main() {\n'
             '    let args = os.args() catch panic("args");\n'
             '    let pos = args[2].len();\n'
-            '    let v = u8x16.load(args[1].bytes(), pos);\n'
+            '    let v = u8x16.load(args[1].as_bytes(), pos);\n'
             "    assert(all(v .== b'x'));\n"
             '}\n',
             encoding="utf-8",

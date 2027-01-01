@@ -19,10 +19,10 @@ def generate(n):
         "    return i;",
         "}",
         "",
-        "fn consume(xs: move List[i64]) usize { return xs.len(); }",
+        "fn consume(xs: move List[i64]) i64 { return xs.len(); }",
         "",
-        "fn chain(x: i64) usize ! StepError {",
-        "    var t: usize = 0;",
+        "fn chain(x: i64) i64 ! StepError {",
+        "    var t: i64 = 0;",
     ]
     for i in range(n):
         out.append(f"    var l{i} = List[i64].new();")

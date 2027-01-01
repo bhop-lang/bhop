@@ -70,6 +70,7 @@ typedef struct {
     int (*graph_launch)(GraphExec, Stream);
     int (*host_alloc)(void **, size_t);
     int (*host_free)(void *);
+    int (*func_set_attr)(Function, int, int);
     int has_graphs;
 } Driver;
 
@@ -118,6 +119,7 @@ static int open_driver(Driver *d, int ordinal, int *device)
     d->graph_launch = dlsym(d->lib, "cuGraphLaunch");
     d->host_alloc = dlsym(d->lib, "cuMemAllocHost_v2");
     d->host_free = dlsym(d->lib, "cuMemFreeHost");
+    d->func_set_attr = dlsym(d->lib, "cuFuncSetAttribute");
     d->has_graphs = d->stream_create && d->stream_destroy && d->stream_sync &&
                     d->graph_create && d->graph_destroy && d->graph_add_kernel &&
                     d->graph_instantiate && d->graph_exec_destroy &&
@@ -229,6 +231,7 @@ typedef struct Kernel {
     const BhopKernelEntry *entry;
     Function fn;
     uint32_t max_threads;
+    uint32_t dyn_smem;
     struct Kernel *next;
 } Kernel;
 
@@ -241,11 +244,13 @@ typedef struct {
     const BhopKernelEntry *entry;
     Function fn;
     uint32_t max_threads;
+    uint32_t dyn_smem;
 } KernelCacheSlot;
 
 typedef struct {
     Function fn;
     uint32_t gx, gy, gz, bx, by, bz;
+    uint32_t dyn_smem;
     size_t nbufs;
     size_t psize;
     size_t poff;
@@ -694,10 +699,30 @@ static int kernel(Session *s, const BhopKernelEntry *e, Function *fn)
         free(k);
         return rc;
     }
+    uint32_t dyn_smem = 0;
+    if (e->source && strncmp(e->source, "// BHOP_DYN_SMEM: ", 18) == 0) {
+        for (size_t i = 18; e->source[i] >= '0' && e->source[i] <= '9'; i++) {
+            dyn_smem = dyn_smem * 10u + (uint32_t)(e->source[i] - '0');
+        }
+    }
+    if (dyn_smem > 49152u && s->d.func_set_attr) {
+        /* CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_MEMORY_SIZE = 8 */
+        int arc = s->d.func_set_attr(k->fn, 8, (int)dyn_smem);
+        if (arc) { free(k); return arc; }
+    }
+    k->dyn_smem = dyn_smem;
     k->entry = e;
     k->next = s->kernels;
     s->kernels = k;
     *fn = k->fn;
+    return 0;
+}
+
+static uint32_t kernel_dyn_smem(const Session *s, const BhopKernelEntry *e)
+{
+    for (const Kernel *k = s->kernels; k; k = k->next) {
+        if (k->entry == e) return k->dyn_smem;
+    }
     return 0;
 }
 
@@ -762,11 +787,12 @@ typedef struct {
     const BhopKernelEntry *entry;
     Function fn;
     uint32_t max_threads;
+    uint32_t dyn_smem;
     size_t start;
 } Prepared;
 
 static const BhopKernelEntry *kcache_find_entry(const Session *s, const uint8_t *name, size_t len,
-                                                Function *fn_out, uint32_t *mt_out)
+                                                Function *fn_out, uint32_t *mt_out, uint32_t *ds_out)
 {
     uint64_t h = fnv1a_name(name, len);
     unsigned idx = (unsigned)(h & (KCACHE_SIZE - 1u));
@@ -776,13 +802,14 @@ static const BhopKernelEntry *kcache_find_entry(const Session *s, const uint8_t 
         if (c->hash == h && c->name_len == len && !memcmp(c->name, name, len)) {
             if (fn_out) *fn_out = c->fn;
             if (mt_out) *mt_out = c->max_threads;
+            if (ds_out) *ds_out = c->dyn_smem;
             return c->entry;
         }
     }
     return NULL;
 }
 
-static void kcache_put(Session *s, const BhopKernelEntry *e, Function fn, uint32_t max_threads)
+static void kcache_put(Session *s, const BhopKernelEntry *e, Function fn, uint32_t max_threads, uint32_t dyn_smem)
 {
     size_t len = strlen(e->name);
     uint64_t h = fnv1a_name((const uint8_t *)e->name, len);
@@ -796,6 +823,7 @@ static void kcache_put(Session *s, const BhopKernelEntry *e, Function fn, uint32
             c->entry = e;
             c->fn = fn;
             c->max_threads = max_threads;
+            c->dyn_smem = dyn_smem;
             return;
         }
     }
@@ -850,7 +878,7 @@ int32_t bhop_ptx_submit(Session *s, const Launch *launches, size_t count)
     pthread_mutex_lock(&s->lock);
     for (size_t j = 0; j < count; j++) {
         const Launch *l = &launches[j];
-        const BhopKernelEntry *e = kcache_find_entry(s, l->name, l->name_len, &work[j].fn, &work[j].max_threads);
+        const BhopKernelEntry *e = kcache_find_entry(s, l->name, l->name_len, &work[j].fn, &work[j].max_threads, &work[j].dyn_smem);
         if (!e) e = lookup_for_sm(l->name, l->name_len, s->d.sm);
         work[j].entry = e;
         if ((rc = validate_entry(l, e))) {
@@ -937,7 +965,8 @@ int32_t bhop_ptx_submit(Session *s, const Launch *launches, size_t count)
         if (!work[j].fn) {
             if ((rc = kernel(s, work[j].entry, &work[j].fn))) goto done;
             if ((rc = function_thread_limit(s, work[j].entry, work[j].fn, &work[j].max_threads))) goto done;
-            kcache_put(s, work[j].entry, work[j].fn, work[j].max_threads);
+            work[j].dyn_smem = kernel_dyn_smem(s, work[j].entry);
+            kcache_put(s, work[j].entry, work[j].fn, work[j].max_threads, work[j].dyn_smem);
         }
         if (l->shape[0]) {
             if (l->shape[0] > work[j].max_threads / l->shape[1] / l->shape[2]) { rc = -3; goto done; }
@@ -1060,7 +1089,7 @@ int32_t bhop_ptx_submit(Session *s, const Launch *launches, size_t count)
                     m->lx = l->x;
                     args[n++] = (void *)&l->x;
                     args[n++] = &s->slots[0].device;
-                    KernelNodeParams knp = { m->fn, m->gx, m->gy, m->gz, m->bx, m->by, m->bz, 0, args, NULL };
+                    KernelNodeParams knp = { m->fn, m->gx, m->gy, m->gz, m->bx, m->by, m->bz, m->dyn_smem, args, NULL };
                     if (s->d.graph_exec_set_params(hit->exec, hit->nodes[j], &knp)) {
                         upd_ok = 0;
                         break;
@@ -1134,9 +1163,9 @@ int32_t bhop_ptx_submit(Session *s, const Launch *launches, size_t count)
                 }
                 args[n++] = (void *)&l->x;
                 args[n++] = &s->slots[0].device;
-                meta[j] = (GraphNodeMeta){ work[j].fn, gx, l->y, l->z, bx, by, bz, l->count, l->size, poff, l->x };
+                meta[j] = (GraphNodeMeta){ work[j].fn, gx, l->y, l->z, bx, by, bz, work[j].dyn_smem, l->count, l->size, poff, l->x };
                 poff += l->size;
-                KernelNodeParams knp = { work[j].fn, gx, l->y, l->z, bx, by, bz, 0, args, NULL };
+                KernelNodeParams knp = { work[j].fn, gx, l->y, l->z, bx, by, bz, work[j].dyn_smem, args, NULL };
                 grc = s->d.graph_add_kernel(&nodes[j], g, j ? &nodes[j - 1] : NULL, j ? 1 : 0, &knp);
             }
             GraphExec gexec = NULL;
@@ -1185,7 +1214,7 @@ int32_t bhop_ptx_submit(Session *s, const Launch *launches, size_t count)
             const unsigned *shape = l->shape;
             unsigned gx = shape[0] ? l->x : 1 + (l->x - 1) / 128;
             if ((rc = s->d.launch(work[j].fn, gx, l->y, l->z, shape[0] ? shape[0] : 128,
-                                  shape[0] ? shape[1] : 1, shape[0] ? shape[2] : 1, 0, s->stream, args, NULL)))
+                                  shape[0] ? shape[1] : 1, shape[0] ? shape[2] : 1, work[j].dyn_smem, s->stream, args, NULL)))
                 goto done;
             pending = 1;
         }

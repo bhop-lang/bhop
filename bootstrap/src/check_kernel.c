@@ -86,7 +86,7 @@ static bool kernel_type(Compiler *c, TypeId t)
 bool decl_is_kernel(Compiler *c, DeclId d)
 {
     const Decl *dp = decl_get(c, d);
-    if (dp->kind != DK_FN || (dp->attrs & DA_EXTERN))
+    if (dp->kind != DK_FN)
         return false;
     const Ast *ast = file_ast(c, dp->file);
     return ast && (ast_node(ast, dp->node)->flags & NF_KERNEL) != 0;
@@ -700,7 +700,7 @@ static void kw_call(KW *w, NodeId e)
     for (uint32_t i = 0; i < na; i++) {
         NodeId a = args[i];
         const Node *an = nd(w, a);
-        if (fmt_arg && i == 0 && an->kind == N_STRING_LIT)
+        if (fmt_arg && i == 0 && (an->kind == N_STRING_LIT || (ty_of(w, a) == TY_STR && (w->t->flags[a] & NFL_CONST))))
             continue;
         TypeId pt = (ft && i + off < np) ? type_fn_param(c, ft, i + off) : 0;
         if (kern && pt && type_kind(c, pt) == TY_FN) {

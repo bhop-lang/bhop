@@ -404,6 +404,7 @@ typedef enum KirBufOp {
     KB_SLICE,                   /* ops: buf, len -> []T or []mut T */
     KB_STR_BYTES,               /* ops: str -> []u8 */
     KB_STR_FROM_BYTES,          /* ops: []u8 -> str (a copy) */
+    KB_STR_CONCAT,              /* ops: str... -> str (concatenation) */
     KB_STR_TAKE_BYTES,          /* ops: &mut buf, &mut len, &mut cap -> str (adopt) */
     KB_STR_PART,                /* ops: str, []u8 slice of its bytes -> that part
                                    as a `str` sharing the buffer (retained);

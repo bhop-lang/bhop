@@ -1069,22 +1069,23 @@ bool type_has_scoped_param(const Compiler *c, TypeId t)
     return has_scoped_param_rec(c, t, 0);
 }
 
-static bool scoped_rec(const Compiler *c, TypeId t)
+static bool scoped_walk(const Compiler *c, TypeId t, bool exclusive)
 {
+    bool (*contains)(const Compiler *, TypeId) = exclusive ? type_has_exclusive_ref : type_is_scoped;
     const Type *ty = type_get(c, t);
     switch (ty->kind) {
     case TY_BORROW:
-        return true;
+        return !exclusive || (ty->flags & TYF_MUT);
     case TY_PARAM:
-        return type_is_scoped_param(c, t);
+        return !exclusive && type_is_scoped_param(c, t);
     case TY_DISTINCT:
-        return type_is_scoped(c, type_underlying(c, t));
+        return contains(c, type_underlying(c, t));
     case TY_ARRAY: case TY_OPTIONAL:
-        return type_is_scoped(c, ty->a);
+        return contains(c, ty->a);
     case TY_ERRUNION:
-        return type_is_scoped(c, ty->a) || type_is_scoped(c, (TypeId)ty->n);
+        return contains(c, ty->a) || contains(c, (TypeId)ty->n);
     case TY_TUPLE:
-        return list_any(c, t, type_is_scoped);
+        return list_any(c, t, contains);
     case TY_STRUCT: case TY_UNION: case TY_PAYLOAD: {
         const Decl *d = &c->prog->decls.items[ty->a];
         if (d->recursive)
@@ -1096,7 +1097,7 @@ static bool scoped_rec(const Compiler *c, TypeId t)
             count = v->field_count;
         }
         for (uint32_t i = 0; i < count; i++)
-            if (type_is_scoped(c, c->prog->fields.items[first + i].type))
+            if (contains(c, c->prog->fields.items[first + i].type))
                 return true;
         return false;
     }
@@ -1105,13 +1106,28 @@ static bool scoped_rec(const Compiler *c, TypeId t)
         if (d->recursive || d->base)
             return false;
         for (uint32_t v = 0; v < d->count; v++)
-            if (type_is_scoped(c, type_payload((Compiler *)c, ty->a, v)))
+            if (contains(c, type_payload((Compiler *)c, ty->a, v)))
                 return true;
         return false;
     }
     default:
         return false;
     }
+}
+
+static bool scoped_rec(const Compiler *c, TypeId t)
+{
+    return scoped_walk(c, t, false);
+}
+
+static bool exclusive_rec(const Compiler *c, TypeId t)
+{
+    return scoped_walk(c, t, true);
+}
+
+bool type_has_exclusive_ref(const Compiler *c, TypeId t)
+{
+    return fn_memo(c, TM_EXCLUSIVE_REF, t, exclusive_rec);
 }
 
 bool type_is_scoped(const Compiler *c, TypeId t)

@@ -29,7 +29,7 @@ pub fn main() {
     let x = 10;                        // i64; literals take context type (else i64 / f64)
     var count: u32 = 0;
     count += 1;
-    const N: usize = 64;
+    const N: i64 = 64;
     let primes = [_]{ 2, 3, 5, 7 };    // [4]i64
     let (q, r) = (17 / 5, 17 % 5);
     var names = List[str].new();
@@ -52,7 +52,7 @@ pub fn main() {
 
 | Write | Kind | Meaning |
 |---|---|---|
-| `i8`…`i128`, `u8`…`u128`, `usize`, `f32`, `f64`, `bool`, `char` | plain | copied; indexes and lengths are `usize` |
+| `i8`…`i128`, `u8`…`u128`, `usize`, `f32`, `f64`, `bool`, `char` | plain | copied; indexes and lengths are `i64` |
 | `[N]T`, tuples, structs and enums of plain parts | plain | copied |
 | `?T`, `T ! E` | as `T` | a `T` or `null`; a `T` or an error `E` |
 | `List[T]`, `Map[K, V]`, `Box[T]`, `File`, types with `drop` | owned | moved; copied only by explicit clone |
@@ -66,7 +66,7 @@ pub fn main() {
 ## Strings and UTF-8
 
 `str` is always valid UTF-8 and reference-counted. `s.len()`, `s[i]`, `s[i..j]` and `s.find()` use **Unicode scalars**.
-Use `s.bytes()[i]`, `s.byte_len()` and `s.slice_bytes(i, j)` for exact byte offsets.
+Use `s.as_bytes()[i]`, `s.byte_len()` and `s.slice_bytes(i, j)` for exact byte offsets.
 
 Use `s.prefix_bytes(n)` or `s.suffix_bytes(n)` for a byte budget. For parsing, prefer text methods:
 
@@ -75,20 +75,23 @@ fn parse_header(line: str) ?(str, str) {
     let trimmed = line.trim();
     if (!trimmed.contains(":")) { return null; }
     let (k, v) = trimmed.cut(":") ?? return null;
+    let tail = v.trim().suffix_bytes(24);           // UTF-8 safe; never `slice_bytes` arbitrary offsets
+    let b0 = if (tail.byte_len() > 0) tail.as_bytes()[0] else 0;
     var out_v = StringBuilder.new();
-    out_v.push(k.trim().to_ascii_lower());
-    out_v.push("=");
-    out_v.push(v.trim());
-    return (k.trim(), out_v.finish());
+    out_v.push_str(k.trim().to_ascii_lower());
+    out_v.push_str("=");
+    out_v.push_str(v.trim());
+    if (b0 == b'#') { return null; }
+    return (k.trim(), out_v.to_str());
 }
 ```
 
 - **Iterate safely**: use `s.chars()` for Unicode scalars (`char`), `s.char_indices()` for `(scalar_index, char)`,
-  and `s.bytes()` only when intentionally working on raw bytes. Never sort or reverse raw bytes of a `str`.
+  and `s.as_bytes()` only when intentionally working on raw bytes. Never sort or reverse raw bytes of a `str`.
+  `s.slice_bytes(i, j)` panics (`not-char-boundary`) if `i` or `j` splits a multi-byte UTF-8 sequence — only pass known char boundaries (e.g. from `find_bytes`).
 - **Search and split**: `cut`, `split`, `lines`, `fields`, `trim`, `starts_with`, `ends_with`, `contains`, `replace`
   all preserve UTF-8 boundaries (`bhopc info str`).
-- **Build strings**: there is no `+` on `str`. Use `StringBuilder` (`push`, `push_char`, `push_utf8`, `finish`)
-  for loops/assembly (`bhopc info StringBuilder`), or `fmt.str("{}-{}", a, b)` for one-shot formatting.
+- **Build strings**: use `+` / `+=` for one-off `str` joins (`a + "/" + b`), `fmt.str("{}-{}", a, b)` for formatted strings, or `StringBuilder` (`push_str`, `push_byte`, `push_char`, `push_utf8`, `to_str`) for loops/assembly (`bhopc info StringBuilder`).
 - **Validate raw bytes**: `str.from_utf8(b)` / `str.from_utf8_owned(move list)` return `str ! Utf8Error`.
 
 ## Structs, enums, distinct types
@@ -119,7 +122,7 @@ fn literals() {
 ```
 
 - Listing `: Eq`, `Ord`, `Hash`, `Clone`, `Format`, `Encode`, or `Decode` only **checks**
-  that the type declares the methods (`eq`, `cmp`, `clone` are `pure fn`). Write them or use `tools/derive`.
+  that the type declares the methods (`eq`, `cmp`, `clone` are `pure fn`). Write them or use `bhopc derive`.
 - Tuples, arrays, and optionals have no methods and conform to no interface.
 
 ## Functions, modes, and moves
@@ -127,7 +130,7 @@ fn literals() {
 ```c
 fn add(a: i32, b: i32) i32 { return a + b; }        // return type follows ')', no '->'
 fn bump(n: mut u32) { n += 1; }                     // mutates caller's place
-fn consume(xs: move List[i32]) usize { return xs.len(); }
+fn consume(xs: move List[i32]) i64 { return xs.len(); }
 
 struct Counter { n: u64; }
 fn Counter.new() Counter { return Counter{ n = 0 }; }
@@ -149,12 +152,26 @@ fn ownership(obj: mut Holder, a: mut Node, docs: mut List[Doc]) {
     docs.swap(0, 1);
     io.print("{} {} {} {}\n", c.get(), n, items.len(), old);
 }
+
+// Read params borrow owned/drop types in place (no copy, no drop). `&T` / `?&T` cannot be returned.
+fn draw_mesh(prog: Prog, m: Mesh, texs: []?Tex, tid: i64) {
+    if let (t = texs[tid]) { prog.bind(t); }        // borrows owned ?Tex in place; no take/move
+    prog.draw(m);
+}
+
+fn render_node(w: mut Win, mid: i64, tid: i64) {
+    // Calling `w.draw(w.meshes[mid])` with `mut self` overlaps on `w`;
+    // pass disjoint fields (or use read `self`) instead of `take` + `move` (which drops `m`!).
+    if let (m = w.meshes[mid]) {
+        draw_mesh(w.prog, m, w.textures[..], tid);  // [..] views List as []T; m stays owned
+    }
+}
 ```
 
 - **Modes**: read `x: T` (default, by reference — never copies), `mut`, `move`. Omitted result is `void`.
 - **Move markers**: write `move x` to move an owned local in assignments, `move` params, literals, `return`, `try`, `??`, `catch`.
   Method receivers (`buf.finish()`) and fresh temporaries need no `move`.
-  `out` parameters (`dst: out T`, called `f(out x)`) start uninitialized, must be assigned before normal return, and drop on `fail` if initialized.
+  `uninit` parameters (`dst: uninit T`, called `f(uninit x)`) start uninitialized, must be assigned before normal return, and drop on `fail` if initialized.
 - **Places**: nothing moves directly out of a collection element, read/`mut` param, match binding, `Box`, or `shared`
   (`move-out-of-place`); use `take`, `replace`, or `swap`.
 - **Overlap rule**: call operands must not overlap with `mut`/`move` (sequence elements count as one place; struct fields are separate).
@@ -164,15 +181,15 @@ fn ownership(obj: mut Holder, a: mut Node, docs: mut List[Doc]) {
 ## Control flow and match
 
 ```c
-fn control(xs: []i32, n: usize, s: Shape, kind: Kind, broken: bool) f32 {
+fn control(xs: []i32, n: i64, s: Shape, kind: Kind, broken: bool) f32 {
     if (n == 0) { return 0; }                       // parentheses and braces are mandatory
     let sign = if (n > 10) -1 else 1;               // no ?:, no block branches
-    var i: usize = 0;
+    var i = 0;
     while (i < n) { i += 1; }                       // no do/while
     for (k in 0..n) { io.print("{}\n", k); }        // 0..n-1; 0..=n includes n
     for (j, v in xs) { io.print("{}: {}\n", j, v); }
     let label = match (kind) {                      // exhaustive; every arm ends with ','
-        .Dir => "d",
+        .Dir, .File => "d",                         // multi-pattern uses ',', never '|'
         .Link if (broken) => "!",
         _ => "-",
     };
@@ -222,12 +239,12 @@ fn blocks(b: Bag, m: mut Map[str, u64]) ?i64 {
 ## Optionals and errors
 
 ```c
-enum ParseError: Format { Empty; BadDigit { at: usize; } }
+enum ParseError: Format { Empty; BadDigit { at: i64; } }
 
 fn parse_u32(s: str) u32 ! ParseError {
     if (s.len() == 0) { fail .Empty; }
     var n: u32 = 0;
-    for (i, ch in s.bytes()) {
+    for (i, ch in s.as_bytes()) {
         if (ch < b'0' || ch > b'9') { fail .BadDigit{ at = i }; }
         n = n * 10 + (ch - b'0') as u32;
     }
@@ -235,10 +252,16 @@ fn parse_u32(s: str) u32 ! ParseError {
 }
 
 fn run(path: str, name: ?str) void ! Error {
+    defer io.print("done\n");                       // runs on any exit (`errdefer` only on error)
     let text = fs.read_to_str(path) catch (e) fail Error.from[io.IoError](e);
     let n = parse_u32(text.trim()) catch (e) fail Error.from[ParseError](e);
     let port = parse_u32("80") catch 8080;          // fallback value
     let key = name ?? "anonymous";                  // also '?? return', '?? fail ...'
+    if let (who = name) { io.print("hi {}\n", who); } // ?T unwraps directly (no `Some`)
+    match (parse_u32(key)) {                        // lowercase `ok`/`err`, never `Ok`/`Err`
+        ok(v) => io.print("{}\n", v),
+        err(_) => {},
+    }
     io.print("{} {} {}\n", n, port, key);
 }
 ```
@@ -279,7 +302,7 @@ fn closures(xs: mut List[i64]) {
 }
 ```
 
-- Constraints: `[K: Eq + Hash, V]`; constants: `[N: usize]`. A generic `T` is move-only unless `T: Plain`.
+- Constraints: `[K: Eq + Hash, V]`; constants: `[N: i64]`. A generic `T` is move-only unless `T: Plain`.
 - Calls infer omitted type arguments from arguments; write any arguments a call cannot infer (`math.max[i32](a, b)`).
 - `fn(A) R` literals borrow caller variables and cannot be stored. `shared fn(A) R` is the stored kind (fields, collections, `spawn`) and copies/moves read-only captures. Write `pure fn(...)` when a `pure fn` type is expected.
 
@@ -291,7 +314,7 @@ fn concurrency(a: []u8, d: Doc) {
     io.print("{}\n", (*s).title);
     var mine = unshare(s);                          // unique owner again (clones if shared)
     mine.title = "new";
-    scope {
+    task_scope {
         let first = spawn checksum(a);              // overlapping read loans are fine
         let second = spawn checksum(a);
         io.print("{} {}\n", first.join(), second.join());
@@ -300,30 +323,34 @@ fn concurrency(a: []u8, d: Doc) {
 ```
 
 - Shared data is deeply immutable. Use `Slab` (`bhopc info pkg/collections`) for graphs and handle tables, and `Box[dyn I]` for owned polymorphism.
-- More in `bhopc info`: `formatting`, `scoped`, `concurrency` (`select`, `sync.spsc`, `par.map`, `parallel`), `kernels`, `c-interop`, `directives` (`@when`, `@embed_*`, `tools/derive`).
+- More in `bhopc info`: `formatting`, `scoped`, `concurrency` (`select`, `sync.spsc`, `par.map`, `parallel`), `kernels`, `c-interop`, `directives` (`@when`, `@embed_*`, `bhopc derive`).
 
 ## Mistakes
 
 | Habit from another language | BunnyHopper |
 |---|---|
 | `if x > 0 { ... }`, `if (x) f();` | `if (x > 0) { f(); }`: parentheses and braces |
+| `let mut x = 0;` | `var x = 0;` |
 | `for (int i = 0; i < n; i++)`, `i++` | `for (i in 0..n)`, `i += 1;` |
 | `[1, 2, 3]`, `vec![1, 2, 3]` | `[_]{ 1, 2, 3 }`, `seq.from[i64]([_]{ 1, 2, 3 })` |
 | `Vec<T>`, `Option<T>`, `Result<T, E>` | `List[T]`, `?T`, `T ! E` |
-| `s[i..j]` on arbitrary byte offsets, `s + t` | `s.chars()`, `s.cut()`, `s.split()`, `StringBuilder`, `fmt.str` |
+| `s[i..j]` on arbitrary byte offsets | `s.chars()`, `s.cut()`, `s.split()`, `StringBuilder`, `fmt.str` |
 | `f()?`, `try f() + try g()` | `try f()`, `try f() + g()`: one prefix over the expression |
-| `opt.unwrap()`, `None` | `opt ?? default`, `opt!`, `null` |
+| `opt.unwrap()`, `None`, `Some(x)`, `Ok(v)` | `opt ?? default`, `null`, `if let (x = opt)`, `ok(v)` / `err(e)` |
 | `Point { x: 1, y: 2 }` | `Point{ x = 1, y = 2 }` |
 | `enum E { A, B(i32, u8) }` | `enum E { A; B { v: i32; w: u8; } }`; one value: `B(i32);` |
 | `f(&mut x)`, `&x`, `fn f(x: &T)` | `f(mut x)`, `f(x)`, `fn f(x: T)`: modes, not references |
+| `fn get(self, i: i64) ?&T` | `&T` cannot be returned; pass `x: T` or `if let (v = xs[i])` |
+| `take(mut xs[i])` just to read a `drop` type | `if let (v = xs[i]) { draw(v); }` (pass disjoint fields if `mut self` overlaps) |
+| `A | B => ...` in `match` | `A, B => ...` (comma, not pipe) |
 | `let s = &xs[1..];`, a field `s: []u8` | pass `xs[1..]` as an argument; store `List[u8]` or `str` |
 | `m.iter().filter(p).map(f)` | `for (k, mut v in m) { ... }`: loops and `do` blocks |
 | `List.new()`, `max(a, b)` | `List[i32].new()`, `math.max[i32](a, b)` |
 | `a == b` on structs, lists, tuples | `a.eq(b)`; `a.cmp(b) == .Less` |
 | `h.x`, `b.m()` on `shared` or `Box` | `(*h).x`, `(*b).m()` |
-| `#[derive(Eq)]`, `: Eq` generating `eq` | write `eq`, or run `tools/derive` |
+| `#[derive(Eq)]`, `: Eq` generating `eq` | write `eq`, or run `bhopc derive` |
 | `?` / `.into()` converting error types | `catch (e) fail Error.from[E](e)` |
 | `A => x = 1,` or `A => f();` as a match arm | `A => { x = 1; },` and `A => f(),` |
 | `fn mk() fn() i32`, a field `f: fn()` | `shared fn() i32`, `f: shared fn()` |
 | `%d`, `{0}` | `{}`, `{:x}`, in order (`bhopc info formatting`) |
-| reserved words as names (`match`, `type`, `move`, `in`, `is`, `not`, `do`) | `kind`, `ty`, `target` |
+| reserved words as names (`match`, `type`, `move`, `in`, `is`, `not`, `do`, `shared`) | `kind`, `ty`, `target`, `sh` |

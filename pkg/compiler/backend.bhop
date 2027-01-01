@@ -3,7 +3,8 @@
 import "std/fmt";
 import "std/io";
 
-pub enum BuildOutput { Object; Executable; }
+pub enum BuildOutput: u8 { Object; Executable; StaticLibrary; SharedLibrary; }
+pub fn BuildOutput.is_library(self) bool { return self is .StaticLibrary || self is .SharedLibrary; }
 pub enum RuntimeProfile { Hosted; Freestanding; }
 
 /// Resolve before loading any files. Object-only output does not imply a
@@ -15,13 +16,20 @@ pub struct BackendPlan {
     pub runtime: RuntimeProfile = .Hosted;
     pub optimize: bool = true;
     pub advanced_lir: bool = false;
+    pub region_opt: RegionMode = .Off;
+    pub report_vectors: bool = false;
+    pub report_regions: bool = true; // text diagnostics only; not a codegen policy
     pub verify_kir: bool = false;
     pub verify_lir: bool = false;
     pub verbose: bool = false;
     pub debug_info: bool = false;
-    pub jobs: usize = 0;
+    pub jobs: i64 = 0;
     pub profile_flamegraph: ?str = null;
     pub profile_trace: ?str = null;
+    /// Set by the driver alone, to compile lib/runtime for linking into a wasm module.
+    pub wasm_runtime: bool = false;
+    // Runtime for a C caller: the application, not lib/runtime, owns main.
+    pub library_runtime: bool = false;
 }
 
 pub fn BackendPlan.host() BackendPlan {
@@ -30,7 +38,7 @@ pub fn BackendPlan.host() BackendPlan {
 
 fn BackendPlan.matches(self, other: BackendPlan) bool {
     return self.target.same_target(other.target) && self.optimize == other.optimize && self.advanced_lir == other.advanced_lir && self.verify_kir == other.verify_kir && self.verify_lir == other.verify_lir &&
-        (self.output is .Executable) == (other.output is .Executable) &&
+        self.region_opt == other.region_opt && (self.output as u8) == (other.output as u8) && self.library_runtime == other.library_runtime &&
         (self.runtime is .Hosted) == (other.runtime is .Hosted);
 }
 
@@ -42,7 +50,7 @@ pub fn Program.build_plan(self) BackendPlan { return self.plan; }
 /// mutable LIR, it can never drift out of sync with the validated machine code.
 pub struct ValidatedNativeObject {
     object: AOTObject;
-    pub fn_count: usize;
+    pub fn_count: i64;
     pub has_kernel_table: bool = false;
 }
 
@@ -107,11 +115,24 @@ pub fn BackendUnit.finalize(self, diags: mut DiagBag) ?ValidatedNativeObject {
 
 pub fn BackendPlan.check_target(self) void ! str {
     let t = self.target;
+    if (self.output.is_library() && (self.runtime is .Freestanding || !t.is_host_platform() ||
+        (t.os != .Linux && t.os != .Macos))) { fail "native libraries require a hosted Linux or macOS target on this host"; }
     if (self.runtime is .Freestanding && self.output is .Executable && t.obj_fmt != .Elf32) { fail "freestanding builds require --emit-obj"; }
+    if (t.os == .Windows && t.obj_fmt == .Coff && t.arch == .Aarch64 && t.abi == .WindowsArm64) {
+        if (self.output is .Object) { return; }
+        fail "Windows ARM64 currently requires --emit-obj";
+    }
     if (t.os == .Macos && t.obj_fmt == .MachO64 && t.arch == .Aarch64 && t.abi == .Aapcs64Darwin) { return; }
     if ((t.os == .Linux || t.os == .None) && t.obj_fmt == .Elf64) {
         if (t.arch == .Aarch64 && t.abi == .Aapcs64Linux) { return; }
         if (t.arch == .X86_64 && t.abi == .SysvAmd64) { return; }
+    }
+    if (t.obj_fmt == .Wasm && t.arch == .Wasm64 && t.abi == .Wasm64) {
+        if (self.wasm_runtime) { return; }
+        if (self.runtime is .Freestanding) { fail "wasm64-web has no freestanding builds"; }
+        if (t.no_simd) { fail "wasm64-web does not support --no-simd"; }
+        if (self.output is .Executable) { return; }
+        fail "wasm64 has no object files; build the linked .wasm module instead of using --emit-obj";
     }
     if (t.os == .None && t.obj_fmt == .Elf32 && t.arch == .Arm32 && t.abi == .Aapcs32) { return; }
     fail fmt.str("native object writer unavailable for {}", t.name);
@@ -126,6 +147,11 @@ fn BackendPlan.initial_kir(self, prog: Program, checked: CheckedProgram, diags: 
         diags.error("unsupported-lowering", e.message, e.span);
         return null;
     };
+    if (self.optimize && (self.target.arch == .Aarch64 || self.target.arch == .X86_64)) {
+        for (i, mut body in kir.bodies) {
+            body.internal_source = (body.fn_idx as i64) == i && internal_call_source(body, prog, checked);
+        }
+    }
     if (self.verify_kir) { try verify_kir_module(kir, .Initial, "kir-lower"); }
     return move kir;
 }
@@ -147,7 +173,7 @@ fn BackendPlan.prepare(self, prog: Program, checked: CheckedProgram, diags: mut 
     return self.elaborate_kir(move kir, checked, mut diags);
 }
 
-fn map_str_usize_get(m: Map[str, usize], key: str) ?usize {
+fn map_str_usize_get(m: Map[str, i64], key: str) ?i64 {
     if let (v = m.get_ref(key)) { return *v; }
     return null;
 }
@@ -155,48 +181,52 @@ fn map_str_usize_get(m: Map[str, usize], key: str) ?usize {
 // Pre-optimization references include static data and address-taken symbols.
 // Node numbers are functions first, then statics; offsets end in a sentinel.
 struct LirReferences {
-    function_count: usize;
-    roots: List[usize];
-    offsets: List[usize];
-    edges: List[usize];
+    function_count: i64;
+    roots: List[i64];
+    offsets: List[i64];
+    edges: List[i64];
 }
 
 struct LirPrunePlan {
     remap: List[u32];
     live: List[bool];
-    kept_functions: usize;
-    kept_statics: usize;
+    kept_functions: i64;
+    kept_statics: i64;
 }
 
-fn add_symbol_edges(edges: mut List[usize], name: str, functions: Map[str, usize], statics: Map[str, usize]) {
+fn add_symbol_edges(edges: mut List[i64], name: str, functions: Map[str, i64], statics: Map[str, i64]) {
     if let (idx = map_str_usize_get(functions, name)) { edges.push(idx); }
     if let (idx = map_str_usize_get(statics, name)) { edges.push(idx); }
 }
 
 fn collect_lir_references(m: LirModule) LirReferences {
+    return collect_lir_references_with(m, false);
+}
+
+fn collect_lir_references_with(m: LirModule, keep_source_symbols: bool) LirReferences {
     let nf = m.fns.len();
-    var fn_by_name = Map[str, usize].new();
+    var fn_by_name = Map[str, i64].new();
     for (fi, f in m.fns) {
         _ = fn_by_name.insert(f.name, fi);
         let sym = native_symbol(f);
         if (sym != f.name) { _ = fn_by_name.insert(sym, fi); }
     }
-    var static_by_name = Map[str, usize].new();
+    var static_by_name = Map[str, i64].new();
     for (si, s in m.statics) {
         _ = static_by_name.insert(s.name, nf + si);
         let sym = aot_symbol_name(s.name);
         if (sym != s.name) { _ = static_by_name.insert(sym, nf + si); }
     }
-    var roots = List[usize].new();
-    var offsets = List[usize].with_capacity(nf + m.statics.len() + 1);
-    var edges = List[usize].new();
+    var roots = List[i64].new();
+    var offsets = List[i64].with_capacity(nf + m.statics.len() + 1);
+    var edges = List[i64].new();
     for (fi, f in m.fns) {
-        if (fi == (m.entry as usize) || f.export_name != null || f.retained) { roots.push(fi); }
+        if (fi == (m.entry as i64) || f.export_name != null || f.retained || (keep_source_symbols && f.source_symbol != null)) { roots.push(fi); }
         offsets.push(edges.len());
         for (blk in f.blocks) {
             for (inst in blk.insts) {
                 if (inst.imm < 0) { continue; }
-                let idx = inst.imm as usize;
+                let idx = inst.imm as i64;
                 if (inst.op == .CallDirect && idx < nf) {
                     edges.push(idx);
                 } else if ((inst.op == .StaticAddr || inst.op == .CallExternal) && idx < f.extern_names.len()) {
@@ -222,7 +252,7 @@ fn plan_lir_pruning(refs: LirReferences) LirPrunePlan {
     var live = List[bool].with_capacity(count);
     // No known roots means we must preserve everything, not discard everything.
     for (_ in 0..count) { live.push(refs.roots.len() == 0 || nf == 0); }
-    var work = List[usize].new();
+    var work = List[i64].new();
     for (root in refs.roots) { live[root] = true; work.push(root); }
     while (work.len() > 0) {
         let node = work.pop()!;
@@ -232,19 +262,23 @@ fn plan_lir_pruning(refs: LirReferences) LirPrunePlan {
         }
     }
     var remap = List[u32].with_capacity(nf);
-    var kept: usize = 0;
+    var kept: i64 = 0;
     for (i in 0..nf) {
         if (live[i]) { remap.push(kept as u32); kept += 1; }
         else { remap.push(VREG_NONE); }
     }
-    var statics: usize = 0;
+    var statics: i64 = 0;
     for (i in nf..count) { if (live[i]) { statics += 1; } }
     return LirPrunePlan{ remap = move remap, live = move live, kept_functions = kept, kept_statics = statics };
 }
 
 fn prune_dead_lir_functions(m: mut LirModule) {
+    prune_dead_lir_functions_with(mut m, false);
+}
+
+fn prune_dead_lir_functions_with(m: mut LirModule, keep_source_symbols: bool) {
     if (m.fns.len() == 0) { return; }
-    let refs = collect_lir_references(m);
+    let refs = collect_lir_references_with(m, keep_source_symbols);
     let plan = plan_lir_pruning(refs);
     apply_lir_pruning(mut m, plan);
 }
@@ -269,15 +303,15 @@ fn apply_lir_pruning(m: mut LirModule, plan: LirPrunePlan) {
         f.fn_idx = new_id;
         for (mut blk in f.blocks) {
             for (mut inst in blk.insts) {
-                if (inst.op == .CallDirect && inst.imm >= 0 && (inst.imm as usize) < nf) {
-                    inst.imm = plan.remap[inst.imm as usize] as i64;
+                if (inst.op == .CallDirect && inst.imm >= 0 && (inst.imm as i64) < nf) {
+                    inst.imm = plan.remap[inst.imm as i64] as i64;
                 }
             }
         }
         new_fns.push(move f);
     }
-    if ((m.entry as usize) < nf && plan.remap[m.entry as usize] != VREG_NONE) {
-        m.entry = plan.remap[m.entry as usize];
+    if ((m.entry as i64) < nf && plan.remap[m.entry as i64] != VREG_NONE) {
+        m.entry = plan.remap[m.entry as i64];
     }
     m.fns = move new_fns;
 }
@@ -293,16 +327,22 @@ fn BackendPlan.lower_kir_phase(self, kir: move KirModule, prog: Program, checked
     if (self.optimize || has_always_inline) {
         if (self.verbose) { io.eprint("[bhopc-ng] kir opt ({} bodies)...\n", opt_kir.bodies.len()); }
         let gpr_budget: u32 = if (self.target.arch is .Aarch64) 16 else 13;
-        try run_kir_opt_pipeline(mut opt_kir, checked.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], gpr_budget, self.advanced_lir, !self.optimize, self.verify_kir, mut diags);
+        let mode = self.native_policy_mode();
+        let loop_policy = optimization_policy(mode, 16);
+        if (self.report_regions && !(mode is .Off)) {
+            io.eprint("[policy-kir] loop-inline={} proposed={}\n", loop_policy.inline_factor, optimization_policy(.Apply, 16).inline_factor);
+        }
+        try run_kir_pipeline_with_policy(mut opt_kir, checked.types, checked.syms[..], checked.sym_fields[..], checked.sym_variants[..], gpr_budget, self.advanced_lir, !self.optimize, self.verify_kir, loop_policy, mut diags);
     }
     if (self.verbose) { io.eprint("[bhopc-ng] lir lower ({} bodies)...\n", opt_kir.bodies.len()); }
-    var lm = lower_owned_kir(move opt_kir, checked.types, checked.syms[..], checked.sym_fields[..], prog.modules[..], self.target.abi == .SysvAmd64, self.target.align_i128_reg_pair, self.debug_info);
+    var lm = lower_owned_kir(move opt_kir, checked.types, checked.syms[..], checked.sym_fields[..], prog.modules[..],
+    self.target.abi == .SysvAmd64, self.target.align_i128_reg_pair, self.debug_info);
     if (self.debug_info) {
         lm.debug_info = true;
-        var max_id: usize = 0;
+        var max_id: i64 = 0;
         for (m in prog.modules) {
             for (src in m.sources) {
-                if ((src.id as usize) + 1 > max_id) { max_id = (src.id as usize) + 1; }
+                if ((src.id as i64) + 1 > max_id) { max_id = (src.id as i64) + 1; }
             }
         }
         for (i in 0..max_id) {
@@ -310,7 +350,7 @@ fn BackendPlan.lower_kir_phase(self, kir: move KirModule, prog: Program, checked
         }
         for (m in prog.modules) {
             for (src in m.sources) {
-                lm.debug_sources[src.id as usize] = SourceFile.new(src.id, src.path, src.text);
+                lm.debug_sources[src.id as i64] = SourceFile.new(src.id, src.path, src.text);
             }
         }
     }
@@ -320,25 +360,54 @@ fn BackendPlan.lower_kir_phase(self, kir: move KirModule, prog: Program, checked
 // Ownership passes to the host only after the last device reader has returned.
 fn BackendPlan.lower_host(self, kir: move KirModule, prog: Program, checked: CheckedProgram,
 kernels: move List[KernelArtifact], diags: mut DiagBag) ?BackendUnit ! str {
-    // Host lowering consumes KIR incrementally after the last device reader.
     var lir = try self.lower_kir_phase(move kir, prog, checked, mut diags);
     if (diags.has_errors()) { return null; }
     if ((self.optimize && self.advanced_lir) || (self.runtime is .Freestanding)) {
         let before_fns = lir.fns.len();
-        prune_dead_lir_functions(mut lir);
+        // Keep source functions instantiated before inlining visible to profilers
+        // during pruning without marking them as external call-sealing roots.
+        let keep_src = self.debug_info && !(self.runtime is .Freestanding);
+        prune_dead_lir_functions_with(mut lir, keep_src);
         if (self.verbose) { io.eprint("[bhopc-ng] lir prune ({} -> {} fns)...\n", before_fns, lir.fns.len()); }
+    }
+    if (self.debug_info) {
+        // Distinct specializations can share a human-readable spelling. Never
+        // shadow another definition or export with a local debugger label.
+        var names = Map[str, bool].new();
+        for (f in lir.fns) { _ = names.insert(native_symbol(f), true); }
+        for (mut f in lir.fns) {
+            if let (label = f.source_symbol) {
+                if (names.insert(label, true) != null) { f.source_symbol = null; }
+            }
+        }
+    }
+    if (self.output.is_library()) {
+        for (mut f in lir.fns) {
+            if (f.export_name == null && !f.retained) { f.internal = true; }
+        }
     }
     if (self.target.arch == .Aarch64) {
         for (mut f in lir.fns) { a64_lower_half_casts(mut f); }
     }
-    let reductions: ReductionSimd = if (self.target.no_simd) .None else if (self.target.arch == .Aarch64) .Neon
-        else if (self.target.arch == .X86_64) .Sse2 else .None;
-    let options = LirPipelineOptions{ verify_each = self.verify_lir, jobs = self.jobs,
-        zero_upper_f32 = self.target.arch == .Aarch64, reductions = reductions };
+    let reductions: ReductionSimd = if (self.target.no_simd).None else if (self.target.arch == .Aarch64).Neon
+    else if (self.target.arch == .X86_64).Sse2 else if (self.target.arch == .Wasm64).Wasm else .None;
+    let is_x64 = self.target.arch == .X86_64;
+    let options = LirPipelineOptions{ verify_each = self.verify_lir, jobs = self.jobs, loop_census = self.verbose,
+    zero_upper_f32 = self.target.arch == .Aarch64, reductions = reductions, region_opt = self.native_policy_mode(), report_regions = self.report_regions,
+    memory_arch = self.target.arch,
+    alu_imm_min = if (is_x64) - 2147483648 else 0,
+    alu_imm_max = if (is_x64) 2147483647 else 4095 };
     if (self.optimize && self.advanced_lir) {
         if (self.verbose) { io.eprint("[bhopc-ng] lir opt advanced ({} fns)...\n", lir.fns.len()); }
-        seal_refinement_calls(mut lir, options.max_ssa_cells);
-        _ = try optimize_lir_advanced(mut lir, options);
+        let stats = try optimize_lir_advanced(mut lir, options);
+        if (self.verbose) {
+            let p = stats.loop_proofs;
+            io.eprint("[bhopc-ng] SSA range input: stream-leaves={} bounded={} exhausted={} (binary arithmetic sites: checked={} discharged={} modular={})\n",
+            p.regions, p.bounded, p.exhausted, p.checked, p.discharged, p.modular);
+            let c = stats.loops;
+            io.eprint("[bhopc-ng] SSA loops: headers={} stream-nests={} leaves={} (overlapping leaf counts: contiguous={} strided={} unknown={} calls={} checked={})\n",
+            c.headers, c.stream_nests, c.leaves, c.with_contiguous, c.with_strided, c.with_unknown, c.with_calls, c.with_checked);
+        }
     } else if (self.optimize) {
         if (self.verbose) { io.eprint("[bhopc-ng] lir opt ({} fns)...\n", lir.fns.len()); }
         _ = try optimize_lir_with(mut lir, options);
@@ -346,9 +415,25 @@ kernels: move List[KernelArtifact], diags: mut DiagBag) ?BackendUnit ! str {
         let empty = List[LirPass].new();
         _ = try run_lir_pipeline(mut lir, empty[..], options);
     }
+    if (self.debug_info && !(self.runtime is .Freestanding)) {
+        for (mut f in lir.fns) {
+            if (f.source_symbol != null) { f.retained = true; }
+        }
+    }
     if (self.profile_flamegraph != null || self.profile_trace != null) {
         if (self.verbose) { io.eprint("[bhopc-ng] profiling instrumentation ({} fns)...\n", lir.fns.len()); }
         instrument_lir_for_profiling(mut lir, self.profile_flamegraph, self.profile_trace);
+    }
+    if (self.optimize && self.target.arch == .Aarch64) {
+        let function_count = lir.fns.len();
+        for (mut f in lir.fns) {
+            a64_lower_products(mut f, !self.target.no_simd);
+            a64_lower_loop_reciprocals(mut f, options.max_loop_blocks);
+            if (self.verify_lir) { try verify_lir_function(f, function_count, "arm64-reciprocals"); }
+        }
+    }
+    if (self.report_vectors) {
+        for (f in lir.fns) { report_vector_loops(f, !self.optimize || reductions is .None); }
     }
     var unit = BackendUnit{ plan = self, lir = move lir, kernels = move kernels };
     return move unit;
@@ -361,7 +446,7 @@ fn BackendPlan.validate_unit(self, unit: BackendUnit, diags: mut DiagBag) bool {
 }
 
 fn lir_op_uses_fp_simd(op: LirOp) bool {
-    return op.is_fp_binary() || op.is_fp_unary() ||
+    return op == .PackedSplit || op.is_fp_binary() || op.is_fp_unary() ||
         op == .FCmp || op == .IToF || op == .UToF || op == .FToI || op == .FToU ||
         op == .FExt || op == .FTrunc;
 }
@@ -375,10 +460,197 @@ fn call_uses_fp(f: LirFunc, inst: LirInst) bool {
     if (inst.fp_arg_mask != 0 || inst.fp_arg_f32_mask != 0 || inst.fp_ret || inst.fp_ret_f32 || c_abi_uses_fp(inst.c_ret_abi)) { return true; }
     if (inst.c_abi_start == VREG_NONE) { return false; }
     for (i in 0..inst.extra_b) {
-        let at = (inst.c_abi_start + i) as usize;
+        let at = (inst.c_abi_start + i) as i64;
         if (at < f.call_arg_abi.len() && c_abi_uses_fp(f.call_arg_abi[at])) { return true; }
     }
     return false;
+}
+
+/// True when a `CallExternal` passes all arguments and receives its result in
+/// plain GP integer/pointer registers (both runtime calls with `c_abi_start == VREG_NONE`
+/// and standard C-ABI calls such as `extern fn memcpy/memmove/memset/memcmp`).
+fn call_is_plain_gpr(f: LirFunc, inst: LirInst) bool {
+    if (inst.has_sret || inst.sret_x8 || inst.vararg_start != 255 ||
+        inst.fp_arg_mask != 0 || inst.fp_arg_f32_mask != 0 || inst.fp_ret || inst.fp_ret_f32) {
+        return false;
+    }
+    if (inst.c_abi_start == VREG_NONE) { return true; }
+    if (inst.c_ret_abi != CABI_GPR) { return false; }
+    for (i in 0..inst.extra_b) {
+        let at = (inst.c_abi_start + i) as i64;
+        if (at >= f.call_arg_abi.len() || f.call_arg_abi[at] != CABI_GPR) { return false; }
+    }
+    return true;
+}
+
+/// Identifies `CallExternal("memcmp", a, b, n)` result vregs whose values are
+/// only ever tested for equality/inequality against zero (directly or after
+/// copy / 32-bit sign-extension / odd-mask truncation). Such calls may return
+/// `0` for equal and any non-zero value (e.g. `1`) for unequal.
+fn memcmp_eq_only_vregs(f: LirFunc, const_val: []?i64) List[bool] {
+    let nv = f.num_vregs as i64;
+    var ok = List[bool].with_capacity(nv);
+    var root = List[u32].with_capacity(nv);
+    var is_shl32 = List[bool].with_capacity(nv);
+    var def_cnt = List[u32].with_capacity(nv);
+    for (_ in 0..nv) {
+        ok.push(false);
+        root.push(VREG_NONE);
+        is_shl32.push(false);
+        def_cnt.push(0);
+    }
+    var has_any = false;
+    for (blk in f.blocks) {
+        for (inst in blk.insts) {
+            if (inst.dst != VREG_NONE && lir_op_has_dst(inst.op) && (inst.dst as i64) < nv) {
+                def_cnt[inst.dst as i64] += 1;
+            }
+            if (inst.op == .CallExternal && inst.extra_b == 3 && inst.dst != VREG_NONE &&
+                (inst.dst as i64) < nv && call_is_plain_gpr(f, inst) &&
+                (inst.imm as i64) < f.extern_names.len() && f.extern_names[inst.imm as i64] == "memcmp") {
+                ok[inst.dst as i64] = true;
+                root[inst.dst as i64] = inst.dst;
+                has_any = true;
+            }
+        }
+    }
+    if (!has_any) { return move ok; }
+
+    // Propagate through zero-preserving value transforms (`Copy`, 32-bit sext via `shl 32; sar 32`, odd `BitAnd`).
+    for (_ in 0..4) {
+        var changed = false;
+        for (blk in f.blocks) {
+            for (inst in blk.insts) {
+                if (inst.dst == VREG_NONE || (inst.dst as i64) >= nv || root[inst.dst as i64] != VREG_NONE) { continue; }
+                let d = inst.dst as i64;
+                let a = inst.a as i64;
+                let b = inst.b as i64;
+                if (inst.op == .Copy && a < nv && root[a] != VREG_NONE) {
+                    root[d] = root[a];
+                    is_shl32[d] = is_shl32[a];
+                    changed = true;
+                } else if (inst.op == .ShlImm && inst.imm == 32 && a < nv && root[a] != VREG_NONE) {
+                    root[d] = root[a];
+                    is_shl32[d] = true;
+                    changed = true;
+                } else if (inst.op == .ShiftLeft && a < nv && root[a] != VREG_NONE &&
+                    b < const_val.len() && const_val[b] != null && const_val[b]! == 32) {
+                    root[d] = root[a];
+                    is_shl32[d] = true;
+                    changed = true;
+                } else if (inst.op == .ShiftRight && a < nv && root[a] != VREG_NONE && is_shl32[a] &&
+                    b < const_val.len() && const_val[b] != null && const_val[b]! == 32) {
+                    root[d] = root[a];
+                    changed = true;
+                } else if (inst.op == .BitAnd && a < nv && root[a] != VREG_NONE && !is_shl32[a] &&
+                    b < const_val.len() && const_val[b] != null && (const_val[b] ! &1) != 0) {
+                    root[d] = root[a];
+                    changed = true;
+                } else if (inst.op == .BitAnd && b < nv && root[b] != VREG_NONE && !is_shl32[b] &&
+                    a < const_val.len() && const_val[a] != null && (const_val[a] ! &1) != 0) {
+                    root[d] = root[b];
+                    changed = true;
+                }
+            }
+        }
+        if (!changed) { break; }
+    }
+
+    // Disqualify any candidate whose vreg (or derived vreg) has multiple defs.
+    for (v in 0..nv) {
+        if (root[v] != VREG_NONE && def_cnt[v] > 1) {
+            ok[root[v] as i64] = false;
+        }
+    }
+
+    // Check every use of every tracked vreg across all instructions and terminators.
+    for (blk in f.blocks) {
+        for (inst in blk.insts) {
+            let a = inst.a as i64;
+            let b = inst.b as i64;
+            let a_tracked = a < nv && root[a] != VREG_NONE;
+            let b_tracked = b < nv && root[b] != VREG_NONE;
+            if (a_tracked || b_tracked) {
+                var allowed = false;
+                if (inst.dst != VREG_NONE && (inst.dst as i64) < nv && root[inst.dst as i64] != VREG_NONE) {
+                    if (inst.op == .Copy && a_tracked && root[inst.dst as i64] == root[a]) {
+                        allowed = true;
+                    } else if (inst.op == .ShlImm && inst.imm == 32 && a_tracked && root[inst.dst as i64] == root[a]) {
+                        allowed = true;
+                    } else if (inst.op == .ShiftLeft && a_tracked && !b_tracked && root[inst.dst as i64] == root[a]) {
+                        allowed = true;
+                    } else if (inst.op == .ShiftRight && a_tracked && !b_tracked && is_shl32[a] && root[inst.dst as i64] == root[a]) {
+                        allowed = true;
+                    } else if (inst.op == .BitAnd && ((a_tracked && !b_tracked && root[inst.dst as i64] == root[a]) ||
+                        (b_tracked && !a_tracked && root[inst.dst as i64] == root[b]))) {
+                        allowed = true;
+                    }
+                }
+                if (!allowed && inst.op == .ICmp && (inst.cond == .Eq || inst.cond == .Ne)) {
+                    if (a_tracked && !b_tracked && b < const_val.len() && const_val[b] != null && const_val[b]! == 0) {
+                        allowed = true;
+                    } else if (b_tracked && !a_tracked && a < const_val.len() && const_val[a] != null && const_val[a]! == 0) {
+                        allowed = true;
+                    }
+                }
+                if (!allowed) {
+                    if (a_tracked) { ok[root[a] as i64] = false; }
+                    if (b_tracked) { ok[root[b] as i64] = false; }
+                }
+            }
+            if (inst.op.uses_extra_a() && (inst.extra_a as i64) < nv && root[inst.extra_a as i64] != VREG_NONE) {
+                ok[root[inst.extra_a as i64] as i64] = false;
+            }
+            if (inst.op == .Select && (inst.extra_b as i64) < nv && root[inst.extra_b as i64] != VREG_NONE) {
+                ok[root[inst.extra_b as i64] as i64] = false;
+            }
+            if (lir_op_is_call(inst.op) && inst.extra_b != VREG_NONE && inst.extra_a != VREG_NONE) {
+                let s = inst.extra_a as i64;
+                let n = inst.extra_b as i64;
+                for (ci in 0..n) {
+                    if (s + ci < f.call_args.len()) {
+                        let av = f.call_args[s + ci] as i64;
+                        if (av < nv && root[av] != VREG_NONE) { ok[root[av] as i64] = false; }
+                    }
+                }
+            }
+        }
+        match (blk.term) {
+            .BrZero(bz) => {
+                // `BrZero(u)` tests `u == 0`, which is zero-equivalent for all tracked vregs.
+                _ = bz;
+            },
+            .BrCond(bc) => {
+                let a = bc.a as i64;
+                let b = bc.b as i64;
+                let a_tracked = a < nv && root[a] != VREG_NONE;
+                let b_tracked = b < nv && root[b] != VREG_NONE;
+                if (a_tracked || b_tracked) {
+                    var allowed = false;
+                    if (bc.cond == .Eq || bc.cond == .Ne) {
+                        if (a_tracked && !b_tracked && b < const_val.len() && const_val[b] != null && const_val[b]! == 0) {
+                            allowed = true;
+                        } else if (b_tracked && !a_tracked && a < const_val.len() && const_val[a] != null && const_val[a]! == 0) {
+                            allowed = true;
+                        }
+                    }
+                    if (!allowed) {
+                        if (a_tracked) { ok[root[a] as i64] = false; }
+                        if (b_tracked) { ok[root[b] as i64] = false; }
+                    }
+                }
+            },
+            .Ret(r) => {
+                if ((r.val as i64) < nv && root[r.val as i64] != VREG_NONE) { ok[root[r.val as i64] as i64] = false; }
+            },
+            .RetPair(rp) => {
+                if ((rp.val0 as i64) < nv && root[rp.val0 as i64] != VREG_NONE) { ok[root[rp.val0 as i64] as i64] = false; }
+                if ((rp.val1 as i64) < nv && root[rp.val1 as i64] != VREG_NONE) { ok[root[rp.val1 as i64] as i64] = false; }
+            },
+            _ => {},
+        }
+    }
+    return move ok;
 }
 
 fn exported_with_fp(f: LirFunc) bool {
@@ -396,30 +668,30 @@ fn BackendUnit.simd_allowed(self, diags: mut DiagBag) bool {
     for (f in self.lir.fns) {
         if (abi_has_fp && exported_with_fp(f)) {
             diags.error("freestanding-no-simd",
-                fmt.str("'{}' takes or returns a floating-point value in an FP register, which is disallowed with --no-simd (pass --allow-simd to enable)", f.export_name ?? f.name),
-                Span.new(0, 0, 0));
+            fmt.str("'{}' takes or returns a floating-point value in an FP register, which is disallowed with --no-simd (pass --allow-simd to enable)", f.export_name ?? f.name),
+            Span.new(0, 0, 0));
             ok = false;
         }
         for (block in f.blocks) {
             for (inst in block.insts) {
                 if (abi_has_fp && lir_op_is_call(inst.op) && call_uses_fp(f, inst)) {
                     diags.error("freestanding-no-simd",
-                        "a call passes or returns a floating-point value in an FP register, which is disallowed with --no-simd (pass --allow-simd to enable)",
-                        inst.source_span ?? Span.new(0, 0, 0));
+                    "a call passes or returns a floating-point value in an FP register, which is disallowed with --no-simd (pass --allow-simd to enable)",
+                    inst.source_span ?? Span.new(0, 0, 0));
                     ok = false;
                 }
                 if (lir_op_uses_fp_simd(inst.op)) {
                     diags.error("freestanding-no-simd",
-                        "floating-point/SIMD instruction is disallowed with --no-simd (pass --allow-simd to enable)",
-                        inst.source_span ?? Span.new(0, 0, 0));
+                    "floating-point/SIMD instruction is disallowed with --no-simd (pass --allow-simd to enable)",
+                    inst.source_span ?? Span.new(0, 0, 0));
                     ok = false;
                 }
-                if (inst.op == .CallExternal && (inst.imm as usize) < f.extern_names.len()) {
-                    let ename = f.extern_names[inst.imm as usize];
+                if (inst.op == .CallExternal && (inst.imm as i64) < f.extern_names.len()) {
+                    let ename = f.extern_names[inst.imm as i64];
                     if (ename.starts_with("simd_") || ename.starts_with("bhop_simd_") || ename.starts_with("__bhop_simd_") || ename.starts_with("__bhop_a64_")) {
                         diags.error("freestanding-no-simd",
-                            fmt.str("SIMD operation '{}' is disallowed with --no-simd (pass --allow-simd to enable)", ename),
-                            inst.source_span ?? Span.new(0, 0, 0));
+                        fmt.str("SIMD operation '{}' is disallowed with --no-simd (pass --allow-simd to enable)", ename),
+                        inst.source_span ?? Span.new(0, 0, 0));
                         ok = false;
                     }
                 }
@@ -455,7 +727,7 @@ fn BackendUnit.runtime_allowed_on_object(self, obj: AOTObject, diags: mut DiagBa
         for (block in f.blocks) {
             for (inst in block.insts) {
                 if (inst.op == .CallExternal && inst.runtime_call) {
-                    let ename = f.extern_names[inst.imm as usize];
+                    let ename = f.extern_names[inst.imm as i64];
                     if (is_freestanding_hook(ename) || is_aot_inline_intrinsic(ename)) { continue; }
                     diags.error("freestanding-runtime", fmt.str("freestanding code requires hosted helper '{}'", ename),
                     inst.source_span ?? Span.new(0, 0, 0));
@@ -494,13 +766,22 @@ pub fn BackendPlan.compile_host(self, prog: Program, checked: CheckedProgram, di
 pub fn BackendPlan.compile_host_object(self, prog: Program, checked: CheckedProgram, diags: mut DiagBag) ?ValidatedNativeObject ! str {
     let initial = try self.initial_kir(prog, checked, mut diags);
     let kir = move initial ?? return null;
-    return self.finish_host_object(move kir, prog, checked, mut diags);
+    let maybe_unit = try self.finish_host_unit(move kir, prog, checked, mut diags);
+    let unit = move maybe_unit ?? return null;
+    return unit.finalize(mut diags);
 }
 
 /// One-shot host path. After initial KIR succeeds, `prog` retains sources and
 /// module metadata for diagnostics and linking, but can no longer be checked.
 /// Use `compile_host_object` if the caller needs to reuse the ASTs.
 pub fn BackendPlan.compile_owned_host_object(self, prog: mut Program, input: move CheckedProgram, diags: mut DiagBag) ?ValidatedNativeObject ! str {
+    let maybe_unit = try self.compile_owned_unit(mut prog, move input, mut diags);
+    let unit = move maybe_unit ?? return null;
+    return unit.finalize(mut diags);
+}
+
+/// What `compile_owned_host_object` and `compile_owned_wasm_unit` share.
+fn BackendPlan.compile_owned_unit(self, prog: mut Program, input: move CheckedProgram, diags: mut DiagBag) ?BackendUnit ! str {
     var checked = move input;
     let initial = try self.initial_kir(prog, checked, mut diags);
     let kir = move initial ?? return null;
@@ -508,15 +789,38 @@ pub fn BackendPlan.compile_owned_host_object(self, prog: mut Program, input: mov
     // but no longer consult expression or statement-local tables.
     checked.files.clear();
     for (mut m in prog.modules) { m.asts.clear(); }
-    return self.finish_host_object(move kir, prog, checked, mut diags);
+    return self.finish_host_unit(move kir, prog, checked, mut diags);
 }
 
-fn BackendPlan.finish_host_object(self, initial: move KirModule, prog: Program, checked: CheckedProgram, diags: mut DiagBag) ?ValidatedNativeObject ! str {
+/// Compile a wasm64 program to LIR. The result still needs `link_wasm`, which
+/// takes the runtime as a second module.
+pub fn BackendPlan.compile_owned_wasm_unit(self, prog: mut Program, input: move CheckedProgram, diags: mut DiagBag) ?LirModule ! str {
+    let maybe_unit = try self.compile_owned_unit(mut prog, move input, mut diags);
+    var unit = move maybe_unit ?? return null;
+    return take(mut unit.lir);
+}
+
+/// The same with shaders for WebGL. A kernel that computes is left out:
+/// `gles.Device.open` fails in a browser, and it runs on the CPU.
+pub fn BackendPlan.compile_wasm_unit_with_shaders(self, prog: Program, checked: CheckedProgram,
+requests: []KernelRequest, shaders: mut List[WasmShader], diags: mut DiagBag) ?LirModule ! str {
+    let prepared = try self.prepare(prog, checked, mut diags);
+    let kir = move prepared ?? return null;
+    var jobs = try plan_kernels(kir, checked, requests);
+    jobs.retain(fn(j) => gles_stage(kir, checked, kir.bodies[j.fn_idx as i64]) != .Compute);
+    for (a in try emit_kernels(jobs[..], kir, checked, prog)) {
+        let text = str.from_utf8(a.payload.bytes[..]) catch fail "a shader is not UTF-8";
+        shaders.push(WasmShader{ name = a.job.name, text = text });
+    }
+    let maybe_unit = try self.lower_host(move kir, prog, checked, List[KernelArtifact].new(), mut diags);
+    var unit = move maybe_unit ?? return null;
+    return take(mut unit.lir);
+}
+
+fn BackendPlan.finish_host_unit(self, initial: move KirModule, prog: Program, checked: CheckedProgram, diags: mut DiagBag) ?BackendUnit ! str {
     let prepared = try self.elaborate_kir(move initial, checked, mut diags);
     let kir = move prepared ?? return null;
-    let maybe_unit = try self.lower_host(move kir, prog, checked, List[KernelArtifact].new(), mut diags);
-    let unit = move maybe_unit ?? return null;
-    return unit.finalize(mut diags);
+    return self.lower_host(move kir, prog, checked, List[KernelArtifact].new(), mut diags);
 }
 
 // The caller resolves manifest names to checked symbols and expands versions.
@@ -525,7 +829,8 @@ pub fn BackendPlan.compile(self, prog: Program, checked: CheckedProgram, request
 emit: fn(KernelJob, KirModule, CheckedProgram, Program) KernelPayload ! KernelFailure,
 diags: mut DiagBag) ?BackendUnit ! str {
     let prepared = try self.prepare(prog, checked, mut diags);
-    let kir = move prepared ?? return null;
+    var kir = move prepared ?? return null;
+    if (requests.len() > 0) { gpu_opt_kernels(mut kir); }
     let jobs = try plan_kernels(kir, checked, requests);
     var artifacts = List[KernelArtifact].new();
     for (job in jobs) {
@@ -533,7 +838,7 @@ diags: mut DiagBag) ?BackendUnit ! str {
             if (!job.required && e is .Unsupported) { continue; }
             let (slug, reason) = match (e) {
                 .Unsupported(s) => ("kernel-target-unsupported", s),
-                .Failed(s) => if (s.starts_with("version:")) ("kernel-target-version", s.slice_bytes_from(8)) else ("kernel-target-unsupported", s),
+                .Failed(s) => if (s.starts_with("version:"))("kernel-target-version", s.slice_bytes_from(8)) else ("kernel-target-unsupported", s),
             };
             fail fmt.str("error[{}]: kernel '{}' for {} version {}: {}", slug, job.name, job.target.kind, job.target.version, reason);
         };
@@ -545,25 +850,31 @@ diags: mut DiagBag) ?BackendUnit ! str {
     return move unit;
 }
 
-/// Compile host + requested device kernels and finalize into an immutable
-/// `ValidatedNativeObject` with `bhop_kernel_table` embedded when `requests` is non-empty.
-pub fn BackendPlan.compile_with_kernels(self, prog: Program, checked: CheckedProgram,
-requests: []KernelRequest, diags: mut DiagBag) ?ValidatedNativeObject ! str {
-    let prepared = try self.prepare(prog, checked, mut diags);
-    let kir = move prepared ?? return null;
-    let jobs = try plan_kernels(kir, checked, requests);
+fn emit_kernels(jobs: []KernelJob, kir: KirModule, checked: CheckedProgram, prog: Program) List[KernelArtifact] ! str {
     var artifacts = List[KernelArtifact].new();
     for (job in jobs) {
         let payload = dispatch_kernel_emitter(job, kir, checked, prog) catch (e) {
             if (!job.required && e is .Unsupported) { continue; }
             let (slug, reason) = match (e) {
                 .Unsupported(s) => ("kernel-target-unsupported", s),
-                .Failed(s) => if (s.starts_with("version:")) ("kernel-target-version", s.slice_bytes_from(8)) else ("kernel-target-unsupported", s),
+                .Failed(s) => if (s.starts_with("version:"))("kernel-target-version", s.slice_bytes_from(8)) else ("kernel-target-unsupported", s),
             };
             fail fmt.str("error[{}]: kernel '{}' for {} version {}: {}", slug, job.name, job.target.kind, job.target.version, reason);
         };
         artifacts.push(KernelArtifact{ job = job, payload = move payload });
     }
+    return move artifacts;
+}
+
+/// Compile host + requested device kernels and finalize into an immutable
+/// `ValidatedNativeObject` with `bhop_kernel_table` embedded when `requests` is non-empty.
+pub fn BackendPlan.compile_with_kernels(self, prog: Program, checked: CheckedProgram,
+requests: []KernelRequest, diags: mut DiagBag) ?ValidatedNativeObject ! str {
+    let prepared = try self.prepare(prog, checked, mut diags);
+    var kir = move prepared ?? return null;
+    if (requests.len() > 0) { gpu_opt_kernels(mut kir); }
+    let jobs = try plan_kernels(kir, checked, requests);
+    let artifacts = try emit_kernels(jobs[..], kir, checked, prog);
     let maybe_unit = try self.lower_host(move kir, prog, checked, move artifacts, mut diags);
     var unit = move maybe_unit ?? return null;
     if (requests.len() > 0) { unit.emit_kernel_table = true; }

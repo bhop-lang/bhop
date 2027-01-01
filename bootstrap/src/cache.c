@@ -154,6 +154,16 @@ bool cache_open(Cache *k, const char *dir)
         fatal("out of memory");
     memcpy(k->dir, dir, n);
     k->dir[n] = 0;
+    const char *ro = getenv("BHOPC_READONLY_CACHE");
+    if (ro && ro[0]) {
+        size_t rn = strlen(ro);
+        k->readonly_dir = malloc(rn + 1);
+        if (!k->readonly_dir)
+            fatal("out of memory");
+        memcpy(k->readonly_dir, ro, rn + 1);
+    } else {
+        k->readonly_dir = NULL;
+    }
     k->error = false;
     if (!platform_make_dirs(k->dir) || !platform_writable_dir(k->dir)) {
         k->error = true;
@@ -162,12 +172,12 @@ bool cache_open(Cache *k, const char *dir)
     return true;
 }
 
-static char *entry_path(Cache *k, const char *kind, Hash key, bool dir_only)
+static char *entry_path_in(const char *base, const char *kind, Hash key, bool dir_only)
 {
     char hex[33];
     hash_hex(key, hex);
-    size_t dir_len = strlen(k->dir);
-    char last = dir_len ? k->dir[dir_len - 1] : 0;
+    size_t dir_len = strlen(base);
+    char last = dir_len ? base[dir_len - 1] : 0;
     bool separated = last == '/';
 #ifdef _WIN32
     separated |= last == '\\' || last == ':';
@@ -178,10 +188,15 @@ static char *entry_path(Cache *k, const char *kind, Hash key, bool dir_only)
     if (!p)
         fatal("out of memory");
     if (dir_only)
-        snprintf(p, n, "%s%s%s/%.2s", k->dir, separator, kind, hex);
+        snprintf(p, n, "%s%s%s/%.2s", base, separator, kind, hex);
     else
-        snprintf(p, n, "%s%s%s/%.2s/%s", k->dir, separator, kind, hex, hex);
+        snprintf(p, n, "%s%s%s/%.2s/%s", base, separator, kind, hex, hex);
     return p;
+}
+
+static char *entry_path(Cache *k, const char *kind, Hash key, bool dir_only)
+{
+    return entry_path_in(k->dir, kind, key, dir_only);
 }
 
 bool cache_present(Cache *k, const char *kind, Hash key)
@@ -190,10 +205,20 @@ bool cache_present(Cache *k, const char *kind, Hash key)
     uint64_t size;
     FILE *f = platform_open_regular(path, &size);
     free(path);
-    if (!f)
-        return false;
-    fclose(f);
-    return true;
+    if (f) {
+        fclose(f);
+        return true;
+    }
+    if (k->readonly_dir) {
+        path = entry_path_in(k->readonly_dir, kind, key, false);
+        f = platform_open_regular(path, &size);
+        free(path);
+        if (f) {
+            fclose(f);
+            return true;
+        }
+    }
+    return false;
 }
 
 /* The check that ends every entry: a hash of its kind, key and bytes,
@@ -209,9 +234,9 @@ static Hash entry_check(const char *kind, Hash key, const void *data, size_t len
     return hasher_done(&h);
 }
 
-uint8_t *cache_read(Cache *k, const char *kind, Hash key, size_t *len)
+static uint8_t *cache_read_from(Cache *k, const char *base, const char *kind, Hash key, size_t *len)
 {
-    char *path = entry_path(k, kind, key, false);
+    char *path = entry_path_in(base, kind, key, false);
     uint64_t bytes;
     FILE *f = platform_open_regular(path, &bytes);
     int error = errno;
@@ -257,6 +282,14 @@ uint8_t *cache_read(Cache *k, const char *kind, Hash key, size_t *len)
     data[size] = 0;
     *len = size;
     return data;
+}
+
+uint8_t *cache_read(Cache *k, const char *kind, Hash key, size_t *len)
+{
+    uint8_t *data = cache_read_from(k, k->dir, kind, key, len);
+    if (data || k->error || !k->readonly_dir)
+        return data;
+    return cache_read_from(k, k->readonly_dir, kind, key, len);
 }
 
 bool cache_has(Cache *k, const char *kind, Hash key)

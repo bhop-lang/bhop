@@ -64,9 +64,9 @@ static const BuiltinEntry entries[] = {
     { "rotate_left", BM_ROTATE_LEFT, RK_INT, "w", 'i', true, false, false },
     { "rotate_right", BM_ROTATE_RIGHT, RK_INT, "w", 'i', true, false, false },
     { "swap_bytes", BM_SWAP_BYTES, RK_INT, "", 'i', true, false, false },
-    /* `s.bytes()`, a view expression (3.6, std 3). */
+    /* `s.as_bytes()`, a view expression (3.6, std 3). */
     { "slice_bytes", BM_SLICE_BYTES, RK_STR, "uu", 's', true, false, false },
-    { "bytes", BM_STR_BYTES, RK_STR, "", 'B', true, false, false },
+    { "as_bytes", BM_STR_BYTES, RK_STR, "", 'B', true, false, false },
 };
 
 enum { NENTRIES = sizeof entries / sizeof entries[0] };
@@ -138,10 +138,10 @@ bool builtin_call_sig_of(Compiler *c, TypeId t, Sym name, bool integer, BuiltinS
     uint8_t modes[4] = { be->mut_self ? PM_MUT : PM_BORROW, PM_BORROW, PM_BORROW, PM_BORROW };
     params[0] = t;
     for (uint32_t i = 0; i < na; i++)
-        params[i + 1] = be->args[i] == 'e' ? et : be->args[i] == 'w' ? TY_U32 : TY_USIZE;
+        params[i + 1] = be->args[i] == 'e' ? et : be->args[i] == 'w' ? TY_U32 : TY_I64;
     TypeId ret = TY_VOID;
     switch (be->ret) {
-    case 'u': ret = TY_USIZE; break;
+    case 'u': ret = TY_I64; break;
     case 'w': ret = TY_U32; break;
     case 'i': ret = t; break;
     case 'b': ret = TY_BOOL; break;

@@ -441,7 +441,7 @@ def file_key(reported):
     return norm[len(prefix):] if norm.startswith(prefix) else reported
 
 
-def compile_once(compiler, command, workdir, timeout):
+def compile_once(compiler, command, workdir, timeout, env=None):
     """Runs one compiler command in workdir. Returns (status, diagnostics as
     (severity, slug, file key, line), canonical diagnostic objects, events).
     Raises Failure for anything section 7.5 says every step must avoid."""
@@ -452,7 +452,7 @@ def compile_once(compiler, command, workdir, timeout):
     log_path = os.path.join(workdir, LOG)
     if os.path.exists(log_path):
         os.remove(log_path)
-    status, _, err, timed_out = conf.run_process(cmd, timeout, cwd=workdir)
+    status, _, err, timed_out = conf.run_process(cmd, timeout, cwd=workdir, env=env)
     if timed_out:
         raise Failure("bhopc %s did not finish in %d seconds"
                       % (command, timeout))
@@ -717,7 +717,7 @@ def first_byte_difference(a, b):
     return min(len(a), len(b))
 
 
-def run_step(step, compiler, work, clean, timeout):
+def run_step(step, compiler, work, clean, timeout, env=None, clean_memo=None):
     """Raises Failure with the step's problems."""
     for how, which in step.damage:
         damage_cache(os.path.join(work, CACHE), how, which)
@@ -727,7 +727,7 @@ def run_step(step, compiler, work, clean, timeout):
     if os.name == "nt" and step.command == "build" and os.path.isfile(pdb):
         os.unlink(pdb)
     status, diags, objects, events = compile_once(compiler, step.command,
-                                                  work, timeout)
+                                                  work, timeout, env=env)
     problems = check_diagnostics(step, diags)
     has_errors = any(d[0] == "error" for d in diags)
     exe = os.path.join(work, EXECUTABLE)
@@ -749,13 +749,33 @@ def run_step(step, compiler, work, clean, timeout):
     if problems:
         raise Failure("; ".join(problems))
 
-    # The same step from scratch, in another directory, with an empty cache.
-    write_tree(os.path.join(clean, PROGRAM), {}, step.tree)
-    try:
-        cstatus, _, cobjects, _ = compile_once(compiler, step.command, clean,
-                                               timeout)
-    except Failure as e:
-        raise Failure("the build from scratch failed: %s" % e)
+    # The same step from scratch, in another directory, with no cached user
+    # modules (layered over the read-only std/* seed cache when enabled).
+    tree_key = (step.command, tuple(sorted(step.tree.items())))
+    if clean_memo is not None and tree_key in clean_memo:
+        cstatus, cobjects, theirs, their_pdb = clean_memo[tree_key]
+    else:
+        write_tree(os.path.join(clean, PROGRAM), {}, step.tree)
+        try:
+            cstatus, _, cobjects, _ = compile_once(compiler, step.command, clean,
+                                                   timeout, env=env)
+        except Failure as e:
+            raise Failure("the build from scratch failed: %s" % e)
+        theirs = None
+        their_pdb = None
+        if step.command == "build" and cstatus == 0:
+            cexe = os.path.join(clean, EXECUTABLE)
+            try:
+                with open(cexe, "rb") as f:
+                    theirs = f.read()
+            except OSError:
+                raise Failure("the build from scratch wrote no executable")
+            if os.name == "nt":
+                with open(os.path.join(clean, pdb_name), "rb") as other:
+                    their_pdb = other.read()
+        if clean_memo is not None:
+            clean_memo[tree_key] = (cstatus, cobjects, theirs, their_pdb)
+
     if cstatus != status:
         raise Failure("exit status %d, but %d when built from scratch"
                       % (status, cstatus))
@@ -767,13 +787,9 @@ def run_step(step, compiler, work, clean, timeout):
             else "the build from scratch has %s" % missing[0] if missing
             else "a diagnostic is repeated a different number of times"))
     if step.command == "build" and status == 0:
-        cexe = os.path.join(clean, EXECUTABLE)
         with open(exe, "rb") as f:
             mine = f.read()
-        try:
-            with open(cexe, "rb") as f:
-                theirs = f.read()
-        except OSError:
+        if theirs is None:
             raise Failure("the build from scratch wrote no executable")
         if mine != theirs:
             raise Failure("the executable differs from the one built from "
@@ -782,26 +798,80 @@ def run_step(step, compiler, work, clean, timeout):
                           % (len(mine), len(theirs),
                              first_byte_difference(mine, theirs)))
         if os.name == "nt":
-            with open(pdb, "rb") as f, open(os.path.join(clean, pdb_name), "rb") as other:
-                if f.read() != other.read():
+            with open(pdb, "rb") as f:
+                if f.read() != their_pdb:
                     raise Failure("the PDB differs from the clean build in another directory")
 
 
-def execute(scn, compiler, timeout):
+# Immutable content-addressed cache subdirectories safe to share from a
+# std-only seed cache (excludes link/exe/dsym/memo/memoidx/stub/msum/cdecl).
+STD_SEED_SUBDIRS = ("unit", "code", "cudesc", "obj", "tumemo")
+STD_SEED_SOURCE = (
+    'import "std/io";\n'
+    'import "std/os";\n'
+    'pub fn main() { _ = os.args(); io.print(""); }\n'
+)
+
+
+def build_std_seed_cache(compiler, timeout, seed_root):
+    """Compiles a minimal std-importing program once to pre-warm std/* cache entries."""
+    prog_dir = os.path.join(seed_root, PROGRAM)
+    os.makedirs(prog_dir)
+    with open(os.path.join(prog_dir, "main.bhop"), "w", encoding="utf-8") as f:
+        f.write(STD_SEED_SOURCE)
+    env = dict(os.environ)
+    env["BHOPC_JOBS"] = str(os.cpu_count() or 1)
+    env.pop("BHOPC_READONLY_CACHE", None)
+    try:
+        status, _, _, _ = compile_once(compiler, "build", seed_root, timeout, env=env)
+    except Failure:
+        return None
+    if status != 0:
+        return None
+    cache_dir = os.path.join(seed_root, CACHE)
+    if not os.path.isdir(cache_dir):
+        return None
+    # Strip non-std / executable / link memo entries so only immutable content-
+    # addressed std artifacts remain in the read-only seed cache.
+    for entry in os.listdir(cache_dir):
+        if entry not in STD_SEED_SUBDIRS:
+            p = os.path.join(cache_dir, entry)
+            if os.path.isdir(p):
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                os.unlink(p)
+    return cache_dir
+
+
+def scenario_uses_empty_cache(scn):
+    """Scenarios that mutate cache files or test cold determinism start unseeded."""
+    base = os.path.basename(scn.name)
+    if base.startswith("determinism-"):
+        return True
+    return any(step.damage for step in scn.steps)
+
+
+def execute(scn, compiler, timeout, std_seed=None):
     """Returns None if the scenario passed, else the reason it failed."""
     if scn.error:
         return scn.error
+    env = None
+    if std_seed is not None and not scenario_uses_empty_cache(scn):
+        env = dict(os.environ)
+        env["BHOPC_READONLY_CACHE"] = std_seed
     with tempfile.TemporaryDirectory(prefix="bhop-build-") as tmp:
         work = os.path.join(tmp, "work")
         os.makedirs(os.path.join(work, PROGRAM))
         previous = {}
+        clean_memo = {}
         for step in scn.steps:
             write_tree(os.path.join(work, PROGRAM), previous, step.tree)
             previous = step.tree
             clean = os.path.join(tmp, "scratch%d" % step.number)
             os.makedirs(clean)
             try:
-                run_step(step, compiler, work, clean, timeout)
+                run_step(step, compiler, work, clean, timeout,
+                         env=env, clean_memo=clean_memo)
             except Failure as e:
                 return "step %d (%s): %s" % (step.number, step.command, e)
             except OSError as e:
@@ -842,6 +912,8 @@ def main(argv=None):
                          "(default %d)" % COMPILE_TIMEOUT)
     ap.add_argument("--verbose", action="store_true",
                     help="also list passing and skipped scenarios")
+    ap.add_argument("--no-std-seed", action="store_true",
+                    help="disable pre-warming a shared std/* seed cache")
     args = ap.parse_args(argv)
     # A cached build compiles its modules in parallel; share the processors
     # among the scenarios running at once.
@@ -877,9 +949,19 @@ def main(argv=None):
         print("run.py: cannot fingerprint compiler: %s" % e)
         return 2
 
-    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        results = list(pool.map(
-            lambda s: execute(s, compiler, args.timeout), scenarios))
+    seed_tmp = None
+    std_seed = None
+    if not args.no_std_seed and len(scenarios) > 1:
+        seed_tmp = tempfile.TemporaryDirectory(prefix="bhop-std-seed-")
+        std_seed = build_std_seed_cache(compiler, args.timeout, seed_tmp.name)
+
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            results = list(pool.map(
+                lambda s: execute(s, compiler, args.timeout, std_seed=std_seed), scenarios))
+    finally:
+        if seed_tmp is not None:
+            seed_tmp.cleanup()
 
     failed = 0
     for scn, reason in zip(scenarios, results):

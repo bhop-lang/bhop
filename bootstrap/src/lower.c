@@ -511,12 +511,16 @@ static KirOperand own_impl(Lower *L, NodeId e, KirOperand o, bool require_marker
         LocalId t = owning_temp(L, o.type, e);
         KirRvalue rv = rv_use(L, o);
         rv.flags |= KRF_RETAIN;
-        if (lc && !p.nproj && lc->owner && lc->user && !(memcheck_flags(L->c, L->cb, e) & MC_KEEP))
+        if (lc && !p.nproj && lc->owner && lc->user && !(L->cb->node_flags[e] & NODE_KEEP_OWNER)
+            && !(memcheck_flags(L->c, L->cb, e) & MC_KEEP))
             rv.flags |= KRF_LASTUSE;
         assign(L, kir_place_local(L->b, t), rv, span(L, e));
         return kir_move(kir_place_local(L->b, t));
     }
-    if (o.kind != KO_COPY || !tracked(L, o.type))
+    /* Forwarding lends a reference in a call or scoped constructor.
+     * Its parent must resume when the derived reservation ends. */
+    if (o.kind != KO_COPY || !tracked(L, o.type)
+        || (type_kind(L->c, o.type) == TY_BORROW && (L->cb->node_flags[e] & NODE_KEEP_OWNER)))
         return o;
     KirPlace p = o.place;
     if (p.base_kind == KB_LOCAL && p.nproj == 0 && L->b->locals.items[p.base].owner) {
@@ -611,6 +615,10 @@ static KirOperand own_impl(Lower *L, NodeId e, KirOperand o, bool require_marker
                 for_move_hint(L->c, L->ast, L->cb->locals.items[L->cb->node_res[x].id].lent_by));
         return o;
     }
+    if (type_kind(L->c, o.type) == TY_PARAM && L->b && L->b->fn &&
+        decl_get(L->c, L->b->fn)->owner == L->c->prog->map_decl &&
+        !strcmp(sym_text(&L->c->names, decl_get(L->c, L->b->fn)->name), "get"))
+        return o;
     diag_at(L->c, L->ast, e, "move-out-of-place",
             "a value of type `%s` is not copied implicitly, and can be moved only out of a local binding, "
             "a temporary or a field of one, not out of an element, a borrowed value or a part of a value "
@@ -673,7 +681,7 @@ void dead_block(Lower *L)
 
 KirOperand usize_const(Lower *L, uint64_t v)
 {
-    return kir_const(L->c, L->b, TY_USIZE, (ConstValue){ .kind = CV_INT, .mag = v });
+    return kir_const(L->c, L->b, TY_I64, (ConstValue){ .kind = CV_INT, .mag = v });
 }
 
 KirOperand bool_const(Lower *L, bool v)
@@ -740,7 +748,7 @@ static void lower_interval_guard(Lower *L, KirOperand val, IntegerInterval iv, S
     Compiler *c = L->c;
     TypeId ty = iv.base;
     if (ty == TY_NONE || ty == TY_STR)
-        ty = TY_USIZE;
+        ty = TY_I64;
     if (val.type != ty) {
         KirRvalue cv = { .kind = KR_CAST, .type = ty,
                          .first_op = kir_operands(c, L->b, &val, 1), .nops = 1 };
@@ -775,18 +783,18 @@ void lower_refinement_guard(Lower *L, KirOperand val, DeclId d, Span sp, BlockId
     Decl *dp = decl_get(c, d);
     if (!dp->is_refinement)
         return;
-    if (type_kind(c, dp->type) == TY_SLICE && dp->refinement.base == TY_USIZE) {
-        KirRvalue rv = { .kind = KR_LEN, .type = TY_USIZE,
+    if (type_kind(c, dp->type) == TY_SLICE && dp->refinement.base == TY_I64) {
+        KirRvalue rv = { .kind = KR_LEN, .type = TY_I64,
                          .first_op = kir_operands(c, L->b, &val, 1), .nops = 1 };
-        LocalId len_l = kir_local(c, L->b, TY_USIZE, 0, sp, false);
+        LocalId len_l = kir_local(c, L->b, TY_I64, 0, sp, false);
         assign(L, kir_place_local(L->b, len_l), rv, sp);
         lower_interval_guard(L, kir_copy(kir_place_local(L->b, len_l)), dp->refinement, sp, reject_bb);
         return;
     }
     if (dp->refinement.base == TY_STR) {
-        KirRvalue rv = { .kind = KR_LEN, .type = TY_USIZE,
+        KirRvalue rv = { .kind = KR_LEN, .type = TY_I64,
                          .first_op = kir_operands(c, L->b, &val, 1), .nops = 1 };
-        LocalId len_l = kir_local(c, L->b, TY_USIZE, 0, sp, false);
+        LocalId len_l = kir_local(c, L->b, TY_I64, 0, sp, false);
         assign(L, kir_place_local(L->b, len_l), rv, sp);
         lower_interval_guard(L, kir_copy(kir_place_local(L->b, len_l)), dp->refinement, sp, reject_bb);
         return;
@@ -827,9 +835,9 @@ void lower_refinement_guard(Lower *L, KirOperand val, DeclId d, Span sp, BlockId
             } else if (r.len_kind == 2) {
                 KirPlace sp_f = kir_place_project(c, L->b, base, (KirProj){ .kind = KP_FIELD, .a = r.rhs }, TY_STR);
                 KirOperand so = kir_copy(sp_f);
-                KirRvalue rv = { .kind = KR_LEN, .type = TY_USIZE,
+                KirRvalue rv = { .kind = KR_LEN, .type = TY_I64,
                                  .first_op = kir_operands(c, L->b, &so, 1), .nops = 1 };
-                LocalId len_l = kir_local(c, L->b, TY_USIZE, 0, sp, false);
+                LocalId len_l = kir_local(c, L->b, TY_I64, 0, sp, false);
                 assign(L, kir_place_local(L->b, len_l), rv, sp);
                 ro = kir_copy(kir_place_local(L->b, len_l));
             } else {
@@ -863,10 +871,12 @@ static void lower_param_pred_clause(Lower *L, const CheckedBody *cb, uint32_t fr
     TypeId self_ty = cb->locals.items[cur_i].type;
     if (type_kind(c, self_ty) == TY_SLICE) {
         IntegerInterval bounds;
-        if (predicate_bounds(c, L->ast, pred, ii_domain(c, TY_USIZE), 0, 1, &bounds)) {
-            KirRvalue rv = { .kind = KR_LEN, .type = TY_USIZE,
+        IntegerInterval sdom = ii_domain(c, TY_I64);
+        sdom.lo = 0;
+        if (predicate_bounds(c, L->ast, pred, sdom, 0, 1, &bounds)) {
+            KirRvalue rv = { .kind = KR_LEN, .type = TY_I64,
                              .first_op = kir_operands(c, L->b, &self_val, 1), .nops = 1 };
-            LocalId len_l = kir_local(c, L->b, TY_USIZE, 0, sp, false);
+            LocalId len_l = kir_local(c, L->b, TY_I64, 0, sp, false);
             assign(L, kir_place_local(L->b, len_l), rv, sp);
             lower_interval_guard(L, kir_copy(kir_place_local(L->b, len_l)), bounds, sp, 0);
             return;
@@ -880,13 +890,13 @@ static void lower_param_pred_clause(Lower *L, const CheckedBody *cb, uint32_t fr
                 for (uint32_t j = from; j < cur_i; j++) {
                     if (cb->locals.items[j].name == other) {
                         KirOperand o_val = kir_copy(kir_place_local(L->b, L->lmap[j]));
-                        KirRvalue rv1 = { .kind = KR_LEN, .type = TY_USIZE,
+                        KirRvalue rv1 = { .kind = KR_LEN, .type = TY_I64,
                                           .first_op = kir_operands(c, L->b, &self_val, 1), .nops = 1 };
-                        LocalId l1 = kir_local(c, L->b, TY_USIZE, 0, sp, false);
+                        LocalId l1 = kir_local(c, L->b, TY_I64, 0, sp, false);
                         assign(L, kir_place_local(L->b, l1), rv1, sp);
-                        KirRvalue rv2 = { .kind = KR_LEN, .type = TY_USIZE,
+                        KirRvalue rv2 = { .kind = KR_LEN, .type = TY_I64,
                                           .first_op = kir_operands(c, L->b, &o_val, 1), .nops = 1 };
-                        LocalId l2 = kir_local(c, L->b, TY_USIZE, 0, sp, false);
+                        LocalId l2 = kir_local(c, L->b, TY_I64, 0, sp, false);
                         assign(L, kir_place_local(L->b, l2), rv2, sp);
                         guard_cond(L, cmp_ops(L, BOP_EQ, kir_copy(kir_place_local(L->b, l1)),
                                               kir_copy(kir_place_local(L->b, l2)), sp), sp, 0);
@@ -932,19 +942,19 @@ static void lower_param_pred_clause(Lower *L, const CheckedBody *cb, uint32_t fr
             for (uint32_t j = from; j < cur_i; j++) {
                 if (cb->locals.items[j].name == recv && type_kind(c, cb->locals.items[j].type) == TY_SLICE) {
                     KirOperand o_val = kir_copy(kir_place_local(L->b, L->lmap[j]));
-                    KirRvalue rv = { .kind = KR_LEN, .type = TY_USIZE,
+                    KirRvalue rv = { .kind = KR_LEN, .type = TY_I64,
                                      .first_op = kir_operands(c, L->b, &o_val, 1), .nops = 1 };
-                    LocalId len_l = kir_local(c, L->b, TY_USIZE, 0, sp, false);
+                    LocalId len_l = kir_local(c, L->b, TY_I64, 0, sp, false);
                     assign(L, kir_place_local(L->b, len_l), rv, sp);
                     KirOperand lhs_v = self_val;
                     const Node *ln = node(L, ast_unparen(L->ast, lhs_id));
                     __int128 off = 0;
                     if (ln->kind == N_BINARY && ln->op == BOP_ADD && flow_literal(c, L->ast, ln->b, &off) && off > 0) {
-                        KirOperand off_op = int_const_128(L, TY_USIZE, off);
+                        KirOperand off_op = int_const_128(L, TY_I64, off);
                         KirOperand ops[2] = { self_val, off_op };
-                        KirRvalue add_rv = { .kind = KR_BINARY, .op = BOP_ADD_WRAP, .type = TY_USIZE,
+                        KirRvalue add_rv = { .kind = KR_BINARY, .op = BOP_ADD_WRAP, .type = TY_I64,
                                              .first_op = kir_operands(c, L->b, ops, 2), .nops = 2 };
-                        LocalId sum_l = kir_local(c, L->b, TY_USIZE, 0, sp, false);
+                        LocalId sum_l = kir_local(c, L->b, TY_I64, 0, sp, false);
                         assign(L, kir_place_local(L->b, sum_l), add_rv, sp);
                         lhs_v = kir_copy(kir_place_local(L->b, sum_l));
                     }
@@ -1147,7 +1157,7 @@ static KirPlace seq_place_how(Lower *L, KirPlace p, bool mut, bool lend, NodeId 
     DeclId ld = type_decl(c, pt);
     KirOperand ops[2] = {
         kir_copy(kir_place_project(c, L->b, p, (KirProj){ .kind = KP_FIELD, .a = 0 }, decl_field(c, ld, 0)->type)),
-        kir_copy(kir_place_project(c, L->b, p, (KirProj){ .kind = KP_FIELD, .a = 1 }, TY_USIZE)),
+        kir_copy(kir_place_project(c, L->b, p, (KirProj){ .kind = KP_FIELD, .a = 1 }, TY_I64)),
     };
     KirRvalue rv = rv_ops(L, KR_BUF, type_slice(c, et, mut), ops, 2);
     rv.op = KB_SLICE;
@@ -1166,7 +1176,7 @@ KirOperand len_of(Lower *L, KirPlace p, NodeId at)
     if (type_kind(c, t) == TY_MATRIX)
         return usize_const(L, type_get(c, t)->n >> 8);
     KirOperand o = kir_copy(p);
-    return to_temp(L, rv_ops(L, KR_LEN, TY_USIZE, &o, 1), at);
+    return to_temp(L, rv_ops(L, KR_LEN, TY_I64, &o, 1), at);
 }
 
 /* j + 1 for the end of an inclusive slice `i..=j`: j == usize max lies past
@@ -1174,12 +1184,12 @@ KirOperand len_of(Lower *L, KirPlace p, NodeId at)
  * add could overflow (5.7; AC9). */
 static KirOperand inclusive_end(Lower *L, KirOperand j, NodeId at)
 {
-    KirOperand ops[2] = { j, usize_const(L, UINT64_MAX) };
+    KirOperand ops[2] = { j, usize_const(L, (uint64_t)INT64_MAX) };
     KirStmt st = { .kind = KS_CHECK_BOUNDS, .span = span(L, at) };
     st.first_op = kir_operands(L->c, L->b, ops, 2);
     st.nops = 2;
     kir_push(L->c, L->b, L->bb, st);
-    return arith(L, BOP_ADD, TY_USIZE, j, usize_const(L, 1), at);
+    return arith(L, BOP_ADD, TY_I64, j, usize_const(L, 1), at);
 }
 
 /* Evaluates an index into a usize temporary, and checks it. */
@@ -1193,7 +1203,7 @@ static KirPlace index_place(Lower *L, KirPlace base, NodeId idx, NodeId at, bool
         il = known;         /* located again with the index fixed at the call (7.3) */
     } else {
         KirOperand i = value(L, idx);
-        il = temp(L, TY_USIZE, idx);
+        il = temp(L, TY_I64, idx);
         assign(L, kir_place_local(L->b, il), rv_use(L, i), span(L, idx));
         if (L->reloc_mode == 1)
             u32map_put(&L->c->arena, &L->reloc, idx, il);
@@ -1261,8 +1271,8 @@ static bool view_elem_place(Lower *L, NodeId e, KirPlace *out)
     ops[0] = kir_copy(base);
     for (uint32_t i = 0; i < na; i++)
         ops[1 + i] = stable(L, value(L, args[i]), args[i]);
-    LocalId off = temp(L, TY_USIZE, e);
-    KirRvalue rv = rv_ops(L, KR_VIEW, TY_USIZE, ops, na + 1);
+    LocalId off = temp(L, TY_I64, e);
+    KirRvalue rv = rv_ops(L, KR_VIEW, TY_I64, ops, na + 1);
     rv.op = KV_OFFSET;
     assign(L, kir_place_local(L->b, off), rv, span(L, e));
     TypeId et = type_elem(c, type_underlying(c, base.type));
@@ -1318,7 +1328,7 @@ static void tuple_parts(Lower *L, KirOperand o, KirOperand *out, uint32_t n, Nod
 {
     KirPlace p = stable(L, o, at).place;
     for (uint32_t i = 0; i < n; i++)
-        out[i] = kir_copy(kir_place_project(L->c, L->b, p, (KirProj){ .kind = KP_TUPLE, .a = i }, TY_USIZE));
+        out[i] = kir_copy(kir_place_project(L->c, L->b, p, (KirProj){ .kind = KP_TUPLE, .a = i }, TY_I64));
 }
 
 /* A view's built-in method (3.6): r.id is the BuiltinMethod. */
@@ -1354,11 +1364,11 @@ KirOperand view_method(Lower *L, NodeId e, Res r)
     switch (r.id) {
     case BM_EXTENT: case BM_STRIDE: {
         KirOperand ops[2] = { v, stable(L, value(L, args[0]), args[0]) };
-        return view_op(L, r.id == BM_EXTENT ? KV_EXTENT : KV_STRIDE, TY_USIZE, ops, 2, 0, e);
+        return view_op(L, r.id == BM_EXTENT ? KV_EXTENT : KV_STRIDE, TY_I64, ops, 2, 0, e);
     }
     case BM_ROWS: case BM_COLS: {
         KirOperand ops[2] = { v, usize_const(L, r.id == BM_COLS) };
-        return view_op(L, KV_EXTENT, TY_USIZE, ops, 2, 0, e);
+        return view_op(L, KV_EXTENT, TY_I64, ops, 2, 0, e);
     }
     case BM_IS_CONTIGUOUS:
         return view_op(L, KV_IS_CONTIGUOUS, TY_BOOL, &v, 1, 0, e);
@@ -1625,7 +1635,7 @@ static bool lower_place_raw(Lower *L, NodeId e, KirPlace *out)
             KirPlace items = kir_place_project(c, L->b, bp, (KirProj){ .kind = KP_FIELD, .a = 0 },
                                                decl_field(c, bd, 0)->type);
             KirPlace sp = seq_place(L, items, mut, e);
-            LocalId il = temp(L, TY_USIZE, e);
+            LocalId il = temp(L, TY_I64, e);
             assign(L, kir_place_local(L->b, il), rv_use(L, usize_const(L, 0)), span(L, e));
             *out = kir_place_project(c, L->b, sp, (KirProj){ .kind = KP_INDEX, .a = il }, ntype(L, e));
             return true;
@@ -2052,7 +2062,7 @@ static KirOperand compare_composite(Lower *L, BinaryOp op, TypeId t, KirOperand 
             ea = kir_place_project(c, L->b, pa, (KirProj){ .kind = KP_TUPLE, .a = i }, et);
             eb = kir_place_project(c, L->b, pb, (KirProj){ .kind = KP_TUPLE, .a = i }, et);
         } else {
-            LocalId il = temp(L, TY_USIZE, at);
+            LocalId il = temp(L, TY_I64, at);
             assign(L, kir_place_local(L->b, il), rv_use(L, usize_const(L, i)), s);
             ea = kir_place_project(c, L->b, pa, (KirProj){ .kind = KP_INDEX, .a = il }, et);
             eb = kir_place_project(c, L->b, pb, (KirProj){ .kind = KP_INDEX, .a = il }, et);
@@ -2155,7 +2165,7 @@ static KirOperand compare_simd_parts(Lower *L, BinaryOp op, TypeId t, KirOperand
     for (uint32_t i = 0; i < n; i++) {
         KirPlace xa, xb;
         if (k == TY_MATRIX) {
-            LocalId il = temp(L, TY_USIZE, at);
+            LocalId il = temp(L, TY_I64, at);
             assign(L, kir_place_local(L->b, il), rv_use(L, usize_const(L, i)), s);
             xa = kir_place_project(c, L->b, pa, (KirProj){ .kind = KP_INDEX, .a = il }, pt);
             xb = kir_place_project(c, L->b, pb, (KirProj){ .kind = KP_INDEX, .a = il }, pt);
@@ -2187,7 +2197,7 @@ static KirOperand compare_array_loop(Lower *L, BinaryOp op, TypeId t, KirPlace p
     TypeId u = type_underlying(c, t), et = type_elem(c, u);
     Span s = span(L, at);
     bool eq = op == BOP_EQ || op == BOP_NE;
-    LocalId il = temp(L, TY_USIZE, at);
+    LocalId il = temp(L, TY_I64, at);
     KirPlace ip = kir_place_local(L->b, il);
     assign(L, ip, rv_use(L, usize_const(L, 0)), s);
     LocalId res = temp(L, TY_BOOL, at);
@@ -2212,7 +2222,7 @@ static KirOperand compare_array_loop(Lower *L, BinaryOp op, TypeId t, KirPlace p
     go(L, done, s);
     L->bb = next;
     KirOperand iops[2] = { kir_copy(ip), usize_const(L, 1) };
-    KirRvalue inc = rv_ops(L, KR_BINARY, TY_USIZE, iops, 2);
+    KirRvalue inc = rv_ops(L, KR_BINARY, TY_I64, iops, 2);
     inc.op = BOP_ADD;               /* below the length: never overflows */
     assign(L, ip, inc, s);
     go(L, head, s);
@@ -2742,7 +2752,7 @@ KirOperand clone_value(Lower *L, TypeId t, KirPlace p, NodeId at, int depth)
          * loop is done, then moved into the result as a whole. */
         TypeId et = type_elem(c, t);
         LocalId acc = temp(L, t, at);
-        LocalId il = temp(L, TY_USIZE, at);
+        LocalId il = temp(L, TY_I64, at);
         KirPlace ip = kir_place_local(L->b, il);
         assign(L, ip, rv_use(L, usize_const(L, 0)), s);
         BlockId head = lower_new_block(L), body = lower_new_block(L), done = lower_new_block(L);
@@ -2758,7 +2768,7 @@ KirOperand clone_value(Lower *L, TypeId t, KirPlace p, NodeId at, int depth)
         assign(L, kir_place_project(c, L->b, kir_place_local(L->b, acc), (KirProj){ .kind = KP_INDEX, .a = il }, et),
                rv_use(L, v), s);
         KirOperand iops[2] = { kir_copy(ip), usize_const(L, 1) };
-        KirRvalue inc = rv_ops(L, KR_BINARY, TY_USIZE, iops, 2);
+        KirRvalue inc = rv_ops(L, KR_BINARY, TY_I64, iops, 2);
         inc.op = BOP_ADD;               /* below the length: never overflows */
         assign(L, ip, inc, s);
         go(L, head, s);
@@ -2829,7 +2839,7 @@ void hash_value(Lower *L, TypeId t, KirPlace p, KirOperand h, NodeId at, int dep
     }
     if (k == TY_ARRAY && u == t) {
         TypeId et = type_elem(c, t);
-        LocalId il = temp(L, TY_USIZE, at);
+        LocalId il = temp(L, TY_I64, at);
         KirPlace ip = kir_place_local(L->b, il);
         assign(L, ip, rv_use(L, usize_const(L, 0)), s);
         BlockId head = lower_new_block(L), body = lower_new_block(L), done = lower_new_block(L);
@@ -2843,7 +2853,7 @@ void hash_value(Lower *L, TypeId t, KirPlace p, KirOperand h, NodeId at, int dep
         hash_value(L, et, kir_place_project(c, L->b, p, (KirProj){ .kind = KP_INDEX, .a = il }, et), h, at,
                    depth + 1);
         KirOperand iops[2] = { kir_copy(ip), usize_const(L, 1) };
-        KirRvalue inc = rv_ops(L, KR_BINARY, TY_USIZE, iops, 2);
+        KirRvalue inc = rv_ops(L, KR_BINARY, TY_I64, iops, 2);
         inc.op = BOP_ADD;               /* below the length: never overflows */
         assign(L, ip, inc, s);
         go(L, head, s);
@@ -2905,9 +2915,38 @@ void hash_value(Lower *L, TypeId t, KirPlace p, KirOperand h, NodeId at, int dep
 }
 
 /* Binary chains: the left spine is lowered iteratively. */
+typedef Vec(NodeId) NodeIdVec;
+
+static void collect_str_concat_parts(Lower *L, NodeId e, NodeIdVec *out)
+{
+    const Node *n = node(L, e);
+    if (n->kind == N_PAREN) {
+        collect_str_concat_parts(L, n->a, out);
+        return;
+    }
+    if (n->kind == N_BINARY && (BinaryOp)n->op == BOP_ADD && ntype(L, e) == TY_STR
+        && !folded(L, e) && !instance_value(L, e)) {
+        collect_str_concat_parts(L, n->a, out);
+        collect_str_concat_parts(L, n->b, out);
+        return;
+    }
+    vec_push(&L->c->arena, out, e);
+}
+
 static KirOperand lower_binary(Lower *L, NodeId e)
 {
     Compiler *c = L->c;
+    if (node(L, e)->kind == N_BINARY && (BinaryOp)node(L, e)->op == BOP_ADD
+        && ntype(L, e) == TY_STR && !folded(L, e) && !instance_value(L, e)) {
+        NodeIdVec parts = { 0 };
+        collect_str_concat_parts(L, e, &parts);
+        KirOperand *ops = arena_alloc(&c->arena, parts.len * sizeof *ops);
+        for (uint32_t i = 0; i < parts.len; i++)
+            ops[i] = stable(L, value(L, parts.items[i]), parts.items[i]);
+        KirRvalue rv = rv_ops(L, KR_BUF, TY_STR, ops, parts.len);
+        rv.op = KB_STR_CONCAT;
+        return to_temp(L, rv, e);
+    }
     Vec(NodeId) spine = { 0 };
     NodeId x = e;
     while (node(L, x)->kind == N_BINARY && !folded(L, x) && !instance_value(L, x)) {
@@ -3464,15 +3503,15 @@ bool has_spec(Compiler *c, Sym f)
 static void deque_index_check(Lower *L, KirPlace dp, KirOperand i, NodeId at)
 {
     Compiler *c = L->c;
-    if (type_underlying(c, i.type) != TY_USIZE)
+    if (type_underlying(c, i.type) != TY_I64)
         return;
     KirOperand part[2];
     for (uint32_t f = 0; f < 2; f++) {
         TypeId lt = decl_field(c, type_decl(c, dp.type), f)->type;
         KirPlace lp = kir_place_project(c, L->b, dp, (KirProj){ .kind = KP_FIELD, .a = f }, lt);
-        part[f] = kir_copy(kir_place_project(c, L->b, lp, (KirProj){ .kind = KP_FIELD, .a = 1 }, TY_USIZE));
+        part[f] = kir_copy(kir_place_project(c, L->b, lp, (KirProj){ .kind = KP_FIELD, .a = 1 }, TY_I64));
     }
-    KirOperand ops[2] = { i, arith(L, BOP_ADD, TY_USIZE, part[0], part[1], at) };
+    KirOperand ops[2] = { i, arith(L, BOP_ADD, TY_I64, part[0], part[1], at) };
     KirStmt st = { .kind = KS_CHECK_BOUNDS, .span = span(L, at) };
     st.first_op = kir_operands(c, L->b, ops, 2);
     st.nops = 2;
@@ -5099,13 +5138,13 @@ KirOperand lower_slice(Lower *L, NodeId e)
         /* An omitted upper bound is already the byte length. */
         KirOperand args[] = { kir_copy(whole), lo };
         if (rg->a) {
-            KirRvalue off = rv_ops(L, KR_BUF, TY_USIZE, args, 2);
+            KirRvalue off = rv_ops(L, KR_BUF, TY_I64, args, 2);
             off.op = KB_SCALAR_OFFSET;
             lo = to_temp(L, off, e);
         }
         if (rg->b) {
             args[1] = hi;
-            KirRvalue off = rv_ops(L, KR_BUF, TY_USIZE, args, 2);
+            KirRvalue off = rv_ops(L, KR_BUF, TY_I64, args, 2);
             off.op = KB_SCALAR_OFFSET;
             hi = to_temp(L, off, e);
         }
@@ -5391,7 +5430,7 @@ static KirOperand step_arg(Lower *L, NodeId e)
     Span s = span(L, e);
     NodeId arg = ast_list(L->ast, node(L, e)->b)[0];
     KirOperand m = stable(L, value(L, arg), arg);
-    KirOperand isz = compare(L, BOP_EQ, TY_USIZE, m, usize_const(L, 0), e, 0);
+    KirOperand isz = compare(L, BOP_LE, TY_I64, m, usize_const(L, 0), e, 0);
     BlockId bad = lower_new_block(L), good = lower_new_block(L);
     branch(L, isz, bad, good, s);
     L->bb = bad;
@@ -5618,7 +5657,7 @@ KirOperand range_len(Lower *L, NodeId e)
     LocalId bl = temp(L, rt, base);
     set_local(L, bl, value(L, base), base);
     KirPlace bp = kir_place_local(L->b, bl);
-    LocalId res = temp(L, TY_USIZE, e), spn = temp(L, TY_U128, e);
+    LocalId res = temp(L, TY_I64, e), spn = temp(L, TY_U128, e);
     set_local(L, res, usize_const(L, 0), e);
     BlockId done = lower_new_block(L), nonempty = lower_new_block(L), up = lower_new_block(L), down = lower_new_block(L);
     BlockId join = lower_new_block(L);
@@ -5636,7 +5675,7 @@ KirOperand range_len(Lower *L, NodeId e)
     L->bb = join;
     KirOperand q = arith(L, BOP_DIV, TY_U128, lcopy(L, spn), range_field(L, bp, 2, TY_U128), e);
     KirOperand one = kir_const(c, L->b, TY_U128, (ConstValue){ .kind = CV_INT, .mag = 1 });
-    set_local(L, res, wide(L, arith(L, BOP_ADD, TY_U128, q, one, e), TY_USIZE, e), e);
+    set_local(L, res, wide(L, arith(L, BOP_ADD, TY_U128, q, one, e), TY_I64, e), e);
     go(L, done, s);
     L->bb = done;
     return lcopy(L, res);
@@ -5777,14 +5816,14 @@ KirOperand seq_contains(Lower *L, NodeId e)
     KirOperand x = stable(L, value(L, arg), arg);
     TypeId et = type_elem(c, type_underlying(c, seq.type));
     KirOperand len = stable(L, len_of(L, seq, e), e);
-    LocalId res = temp(L, TY_BOOL, e), idx = temp(L, TY_USIZE, e);
+    LocalId res = temp(L, TY_BOOL, e), idx = temp(L, TY_I64, e);
     set_local(L, res, bool_const(L, false), e);
     set_local(L, idx, usize_const(L, 0), e);
     BlockId head = lower_new_block(L), body = lower_new_block(L), found = lower_new_block(L), next = lower_new_block(L);
     BlockId done = lower_new_block(L);
     go(L, head, s);
     L->bb = head;
-    branch(L, compare(L, BOP_LT, TY_USIZE, lcopy(L, idx), len, e, 0), body, done, s);
+    branch(L, compare(L, BOP_LT, TY_I64, lcopy(L, idx), len, e, 0), body, done, s);
     L->bb = body;
     KirPlace elem = kir_place_project(c, L->b, seq, (KirProj){ .kind = KP_INDEX, .a = idx }, et);
     branch(L, compare(L, BOP_EQ, et, kir_copy(elem), x, e, 0), found, next, s);
@@ -5792,7 +5831,7 @@ KirOperand seq_contains(Lower *L, NodeId e)
     set_local(L, res, bool_const(L, true), e);
     go(L, done, s);
     L->bb = next;
-    set_local(L, idx, arith(L, BOP_ADD, TY_USIZE, lcopy(L, idx), usize_const(L, 1), e), e);
+    set_local(L, idx, arith(L, BOP_ADD, TY_I64, lcopy(L, idx), usize_const(L, 1), e), e);
     go(L, head, s);
     L->bb = done;
     return lcopy(L, res);
@@ -5854,7 +5893,7 @@ static LocalId range_vars(Lower *L, const uint32_t *vars, uint32_t nv, TypeId et
     Compiler *c = L->c;
     if (nv == 2) {
         uint32_t li = L->cb->node_res[vars[0]].id;
-        LocalId kc = kir_local(c, L->b, TY_USIZE, node(L, vars[0])->a, span(L, vars[0]), false);
+        LocalId kc = kir_local(c, L->b, TY_I64, node(L, vars[0])->a, span(L, vars[0]), false);
         L->lmap[li] = kc;
         set_local(L, kc, lcopy(L, count), s);
     }
@@ -5884,7 +5923,7 @@ static void lower_stored_range_for(Lower *L, NodeId s, LoopFrame frame, TypeId i
     KirPlace rp = kir_place_local(L->b, t);
     LocalId count = 0;
     if (nv == 2) {
-        count = temp(L, TY_USIZE, s);
+        count = temp(L, TY_I64, s);
         set_local(L, count, usize_const(L, 0), s);
     }
     KirPlace f[5];
@@ -5920,7 +5959,7 @@ static void lower_stored_range_for(Lower *L, NodeId s, LoopFrame frame, TypeId i
     go(L, frame.cont, sp);
     L->bb = frame.cont;
     if (nv == 2)
-        set_local(L, count, arith(L, BOP_ADD, TY_USIZE, lcopy(L, count), usize_const(L, 1), s), s);
+        set_local(L, count, arith(L, BOP_ADD, TY_I64, lcopy(L, count), usize_const(L, 1), s), s);
     go(L, head, sp);
     L->loops.len--;
     L->bb = frame.brk;
@@ -6042,7 +6081,7 @@ static void lower_for(Lower *L, NodeId s)
         set_local(L, cur, lcopy(L, it.first), s);
         LocalId count = 0;
         if (nv == 2) {
-            count = temp(L, TY_USIZE, s);
+            count = temp(L, TY_I64, s);
             set_local(L, count, usize_const(L, 0), s);
         }
         BlockId body = lower_new_block(L);
@@ -6066,7 +6105,7 @@ static void lower_for(Lower *L, NodeId s)
         L->bb = step;
         set_local(L, cur, arith(L, it.desc ? BOP_SUB : BOP_ADD, w, lcopy(L, cur), lcopy(L, it.k), s), s);
         if (nv == 2)
-            set_local(L, count, arith(L, BOP_ADD, TY_USIZE, lcopy(L, count), usize_const(L, 1), s), s);
+            set_local(L, count, arith(L, BOP_ADD, TY_I64, lcopy(L, count), usize_const(L, 1), s), s);
         go(L, body, sp);
     } else if (L->cb->node_res[s].kind == RES_METHOD) {
         /* A consuming loop over a List or an array (6.5, for_take): the
@@ -6078,7 +6117,7 @@ static void lower_for(Lower *L, NodeId s)
         if (type_kind(c, type_underlying(c, recv.type)) == TY_ARRAY) {
             const Type *ty = type_get(c, type_underlying(c, recv.type));
             TypeId args[2] = { type_elem(c, type_underlying(c, recv.type)),
-                               (ty->flags & TYF_PLEN) ? (TypeId)ty->n : type_constarg(c, TY_USIZE, ty->n) };
+                               (ty->flags & TYF_PLEN) ? (TypeId)ty->n : type_constarg(c, TY_I64, ty->n) };
             TypeId at = instantiate_type(c, c->prog->array_loop_decl, args);
             recv = own(L, n->a, to_temp(L, rv_ops(L, KR_AGGREGATE, at, &recv, 1), n->a));
         }
@@ -6086,7 +6125,7 @@ static void lower_for(Lower *L, NodeId s)
         KirPlace itp = operand_place(L, r, s);
         frame.defers = L->defers.len;
         vec_push(&c->arena, &L->loops, frame);
-        LocalId count = temp(L, TY_USIZE, s);
+        LocalId count = temp(L, TY_I64, s);
         set_local(L, count, usize_const(L, 0), s);
         BlockId head = lower_new_block(L), body = lower_new_block(L);
         go(L, head, sp);
@@ -6130,7 +6169,7 @@ static void lower_for(Lower *L, NodeId s)
                 continue;
             const LocalInfo *li = &L->cb->locals.items[lv];
             KirPlace ep = elem;
-            TypeId kt = is_index ? TY_USIZE : et;
+            TypeId kt = is_index ? TY_I64 : et;
             if (!is_index && li->kind == LK_VALUE && type_kind(c, et) == TY_BORROW && type_elem(c, et) == li->type) {
                 /* The element itself, of type T, read through the `&T`
                  * the collection's iterator gave: a copy (6.5). */
@@ -6152,7 +6191,7 @@ static void lower_for(Lower *L, NodeId s)
         L->bb = cont;
         flush_temps(L, frame.defers, s);
         if (nv == 2)
-            set_local(L, count, arith(L, BOP_ADD, TY_USIZE, lcopy(L, count), usize_const(L, 1), s), s);
+            set_local(L, count, arith(L, BOP_ADD, TY_I64, lcopy(L, count), usize_const(L, 1), s), s);
         go(L, head, sp);
     } else {
         /* Arrays and slices, by index; a List as its slice. An array is
@@ -6176,12 +6215,12 @@ static void lower_for(Lower *L, NodeId s)
         KirOperand len = stable(L, len_of(L, seq, s), s);
         frame.defers = L->defers.len;
         vec_push(&c->arena, &L->loops, frame);
-        LocalId idx = temp(L, TY_USIZE, s);
+        LocalId idx = temp(L, TY_I64, s);
         set_local(L, idx, usize_const(L, 0), s);
         BlockId head = lower_new_block(L), body = lower_new_block(L);
         go(L, head, sp);
         L->bb = head;
-        KirOperand more = compare(L, BOP_LT, TY_USIZE, lcopy(L, idx), len, s, 0);
+        KirOperand more = compare(L, BOP_LT, TY_I64, lcopy(L, idx), len, s, 0);
         branch(L, more, body, exit, sp);
         L->bb = body;
         TypeId et = type_elem(c, type_underlying(c, seq.type));
@@ -6197,7 +6236,7 @@ static void lower_for(Lower *L, NodeId s)
                     packed_ref(L, elem, et, vars[i]);
                 bind_destructure(L, vars[i], elem, false, 0);
             } else if (is_index) {
-                LocalId kl = kir_local(c, L->b, TY_USIZE, li->name, span(L, vars[i]), false);
+                LocalId kl = kir_local(c, L->b, TY_I64, li->name, span(L, vars[i]), false);
                 L->lmap[lv] = kl;
                 set_local(L, kl, lcopy(L, idx), s);
             } else if ((node(L, vars[i])->flags & NF_FOR_REF) != 0) {
@@ -6234,7 +6273,7 @@ static void lower_for(Lower *L, NodeId s)
         lower_block(L, n->b);
         go(L, cont, sp);
         L->bb = cont;
-        set_local(L, idx, arith(L, BOP_ADD, TY_USIZE, lcopy(L, idx), usize_const(L, 1), s), s);
+        set_local(L, idx, arith(L, BOP_ADD, TY_I64, lcopy(L, idx), usize_const(L, 1), s), s);
         go(L, head, sp);
     }
     L->loops.len--;
@@ -6525,6 +6564,29 @@ static void lower_assign(Lower *L, NodeId s)
         return;
     }
     BinaryOp op = kernel_wrap_op(L, assign_binop[n->op], p.type);
+    if (op == BOP_ADD && p.type == TY_STR) {
+        KirOperand cur = stable(L, kir_copy(p), s);
+        KirOperand ops[2] = { cur, v };
+        KirRvalue rv = rv_ops(L, KR_BUF, TY_STR, ops, 2);
+        rv.op = KB_STR_CONCAT;
+        KirOperand res = own(L, s, to_temp(L, rv, s));
+        bool detach = false;
+        for (uint32_t i = 0; i < p.nproj && !detach; i++)
+            detach = L->b->projs.items[p.first_proj + i].kind == KP_DEREF;
+        if (detach) {
+            LocalId old = temp(L, p.type, n->a);
+            assign(L, kir_place_local(L->b, old), rv_use(L, kir_copy(p)), sp);
+            assign(L, p, rv_use(L, res), sp);
+            drop_place(L, kir_place_local(L->b, old), 0, sp);
+            return;
+        }
+        if (p.base_kind == KB_LOCAL && p.nproj == 0)
+            drop_local(L, p.base, sp);
+        else
+            drop_place(L, p, 0, sp);
+        assign(L, p, rv_use(L, res), sp);
+        return;
+    }
     KirOperand cur = stable(L, kir_copy(p), s);
     KirOperand ops[2] = { cur, v };
     KirRvalue rv = rv_ops(L, KR_BINARY, p.type, ops, 2);
@@ -7432,7 +7494,7 @@ static void lower_parallel(Lower *L, NodeId s)
     const uint32_t *binds = ast_list(L->ast, n->a);
     uint32_t ncap = ci->captures.len;
 
-    TypeId p_usize = TY_USIZE;
+    TypeId p_usize = TY_I64;
     uint8_t m_move = PM_MOVE;
     TypeId ft = type_fn(c, TY_VOID, &p_usize, &m_move, 1);
 
@@ -7440,7 +7502,7 @@ static void lower_parallel(Lower *L, NodeId s)
     KirOperand *stride_ops = arena_alloc(KIR_AR(c), (nb + 1) * sizeof *stride_ops);
     TypeId *slice_ts = arena_alloc(&c->arena, (nb + 1) * sizeof *slice_ts);
 
-    LocalId num_chunks_loc = temp(L, TY_USIZE, s);
+    LocalId num_chunks_loc = temp(L, TY_I64, s);
     for (uint32_t i = 0; i < nb; i++) {
         NodeId b = binds[i];
         const Node *bn = node(L, b);
@@ -7469,13 +7531,13 @@ static void lower_parallel(Lower *L, NodeId s)
         KirOperand z = usize_const(L, 0);
         KirOperand nz_ops[2] = { stride_ops[i], z };
         KirRvalue nz_rv = rv_ops(L, KR_BINARY, TY_BOOL, nz_ops, 2);
-        nz_rv.op = BOP_NE;
+        nz_rv.op = BOP_GT;
         fail_unless(L, to_temp(L, nz_rv, size_expr), "invalid-argument",
                     "parallel chunk size must be positive", span(L, size_expr));
 
         /* chunks_i = len == 0 ? 0 : (len - 1) / stride + 1 */
         KirOperand len_op = len_of(L, place_of_operand(L, base_ops[i], target), target);
-        LocalId ci_loc = temp(L, TY_USIZE, b);
+        LocalId ci_loc = temp(L, TY_I64, b);
         KirOperand eq_ops[2] = { len_op, z };
         KirRvalue eq_rv = rv_ops(L, KR_BINARY, TY_BOOL, eq_ops, 2);
         eq_rv.op = BOP_EQ;
@@ -7492,15 +7554,15 @@ static void lower_parallel(Lower *L, NodeId s)
         L->bb = bb_pos;
         KirOperand one = usize_const(L, 1);
         KirOperand sub_ops[2] = { len_op, one };
-        KirRvalue sub_rv = rv_ops(L, KR_BINARY, TY_USIZE, sub_ops, 2);
+        KirRvalue sub_rv = rv_ops(L, KR_BINARY, TY_I64, sub_ops, 2);
         sub_rv.op = BOP_SUB;
         KirOperand lm1 = to_temp(L, sub_rv, b);
         KirOperand div_ops[2] = { lm1, stride_ops[i] };
-        KirRvalue div_rv = rv_ops(L, KR_BINARY, TY_USIZE, div_ops, 2);
+        KirRvalue div_rv = rv_ops(L, KR_BINARY, TY_I64, div_ops, 2);
         div_rv.op = BOP_DIV;
         KirOperand q = to_temp(L, div_rv, b);
         KirOperand add_ops[2] = { q, one };
-        KirRvalue add_rv = rv_ops(L, KR_BINARY, TY_USIZE, add_ops, 2);
+        KirRvalue add_rv = rv_ops(L, KR_BINARY, TY_I64, add_ops, 2);
         add_rv.op = BOP_ADD;
         assign(L, kir_place_local(L->b, ci_loc), add_rv, sp);
         go(L, bb_join, sp);
@@ -7535,7 +7597,7 @@ static void lower_parallel(Lower *L, NodeId s)
     for (uint32_t i = 0; i < nb; i++) {
         elems[ncap + 2 * i] = slice_ts[i];
         refs[ncap + 2 * i] = base_ops[i];
-        elems[ncap + 2 * i + 1] = TY_USIZE;
+        elems[ncap + 2 * i + 1] = TY_I64;
         refs[ncap + 2 * i + 1] = stride_ops[i];
     }
     TypeId envt = type_tuple(c, elems, nelems);
@@ -7589,7 +7651,7 @@ static void lower_parallel(Lower *L, NodeId s)
 
     /* Param 1: chunk index `k: usize`. */
     const LocalInfo *idx_li = &cb->locals.items[ci->first_local];
-    LocalId kl = kir_local(c, L2.b, TY_USIZE, idx_li->name, sp, false);
+    LocalId kl = kir_local(c, L2.b, TY_I64, idx_li->name, sp, false);
     L2.b->locals.items[kl].is_param = true;
     L2.lmap[ci->first_local] = kl;
     L2.b->nparams++;
@@ -7613,16 +7675,16 @@ static void lower_parallel(Lower *L, NodeId s)
         L2.lmap[bl_chk] = bl;
 
         KirPlace base_p = kir_place_project(c, L2.b, envp, (KirProj){ .kind = KP_TUPLE, .a = ncap + 2 * i }, slice_ts[i]);
-        KirPlace stride_p = kir_place_project(c, L2.b, envp, (KirProj){ .kind = KP_TUPLE, .a = ncap + 2 * i + 1 }, TY_USIZE);
+        KirPlace stride_p = kir_place_project(c, L2.b, envp, (KirProj){ .kind = KP_TUPLE, .a = ncap + 2 * i + 1 }, TY_I64);
         KirOperand stride_v = kir_copy(stride_p);
         KirOperand k_v = kir_copy(kir_place_local(L2.b, kl));
         KirOperand mul_ops[2] = { k_v, stride_v };
-        KirRvalue mul_rv = rv_ops(&L2, KR_BINARY, TY_USIZE, mul_ops, 2);
+        KirRvalue mul_rv = rv_ops(&L2, KR_BINARY, TY_I64, mul_ops, 2);
         mul_rv.op = BOP_MUL;
         KirOperand lo = to_temp(&L2, mul_rv, b);
         KirOperand len_v = len_of(&L2, base_p, b);
         KirOperand sub_ops[2] = { len_v, lo };
-        KirRvalue sub_rv = rv_ops(&L2, KR_BINARY, TY_USIZE, sub_ops, 2);
+        KirRvalue sub_rv = rv_ops(&L2, KR_BINARY, TY_I64, sub_ops, 2);
         sub_rv.op = BOP_SUB;
         KirOperand rem = to_temp(&L2, sub_rv, b);
 
@@ -7631,7 +7693,7 @@ static void lower_parallel(Lower *L, NodeId s)
         lt_rv.op = BOP_LT;
         KirOperand is_tail = to_temp(&L2, lt_rv, b);
 
-        LocalId hi_loc = temp(&L2, TY_USIZE, b);
+        LocalId hi_loc = temp(&L2, TY_I64, b);
         BlockId bb_tail = kir_block(c, L2.b);
         BlockId bb_full = kir_block(c, L2.b);
         BlockId bb_done = kir_block(c, L2.b);
@@ -7643,7 +7705,7 @@ static void lower_parallel(Lower *L, NodeId s)
 
         L2.bb = bb_full;
         KirOperand add_ops[2] = { lo, stride_v };
-        KirRvalue add_rv = rv_ops(&L2, KR_BINARY, TY_USIZE, add_ops, 2);
+        KirRvalue add_rv = rv_ops(&L2, KR_BINARY, TY_I64, add_ops, 2);
         add_rv.op = BOP_ADD;
         assign(&L2, kir_place_local(L2.b, hi_loc), add_rv, sp);
         go(&L2, bb_done, sp);

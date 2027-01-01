@@ -390,6 +390,13 @@ Path resolve_path(Checker *k, NodeId e)
             kerr(k, e, "drop-called-directly", "`drop` is called only by the compiler: it cannot be called or named");
             return (Path){ P_ERROR, 0, 0 };
         }
+        if (md && owner == c->prog->map_decl && !strcmp(sym(k, n->b), "get") && type_kind(c, t) == TY_STRUCT) {
+            const Decl *inst = decl_get(c, type_decl(c, t));
+            if (inst->targs && type_class(c, find_type(k, inst->targs[1])) >= TC_OWNED) {
+                kerr(k, e, "move-out-of-place", "`Map.get` requires a copyable value type (plain, `str`, or `shared`); for owned values use `get_ref` or `with`");
+                return (Path){ P_ERROR, 0, 0 };
+            }
+        }
         if (md) {
             /* `T.m`: an associated function, or a method called or used
              * through its type (4.3). */
@@ -557,7 +564,24 @@ PlaceStatus place_status(Checker *k, NodeId e, NodeId *module_var)
                 return PS_IMMUTABLE;
             if (type_kind(c, rt) == TY_PTR)
                 return type_get(c, rt)->flags & TYF_CONST ? PS_IMMUTABLE : PS_MUTABLE;
-            return type_get(c, rt)->flags & TYF_MUT ? PS_MUTABLE : PS_IMMUTABLE;
+            if (!(type_get(c, rt)->flags & TYF_MUT))
+                return PS_IMMUTABLE;
+            /* An inner &mut does not restore permission lost through
+             * a read-only reference or shared payload further out. */
+            for (NodeId x = e; x; ) {
+                const Node *part = ast_node(k->ast, x);
+                if (part->kind != N_MEMBER && part->kind != N_PAREN && part->kind != N_INDEX
+                    && part->kind != N_TUPLE_INDEX && part->kind != N_UNWRAP
+                    && !(part->kind == N_UNARY && part->op == UOP_DEREF))
+                    break;
+                x = part->a;
+                if (is_auto_deref(k, x)) {
+                    TypeId base = find_type(k, k->t->type[x]);
+                    if (type_kind(c, base) == TY_SHARED || !(type_get(c, base)->flags & TYF_MUT))
+                        return PS_IMMUTABLE;
+                }
+            }
+            return PS_MUTABLE;
         }
         if (k->t->flags[e] & NFL_UNWRAP)
             return PS_NOT_PLACE;        /* an unwrap of `try` is a value (9.3) */
@@ -1372,7 +1396,8 @@ static bool coerce_base(Checker *k, NodeId e, TypeId got, TypeId want)
              && w->n > g->n && unify(k, g->a, w->a) && e) {
         NodeId ue = ast_unparen(k->ast, e);
         if (k->t->res[ue].kind == RES_LOCAL) {
-            IntegerInterval decl_iv = ii_domain(c, TY_USIZE);
+            IntegerInterval decl_iv = ii_domain(c, TY_I64);
+            decl_iv.lo = 0;
             if (g->n > 0) decl_iv.lo = (__int128)g->n;
             IntegerInterval kl = known_length(k, k->t->res[ue].id, decl_iv);
             if (kl.lo >= (__int128)w->n)
@@ -1390,12 +1415,13 @@ static bool coerce_base(Checker *k, NodeId e, TypeId got, TypeId want)
         if (k->t->res[ue].kind == RES_LOCAL) {
             uint32_t li = k->t->res[ue].id;
             if (want_iv.base == TY_STR && type_refinement_base(c, got) == TY_STR) {
-                IntegerInterval decl_iv = ii_domain(c, TY_USIZE);
+                IntegerInterval decl_iv = ii_domain(c, TY_I64);
+                decl_iv.lo = 0;
                 if (type_refinement(c, got).base == TY_STR) {
                     decl_iv = type_refinement(c, got);
-                    decl_iv.base = TY_USIZE;
+                    decl_iv.base = TY_I64;
                 }
-                want_iv.base = TY_USIZE;
+                want_iv.base = TY_I64;
                 IntegerInterval kl = known_length(k, li, decl_iv);
                 if (ii_includes(want_iv, kl))
                     ok = true;
@@ -1954,33 +1980,6 @@ static bool writer_access(Checker *k, NodeId e, TypeId t)
     return false;
 }
 
-/* Each active loan restricts the local or parameter it came from. */
-static bool lexical_access(Checker *k, NodeId e, uint32_t id, bool writing)
-{
-    LocalInfo *local = &k->body->locals.items[id];
-    for (uint32_t i = 0; i < k->lexical_loans.len; ++i) {
-        LexicalLoan loan = k->lexical_loans.items[i];
-        if (loan.local != id)
-            continue;
-        if (!loan.is_mut && !writing)
-            continue;
-        if (loan.field && k->lexical_field && loan.field != k->lexical_field)
-            continue;
-        if (local->lexical_ref)
-            kerr(k, e, "lexical-borrow-conflict",
-                 "`%s` is suspended by a reborrow until the reborrow's block ends",
-                 sym(k, local->name));
-        else {
-            const char *name = k->self_local == id + 1 ? "self" : sym(k, local->name);
-            kerr(k, e, "lexical-borrow-conflict",
-                 loan.is_mut ? "`%s` is exclusively borrowed until the borrow's block ends"
-                             : "`%s` is borrowed for reading until the borrow's block ends", name);
-        }
-        return false;
-    }
-    return true;
-}
-
 static TypeId check_name(Checker *k, NodeId e)
 {
     Compiler *c = k->c;
@@ -2009,9 +2008,6 @@ static TypeId check_name(Checker *k, NodeId e)
                 return bad(k, e);
             }
         }
-        bool writing = (k->t->flags[e] & NFL_WRITE) || k->in_mut_arg || k->move_arg;
-        if (!lexical_access(k, e, p.id, writing))
-            return bad(k, e);
         move_note_name(k, e, p.id);
         note_capture(k, p.id, e);
         if (l->kind == LK_CONST) {
@@ -2196,6 +2192,8 @@ static bool check_inits(Checker *k, NodeId lit, ListId inits, uint32_t first, ui
         note_member_use(c, k->ast, in, f->deprecated, ofile, f->item, f->name);
         if (check_expect(k, ni->b, f->type) == TY_ERROR)
             ok = false;
+        else if (type_is_scoped(c, f->type))
+            lexical_forward(k, ni->b, f->type, false);
         note_move(k, ni->b, false);
         set_type(k, in, f->type);
     }
@@ -2513,11 +2511,18 @@ static TypeId check_array_lit(Checker *k, NodeId e, TypeId expected)
     }
     uint32_t ne = ast_list_len(k->ast, n->c);
     bool infer_len = is_blank_name(k, n->a);
-    bool len_ok = true;
+    /* An open parameter is neither an evaluation failure nor a known zero. */
+    TypeId param = TY_NONE;
+    if (!infer_len && k->generic && !k->subst) {
+        ResolveEnv env;
+        resolve_env(k, &env);
+        param = array_length_param(c, &env, n->a);
+    }
+    bool len_ok = param != TY_ERROR;
     if (infer_len) {
         /* `[_]`: the number of elements, which may be none (5.8). */
         len = ne;
-    } else {
+    } else if (param == TY_NONE) {
         len_ok = eval_length(k, n->a, NULL, &len);
     }
     bool ok = elem != TY_ERROR && len_ok;
@@ -2576,17 +2581,19 @@ static TypeId check_array_lit(Checker *k, NodeId e, TypeId expected)
     }
     if (!n->b)
         elem = hint ? hint : joined ? joined : new_type_var(k, e);
-    if (!infer_len && len_ok && ne != 0 && ne != len) {
-        kerr(k, e, "array-literal-length", "the array has %llu elements, but %u are given",
-             (unsigned long long)len, ne);
+    if (!infer_len && len_ok && ne != 0 && (param || ne != len)) {
+        if (param)
+            kerr(k, e, "array-literal-length", "a fixed element count cannot match every array length");
+        else
+            kerr(k, e, "array-literal-length", "the array has %llu elements, but %u are given",
+                 (unsigned long long)len, ne);
         ok = false;
     }
-    if (ok && ne == 0 && len > 0) {
+    if (ok && ne == 0 && (param || len > 0)) {
         if (is_var(k, elem))
             vec_push(&c->arena, &k->deferred, ((Deferred){ DF_ZERO_VALUE, e, e }));
         else if (!has_zero_value(c, find_type(k, elem), 0)) {
-            kerr(k, e, "no-zero-value", "`[%llu]%s{}` needs the zero value of `%s`, which has none (5.8)",
-                 (unsigned long long)len, tname(k, elem), tname(k, elem));
+            kerr(k, e, "no-zero-value", "array element type `%s` has no zero value (5.8)", tname(k, elem));
             ok = false;
         }
     }
@@ -2594,9 +2601,9 @@ static TypeId check_array_lit(Checker *k, NodeId e, TypeId expected)
      * (5.8); consumers still check their own independent rules. */
     if (!ok && !(n->b && elem != TY_ERROR && len_ok))
         return bad(k, e);
-    TypeId t = type_array(c, elem, len);
+    TypeId t = param ? type_array_plen(c, elem, param) : type_array(c, elem, len);
     set_type(k, e, t);
-    if (ok && all_const(k, n->c, false))
+    if (ok && !param && all_const(k, n->c, false))
         mark_const(k, e);
     return t;
 }
@@ -2738,7 +2745,9 @@ static bool supports_in(Checker *k, BinaryOp op, TypeId t, int depth, U32Map *se
         return false;   /* vectors only: simd_binary (3.3) */
     case BOP_ROTATE_LEFT: case BOP_ROTATE_RIGHT:
         return false;   /* only in KIR: the methods (3.2) */
-    case BOP_ADD: case BOP_SUB: case BOP_MUL: case BOP_DIV: case BOP_REM:
+    case BOP_ADD:
+        return type_is_numeric(u) || (u == TY_STR && u == t);
+    case BOP_SUB: case BOP_MUL: case BOP_DIV: case BOP_REM:
         return type_is_numeric(u);
     case BOP_ADD_WRAP: case BOP_SUB_WRAP: case BOP_MUL_WRAP:
     case BOP_BIT_AND: case BOP_BIT_OR: case BOP_BIT_XOR: case BOP_SHL: case BOP_SHR:
@@ -4144,11 +4153,10 @@ static TypeId check_member(Checker *k, NodeId e, TypeId expected)
     if (base.kind == P_LOCAL && k->body->locals.items[base.id].is_param
         && type_is_lexical_struct(c, k->body->locals.items[base.id].type))
         k->lexical_receiver = x;
-    Sym saved_field = k->lexical_field;
-    if (base.kind == P_LOCAL)
-        k->lexical_field = ast_node(k->ast, spine.items[spine.len - 1])->b;
+    NodeId saved_use = k->lexical_use;
+    k->lexical_use = x;
     TypeId t = check_expr(k, x, TY_NONE);
-    k->lexical_field = saved_field;
+    k->lexical_use = saved_use;
     k->lexical_receiver = saved_receiver;
     while (spine.len) {
         NodeId m = spine.items[--spine.len];
@@ -4192,21 +4200,26 @@ static TypeId check_tuple_index(Checker *k, NodeId e)
     return t;
 }
 
-/* An index or a slice bound: usize (5.7). */
+/* An index or a slice bound: i64 (5.7). */
 void check_index_expr(Checker *k, NodeId i)
 {
-    TypeId t = find_type(k, check_expr(k, i, TY_USIZE));
+    /* The subscript is read even when the element is borrowed mutably. */
+    bool mut = k->in_mut_arg, moving = k->move_arg;
+    k->in_mut_arg = k->move_arg = false;
+    TypeId t = find_type(k, check_expr(k, i, TY_I64));
+    k->in_mut_arg = mut;
+    k->move_arg = moving;
     if (t == TY_ERROR || t == TY_NEVER)
         return;
-    if (type_is_transparent_refinement(k->c, t) && type_refinement_base(k->c, t) == TY_USIZE) {
-        record_coerce(k, i, t, TY_USIZE);
+    if (type_is_transparent_refinement(k->c, t) && type_refinement_base(k->c, t) == TY_I64) {
+        record_coerce(k, i, t, TY_I64);
         return;
     }
-    if (!unify(k, t, TY_USIZE)) {
+    if (!unify(k, t, TY_I64)) {
         if (var_class(k, t) == VC_FLOAT)
-            kerr(k, i, "float-constant-to-integer", "an index must be `usize`");
+            kerr(k, i, "float-constant-to-integer", "an index must be `i64`");
         else
-            kerr(k, i, "index-not-usize", "an index must be `usize`, found `%s`", tname(k, t));
+            kerr(k, i, "index-not-i64", "an index must be `i64`, found `%s`", tname(k, t));
     }
 }
 
@@ -4760,7 +4773,8 @@ static void call_effects(Checker *k, NodeId e, DeclId d)
     Decl *dp = decl_get(c, d);
     uint32_t fflags = ast_node(file_ast(c, dp->file), dp->node)->flags;
     purity_call(k, e, fflags);
-    if ((dp->attrs & DA_EXTERN) && k->unsafe_depth == 0)
+    if ((dp->attrs & DA_EXTERN) && k->unsafe_depth == 0
+        && !((fflags & NF_KERNEL) && (k->in_kernel_callback || (k->fn && decl_is_kernel(c, k->fn)))))
         kerr(k, e, "unsafe-required", "calling the C function `%s` requires `unsafe`", sym(k, dp->name));
     else if ((fflags & NF_UNSAFE) && k->unsafe_depth == 0)
         kerr(k, e, "unsafe-required", "calling the unsafe function `%s` requires `unsafe`", sym(k, dp->name));
@@ -4990,8 +5004,10 @@ TypeId check_call_to(Checker *k, NodeId e, const CallTo *ct)
             np--;
         }
     }
-    if (ct->recv && np && type_fn_param_mode(c, sig, 0) == PM_MOVE)
+    if (ct->recv && np && type_fn_param_mode(c, sig, 0) == PM_MOVE) {
+        lexical_access(k, ct->recv, true);
         note_value_use(k, ct->recv, MU_MOVE);
+    }
     if (ct->recv && !ct->dyn && np && type_fn_param_mode(c, sig, 0) == PM_MOVE
         && deref_of_handle(k, ct->recv)
         && type_kind(c, find_type(k, type_fn_param(c, sig, 0))) != TY_SHARED)
@@ -5020,61 +5036,10 @@ TypeId check_call_to(Checker *k, NodeId e, const CallTo *ct)
                  sym(k, ct->name));
         else if (ps != PS_CALL_RESULT)   /* a part of a temporary may be one (4.3) */
             pure_capture_write(k, ct->recv, e);
-        /* A `mut self` call mutates the receiver: reject if it has an active read loan (7.10). */
-        NodeId rr = ct->recv;
-        while (ast_node(k->ast, rr)->kind == N_PAREN || ast_node(k->ast, rr)->kind == N_MEMBER
-               || ast_node(k->ast, rr)->kind == N_TUPLE_INDEX || ast_node(k->ast, rr)->kind == N_INDEX)
-            rr = ast_node(k->ast, rr)->a;
-        if (k->t->res[rr].kind == RES_LOCAL)
-            lexical_access(k, ct->recv, k->t->res[rr].id, true);
+        lexical_access(k, ct->recv, true);
     }
-    /* A `self` or `mut self` method returning a scoped type borrows its
-     * receiver for the caller's enclosing lexical block (7.10). */
-    if (ct->recv && np && rt != TY_ERROR && type_is_scoped(c, rt)
-        && type_fn_param_mode(c, sig, 0) != PM_MOVE) {
-        NodeId rr = ct->recv;
-        bool deref_recv = false;
-        for (int guard = 0; guard < 128; guard++) {
-            const Node *rn = ast_node(k->ast, rr);
-            if (rn->kind == N_PAREN || rn->kind == N_MEMBER
-                || rn->kind == N_TUPLE_INDEX || rn->kind == N_INDEX || rn->kind == N_UNWRAP) {
-                rr = rn->a;
-                continue;
-            }
-            if (!deref_recv && rn->kind == N_UNARY && rn->op == UOP_DEREF) {
-                deref_recv = true;
-                rr = rn->a;
-                continue;
-            }
-            if (rn->kind == N_CALL && ast_list_len(k->ast, rn->b) >= 1) {
-                const Node *cn = ast_node(k->ast, rn->a);
-                if (cn->kind == N_MEMBER) {
-                    const char *mn = sym(k, cn->b);
-                    if (strcmp(mn, "buf_slice") == 0 || strcmp(mn, "buf_slice_mut") == 0) {
-                        rr = ast_list(k->ast, rn->b)[0];
-                        continue;
-                    }
-                }
-            }
-            break;
-        }
-        bool ok_local = k->t->res[rr].kind == RES_LOCAL;
-        if (ok_local && deref_recv) {
-            LocalInfo owner = k->body->locals.items[k->t->res[rr].id];
-            if (!owner.lexical_ref && !type_is_scoped(c, owner.type))
-                ok_local = false;
-        }
-        if (!ok_local) {
-            kerr(k, ct->recv, "lexical-reference-use",
-                 "cannot borrow a temporary in a call returning a scoped value; bind it to a local first");
-            return bad(k, e);
-        }
-        bool is_mut = type_fn_param_mode(c, sig, 0) == PM_MUT;
-        if (!is_mut)
-            lexical_access(k, ct->recv, k->t->res[rr].id, false);
-        vec_push(&c->arena, &k->lexical_loans,
-                 ((LexicalLoan){ .local = k->t->res[rr].id, .depth = k->scope_ids.len, .is_mut = is_mut }));
-    }
+    if (ct->recv && np && lexical && type_fn_param_mode(c, sig, 0) != PM_MOVE)
+        lexical_reserve(k, ct->recv, type_fn_param_mode(c, sig, 0) == PM_MUT, false);
     /* An argument pack `..dyn I` (4.2): the last parameter takes the
      * remaining arguments, or one spread `..e` as its sole argument. */
     bool pack = ct->pack || (ct->d && decl_get(c, ct->d)->count == np && np
@@ -5194,56 +5159,42 @@ TypeId check_call_to(Checker *k, NodeId e, const CallTo *ct)
             continue;
         }
         if (type_kind(c, pt) == TY_BORROW) {
-            const Node *an = ast_node(k->ast, a);
-            bool explicit_borrow = an->kind == N_UNARY && (an->op == UOP_LEXICAL_MUT || an->op == UOP_LEXICAL_REF);
-            if (!explicit_borrow) {
-                bool saved_scoped = k->in_scoped_init;
-                k->in_scoped_init = true;
-                TypeId got = find_type(k, check_expr(k, a, pt));
-                k->in_scoped_init = saved_scoped;
-                if (got == TY_ERROR)
-                    return bad(k, e);
-                if (type_kind(c, got) != TY_BORROW) {
-                    kerr(k, a, "lexical-reference-use", "expected an explicit `&` or `&mut` borrow");
-                    return bad(k, e);
-                }
-                if (got != pt) {
-                    kerr(k, a, "type-mismatch", "expected `%s`, found `%s`", tname(k, pt), tname(k, got));
-                    return bad(k, e);
-                }
-                continue;
-            }
-            uint32_t loans = k->lexical_loans.len;
-            TypeId got = check_lexical_loan(k, a);
+            bool saved_scoped = k->in_scoped_init;
+            NodeId saved_init = k->lexical_init, saved_short = k->short_borrow;
+            k->in_scoped_init = true;
+            k->short_borrow = lexical ? 0 : ast_unparen(k->ast, a);
+            k->lexical_init = a; /* a nested scoped call may feed this operand */
+            TypeId got = find_type(k, check_expr(k, a, pt));
+            k->short_borrow = saved_short;
+            k->lexical_init = saved_init;
+            k->in_scoped_init = saved_scoped;
             if (got == TY_ERROR)
                 return bad(k, e);
+            if (type_kind(c, got) != TY_BORROW) {
+                kerr(k, a, "lexical-reference-use", "expected an explicit `&` or `&mut` borrow");
+                return bad(k, e);
+            }
             if (got != pt) {
-                k->lexical_loans.len = loans;
                 kerr(k, a, "type-mismatch", "expected `%s`, found `%s`", tname(k, pt), tname(k, got));
                 return bad(k, e);
             }
+            lexical_forward(k, a, pt, false);
             continue;
         }
         bool infer = ct->infer && type_has_var(k, pt);
         if (ct->infer && !infer)
             pt = zonk(k, pt, 0);
+        bool outer_callback = k->in_kernel_callback;
+        if (ct->d && decl_is_kernel(c, ct->d) && ast_node(k->ast, ast_unparen(k->ast, a))->kind == N_FN_LIT
+            && type_kind(c, pt) == TY_FN)
+            k->in_kernel_callback = true;
         check_arg(k, a, pt, mode, infer,
                   ct->d && decl_get(c, ct->d)->kind == DK_FN && i + off < decl_get(c, ct->d)->count
                       ? decl_param(c, ct->d, i + off)->type : 0);
+        k->in_kernel_callback = outer_callback;
         if (lexical && type_is_scoped(c, pt) && (mode == PM_MUT || mode == PM_BORROW)) {
             NodeId inner = ast_node(k->ast, a)->kind == N_MUT_ARG ? ast_node(k->ast, a)->a : a;
-            while (ast_node(k->ast, inner)->kind == N_PAREN)
-                inner = ast_node(k->ast, inner)->a;
-            while (ast_node(k->ast, inner)->kind == N_MEMBER || ast_node(k->ast, inner)->kind == N_TUPLE_INDEX)
-                inner = ast_node(k->ast, inner)->a;
-            Res r = k->t->res[inner];
-            if (r.kind != RES_LOCAL) {
-                kerr(k, a, "lexical-reference-use",
-                     "cannot borrow a temporary in a call returning a scoped value; bind it to a local first");
-                return bad(k, e);
-            }
-            vec_push(&c->arena, &k->lexical_loans,
-                     ((LexicalLoan){ .local = r.id, .depth = k->scope_ids.len, .is_mut = mode == PM_MUT }));
+            lexical_reserve(k, inner, mode == PM_MUT || type_has_exclusive_ref(c, pt), true);
         }
         if (mode == PM_MOVE)
             note_move(k, a, false);
@@ -5758,7 +5709,7 @@ static TypeId check_method_on(Checker *k, NodeId e, NodeId callee, TypeId raw, T
                     if (st != TY_ERROR && !coerce_to(k, inner, st, type_slice(c, lane, true)))
                         report_mismatch(k, inner, st, type_slice(c, lane, true), "type-mismatch");
                 }
-                check_expect(k, args[1], TY_USIZE);
+                check_expect(k, args[1], TY_I64);
                 k->t->res[callee] = (Res){ RES_BUILTIN_METHOD, BM_VEC_STORE, 0 };
                 return set_type(k, e, TY_VOID);
             }
@@ -5915,6 +5866,13 @@ static TypeId check_method_on(Checker *k, NodeId e, NodeId callee, TypeId raw, T
             if (md && md == decl_get(c, owner)->drop) {
                 kerr(k, callee, "drop-called-directly", "`drop` is called only by the compiler: it cannot be called directly");
                 return bad_call(k, e);
+            }
+            if (md && owner == c->prog->map_decl && !strcmp(sym(k, cn->b), "get") && bk == TY_STRUCT) {
+                const Decl *inst = decl_get(c, type_decl(c, bt));
+                if (inst->targs && type_class(c, find_type(k, inst->targs[1])) >= TC_OWNED) {
+                    kerr(k, callee, "move-out-of-place", "`Map.get` requires a copyable value type (plain, `str`, or `shared`); for owned values use `get_ref` or `with`");
+                    return bad_call(k, e);
+                }
             }
             if (md && has_self(c, md)) {
                 call_visible(k, callee, md);
@@ -6621,11 +6579,16 @@ static TypeId check_if_expr(Checker *k, NodeId e, TypeId expected)
     if (want == TY_ERROR)
         want = TY_NONE;
     TypeId first_ty = TY_NONE;
+    /* Alternatives see the same incoming loans. Retain the union only
+     * after the final branch, never one branch while checking another. */
+    uint32_t mark = k->lexical_loans.len;
+    BranchLoans alternatives = { .first_local = k->body ? k->body->locals.len : 0 };
     for (uint32_t i = 0; i < na; i++) {
         NodeId arm = ast_list(k->ast, n->a)[i];
         const Node *an = ast_node(k->ast, arm);
         if (an->flags & NF_LET) {
             struct ArmBinds *ab = if_let_open(k, arm, 0, false);
+            uint32_t result_mark = k->lexical_loans.len;
             k->lend_branches = lend;
             if (!want && is_bare_null(k->ast, an->b)) {
                 if (first_ty)
@@ -6640,6 +6603,7 @@ static TypeId check_if_expr(Checker *k, NodeId e, TypeId expected)
                         first_ty = bt;
                 }
             }
+            lexical_collect(k, &alternatives, an->b, result_mark);
             if_let_close(k, ab);
             br[i] = an->b;
             cnst = false;
@@ -6661,6 +6625,7 @@ static TypeId check_if_expr(Checker *k, NodeId e, TypeId expected)
             }
         }
         br[i] = an->b;
+        lexical_collect(k, &alternatives, an->b, mark);
         cnst &= is_const(k, an->a) && is_const(k, an->b);
     }
     k->lend_branches = lend;
@@ -6678,6 +6643,8 @@ static TypeId check_if_expr(Checker *k, NodeId e, TypeId expected)
         }
     }
     br[na] = n->b;
+    lexical_collect(k, &alternatives, n->b, mark);
+    lexical_join(k, &alternatives);
     cnst &= is_const(k, n->b);
     if (!want) {
         for (uint32_t i = 0; i <= na; i++) {
@@ -7222,6 +7189,10 @@ TypeId check_expr(Checker *k, NodeId e, TypeId expected)
     NodeId site = k->site;
     k->site = e;
     TypeId t = check_expr_body(k, e, expected);
+    /* Check the completed place, not its prefixes. Index expressions are
+     * separate accesses, even when their enclosing place is written. */
+    if (t != TY_ERROR && k->lexical_loans.len && !lexical_base(k, site, e))
+        lexical_access(k, e, (k->t->flags[e] & NFL_WRITE) || k->in_mut_arg || k->move_arg);
     k->site = site;
     return t;
 }
@@ -7381,7 +7352,7 @@ static TypeId check_expr_body(Checker *k, NodeId e, TypeId expected)
             kerr(k, e, "impure-operation", "pure and hermetic code cannot use `unsafe`");
         k->impure_seen = true;
         k->unsafe_depth++;
-        t = check_value_block(k, n->a, expected, false);
+        t = check_value_block(k, n->a, expected, NULL);
         k->unsafe_depth--;
         set_type(k, e, t);
         break;
@@ -7408,7 +7379,17 @@ static TypeId check_expr_body(Checker *k, NodeId e, TypeId expected)
         t = check_tuple_index(k, e);
         break;
     case N_CALL:
-        t = check_call(k, e, expected);
+        /* Explicit loans are fixed through this call. Only a scoped
+         * result carries those reservations into the caller's block. */
+        {
+            uint32_t mark = k->lexical_loans.len, floor = k->call_floor;
+            if (!floor)
+                k->call_floor = mark + 1;
+            t = check_call(k, e, expected);
+            k->call_floor = floor;
+            if (t == TY_ERROR || !type_is_scoped(c, find_type(k, t)))
+                k->lexical_loans.len = mark;
+        }
         break;
     case N_INDEX:
         t = check_index(k, e);
@@ -7453,9 +7434,7 @@ static TypeId check_expr_body(Checker *k, NodeId e, TypeId expected)
         break;
     case N_SELF_VALUE:
         if (k->self_local) {
-            bool writing = (k->t->flags[e] & NFL_WRITE) || k->in_mut_arg || k->move_arg;
-            if (!writer_access(k, e, k->body->locals.items[k->self_local - 1].type)
-                || !lexical_access(k, e, k->self_local - 1, writing)) {
+            if (!writer_access(k, e, k->body->locals.items[k->self_local - 1].type)) {
                 t = bad(k, e);
                 break;
             }

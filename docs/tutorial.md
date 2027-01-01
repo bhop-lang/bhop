@@ -49,7 +49,7 @@ fn describe_user() {
 ## 3. Strings and UTF-8
 
 `str` is always valid UTF-8 and reference-counted. `s.len()` and `s[i..j]` count Unicode scalars.
-For example, `"aéz"[1..2]` gives `"é"`. Use `s.byte_len()` and `s.bytes()` for binary formats.
+For example, `"aéz"[1..2]` gives `"é"`. Use `s.byte_len()` and `s.as_bytes()` for binary formats.
 Always prefer BunnyHopper's standard UTF-8 safe string methods (`bhopc info str`):
 
 ```c
@@ -58,17 +58,17 @@ fn normalize_tag(raw: str) ?str {
     if (clean.len() == 0) { return null; }
     let (key, val) = clean.cut("=") ?? return null;
     var sb = StringBuilder.new();
-    sb.push(key.trim().to_ascii_lower());
-    sb.push(":");
-    sb.push(val.trim());
-    return sb.finish();
+    sb.push_str(key.trim().to_ascii_lower());
+    sb.push_str(":");
+    sb.push_str(val.trim());
+    return sb.to_str();
 }
 ```
 
 - Walk characters with `for (c in s.chars())` or `for (off, c in s.char_indices())`.
 - Split safely with `cut`, `split`, `lines`, `fields`, `trim`, `replace`.
 - Assemble strings with `StringBuilder` (`bhopc info StringBuilder`) or
-  `fmt.str("{}-{}", a, b)` — there is no `+` on `str`.
+  `a + "-" + b` or `fmt.str("{}-{}", a, b)`.
 
 ## 4. Ownership, modes, and moves
 
@@ -150,7 +150,7 @@ Multiple workers can read the same input simultaneously without copying:
 
 ```c
 fn parallel_check(data: []u8) {
-    scope {
+    task_scope {
         let a = spawn checksum(data);
         let b = spawn checksum(data);
         io.print("{} {}\n", a.join(), b.join());

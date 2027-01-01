@@ -1,29 +1,29 @@
-// Keep the event loop, buffer sizes and polling policy aligned with pkg/kv/server.bhop.
-// Only the command processor is supplied by the benchmark.
-import "pkg/kv";
-
 import "std/io";
+import "std/os";
 import "std/poll";
 import "std/runtime";
-import "std/os";
 import "std/time";
 
 import "pkg/collections";
+// Keep the event loop, buffer sizes and polling policy aligned with pkg/kv/server.bhop.
+// Only the command processor is supplied by the benchmark.
+import "pkg/kv";
 import "pkg/net";
 
 // Reserved poll token for the listening socket. Slab.insert panics at 2^32 - 1,
 // so no live Slab Key ever encodes to usize.MAX.
 const LISTENER_TOKEN: usize = usize.MAX;
-const DEFAULT_MAX_BUF: usize = 16 * 1024 * 1024;
-const READ_CHUNK: usize = 16 * 1024;
+const DEFAULT_MAX_BUF: i64 = 16 * 1024 * 1024;
+const READ_CHUNK: i64 = 16 * 1024;
 
 struct Client {
     conn: net.TcpConn;
     read_buf: List[u8];
-    read_pos: usize;
+    read_pos: i64;
     write_buf: List[u8];
-    write_pos: usize;
+    write_pos: i64;
     args: List[kv.Span];
+    armed_write: bool;
     closed: bool;
 }
 
@@ -35,11 +35,12 @@ fn Client.new(conn: move net.TcpConn) Client {
         write_buf = List[u8].with_capacity(4096),
         write_pos = 0,
         args = List[kv.Span].with_capacity(8),
+        armed_write = false,
         closed = false,
     };
 }
 
-fn compact_buf(buf: mut List[u8], pos: mut usize) {
+fn compact_buf(buf: mut List[u8], pos: mut i64) {
     if (pos == 0) { return; }
     let len = buf.len();
     if (pos >= len) {
@@ -89,13 +90,14 @@ fn Server.local_addr(self) net.SocketAddr {
 /// unrecoverable queue error occurs.
 fn Server.serve[P: Processor](mut self, processor: P) void ! io.IoError {
     let lfd = self.listener.raw_fd();
-    let arm0 = unsafe { self.queue.add_readable(lfd, LISTENER_TOKEN) };
+    let arm0 = unsafe { self.queue.watch_readable(lfd, LISTENER_TOKEN) };
     if (arm0 < 0) {
         fail io.IoError.os(-arm0, .Open, null);
     }
 
     var tokens: [64]usize = [64]{};
     var errors: [64]i32 = [64]{};
+    let fallback_now = time.now();
 
     while (!runtime.is_cancelled()) {
         let next_exp = self.store.next_expiry();
@@ -106,24 +108,27 @@ fn Server.serve[P: Processor](mut self, processor: P) void ! io.IoError {
         if (n < 0) {
             fail io.IoError.os(-n, .Read, null);
         }
-        let batch_now = time.now();
+        var batch_now = fallback_now;
         if (next_exp != null) {
+            batch_now = time.now();
             _ = self.store.evict_expired(batch_now);
         }
         if (n == 0) {
             continue;
         }
 
-        var i: usize = 0;
-        let count = n as usize;
+        var i: i64 = 0;
+        let count = n as i64;
         while (i < count) {
             let tok = tokens[i];
             let ev_err = errors[i];
             if (tok == LISTENER_TOKEN) {
                 self.accept_all();
-                let rearm = unsafe { self.queue.add_readable(lfd, LISTENER_TOKEN) };
-                if (rearm < 0) {
-                    fail io.IoError.os(-rearm, .Open, null);
+                if (!poll.persistent_supported()) {
+                    let rearm = unsafe { self.queue.watch_readable(lfd, LISTENER_TOKEN) };
+                    if (rearm < 0) {
+                        fail io.IoError.os(-rearm, .Open, null);
+                    }
                 }
             } else {
                 let key = collections.Key.from_u64(tok as u64);
@@ -142,7 +147,7 @@ fn Server.accept_all(mut self) {
             let fd = conn.raw_fd();
             let key = self.clients.insert(Client.new(move conn));
             let tok = key.to_u64() as usize;
-            let r = unsafe { self.queue.add_readable(fd, tok) };
+            let r = unsafe { self.queue.watch_readable(fd, tok) };
             if (r < 0) {
                 _ = self.clients.remove(key);
             }
@@ -177,7 +182,7 @@ fn flush_client_writes(c: mut Client) {
     compact_buf(mut c.write_buf, mut c.write_pos);
 }
 
-fn drain_client_reads(c: mut Client, max_read_buf: usize) {
+fn drain_client_reads(c: mut Client, max_read_buf: i64) {
     while (!c.closed) {
         let pending = c.read_buf.len() - c.read_pos;
         if (pending >= max_read_buf) {
@@ -186,11 +191,13 @@ fn drain_client_reads(c: mut Client, max_read_buf: usize) {
             return;
         }
         c.read_buf.reserve(READ_CHUNK);
-        var got: usize = 0;
+        var got: i64 = 0;
+        var room_len: i64 = 0;
         var would_block = false;
         var had_err = false;
         unsafe {
             c.read_buf.fill_spare() do(mut room, mut n) {
+                room_len = room.len();
                 match (c.conn.try_read(mut room)) {
                     ok(k) => {
                         got = k;
@@ -209,7 +216,7 @@ fn drain_client_reads(c: mut Client, max_read_buf: usize) {
             c.closed = true;
             return;
         }
-        if (would_block) {
+        if (would_block || got < room_len) {
             return;
         }
     }
@@ -219,6 +226,7 @@ fn Server.handle_client[P: Processor](mut self, processor: P, key: collections.K
     var should_remove = false;
     var fd: i32 = -1;
     var want_write = false;
+    var need_rearm = false;
 
     let live = self.clients.try_update(key) do(mut c) {
         fd = c.conn.raw_fd();
@@ -268,6 +276,9 @@ fn Server.handle_client[P: Processor](mut self, processor: P, key: collections.K
         want_write = c.write_pos < c.write_buf.len();
         if (c.closed && !want_write) {
             should_remove = true;
+        } else if (!poll.persistent_supported() || want_write != c.armed_write) {
+            c.armed_write = want_write;
+            need_rearm = true;
         }
     };
 
@@ -279,15 +290,17 @@ fn Server.handle_client[P: Processor](mut self, processor: P, key: collections.K
         return;
     }
 
-    var r: i32 = 0;
-    if (want_write) {
-        r = unsafe { self.queue.add_read_write(fd, tok) };
-    } else {
-        r = unsafe { self.queue.add_readable(fd, tok) };
-    }
-    if (r < 0) {
-        _ = self.queue.remove(fd);
-        _ = self.clients.remove(key);
+    if (need_rearm) {
+        var r: i32 = 0;
+        if (want_write) {
+            r = unsafe { self.queue.watch_read_write(fd, tok) };
+        } else {
+            r = unsafe { self.queue.watch_readable(fd, tok) };
+        }
+        if (r < 0) {
+            _ = self.queue.remove(fd);
+            _ = self.clients.remove(key);
+        }
     }
 }
 
@@ -299,7 +312,7 @@ pub fn run[P: Processor](processor: P) void ! io.IoError {
     var port: u16 = 0;
     let argv = os.args() catch List[str].new();
     if (argv.len() >= 2) {
-        if let (p = kv.parse_i64_strict(argv[1].bytes())) {
+        if let (p = kv.parse_i64_strict(argv[1].as_bytes())) {
             if (p >= 0 && p <= 65535) { port = p as u16; }
         }
     }

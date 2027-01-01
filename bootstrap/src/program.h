@@ -98,6 +98,8 @@ enum {
     DA_TRACK_CALLER = 1u << 11,     /* `@track_caller` function: each direct call
                                        records its site, where `builtin.caller_panic`
                                        reports a panic (std.md "reported at the call") */
+    DA_KERNEL_WG = 1u << 13,
+    DA_KERNEL_SG = 1u << 14,
     DA_INLINE_ALWAYS = 1u << 12,    /* `@inline(always)` function */
 };
 
@@ -794,6 +796,8 @@ typedef struct ResolveEnv {
  * undefined or private names and forms that are not types, and returns
  * TY_ERROR after an error. */
 TypeId resolve_type(Compiler *c, const ResolveEnv *env, NodeId node);
+/* Bare array length parameter, TY_NONE for ordinary expressions. */
+TypeId array_length_param(Compiler *c, const ResolveEnv *env, NodeId node);
 /* Reports `type-too-large` for t at node (5.9), once per type; sets
  * too_large_any. */
 void report_too_large(Compiler *c, const Ast *ast, NodeId node, TypeId t);

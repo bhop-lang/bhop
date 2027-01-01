@@ -381,13 +381,13 @@ def test_bench_stats_and_profiler(compiler):
         d = Path(tmp)
         (d / "work.bhop").write_text(
             "@noinline\n"
-            "pub fn busy_leaf(n: usize) usize {\n"
-            "    var s: usize = 0;\n"
+            "pub fn busy_leaf(n: i64) i64 {\n"
+            "    var s: i64 = 0;\n"
             "    for (i in 0..n) { s +%= i *% 3 +% 1; }\n"
             "    return s;\n"
             "}\n"
             "@noinline\n"
-            "pub fn work_step(n: usize) usize {\n"
+            "pub fn work_step(n: i64) i64 {\n"
             "    return busy_leaf(n) +% busy_leaf(n / 2);\n"
             "}\n",
             encoding="utf-8",
@@ -479,7 +479,7 @@ struct Reading: Plain { level: f32; n: u32; more: f64; }
     unsafe {
         let a = *p;
         let b = *q;
-        for (i in (0 as usize)..4) { if (a[i] != b[i]) { return false; } }
+        for (i in (0 as i64)..4) { if (a[i] != b[i]) { return false; } }
     }
     return true;
 }
@@ -489,7 +489,7 @@ struct Reading: Plain { level: f32; n: u32; more: f64; }
         let v = *p +% 3;
         let w = v ^ (v >> 7);
         var sum: u32 = 0;
-        for (k in (0 as usize)..8) { sum +%= w[k]; }
+        for (k in (0 as i64)..8) { sum +%= w[k]; }
         return sum;
     }
 }
@@ -755,7 +755,7 @@ def test_gles_kernels(compiler):
         exe = d / "a.out"
         # Emission depends on the kernel and the requested target alone, not on the host.
         source = d / "main.bhop"
-        source.write_text("kernel fn halve(src: []u32, dst: []mut u32, i: usize) { dst[i] = src[i] / 2; }\n"
+        source.write_text("kernel fn halve(src: []u32, dst: []mut u32, i: i64) { dst[i] = src[i] / 2; }\n"
                           "pub fn main() { var x = [1]u32{}; halve([_]u32{ 9 }[..], mut x[..], 0); assert(x[0] == 4); }\n")
         proc = build(source, exe, "--kernel-target=gles")
         assert proc.returncode == 0, proc.stderr
@@ -772,7 +772,7 @@ def test_gles_kernels(compiler):
             ("let m = mat[f64, 2, 2]{}; dst[i] = m[0][0] as u32;", "matrices other than 2x2 to 4x4 of f32"),
         ):
             (d / "bad" / "main.bhop").write_text(
-                "kernel fn wide(dst: []mut u32, i: usize) { %s }\npub fn main() {}\n" % body)
+                "kernel fn wide(dst: []mut u32, i: i64) { %s }\npub fn main() {}\n" % body)
             proc = build(d / "bad", exe)
             assert proc.returncode != 0 and reason in proc.stderr, (body, proc.stderr)
 
@@ -811,7 +811,7 @@ def test_gles_kernels(compiler):
             '    let b = NONE_F ?? a;\n'
             '    return f32x4{ b, at.y, 0.0, 1.0 };\n'
             '}\n'
-            'kernel fn vec4u(dst: []mut u32, i: usize) {\n'
+            'kernel fn vec4u(dst: []mut u32, i: i64) {\n'
             '    let a = u32x4{ 1, 2, 3, 4 };\n'
             '    let b = u32x4{ 5, 6, 7, 8 };\n'
             '    let c = ((a +% b) ^ a) << 1;\n'
@@ -834,7 +834,7 @@ def test_gles_kernels(compiler):
             'struct VOut { at: f32x4; uv: f32x2; }\n'
             'kernel fn twice(x: f32) f32 { return x * 2.0; }\n'
             'kernel fn apart(x: f32) f32 { return twice(x) + 0.125; }\n'
-            'kernel fn picked(x: f32) f32 { return ODDS[(x as i32) as usize]; }\n'
+            'kernel fn picked(x: f32) f32 { return ODDS[(x as i32) as i64]; }\n'
             'kernel fn through(x: f32) f32 { return picked(x) + 0.25; }\n'
             'kernel fn frag(at: f32x4, given: VOut) f32x4 {\n'
             '    return f32x4{ through(given.uv.x), apart(given.uv.y), twice(at.y), 1.0 };\n'
@@ -899,11 +899,36 @@ def test_unevaluated_constant(compiler):
         assert "main.bhop:6:30: error[unsupported-lowering]: this constant's initializer" in proc.stderr, proc.stderr
 
 
+def test_native_debug_scopes(compiler):
+    """Native DWARF must hide uninitialized, expired and sibling bindings."""
+    if not shutil.which("gdb"):
+        return
+    from run import build, copy_source, gdb, marker_line, section
+    for fixture, stops in [
+        ("locals.bhop", [("inner", "shadow", ["late"]), ("after-late", "late", ["k", "val"])]),
+        ("locals-names.bhop", [("linked", "node", ["text"]), ("label", "text", ["node", "hits"])]),
+    ]:
+        with tempfile.TemporaryDirectory() as tmp:
+            name = copy_source(fixture, tmp)
+            exe = build([str(compiler)], tmp, name, "locals", ["--opt=debug"])
+            commands = []
+            for i, (marker, _, _) in enumerate(stops):
+                commands += [f"tbreak {name}:{marker_line(Path(tmp) / name, marker)}",
+                             "continue" if i else "run", f"echo @@{marker}\\n",
+                             "info locals", f"echo @@end-{marker}\\n"]
+            out = gdb(exe, commands, tmp)
+            for marker, present, absent in stops:
+                listing = section(out, f"@@{marker}\n", f"@@end-{marker}\n")
+                names = set(re.findall(r"^(\w+) = ", listing, re.M))
+                assert present in names and names.isdisjoint(absent), (marker, listing)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", required=True)
     args = parser.parse_args()
     compiler = Path(args.compiler).resolve()
+    test_native_debug_scopes(compiler)
     test_package_defines(compiler)
     test_issue_66_multibin_options(compiler)
     test_issue_67_test_discovery(compiler)

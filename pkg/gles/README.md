@@ -13,7 +13,8 @@ kernel gles scale
 `--kernel-target=gles` embeds every eligible kernel instead. A kernel that is
 named and cannot be compiled is a build error that says why. Building needs no
 OpenGL headers or libraries: EGL and GLES are loaded when a device is opened,
-which fails with `Unavailable` where there are none.
+which fails with `Unavailable` where there are none. On a web page there are no
+compute shaders, but shaders that draw work through [`pkg/webgl`](../webgl/README.md).
 
 ```c
 import "pkg/compute";

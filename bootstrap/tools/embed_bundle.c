@@ -197,7 +197,7 @@ static void add_prelude_builtins(void)
                "  x.rotate_right(n: u32) T  bits rotated toward the low end by n % width\n"
                "  x.swap_bytes() T          the bytes in reverse order\n"
                "Bytes: x.to_le_bytes() and T.from_le_bytes(b), also _be_ and _ne_ (see byte_order).\n"
-               "Text: parse_int[T](s.bytes(), base) and the {} {:x} {:b} placeholders (see formatting).");
+               "Text: parse_int[T](s.as_bytes(), base) and the {} {:x} {:b} placeholders (see formatting).");
     local_push(&docs, "std/prelude", "byte_order", "fn",
                "T.to_le_bytes / to_be_bytes / to_ne_bytes / from_le_bytes / from_be_bytes / from_ne_bytes",
                "Endians conversions available on every integer (i8..i128, u8..u128, isize, usize)\n"
@@ -362,7 +362,9 @@ int main(int argc, char **argv)
         vec_push(&arena, &dependencies, src);
         add_blob(join("debug", debug_files[i]), src);
     }
-    {
+    // Only the legacy C driver launches Python. The self-hosted binary
+    // compiles pkg/compiler/derive directly into its command line.
+    if (!binary) {
         char *dsrc = join("../tools/derive", "derive.py");
         vec_push(&arena, &dependencies, dsrc);
         add_blob("tools/derive.py", dsrc);

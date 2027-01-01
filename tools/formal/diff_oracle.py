@@ -5,8 +5,9 @@ Runs the exact Lean-proved checkers and evaluators compiled into
 `formal/lean/.lake/build/bin/bhop_oracle` side-by-side against `bhopc check`
 and (for accepted Core-O programs) `bhopc build --sanitize` + execution.
 
-Zero translation drift from the Lean proofs: every oracle verdict comes
-directly from `BunnyHopper.CoreO.checkBlock` / `evalBlock` and `BunnyHopper.CoreT.checkExpr`.
+The opt-in `--suite projected` checks paired proposal fixtures, not the
+normative `all` suites. Lean supplies the model verdict and scalar values;
+the source-to-model pairing is hand-written, not a verified translation.
 """
 
 from __future__ import annotations
@@ -929,6 +930,71 @@ def parse_runtime_values(stdout: str) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
+# Proposed lexical loans: ordinary conformance files with inline Lean inputs
+# ---------------------------------------------------------------------------
+
+def run_projected(oracle: LeanOracle, args: argparse.Namespace) -> int:
+    # Use the same directive, diagnostic and runtime contracts as tests/run.py.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
+    import run as conformance
+
+    compiler = conformance.compiler_command(str(args.bhopc))
+    paths = sorted((Path(__file__).parent / "fixtures/projected").glob("*.bhop"))
+    if not compiler or not paths:
+        raise RuntimeError("projected suite needs an executable compiler and fixtures")
+    counts = dict(accept=0, reject=0, ran=0, over_accept=0, over_reject=0,
+                  wrong_diagnostic=0, failure=0)
+    for path in paths:
+        test = conformance.load(str(path))
+        if test.error:
+            raise ValueError(f"{path}: {test.error}")
+        sx = " ".join(line[len("// model: "):] for line in path.read_text(encoding="utf-8").splitlines()
+                      if line.startswith("// model: "))
+        if not sx.startswith("(projected "):
+            raise ValueError(f"{path}: missing projected model")
+        out = oracle.query(sx)
+        # Never count malformed input, stuck evaluation, or an accidental trap
+        # as a negative. Also pin the model independently of either compiler.
+        if any(d[0] == "error" for d in test.diags):
+            expected = "REJECT"
+        elif test.panic:
+            expected = "TRAP"
+        elif test.stdout:
+            expected = "OK " + test.stdout.decode().rstrip("\n")
+        else:
+            raise ValueError(f"{path}: expected an error, a trap or scalar output")
+        if out != expected:
+            raise ValueError(f"{path}: Lean returned {out!r}, expected {expected!r}: {sx}")
+
+        detail = ""
+        try:
+            reported, status = conformance.compile_step(test, compiler, "check", [])
+            if expected == "REJECT" and status == 0:
+                result = "over_accept"
+            elif expected != "REJECT" and status != 0:
+                result = "over_reject"
+            elif sorted(reported) != sorted(test.diags):
+                result = "wrong_diagnostic"
+            elif status != 0:
+                result = "reject"
+            else:
+                result = "accept"
+                if counts["ran"] < args.sanitize_limit:
+                    with conformance.execution_directory() as workdir:
+                        conformance.run_test(test, compiler, None if args.no_sanitize else "address", workdir)
+                    counts["ran"] += 1
+            if result not in ("accept", "reject"):
+                detail = f" expected={sorted(test.diags)} got={reported}"
+        except (conformance.Failure, OSError) as exc:
+            result, detail = "failure", f" {exc}"
+        counts[result] += 1
+        if args.verbose or detail:
+            print(f"[projected] {path.stem}: Lean={out} {result}{detail}")
+    print(f"Projected: {len(paths)} cases | " + " ".join(f"{k}={v}" for k, v in counts.items()))
+    return int(counts["accept"] + counts["reject"] != len(paths))
+
+
+# ---------------------------------------------------------------------------
 # Main driver
 # ---------------------------------------------------------------------------
 
@@ -945,7 +1011,8 @@ def main() -> int:
         type=Path,
         default=repo_root / "bootstrap/build/bhopc",
     )
-    ap.add_argument("--suite", choices=["all", "core-o", "core-t"], default="all")
+    ap.add_argument("--suite", choices=["all", "core-o", "core-t", "projected"], default="all",
+                    help="all = Core-O and Core-T; projected is a separate fixed proposal corpus")
     ap.add_argument("--fuzz", type=int, default=100, help="Random cases per calculus")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--sanitize-limit", type=int, default=15, help="Max accepted Core-O cases to run under ASan/UBSan")
@@ -981,6 +1048,8 @@ def main() -> int:
     }
 
     try:
+        if args.suite == "projected":
+            return run_projected(oracle, args)
         with tempfile.TemporaryDirectory(prefix="bhop_diff_oracle_") as td:
             tmpdir = Path(td)
 

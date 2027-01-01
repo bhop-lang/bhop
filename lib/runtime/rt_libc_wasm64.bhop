@@ -1,0 +1,863 @@
+// lib/runtime: the part of libc that wasm64 programs need.
+//
+// Everything here works on linear memory. What needs the outside world (files,
+// clocks, output, number formatting) is imported from the JavaScript host.
+//
+// Threads are cooperative. Each has its own wasm stack, provided by the host
+// through JavaScript Promise Integration, and gives way only in `th_park`.
+// No other thread can run between two such points, so plain loads and stores
+// are enough for the locks below.
+
+extern fn __bhop_wasm_heap_base() usize;
+extern fn __bhop_wasm_memory_size() usize;
+extern fn __bhop_wasm_memory_grow(pages: usize) usize;
+extern fn __bhop_wasm_memory_copy(dst: usize, src: usize, n: usize);
+extern fn __bhop_wasm_memory_fill(dst: usize, byte: u32, n: usize);
+extern fn __bhop_wasm_get_sp() usize;
+extern fn __bhop_wasm_set_sp(sp: usize);
+extern fn __bhop_wasm_get_limit() usize;
+extern fn __bhop_wasm_set_limit(limit: usize);
+
+/// Suspend until `bhop_host_wake(thread)` or the monotonic time `until`
+/// (`i64.MAX`: no limit). Returns 1 if time ran out.
+extern fn bhop_host_park(thread: usize, until: i64) i32;
+extern fn bhop_host_wake(thread: usize);
+/// `read`, which may suspend until input arrives.
+extern fn bhop_host_await(name: usize, arg: i64) i64;
+extern fn bhop_host_read(fd: i32, buf: usize, n: usize) isize;
+/// Call `bhop_wasm_thread_main(thread)` on a new wasm stack.
+extern fn bhop_host_spawn(thread: usize, stack_top: usize, stack_limit: usize) i32;
+
+fn w_load(at: usize) usize { return unsafe { *int_to_ptr[usize](at) }; }
+fn w_store(at: usize, v: usize) { unsafe { *int_to_ptr[usize](at) = v; } }
+
+// ---- Helpers the compiler calls ----
+
+@export("bhop_wasm_trap")
+pub fn wasm_trap(kind: u64, file: *u8, line: u64, col: u64) {
+    unsafe {
+        let path = bitcast[cstr](file);
+        if (kind == 0) { rt_panic(c"integer-overflow", c"arithmetic overflow", path, line as u32, col as u32); }
+        if (kind == 1) { rt_panic(c"division-by-zero", c"division by zero", path, line as u32, col as u32); }
+        if (kind == 3) { rt_panic(c"stack-overflow", c"the task's stack is exhausted", path, line as u32, col as u32); }
+        rt_panic(c"shift-out-of-range", c"shift amount out of range", path, line as u32, col as u32);
+    }
+}
+
+@export("bhop_wasm_mul_overflows_u")
+pub fn wasm_mul_overflows_u(a: u64, b: u64) bool {
+    return a != 0 && b > u64.MAX / a;
+}
+
+@export("bhop_wasm_mul_overflows_s")
+pub fn wasm_mul_overflows_s(a: i64, b: i64) bool {
+    if (a == 0 || b == 0) { return false; }
+    let ua = if (a < 0) 0 -% (unsafe { bitcast[u64](a) }) else a as u64;
+    let ub = if (b < 0) 0 -% (unsafe { bitcast[u64](b) }) else b as u64;
+    let limit: u64 = if ((a < 0) != (b < 0)) 0x8000000000000000 else 0x7FFFFFFFFFFFFFFF;
+    return ub > limit / ua;
+}
+
+@export("bhop_wasm_copy")
+pub fn wasm_copy(dst: usize, src: usize, n: usize) {
+    if (n > 64) {
+        unsafe { __bhop_wasm_memory_copy(dst, src, n); }
+        return;
+    }
+    unsafe {
+        if (n >= 8) {
+            // Whole words, then the last eight bytes again.
+            let last = *int_to_ptr[u64](src +% n -% 8);
+            var i: usize = 0;
+            while (i +% 8 < n) {
+                *int_to_ptr[u64](dst +% i) = *int_to_ptr[u64](src +% i);
+                i = i +% 8;
+            }
+            * int_to_ptr[u64](dst +% n -% 8) = last;
+            return;
+        }
+        var i: usize = 0;
+        while (i < n) {
+            *int_to_ptr[u8](dst +% i) = *int_to_ptr[u8](src +% i);
+            i = i +% 1;
+        }
+    }
+}
+
+fn w_mem_diff(a: usize, b: usize, n: usize) i32 {
+    unsafe {
+        var i: usize = 0;
+        while (i +% 8 <= n && *int_to_ptr[u64](a +% i) == *int_to_ptr[u64](b +% i)) { i = i +% 8; }
+        while (i < n) {
+            let x = *int_to_ptr[u8](a +% i);
+            let y = *int_to_ptr[u8](b +% i);
+            if (x != y) { return (x as i32) - (y as i32); }
+            i = i +% 1;
+        }
+        return 0;
+    }
+}
+
+@export("bhop_wasm_str_eq")
+pub fn wasm_str_eq(a: usize, b: usize) bool {
+    let n = w_load(a +% 8);
+    if (n != w_load(b +% 8)) { return false; }
+    let pa = w_load(a);
+    let pb = w_load(b);
+    return pa == pb || w_mem_diff(pa, pb, n) == 0;
+}
+
+// ---- Memory and strings ----
+
+@export("memcmp")
+pub fn wasm_memcmp(a: usize, b: usize, n: usize) i32 { return w_mem_diff(a, b, n); }
+
+@export("strlen")
+pub fn wasm_strlen(s: usize) usize {
+    var n: usize = 0;
+    while (unsafe { *int_to_ptr[u8](s +% n) } != 0) { n = n +% 1; }
+    return n;
+}
+
+@export("atoi")
+pub fn wasm_atoi(s: usize) i32 {
+    var i = s;
+    var neg = false;
+    var v: i32 = 0;
+    unsafe {
+        while (*int_to_ptr[u8](i) == 32) { i = i +% 1; }
+        if (*int_to_ptr[u8](i) == 45) { neg = true; i = i +% 1; }
+        else if (*int_to_ptr[u8](i) == 43) { i = i +% 1; }
+        while (true) {
+            let c = *int_to_ptr[u8](i);
+            if (c < 48 || c > 57) { break; }
+            v = v *% 10 +% ((c -% 48) as i32);
+            i = i +% 1;
+        }
+    }
+    return if (neg) 0 -% v else v;
+}
+
+/// `strtol`: base 0, 2 to 36, clamped to an `i64`.
+@export("strtol")
+pub fn wasm_strtol(s: usize, end: usize, base: i32) i64 {
+    if (base < 0 || base == 1 || base > 36) {
+        w_errno(22); // EINVAL
+        if (end != 0) { w_store(end, s); }
+        return 0;
+    }
+    var i = s;
+    while (true) {
+        let c = w_byte(i);
+        if (c != 32 && (c < 9 || c > 13)) { break; }
+        i = i +% 1;
+    }
+    let neg = w_byte(i) == 45;
+    if (neg || w_byte(i) == 43) { i = i +% 1; }
+    var b = base as u64;
+    let prefixed = w_byte(i) == 48 && (w_byte(i +% 1) | 32) == 120 && w_digit(w_byte(i +% 2)) < 16;
+    if ((b == 0 || b == 16) && prefixed) { i = i +% 2; b = 16; }
+    if (b == 0) { b = if (w_byte(i) == 48) 8 else 10; }
+    let limit: u64 = if (neg) 0x8000000000000000 else 0x7FFFFFFFFFFFFFFF;
+    let first = i;
+    var v: u64 = 0;
+    var over = false;
+    while (true) {
+        let d = w_digit(w_byte(i));
+        if (d >= b) { break; }
+        if (v > (limit -% d) / b) { over = true; } else { v = v *% b +% d; }
+        i = i +% 1;
+    }
+    if (over) { v = limit; w_errno(34); } // ERANGE
+    if (end != 0) { w_store(end, if (i == first) s else i); }
+    return unsafe { bitcast[i64](if (neg) 0 -% v else v) };
+}
+
+fn w_byte(at: usize) u8 { return unsafe { *int_to_ptr[u8](at) }; }
+
+/// The value of a digit in bases up to 36, or 99.
+fn w_digit(c: u8) u64 {
+    if (c >= 48 && c <= 57) { return (c -% 48) as u64; }
+    let low = c | 32;
+    return if (low >= 97 && low <= 122)(low -% 87) as u64 else 99;
+}
+
+var RAND_STATE: u64 = 1;
+
+@export("srand")
+pub fn wasm_srand(seed: u32) { unsafe { RAND_STATE = seed as u64; } }
+
+/// 31 bits of a 64-bit linear congruential generator, as weak as in any libc.
+@export("rand")
+pub fn wasm_rand() i32 {
+    unsafe {
+        RAND_STATE = RAND_STATE *% 6364136223846793005 +% 1;
+        return (RAND_STATE >> 33) as i32;
+    }
+}
+
+/// `qsort`, as a heapsort: in place, and never quadratic.
+@export("qsort")
+pub fn wasm_qsort(base: usize, n: usize, size: usize, compare: extern fn(usize, usize) i32) {
+    if (n < 2 || size == 0) { return; }
+    var start = n / 2;
+    while (start > 0) { start = start -% 1; w_sift(base, start, n, size, compare); }
+    var end = n -% 1;
+    while (end > 0) {
+        w_swap(base, base +% end *% size, size);
+        w_sift(base, 0, end, size, compare);
+        end = end -% 1;
+    }
+}
+
+fn w_sift(base: usize, from: usize, n: usize, size: usize, compare: extern fn(usize, usize) i32) {
+    var root = from;
+    while (true) {
+        var child = root *% 2 +% 1;
+        if (child >= n) { return; }
+        let left = base +% child *% size;
+        if (child +% 1 < n && unsafe { compare(left, left +% size) } < 0) { child = child +% 1; }
+        let a = base +% root *% size;
+        let b = base +% child *% size;
+        if (unsafe { compare(a, b) } >= 0) { return; }
+        w_swap(a, b, size);
+        root = child;
+    }
+}
+
+fn w_swap(a: usize, b: usize, size: usize) {
+    for (i in 0..size) {
+        let x = w_byte(a +% i);
+        unsafe { *int_to_ptr[u8](a +% i) = w_byte(b +% i); *int_to_ptr[u8](b +% i) = x; }
+    }
+}
+
+@export("__errno_location")
+pub fn wasm_errno_location() usize { return th_self() +% TH_ERRNO; }
+fn w_errno(n: i32) { unsafe { *int_to_ptr[i32](wasm_errno_location()) = n; } }
+
+// ---- Allocator ----
+//
+// Every block has a 16-byte header: its kind, then the address of the block it
+// belongs to (its own, unless over-aligned).
+//
+// Blocks of up to `HEAP_SMALL` bytes come in size classes, 16 bytes apart up to
+// 512, then eight per doubling; the kind is the class. A freed one goes to the
+// free list of its class and is only reused for that class. The kind of a
+// larger block is its size with the header. Free ones are in one list, ordered
+// by address, where neighbours merge. Wasm memory itself cannot shrink.
+
+const HEAP_SMALL: usize = 32768;
+const HEAP_CLASSES: usize = 80;
+var HEAP_FREE: [80]u64;
+var HEAP_LARGE: u64 = 0; // header address; a free block holds [size][next]
+var HEAP_TOP: u64 = 0;
+var HEAP_END: u64 = 0;
+
+fn heap_class(n: usize) usize {
+    if (n <= 512) { return if (n == 0) 0 else (n -% 1) >> 4; }
+    let k = 63 -% ((n -% 1).leading_zeros() as usize); // 2^k <= n - 1 < 2^(k+1)
+    return 32 +% (k -% 9) *% 8 +% (((n -% 1) >> (k -% 3)) & 7);
+}
+
+fn heap_class_size(c: usize) usize {
+    if (c < 32) { return (c +% 1) << 4; }
+    let k = 9 +% ((c -% 32) >> 3);
+    return (9 +% ((c -% 32) & 7)) << (k -% 3);
+}
+
+fn heap_bump(bytes: usize) usize {
+    unsafe {
+        if (HEAP_TOP == 0) {
+            HEAP_TOP = __bhop_wasm_heap_base() as u64;
+            HEAP_END = (__bhop_wasm_memory_size() << 16) as u64;
+        }
+        let at = HEAP_TOP;
+        if ((bytes as u64) > (1 as u64) << 40) { return 0; }
+        let end = at +% (bytes as u64);
+        if (end > HEAP_END) {
+            let need = ((end -% HEAP_END +% 65535) >> 16) as usize;
+            // Grow by an eighth of the heap at least, so growth stays rare.
+            let spare = (HEAP_END >> 19) as usize;
+            var got = if (spare > need) __bhop_wasm_memory_grow(spare) else usize.MAX;
+            if (got == usize.MAX) { got = __bhop_wasm_memory_grow(need); }
+            if (got == usize.MAX) { return 0; }
+            HEAP_END = (__bhop_wasm_memory_size() << 16) as u64;
+        }
+        HEAP_TOP = end;
+        return at as usize;
+    }
+}
+
+/// The payload bytes of a block of this kind.
+fn heap_room(kind: usize) usize {
+    return if (kind < HEAP_CLASSES) heap_class_size(kind) else kind -% 16;
+}
+
+fn heap_finish(at: usize, kind: usize) usize {
+    w_store(at, kind);
+    w_store(at +% 8, at +% 16);
+    return at +% 16;
+}
+
+fn heap_take_large(total: usize) usize {
+    var link = unsafe { ptr_to_int(ptr_of(mut HEAP_LARGE)) };
+    while (true) {
+        let at = w_load(link);
+        if (at == 0) { break; }
+        let size = w_load(at);
+        if (size >= total) {
+            let rest = size -% total;
+            if (rest > HEAP_SMALL) {
+                w_store(at +% total, rest);
+                w_store(at +% total +% 8, w_load(at +% 8));
+                w_store(link, at +% total);
+                return heap_finish(at, total);
+            }
+            w_store(link, w_load(at +% 8));
+            return heap_finish(at, size);
+        }
+        link = at +% 8;
+    }
+    let at = heap_bump(total);
+    if (at == 0) { return 0; }
+    return heap_finish(at, total);
+}
+
+fn heap_give_large(at: usize) {
+    var size = w_load(at);
+    var link = unsafe { ptr_to_int(ptr_of(mut HEAP_LARGE)) };
+    var before: usize = 0;
+    while (w_load(link) != 0 && w_load(link) < at) {
+        before = w_load(link);
+        link = before +% 8;
+    }
+    var next = w_load(link);
+    if (next != 0 && at +% size == next) {
+        size = size +% w_load(next);
+        next = w_load(next +% 8);
+    }
+    w_store(at, size);
+    w_store(at +% 8, next);
+    if (before != 0 && before +% w_load(before) == at) {
+        w_store(before, w_load(before) +% size);
+        w_store(before +% 8, next);
+    } else {
+        w_store(link, at);
+    }
+}
+
+@export("malloc")
+pub fn wasm_malloc(n: usize) usize {
+    if (n > (1 as usize) << 40) { w_errno(12); return 0; }
+    unsafe {
+        if (n > HEAP_SMALL) {
+            let p = heap_take_large((n +% 16 +% 4095) & ~(4095 as usize));
+            if (p == 0) { w_errno(12); } // ENOMEM
+            return p;
+        }
+        let c = heap_class(n);
+        let head = HEAP_FREE[c as i64] as usize;
+        if (head != 0) {
+            HEAP_FREE[c as i64] = w_load(head) as u64;
+            return head;
+        }
+        let at = heap_bump(heap_class_size(c) +% 16);
+        if (at == 0) { w_errno(12); return 0; }
+        return heap_finish(at, c);
+    }
+}
+
+@export("free")
+pub fn wasm_free(p: usize) {
+    if (p == 0) { return; }
+    let block = w_load(p -% 8);
+    let kind = w_load(block -% 16);
+    if (kind >= HEAP_CLASSES) { heap_give_large(block -% 16); return; }
+    unsafe {
+        w_store(block, HEAP_FREE[kind as i64] as usize);
+        HEAP_FREE[kind as i64] = block as u64;
+    }
+}
+
+@export("calloc")
+pub fn wasm_calloc(count: usize, size: usize) usize {
+    if (size != 0 && count > usize.MAX / size) { w_errno(12); return 0; }
+    let n = count *% size;
+    let p = wasm_malloc(n);
+    if (p != 0) { unsafe { __bhop_wasm_memory_fill(p, 0, n); } }
+    return p;
+}
+
+@export("aligned_alloc")
+pub fn wasm_aligned_alloc(align: usize, size: usize) usize {
+    if (align == 0 || (align & (align -% 1)) != 0) { w_errno(22); return 0; } // EINVAL
+    if (align <= 16) { return wasm_malloc(size); }
+    if (align > (1 as usize) << 40 || size > (1 as usize) << 40) { w_errno(12); return 0; }
+    let block = wasm_malloc(size +% align);
+    if (block == 0) { return 0; }
+    let p = (block +% align -% 1) & ~(align -% 1);
+    // `block` is 16-aligned, so there is room for the owner word below `p`.
+    if (p != block) { w_store(p -% 8, block); }
+    return p;
+}
+
+@export("realloc")
+pub fn wasm_realloc(p: usize, n: usize) usize {
+    if (p == 0) { return wasm_malloc(n); }
+    let block = w_load(p -% 8);
+    let c = w_load(block -% 16);
+    let room = heap_room(c) -% (p -% block);
+    if (n <= room && (n >= room >> 1 || room <= 64)) { return p; }
+    unsafe {
+        // The last block of the heap can change size where it is.
+        if (block == p && (block +% room) as u64 == HEAP_TOP && n > room && n < (1 as usize) << 40) {
+            let nc = if (n > HEAP_SMALL)(n +% 16 +% 4095) & ~(4095 as usize) else heap_class(n);
+            if (heap_bump(heap_room(nc) -% room) != 0) {
+                w_store(block -% 16, nc);
+                return p;
+            }
+        }
+        let q = wasm_malloc(n);
+        if (q == 0) { return 0; }
+        wasm_copy(q, p, if (n < room) n else room);
+        wasm_free(p);
+        return q;
+    }
+}
+
+// ---- Threads ----
+
+const TH_DONE: usize = 0; // 1 when the start routine has returned
+const TH_DETACHED: usize = 8;
+const TH_NEXT: usize = 16; // next in whichever wait queue holds it
+const TH_QUEUE: usize = 24; // address of that queue's head, 0 if in none
+const TH_JOINER: usize = 32;
+const TH_START: usize = 40;
+const TH_ARG: usize = 48;
+const TH_STACK: usize = 56;
+const TH_RESULT: usize = 64;
+const TH_KEYS: usize = 72; // 16 slots
+const TH_ERRNO: usize = 200;
+const TH_BYTES: usize = 208;
+// Engines give a wasm stack about 1 MiB for the calls themselves, so by default
+// the memory for locals is no larger. A size asked for explicitly is honoured.
+const TH_STACK_BYTES: usize = 1048576;
+const TH_STACK_RESERVE: usize = 65536;
+
+var TH_MAIN: [26]u64;
+var TH_SELF: u64 = 0;
+var TH_KEY_COUNT: u32 = 0;
+var TH_DEAD: u64 = 0; // finished, detached threads whose stacks can be freed
+
+fn th_self() usize {
+    unsafe {
+        if (TH_SELF == 0) { TH_SELF = ptr_to_int(ptr_of(mut TH_MAIN[0])) as u64; }
+        return TH_SELF as usize;
+    }
+}
+
+/// Let other threads run until woken. True if the deadline passed first.
+fn th_park(until: i64) bool {
+    unsafe {
+        let me = th_self();
+        let sp = __bhop_wasm_get_sp();
+        let limit = __bhop_wasm_get_limit();
+        let timed_out = bhop_host_park(me, until);
+        __bhop_wasm_set_sp(sp);
+        __bhop_wasm_set_limit(limit);
+        TH_SELF = me as u64;
+        return timed_out != 0;
+    }
+}
+
+fn th_enqueue(queue: usize, th: usize) {
+    w_store(th +% TH_NEXT, 0);
+    w_store(th +% TH_QUEUE, queue);
+    var at = queue;
+    while (w_load(at) != 0) { at = w_load(at) +% TH_NEXT; }
+    w_store(at, th);
+}
+
+fn th_unlink(th: usize) {
+    var at = w_load(th +% TH_QUEUE);
+    if (at == 0) { return; }
+    while (w_load(at) != th) { at = w_load(at) +% TH_NEXT; }
+    w_store(at, w_load(th +% TH_NEXT));
+    w_store(th +% TH_QUEUE, 0);
+}
+
+fn th_wake_first(queue: usize) bool {
+    let th = w_load(queue);
+    if (th == 0) { return false; }
+    th_unlink(th);
+    unsafe { bhop_host_wake(th); }
+    return true;
+}
+
+@export("bhop_wasm_thread_main")
+pub fn wasm_thread_main(th: usize) {
+    unsafe {
+        TH_SELF = th as u64;
+        let start = bitcast[extern fn(usize) usize](int_to_ptr[u8](w_load(th +% TH_START)));
+        let result = start(w_load(th +% TH_ARG));
+        w_store(th +% TH_RESULT, result);
+        w_store(th +% TH_DONE, 1);
+        if (w_load(th +% TH_DETACHED) != 0) {
+            w_store(th +% TH_NEXT, TH_DEAD as usize);
+            TH_DEAD = th as u64;
+        } else if (w_load(th +% TH_JOINER) != 0) {
+            bhop_host_wake(w_load(th +% TH_JOINER));
+        }
+    }
+}
+
+/// Make `th` the running thread and return the one before. The host calls this
+/// around code that it starts itself; 0 makes a new thread, without a stack.
+@export("bhop_wasm_thread_switch")
+pub fn wasm_thread_switch(th: usize) usize {
+    let before = th_self();
+    let to = if (th == 0) wasm_calloc(1, TH_BYTES) else th;
+    unsafe { TH_SELF = to as u64; }
+    return before;
+}
+
+fn th_free(th: usize) {
+    wasm_free(w_load(th +% TH_STACK));
+    wasm_free(th);
+}
+
+@export("pthread_create")
+pub fn wasm_pthread_create(out_v: usize, attr: usize, start: usize, arg: usize) i32 {
+    unsafe {
+        while (TH_DEAD != 0) {
+            let th = TH_DEAD as usize;
+            TH_DEAD = w_load(th +% TH_NEXT) as u64;
+            th_free(th);
+        }
+        let th = wasm_calloc(1, TH_BYTES);
+        if (th == 0) { return 11; } // EAGAIN
+        // A size asked for is all the thread's own, on top of the reserve.
+        let asked = if (attr != 0) w_load(attr +% 8) else 0;
+        let bytes = if (asked == 0) TH_STACK_BYTES else if (asked > (1 as usize) << 40) usize.MAX else asked +% TH_STACK_RESERVE;
+        let stack = wasm_malloc(bytes);
+        if (stack == 0) { wasm_free(th); return 11; }
+        w_store(th +% TH_STACK, stack);
+        w_store(th +% TH_START, start);
+        w_store(th +% TH_ARG, arg);
+        if (attr != 0) { w_store(th +% TH_DETACHED, (*int_to_ptr[u32](attr)) as usize); }
+        w_store(out_v, th);
+        // Without stack switching the host runs the thread to completion here.
+        let me = th_self();
+        let sp = __bhop_wasm_get_sp();
+        let limit = __bhop_wasm_get_limit();
+        let err = bhop_host_spawn(th, (stack +% bytes) & ~(15 as usize), stack +% TH_STACK_RESERVE);
+        __bhop_wasm_set_sp(sp);
+        __bhop_wasm_set_limit(limit);
+        TH_SELF = me as u64;
+        if (err != 0) { th_free(th); }
+        return err;
+    }
+}
+
+@export("pthread_join")
+pub fn wasm_pthread_join(th: usize, result: usize) i32 {
+    while (w_load(th +% TH_DONE) == 0) {
+        w_store(th +% TH_JOINER, th_self());
+        _ = th_park(i64.MAX);
+    }
+    if (result != 0) { w_store(result, w_load(th +% TH_RESULT)); }
+    th_free(th);
+    return 0;
+}
+
+@export("pthread_self")
+pub fn wasm_pthread_self() usize { return th_self(); }
+
+@export("pthread_attr_init")
+pub fn wasm_attr_init(a: usize) i32 { unsafe { *int_to_ptr[u32](a) = 0; }
+w_store(a +% 8, 0); return 0; }
+@export("pthread_attr_destroy")
+pub fn wasm_attr_destroy(a: usize) i32 { _ = a; return 0; }
+@export("pthread_attr_setdetachstate")
+pub fn wasm_attr_setdetachstate(a: usize, state: i32) i32 {
+    unsafe { *int_to_ptr[u32](a) = if (state != 0) 1 else 0; }
+    return 0;
+}
+@export("pthread_attr_setstacksize")
+pub fn wasm_attr_setstacksize(a: usize, n: usize) i32 {
+    w_store(a +% 8, if (n == sched_stack_bytes(0, sched_page_size())) 0 else n);
+    return 0;
+}
+
+@export("pthread_key_create")
+pub fn wasm_key_create(key: usize, dtor: usize) i32 {
+    _ = dtor; // the runtime registers none
+    unsafe {
+        if (TH_KEY_COUNT >= 16) { return 11; }
+        * int_to_ptr[u32](key) = TH_KEY_COUNT;
+        TH_KEY_COUNT = TH_KEY_COUNT +% 1;
+    }
+    return 0;
+}
+@export("pthread_getspecific")
+pub fn wasm_getspecific(key: u32) usize {
+    if (key >= 16) { return 0; }
+    return w_load(th_self() +% TH_KEYS +% ((key as usize) << 3));
+}
+@export("pthread_setspecific")
+pub fn wasm_setspecific(key: u32, v: usize) i32 {
+    if (key >= 16) { return 22; } // EINVAL
+    w_store(th_self() +% TH_KEYS +% ((key as usize) << 3), v);
+    return 0;
+}
+
+// A mutex is { locked, queue }; a condition variable is { queue }.
+
+@export("pthread_mutex_init")
+pub fn wasm_mutex_init(m: usize, attr: usize) i32 { _ = attr; w_store(m, 0); w_store(m +% 8, 0); return 0; }
+@export("pthread_mutex_destroy")
+pub fn wasm_mutex_destroy(m: usize) i32 { _ = m; return 0; }
+@export("pthread_mutex_trylock")
+pub fn wasm_mutex_trylock(m: usize) i32 {
+    if (w_load(m) != 0) { return 16; } // EBUSY
+    w_store(m, 1);
+    return 0;
+}
+@export("pthread_mutex_lock")
+pub fn wasm_mutex_lock(m: usize) i32 {
+    while (w_load(m) != 0) {
+        th_enqueue(m +% 8, th_self());
+        _ = th_park(i64.MAX);
+        th_unlink(th_self());
+    }
+    w_store(m, 1);
+    return 0;
+}
+@export("pthread_mutex_unlock")
+pub fn wasm_mutex_unlock(m: usize) i32 {
+    w_store(m, 0);
+    _ = th_wake_first(m +% 8);
+    return 0;
+}
+
+@export("pthread_condattr_init")
+pub fn wasm_condattr_init(a: usize) i32 { _ = a; return 0; }
+@export("pthread_condattr_destroy")
+pub fn wasm_condattr_destroy(a: usize) i32 { _ = a; return 0; }
+@export("pthread_condattr_setclock")
+pub fn wasm_condattr_setclock(a: usize, clock: i32) i32 { _ = a; _ = clock; return 0; }
+@export("pthread_cond_init")
+pub fn wasm_cond_init(c: usize, attr: usize) i32 { _ = attr; w_store(c, 0); return 0; }
+@export("pthread_cond_destroy")
+pub fn wasm_cond_destroy(c: usize) i32 { _ = c; return 0; }
+@export("pthread_cond_signal")
+pub fn wasm_cond_signal(c: usize) i32 { _ = th_wake_first(c); return 0; }
+@export("pthread_cond_broadcast")
+pub fn wasm_cond_broadcast(c: usize) i32 {
+    while (th_wake_first(c)) {}
+    return 0;
+}
+
+fn cond_wait(c: usize, m: usize, until: i64) i32 {
+    th_enqueue(c, th_self());
+    _ = wasm_mutex_unlock(m);
+    _ = th_park(until);
+    // Whoever signals takes the thread off the queue, perhaps after the time
+    // ran out. That signal is spent, so it must not be reported as a timeout.
+    let signalled = w_load(th_self() +% TH_QUEUE) == 0;
+    th_unlink(th_self());
+    _ = wasm_mutex_lock(m);
+    return if (signalled) 0 else 110; // ETIMEDOUT
+}
+
+@export("pthread_cond_wait")
+pub fn wasm_cond_wait(c: usize, m: usize) i32 { return cond_wait(c, m, i64.MAX); }
+@export("pthread_cond_timedwait")
+pub fn wasm_cond_timedwait(c: usize, m: usize, ts: usize) i32 {
+    let sec = unsafe { *int_to_ptr[i64](ts) };
+    let nsec = unsafe { *int_to_ptr[i64](ts +% 8) };
+    if (sec > 9223372035) { return cond_wait(c, m, i64.MAX); }
+    return cond_wait(c, m, if (sec < 0) 0 else sec *% 1000000000 +% nsec);
+}
+
+@export("sched_yield")
+pub fn wasm_sched_yield() i32 {
+    _ = th_park(0);
+    return 0;
+}
+
+// ---- Process ----
+
+@export("read")
+pub fn wasm_read(fd: i32, buf: usize, n: usize) isize {
+    unsafe {
+        let me = th_self();
+        let sp = __bhop_wasm_get_sp();
+        let limit = __bhop_wasm_get_limit();
+        let got = bhop_host_read(fd, buf, n);
+        __bhop_wasm_set_sp(sp);
+        __bhop_wasm_set_limit(limit);
+        TH_SELF = me as u64;
+        return got;
+    }
+}
+
+/// `bhop_await(name: cstr, arg: i64) i64` for programs: call the function that
+/// the page gave as `waits[name]`, and let other tasks run until its promise ends.
+@export("bhop_await")
+pub fn wasm_await(name: usize, arg: i64) i64 {
+    unsafe {
+        let me = th_self();
+        let sp = __bhop_wasm_get_sp();
+        let limit = __bhop_wasm_get_limit();
+        let got = bhop_host_await(name, arg);
+        __bhop_wasm_set_sp(sp);
+        __bhop_wasm_set_limit(limit);
+        TH_SELF = me as u64;
+        return got;
+    }
+}
+
+/// Fills the first buffer that has room; a short read is always allowed.
+@export("readv")
+pub fn wasm_readv(fd: i32, iov: usize, count: i32) isize {
+    var at = iov;
+    for (_ in 0..count) {
+        let n = w_load(at +% 8);
+        if (n != 0) { return wasm_read(fd, w_load(at), n); }
+        at = at +% 16;
+    }
+    return 0;
+}
+
+@export("sysconf")
+pub fn wasm_sysconf(name: i32) isize {
+    if (name == 30) { return 65536; } // _SC_PAGESIZE
+    if (name == 84) { return 1; } // _SC_NPROCESSORS_ONLN
+    return -1;
+}
+
+@export("getrlimit")
+pub fn wasm_getrlimit(resource: i32, out_v: usize) i32 { _ = resource; _ = out_v; return -1; }
+@export("setrlimit")
+pub fn wasm_setrlimit(resource: i32, limits: usize) i32 { _ = resource; _ = limits; return -1; }
+@export("signal")
+pub fn wasm_signal(sig: i32, handler: usize) usize { _ = sig; _ = handler; return 0; }
+@export("pthread_sigmask")
+pub fn wasm_sigmask(how: i32, set: usize, old: usize) i32 { _ = how; _ = set; _ = old; return 0; }
+
+// ---- Fused multiply-add ----
+
+@export("fmaf")
+pub fn wasm_fmaf(a: f32, b: f32, c: f32) f32 {
+    // The product is exact in f64; rounding the sum to odd leaves one rounding, to f32.
+    return rt_fma_odd_fn(a as f64, b as f64, c as f64) as f32;
+}
+
+struct FmaNum: Plain { m: u64; e: i32; neg: bool; }
+
+const FMA_SPECIAL: i32 = 0x7FF - 0x3FF - 52 - 1;
+
+fn fma_split(x: f64) FmaNum {
+    var bits = unsafe { bitcast[u64](x) };
+    let neg = (bits >> 63) != 0;
+    var e = ((bits >> 52) & 0x7FF) as i32;
+    if (e == 0) {
+        bits = unsafe { bitcast[u64](x * 9223372036854775808.0) };
+        e = ((bits >> 52) & 0x7FF) as i32;
+        e = if (e != 0) e - 63 else 0x800;
+    }
+    let m = ((bits & 0xFFFFFFFFFFFFF) | 0x10000000000000) << 1;
+    return FmaNum{ m = m, e = e - (0x3FF + 52 + 1), neg = neg };
+}
+
+fn sticky(b: bool) u64 { return if (b) 1 else 0; }
+
+fn fma_scale(x_in: f64, n_in: i32) f64 {
+    var x = x_in;
+    var n = n_in;
+    let up = unsafe { bitcast[f64](0x7FE0000000000000 as u64) }; // 2^1023
+    let down = unsafe { bitcast[f64](0x0360000000000000 as u64) }; // 2^-969
+    if (n > 1023) { x = x * up; n = n - 1023; if (n > 1023) { x = x * up; n = n - 1023; if (n > 1023) { n = 1023; } } }
+    else if (n < -1022) { x = x * down; n = n + 969; if (n < -1022) { x = x * down; n = n + 969; if (n < -1022) { n = -1022; } } }
+    return x * unsafe { bitcast[f64](((0x3FF + n) as u64) << 52) };
+}
+
+/// Exact product and sum in 128 bits, then one rounding (after musl's `fma`).
+@export("fma")
+pub fn wasm_fma(x: f64, y: f64, z: f64) f64 {
+    let nx = fma_split(x);
+    let ny = fma_split(y);
+    let nz = fma_split(z);
+    if (nx.e >= FMA_SPECIAL || ny.e >= FMA_SPECIAL) { return x * y + z; }
+    if (nz.e >= FMA_SPECIAL) { return if (nz.e > FMA_SPECIAL) x * y else x * y + z; }
+    let product = (nx.m as u128) * (ny.m as u128);
+    var rhi = (product >> 64) as u64;
+    var rlo = (product & 0xFFFFFFFFFFFFFFFF) as u64;
+    var zhi: u64 = 0;
+    var zlo: u64 = 0;
+    var e = nx.e + ny.e;
+    var d = nz.e - e;
+    if (d > 0) {
+        if (d < 64) {
+            zlo = nz.m << (d as u64);
+            zhi = nz.m >> ((64 - d) as u64);
+        } else {
+            zhi = nz.m;
+            e = nz.e - 64;
+            d = d - 64;
+            if (d > 0 && d < 64) {
+                rlo = (rhi << ((64 - d) as u64)) | (rlo >> (d as u64)) | sticky((rlo << ((64 - d) as u64)) != 0);
+                rhi = rhi >> (d as u64);
+            } else if (d != 0) { rlo = 1; rhi = 0; }
+        }
+    } else {
+        d = -d;
+        if (d == 0) { zlo = nz.m; }
+        else if (d < 64) { zlo = (nz.m >> (d as u64)) | sticky((nz.m << ((64 - d) as u64)) != 0); }
+        else { zlo = 1; }
+    }
+    var neg = nx.neg != ny.neg;
+    var high = true;
+    if (neg == nz.neg) {
+        rlo = rlo +% zlo;
+        rhi = rhi +% zhi +% sticky(rlo < zlo);
+    } else {
+        let t = rlo;
+        rlo = rlo -% zlo;
+        rhi = rhi -% zhi -% sticky(t < rlo);
+        if ((rhi >> 63) != 0) {
+            rlo = 0 -% rlo;
+            rhi = 0 -% rhi -% sticky(rlo != 0);
+            neg = !neg;
+        }
+        high = rhi != 0;
+    }
+    if (high) {
+        e = e + 64;
+        d = (rhi.leading_zeros() as i32) - 1;
+        rhi = (rhi << (d as u64)) | (rlo >> ((64 - d) as u64)) | sticky((rlo << (d as u64)) != 0);
+    } else if (rlo != 0) {
+        d = (rlo.leading_zeros() as i32) - 1;
+        rhi = if (d < 0)(rlo >> 1) | (rlo & 1) else rlo << (d as u64);
+    } else { return x * y + z; } // exact zero
+    e = e - d;
+    var r = rhi as f64;
+    if (e < -1022 - 62) {
+        // The result is subnormal: drop bits here, so that scaling does not round again.
+        if (e == -1022 - 63) {
+            if (r == 9223372036854775808.0) {
+                let least = unsafe { bitcast[f64](0x0010000000000000 as u64) };
+                return if (neg) - least else least;
+            }
+            if ((rhi << 53) != 0) {
+                r = ((rhi >> 1) | (rhi & 1) | 0x4000000000000000) as f64;
+                r = 2.0 * r - 9223372036854775808.0;
+            }
+        } else {
+            r = (((rhi >> 10) | sticky((rhi << 54) != 0)) << 10) as f64;
+        }
+    }
+    return fma_scale(if (neg) - r else r, e);
+}

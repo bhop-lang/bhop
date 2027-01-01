@@ -243,7 +243,7 @@ TypeId check_spawn(Checker *k, NodeId e)
             if (stack)
                 kerr(k, o, "duplicate-option", "`stack` is given twice");
             stack = true;
-            check_expect(k, on->b, TY_USIZE);
+            check_expect(k, on->b, TY_I64);
             continue;
         }
         if (sym_is(k, on->a, "pinned")) {

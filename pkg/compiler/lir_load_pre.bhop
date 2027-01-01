@@ -1,0 +1,170 @@
+// SSA-based Partial Redundancy Elimination for loads (`load_pre_ssa`).
+//
+// When a non-loop merge block reloads a value that is already available in one
+// or more predecessors (e.g. `self.size` / `self.cap` after a cold `grow()`
+// diamond in `List.push`, `Deque.push_back`, or `StringBuilder`), and every
+// missing predecessor reaches the merge via an unconditional `Br`, sink the
+// reload into the missing predecessor(s) and merge with a Phi in the join block.
+// This is strictly non-speculative: no load is ever executed on a path where it
+// would not have executed originally.
+
+// At a loop join, a transparent backedge needs no reload or phi. Move the
+// original definition to the unique entry instead. Count motion separately.
+struct LoadPlacement {
+    eliminated: i64 = 0;
+    moved: i64 = 0;
+}
+
+fn load_pre_ssa(s: mut LirSsa, num_params: u32, preds: []List[i64], idom: []i32, loops: SsaLoops, addresses: mut List[SsaAddress], extern_names: []str, budget: i64) LoadPlacement {
+    var result = LoadPlacement{};
+    let nb = s.blocks.len();
+    if (nb < 2) { return result; }
+    let nv = s.next as i64;
+    var def_blk = List[i64].with_capacity(nv + 16);
+    // PRE adds reads and replaces reads by phis with the original result
+    // name. Neither changes a reaching write or invalidates a prior answer.
+    var memory = SsaMemory.new(s, preds, idom, addresses[..], extern_names, budget);
+    for (_ in 0..nv) { def_blk.push(0); }
+    for (bi in 0..nb) {
+        for (phi in s.phis[bi]) {
+            if ((phi.dst as i64) < nv) { def_blk[phi.dst as i64] = bi; }
+        }
+        for (inst in s.blocks[bi].insts) {
+            if (lir_op_has_dst(inst.op) && inst.dst != VREG_NONE && (inst.dst as i64) < nv) {
+                let d = inst.dst as i64;
+                def_blk[d] = bi;
+            }
+        }
+    }
+
+    for (bi in 1..nb) {
+        let np = preds[bi].len();
+        if (np < 2 || idom[bi] < 0) { continue; }
+        var pre: i64 = -1;
+        if (loops.is_header(bi)) {
+            pre = loops.preheader(s, preds, bi) ?? continue;
+        } else {
+            // Bound phi growth and reject duplicate predecessor edges.
+            if (np > 4) { continue; }
+            var duplicate = false;
+            for (pi in 0..np) {
+                for (pj in (pi + 1)..np) {
+                    if (preds[bi][pj] == preds[bi][pi]) { duplicate = true; }
+                }
+            }
+            if (duplicate) { continue; }
+        }
+
+        var removed = List[bool].with_capacity(s.blocks[bi].insts.len());
+        var any_removed = false;
+        var retained_load = false;
+        var stop_scan = false;
+
+        for (ii in 0..s.blocks[bi].insts.len()) {
+            removed.push(false);
+            if (stop_scan) { continue; }
+            let inst = s.blocks[bi].insts[ii];
+            if (inst.op != .Load) {
+                if (inst.invalidates_memory() || !lir_inst_is_pure(inst)) {
+                    stop_scan = true;
+                }
+                continue;
+            }
+            let base = inst.a;
+            if (base == VREG_NONE || (base as i64) >= def_blk.len()) {
+                retained_load = true;
+                continue;
+            }
+            let is_slot = addresses[base as i64].direct_slot;
+            // Base pointer must be defined in a block that strictly dominates `bi`
+            // (so it is live at the end of every predecessor of `bi`), OR be a
+            // stack `SlotAddr` (which can be rematerialized in any missing predecessor).
+            let db = def_blk[base as i64];
+            let base_strict_dom = (base <= num_params) || (db != bi && dominates(idom, db, bi));
+            if (!base_strict_dom && !is_slot) {
+                retained_load = true;
+                continue;
+            }
+
+            let key = addresses[base as i64].location(inst);
+            if (pre >= 0) {
+                // No speculation or reordering past an earlier possible fault.
+                // The old memory use stays valid wherever it was available:
+                // its definition now dominates more uses, never fewer.
+                if (retained_load || !base_strict_dom || !memory.invariant_at_header(bi, inst, key, preds)) {
+                    stop_scan = true;
+                    continue;
+                }
+                s.blocks[pre].insts.push(inst);
+                def_blk[inst.dst as i64] = pre;
+                removed[ii] = true;
+                any_removed = true;
+                result.moved += 1;
+                continue;
+            }
+            var avail = List[u32].with_capacity(np);
+            var hits: i64 = 0;
+            var can_insert = true;
+            for (pi in 0..np) {
+                let p = preds[bi][pi];
+                let tail = memory.exits[p];
+                let av = memory.available(tail, key, inst.signed_load, preds);
+                avail.push(av);
+                if (av != VREG_NONE) {
+                    hits += 1;
+                } else {
+                    // Never move a possible fault ahead of a retained load,
+                    // even at another offset of the same base. A folded edge
+                    // may still occupy a phi slot but no longer reach bi.
+                    let edge = successors(s.blocks[p].term);
+                    if (retained_load || edge.count != 1 || edge.targets[0] != bi) {
+                        can_insert = false;
+                        break;
+                    }
+                }
+            }
+            if (hits == 0 || !can_insert) {
+                retained_load = true;
+                continue;
+            }
+
+            // Insert reloads at the end of missing predecessors and replace the
+            // join-block load with a Phi.
+            for (pi in 0..np) {
+                if (avail[pi] == VREG_NONE) {
+                    let p = preds[bi][pi];
+                    var reload = inst;
+                    if (!base_strict_dom && is_slot) {
+                        let addr_id = s.new_value();
+                        var sa = LirInst.make(.SlotAddr, addr_id, VREG_NONE, VREG_NONE, 0);
+                        sa.extra_a = key.slot;
+                        s.blocks[p].insts.push(sa);
+                        def_blk.push(p);
+                        addresses.push(SsaAddress{ base = key.base, slot = key.slot, direct_slot = true });
+                        reload.a = addr_id;
+                        reload.imm = key.off;
+                    }
+                    let nv_id = s.new_value();
+                    reload.dst = nv_id;
+                    s.blocks[p].insts.push(reload);
+                    avail[pi] = nv_id;
+                    def_blk.push(p);
+                    addresses.push(SsaAddress{ base = nv_id });
+                }
+            }
+            s.phis[bi].push(LirPhi{ original = inst.dst, dst = inst.dst, incoming = move avail });
+            removed[ii] = true;
+            any_removed = true;
+            result.eliminated += 1;
+        }
+
+        if (any_removed) {
+            var kept = List[LirInst].with_capacity(s.blocks[bi].insts.len());
+            for (ii, inst in s.blocks[bi].insts) {
+                if (!removed[ii]) { kept.push(inst); }
+            }
+            s.blocks[bi].insts = move kept;
+        }
+    }
+    return result;
+}

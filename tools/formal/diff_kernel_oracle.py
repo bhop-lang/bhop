@@ -177,7 +177,7 @@ def tile_source(backend: str) -> str:
     return imports + "\n" + "\n".join(kernels) + """
 fn number(s: str) usize {
     var acc: usize = 0;
-    for (c in s.bytes()) { acc = acc * 10 + ((c - 48) as usize); }
+    for (c in s.as_bytes()) { acc = acc * 10 + ((c - 48) as usize); }
     return acc;
 }
 pub fn main() {

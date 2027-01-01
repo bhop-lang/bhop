@@ -1,0 +1,152 @@
+import "std/io";
+
+import "pkg/compiler/optpolicy";
+
+// Snapshot the write set of the function-local schedule. Both runs use
+// the same sealed proofs, ABI, source identity, frame and literal pools.
+// Swap the entire mutable body, never just blocks: instruction indices
+// can refer to appended call arguments, extern names or value bounds.
+struct LirBodySnapshot {
+    blocks: List[LirBlock];
+    call_args: List[u32];
+    extern_names: List[str];
+    value_bounds: List[IntegerInterval];
+    num_vregs: u32;
+    select_miss: SelectMiss;
+}
+
+fn LirBodySnapshot.snapshot(f: LirFunc) LirBodySnapshot {
+    var blocks = List[LirBlock].with_capacity(f.blocks.len());
+    for (b in f.blocks) {
+        var insts = List[LirInst].with_capacity(b.insts.len());
+        for (x in b.insts) { insts.push(x); }
+        blocks.push(LirBlock{ id = b.id, term = b.term, branch_hint = b.branch_hint, insts = move insts });
+    }
+    var args = List[u32].with_capacity(f.call_args.len());
+    for (v in f.call_args) { args.push(v); }
+    var names = List[str].with_capacity(f.extern_names.len());
+    for (name in f.extern_names) { names.push(name); }
+    var bounds = List[IntegerInterval].with_capacity(f.value_bounds.len());
+    for (bound in f.value_bounds) { bounds.push(bound); }
+    return LirBodySnapshot{ blocks = move blocks, call_args = move args, extern_names = move names,
+    value_bounds = move bounds, num_vregs = f.num_vregs, select_miss = f.select_miss };
+}
+
+fn LirBodySnapshot.exchange(mut self, f: mut LirFunc) {
+    swap(mut self.blocks, mut f.blocks);
+    swap(mut self.call_args, mut f.call_args);
+    swap(mut self.extern_names, mut f.extern_names);
+    swap(mut self.value_bounds, mut f.value_bounds);
+    swap(mut self.num_vregs, mut f.num_vregs);
+    swap(mut self.select_miss, mut f.select_miss);
+}
+
+fn body_cost(f: LirFunc) optpolicy.Cost {
+    var cost = optpolicy.Cost{};
+    let freq = execution_frequency(f);
+    for (bi, b in f.blocks) {
+        var units: i64 = if (b.term is .BrCond || b.term is .BrZero) 2 else 0;
+        for (x in b.insts) {
+            // Moves and small literals are often coalesced or rematerialized.
+            units += if (x.op == .Copy || x.op == .ConstI64) 1 else 2;
+            if (x.op == .CallExternal) {
+                let name = f.extern_names[x.imm];
+                if (name == "memcpy" || name == "memmove" || name == "memset") { cost.bulk += 1; }
+                if (name.starts_with("__bhop_simd_")) { cost.packed += 1; }
+            }
+        }
+        cost.size += units;
+        cost.work += units * (freq.weight[bi] as i64);
+    }
+    return cost;
+}
+
+fn allocation_spills(f: LirFunc, options: LirPipelineOptions) i64 {
+    if (options.memory_arch != .Aarch64) { return 0; }
+    var fp = !(options.reductions is .None);
+    for (name in f.extern_names) {
+        if (name.starts_with("__bhop_simd_") || name.starts_with("__bhop_a64_")) { fp = false; break; }
+    }
+    var leaf = false;
+    let ra = a64_allocate_gprs(f, fp, mut leaf);
+    return ra.num_spill_slots as i64;
+}
+
+// Fork only where schedules diverge. Entry definitions need the entire
+// function schedule; an additional EBB trial can share all the SSA work.
+fn run_lir_function(f: mut LirFunc, function_count: i64, passes: []LirPass, options: LirPipelineOptions, stats: mut LirPipelineStats) void ! str {
+    var late = passes.len();
+    for (i, pass in passes) { if (pass is .LateOpt) { late = i; break; } }
+    let weight = if (late < passes.len()) memory_loop_weight(f, options) else 1;
+    let policy = optimization_policy(options.region_opt, weight);
+    if (options.report_policy() && weight > 1) {
+        let proposed = optimization_policy(.Apply, weight);
+        io.eprint("[policy] {} weight={} ebb-trials={} allocation-window={} applied={}\n", f.name, weight,
+        proposed.ebb_trials, proposed.allocation_window, policy.ebb_trials > 0);
+    }
+    let entry = f.call_inputs.len() != 0 || !f.call_contract.empty();
+    if (!entry && policy.ebb_trials == 0) {
+        try run_lir_passes(mut f, function_count, passes, options, mut stats);
+    } else {
+        let start = if (entry) 0 else late;
+        if (start != 0) { try run_lir_passes(mut f, function_count, passes[..start], options, mut stats); }
+        try compete_schedules(mut f, function_count, passes[start..], options, policy, mut stats);
+    }
+    if (passes.len() > 0 && passes[passes.len() - 1] is .Layout) {
+        try opt_mask_scan(mut f, function_count, options, mut stats);
+        f.dense_branches = f.blocks.len() >= 12 && f.asm_sites.len() == 0;
+    }
+}
+
+fn compete_schedules(f: mut LirFunc, function_count: i64, passes: []LirPass, options: LirPipelineOptions,
+policy: OptimizationPolicy, stats: mut LirPipelineStats) void ! str {
+    var other = LirBodySnapshot.snapshot(f);
+    let inputs = take(mut f.call_inputs);
+    let contract = take(mut f.call_contract);
+    var incumbent_stats = LirPipelineStats{};
+    var candidate_stats = LirPipelineStats{};
+    try run_lir_passes(mut f, function_count, passes, options, mut incumbent_stats);
+    other.exchange(mut f);
+    f.call_contract = move contract;
+    for (i, inst in inputs) { f.blocks[0].insts.insert(i, inst); }
+    if (policy.ebb_trials > 0) {
+        var schedule = List[LirPass].new();
+        for (pass in passes) {
+            if (pass is .LateOpt) { schedule.push(.EbbCse); schedule.push(.Propagate); }
+            schedule.push(pass);
+        }
+        try run_lir_passes(mut f, function_count, schedule[..], options, mut candidate_stats);
+    } else {
+        try run_lir_passes(mut f, function_count, passes, options, mut candidate_stats);
+    }
+    f.call_contract = CallContract{};
+    if (other.select_candidate(mut f, options, policy, 0, "policy-choice")) { stats.add_assign(candidate_stats); }
+    else { stats.add_assign(incumbent_stats); }
+}
+
+// On entry the snapshot holds the incumbent. Restore it before scoring;
+// only install the challenger on a strict win, including at equal work.
+fn LirBodySnapshot.select_candidate(mut self, f: mut LirFunc, options: LirPipelineOptions,
+policy: OptimizationPolicy, combined_lanes: i64, report: str) bool {
+    var after = body_cost(f);
+    after.packed += combined_lanes;
+    self.exchange(mut f);
+    var before = body_cost(f);
+    let delta = after.work - before.work;
+    let measured = options.memory_arch == .Aarch64 && delta >= -policy.allocation_window && delta <= policy.allocation_window &&
+        before.bulk == after.bulk && before.packed == after.packed;
+    if (measured) {
+        before.spills = allocation_spills(f, options);
+        self.exchange(mut f);
+        after.spills = allocation_spills(f, options);
+        self.exchange(mut f);
+    }
+    let win = optpolicy.improves(before, after);
+    if (win) { self.exchange(mut f); }
+    if (options.report_policy()) {
+        io.eprint("[{}] {} work={}->{} size={}->{} spills={}->{} applied={}\n", report, f.name,
+        before.work, after.work, before.size, after.size,
+        if (measured) before.spills else -1, if (measured) after.spills else -1, win);
+    }
+    return win;
+}
