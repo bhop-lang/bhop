@@ -12,7 +12,12 @@ import tempfile
 
 SRC = Path(__file__).with_suffix('.bhop')
 COUNTS = 'count_each count_pair count_range count_while count_if_expr count_mod count_control count_literal count_offset range_lt range_literal range_expr range_helper'.split()
-SEARCHES = ['first_eq', 'first_escape']
+COUNTS += ['count_pair_keys', 'count_mixed', 'count_escape']
+SEARCHES = ['first_eq', 'first_escape', 'first_pair', 'first_mixed', 'first_space']
+# A positive SIMD result alone cannot distinguish three separate reductions
+# from a single OR of three lane masks.
+FUSED = {'first_pair': 2, 'first_mixed': 2, 'first_escape': 3, 'first_space': 4,
+         'count_pair_keys': 2, 'count_mixed': 2, 'count_escape': 3}
 
 
 def disassemble(objdump, obj):
@@ -49,6 +54,10 @@ def main():
             x64 = disassemble(args.objdump, obj)
             for name in ['count_control', 'range_lt', 'first_escape']:
                 assert 'psubusb' in body_for(x64, name), name
+            for name, arity in FUSED.items():
+                body = body_for(x64, name)
+                assert len(re.findall(r'\bpor\b', body)) == arity - 1, name
+                assert len(re.findall(r'\b(?:pmovmskb|psadbw)\b', body)) == 1, name
         arm = [*build, '--target=aarch64-linux', '--emit-obj', obj]
         sp.run(arm, check=True)
         raw = obj.read_bytes()
@@ -75,6 +84,10 @@ def main():
         print(f'{name:20s}', 'SIMD' if vector else 'scalar')
         if not args.baseline:
             assert vector, name
+            if name in FUSED:
+                assert len(re.findall(r'\borr\s+v\d+', body)) == FUSED[name] - 1, name
+                assert len(re.findall(r'\b(?:umaxv|addv)\b', body)) == 1, name
+                assert len(re.findall(r'\b(?:ldr|ldur)\s+q\d+', body)) == 1, name
             status = 'explicit' if name == 'vector_escape' else 'vectorized'
             assert any(row['function'].endswith(name) and row['status'] == status
                        for row in rows), name
