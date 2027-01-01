@@ -105,8 +105,8 @@ fn byte_stats(a: []u8, key: u8, limit: u8) (i64, i64, i64) {
 }
 ```
 
-For recognized pairs and triples, the compiler loads each input once per
-16-byte block. Alongside sums, counts, min, max and XOR, it recognizes sums
+For ordinary pairs and triples, the compiler shares one load per input
+across each 16-byte block. Alongside sums, counts, min, max and XOR, it recognizes sums
 of squares, dot products and sums of `x ^ b[i]`. Widen **before** multiplying:
 `dot += (x as i64) * (b[i] as i64);`. If `b` is shorter than `a`, the
 original loop runs from the beginning. An earlier overflow still takes
@@ -125,6 +125,29 @@ the original checked address calculation and only takes a SIMD step when
 both the logical row and the underlying slice have room. The inclusive last
 iteration remains scalar. A counter carried across rows needs its own
 overflow guard: it need not be bounded by the current column number.
+
+### Position and adjacent bytes
+
+Keep the original slice index for both position weights and changes:
+
+```c
+fn weighted_changes(a: []u8) (i64, i64) {
+    var weighted: i64 = 0;
+    var changes: i64 = 0;
+    for (i, x in a) {
+        weighted += i * (x as i64);
+        if (i > 0 && x != a[i-1]) { changes += 1; }
+    }
+    return (weighted, changes);
+}
+```
+
+A block starting at `i` contributes `i * sum(x) + dot(x, [0..15])` to the
+weighted sum. The overflow guard includes the absolute index: the largest
+increment is `4080*i + 30600`. The lane weights use a second vector, so
+another input or too many live partials can require a second reduction
+on the same block. For the change count, lane zero compares against itself
+on the first block and against the actual preceding byte thereafter.
 
 ## Forward byte stores and wrapping prefixes
 
@@ -148,6 +171,21 @@ The compiler checks both capacity and possible overlap before taking the
 vector path. Checked additions, arbitrary recurrences and scattered writes
 are not interchangeable with this scan.
 
+The same four maps also support `if (x < q) { dst[i] = v; }` with a byte
+threshold on the **original** source. The SIMD path selects the old destination
+byte for false lanes. A short destination forces scalar execution, not an
+eager panic: all out-of-range writes may be masked off.
+
+## Widening integer sums
+
+For `[]i16`, `[]u16`, `[]i32` and `[]u32`, use a zero-seeded `i64`
+accumulator and `for (x in a) { sum += x as i64; }`. The compiler uses
+64-byte chunks when `length * max_abs(element type)` fits in `i64`, then
+runs the scalar tail. This bound covers every intermediate sum, including
+negative prefixes before cancellation. It does not justify changing the
+order of floating-point additions or widening a checked narrow product
+before its overflow check.
+
 ## Generated usability corpus
 
 ```sh
@@ -167,35 +205,37 @@ report-capable compiler to record misses without relaxing correctness checks.
 
 ARM64 `--opt=3` results (functions with at least one reported SIMD prefix):
 
-| Family | Kernels | `e2259559` | `a6ab7d86` | Products, maps and scans |
-| --- | ---: | ---: | ---: | ---: |
-| Counts, five source forms | 100 | 49 | 49 | 49 |
-| First match, two source forms | 40 | 30 | 30 | 30 |
-| Inline and out-of-line predicate calls | 40 | 14 | 14 | 14 |
-| Dependent work, early exits and multiple passes | 64 | 4 | 4 | 4 |
-| Reverse, strided, gather and other access patterns | 48 | 0 | 0 | 0 |
-| Two live reductions | 66 | 0 | 15 | 36 |
-| Three live reductions | 220 | 0 | 20 | 84 |
-| Rectangular, triangular, ragged, tiled and window loops | 72 | 0 | 18 | 18 |
-| Outer functions calling one- or two-level loops | 24 | 1 | 1 | 1 |
-| Multi-result chunk loops, direct or through helpers | 12 | 0 | 8 | 8 |
-| Destination writes and prefix computations | 42 | 0 | 0 | 8 |
-| Seven non-byte element types | 35 | 0 | 0 | 0 |
-| **Total** | **763** | **98** | **159** | **252** |
+| Family | Kernels | `e2259559` | `a6ab7d86` | `24edebea` | Positions, masks and wide sums |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Counts, five source forms | 100 | 49 | 49 | 49 | 49 |
+| First match, two source forms | 40 | 30 | 30 | 30 | 30 |
+| Inline and out-of-line predicate calls | 40 | 14 | 14 | 14 | 14 |
+| Dependent work, early exits and multiple passes | 64 | 4 | 4 | 4 | 4 |
+| Reverse, strided, gather and other access patterns | 48 | 0 | 0 | 0 | 0 |
+| Two live reductions | 66 | 0 | 15 | 36 | 55 |
+| Three live reductions | 220 | 0 | 20 | 84 | 165 |
+| Rectangular, triangular, ragged, tiled and window loops | 72 | 0 | 18 | 18 | 18 |
+| Outer functions calling one- or two-level loops | 24 | 1 | 1 | 1 | 1 |
+| Multi-result chunk loops, direct or through helpers | 12 | 0 | 8 | 8 | 8 |
+| Destination writes and prefix computations | 42 | 0 | 0 | 8 | 12 |
+| Seven non-byte element types | 35 | 0 | 0 | 0 | 4 |
+| **Total** | **763** | **98** | **159** | **252** | **360** |
 
 The original 751 kernels went from 33 with SIMD (`c1d80553`) to 98 with
-intervals and complements (`e2259559`). All three columns include the 12
+intervals and complements (`e2259559`). All four columns include the 12
 chunk cases. Shared reductions and inner loops (`a6ab7d86`) raised coverage
-to 159. The 24 nested-call **helper bodies** went from 10 to 12 with SIMD,
-and the eight chunk helpers from zero to eight, counted separately. A helper body can
+to 159; products, maps and scans (`24edebea`) raised it to 252. The 24
+nested-call **helper bodies** went from 10 to 12 with SIMD, and the eight
+chunk helpers from zero to eight, counted separately. A helper body can
 survive even if a call was inlined. A positive row for a function does not
 imply its outer loop or every pass vectorized.
 
-The runner requires SIMD in 196 primary cases and ten non-inlined helpers;
+The runner requires SIMD in 304 primary cases and ten non-inlined helpers;
 the rest are correctness and discovery cases. Missing observations are not
 proof of scalar code. The focused suite checks ARM64 and x86-64 disassembly
-for shared loads, widening products and the four scan shifts. It also checks
-that the bounds-order and product-overflow fixtures contain vector paths.
+for shared loads, widened sums and products, adjacent comparisons, masked
+selection and the four scan shifts. It also checks that the bounds-order
+and overflow fixtures contain vector paths.
 These counts do not measure speed.
 
 ## When explicit SIMD still helps
