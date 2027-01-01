@@ -162,6 +162,21 @@ def test_issue_67_test_discovery(compiler):
         assert "cannot stat entry" in r_dang.stderr, r_dang.stderr
 
 
+def test_issue_277_test_signatures(compiler):
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / 'sig_test.bhop'
+        src.write_text('enum E { A; }\npub fn test_plain() {}\n'
+                       'pub fn test_fallible() void ! E { fail .A; }\n'
+                       'pub fn test_arg(x: i64) { _ = x; }\n'
+                       'pub fn test_ret() i64 { return 1; }\n'
+                       'pub fn test_generic[T]() {}\n', encoding='utf-8')
+        r = subprocess.run([compiler, 'test', td], capture_output=True, text=True)
+        assert r.returncode != 0, r.stdout
+        for line, name in enumerate(('fallible', 'arg', 'ret', 'generic'), 3):
+            assert re.search(rf'sig_test.bhop:{line}:\d+: .*test_{name}', r.stderr), r.stderr
+        subprocess.run([compiler, 'test', td, '--filter', 'plain'], check=True)
+
+
 def test_issue_69_lsp_module_context(compiler):
     with tempfile.TemporaryDirectory() as td:
         d = Path(td).resolve()
@@ -974,6 +989,7 @@ def main():
     test_package_defines(compiler)
     test_issue_66_multibin_options(compiler)
     test_issue_67_test_discovery(compiler)
+    test_issue_277_test_signatures(compiler)
     test_native_package_root(compiler)
     test_issue_69_lsp_module_context(compiler)
     test_issue_70_lsp_positions(compiler)

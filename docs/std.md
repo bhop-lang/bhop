@@ -3446,7 +3446,8 @@ programs through output and panics (bootstrap plan, section 4):
   `testing.expect_err[T, E](result: T ! E)`; failures panic with both values
   formatted. Collections are compared with `seq.eq` and `maps.eq` first.
 - Test functions are `pub fn test_*()` in files named `*_test.bhop`, run by the
-  build tool in parallel, each in its own scope.
+  build tool in parallel, each in its own scope. A selected public test with
+  type parameters, arguments or a declared result type is a discovery error.
 - Fuzz targets are `pub fn fuzz_*(data: []u8)`, run with coverage guidance by the
   build tool, with a corpus directory per target.
 - Benchmarks are `pub fn bench_*(b: mut testing.Bench)` with `while (b.next())`
