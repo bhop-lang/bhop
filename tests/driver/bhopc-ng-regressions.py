@@ -162,6 +162,41 @@ def test_issue_67_test_discovery(compiler):
         assert "cannot stat entry" in r_dang.stderr, r_dang.stderr
 
 
+def run_static_library(compiler, root, host):
+    lib = root / 'libtest.a'
+    (root / 'main.c').write_text(host, encoding='utf-8')
+    for opt in ('1', '3'):
+        subprocess.run([compiler, 'build', root / 'lib', '--emit-lib=static',
+                        '--opt=' + opt, '-o', lib], check=True)
+        exe = root / 'host'
+        subprocess.run([os.environ.get('CC', 'cc'), root / 'main.c', lib, '-lm', '-pthread', '-o', exe], check=True)
+        subprocess.run([exe], check=True)
+
+
+def test_library_private_symbols(compiler):
+    if platform.system() not in ('Linux', 'Darwin'):
+        return
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        src = root / 'lib'
+        (src / 'm').mkdir(parents=True)
+        (src / 'main.bhop').write_text('''import "m";
+@noinline fn getpid() i64 { return -7; }
+var getppid: i64;
+@export("lib_check")
+pub fn check() i64 {
+    unsafe { getppid += 1; }
+    return if (getpid() == -7 && m.check()) 1 else 0;
+}
+''', encoding='utf-8')
+        (src / 'm' / 'm.bhop').write_text('''extern fn getpid() c_int;
+extern fn getppid() c_int;
+pub fn check() bool { return unsafe { getpid() > 0 && getppid() >= 0 }; }
+''', encoding='utf-8')
+        run_static_library(compiler, root, '#include <stdint.h>\nint64_t lib_check(void);\n'
+                           'int main(void) { return lib_check() != 1; }\n')
+
+
 def test_derive_bare_filename(compiler):
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / 'd.bhop'
@@ -1002,6 +1037,7 @@ def main():
     test_issue_67_test_discovery(compiler)
     test_issue_277_test_signatures(compiler)
     test_derive_bare_filename(compiler)
+    test_library_private_symbols(compiler)
     test_native_package_root(compiler)
     test_issue_69_lsp_module_context(compiler)
     test_issue_70_lsp_positions(compiler)
