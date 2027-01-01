@@ -750,6 +750,43 @@ def test_x64_values_stay_in_registers(compiler):
         assert frame <= 64, ("u32x8 in stack slots", frame)
 
 
+def test_x64_projected_reads(compiler):
+    """Borrow dereferenced aggregates in place and load dense match subjects once."""
+    source = """
+struct Big { k: i64; a: [512]i64; }
+@noinline fn Big.get(self, i: i64) i64 { return self.a[i & 511] +% self.k; }
+@noinline fn get(b: Big, i: i64) i64 { return b.a[i & 511]; }
+@export("borrow") fn borrow(p: *Big, i: i64) i64 {
+    unsafe { return (*p).get(i) +% get(*p, i); }
+}
+enum Op { A; B; C; D; E; F; G; H; }
+struct Step { op: Op; x: i64; }
+@export("dispatch") fn dispatch(p: *Step, r: i64) i64 {
+    unsafe {
+        let x = (*p).x;
+        return match ((*p).op) {
+            .A => r +% x, .B => r ^ x, .C => r -% x, .D => r *% x,
+            .E => r +% x *% 7, .F => r ^ (x +% 8), .G => r -% (x ^ 9), .H => r *% 10 +% x,
+        };
+    }
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "main.bhop").write_text(source, encoding="utf-8")
+        obj = d / "out.o"
+        for opt in (1, 2):
+            r = subprocess.run([
+                str(compiler), "build", "--target=x86_64-none", f"--opt={opt}", "--stats=json",
+                "--emit-obj", str(obj), str(d / "main.bhop"),
+            ], cwd=str(d), capture_output=True, text=True)
+            assert r.returncode == 0, (r.stdout, r.stderr)
+            frames = {fn["name"]: fn["stack_bytes"] for fn in json.loads(r.stderr)["functions"]}
+            frame = next(size for name, size in frames.items() if name.endswith("borrow"))
+            assert frame < 4096, ("Big copied onto the stack", frame)
+            assert any(b"\xff\xe0" in code for code in elf64_functions(obj.read_bytes())), "missing jump table (jmp rax)"
+
+
 def test_parallel_uses_thread_pool(compiler):
     """Spec 11.6: a hosted `parallel` statement runs on the runtime thread pool.
 
@@ -1074,6 +1111,7 @@ def main():
     test_no_simd_machine_code(compiler)
     test_x64_packed_vectors(compiler)
     test_x64_values_stay_in_registers(compiler)
+    test_x64_projected_reads(compiler)
     test_parallel_uses_thread_pool(compiler)
     test_gles_kernels(compiler)
     test_unevaluated_constant(compiler)
