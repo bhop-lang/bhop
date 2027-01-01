@@ -3,7 +3,9 @@ Use --baseline for a pre-report compiler (record only, no codegen expectations).
 """
 import argparse
 import json
+import os
 from pathlib import Path
+import sys
 import re
 import subprocess as sp
 import tempfile
@@ -13,11 +15,22 @@ COUNTS = 'count_each count_pair count_range count_while count_if_expr count_mod 
 SEARCHES = ['first_eq', 'first_escape']
 
 
+def disassemble(objdump, obj):
+    asm = sp.check_output([objdump, '-d', obj], text=True)
+    functions = re.split(r'(?m)^\w+ <([^>]+)>:\n', asm)
+    return dict(zip(functions[1::2], functions[2::2]))
+
+
+def body_for(bodies, name):
+    return next(v for k, v in bodies.items() if k == name or k.endswith(('.' + name, '_' + name)))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--compiler', default='build/bhopc')
     p.add_argument('--objdump', default='llvm-objdump')
     p.add_argument('--baseline', action='store_true')
+    p.add_argument('--wasm', action='store_true', help='also run wasm64-web under Node')
     args = p.parse_args()
     build = [args.compiler, 'build', str(SRC), '--opt=3', '--verify-lir']
     with tempfile.TemporaryDirectory() as td:
@@ -25,10 +38,21 @@ def main():
         obj = Path(td) / 'forms.o'
         sp.run([*build, '-o', exe], check=True)
         assert sp.check_output([exe], text=True) == 'checks passed\n'
+        if args.wasm:
+            runner = SRC.parents[1] / 'runner' / 'bhopc-wasm64.py'
+            wasm = Path(td) / 'web'
+            sp.run([sys.executable, runner, *build[1:], '-o', wasm], check=True,
+                   env=dict(os.environ, BHOPC=str(Path(args.compiler).resolve())))
+            assert sp.check_output([wasm], text=True) == 'checks passed\n'
+        if not args.baseline:
+            sp.run([*build, '--target=x86_64-linux', '--emit-obj', obj], check=True)
+            x64 = disassemble(args.objdump, obj)
+            for name in ['count_control', 'range_lt', 'first_escape']:
+                assert 'psubusb' in body_for(x64, name), name
         arm = [*build, '--target=aarch64-linux', '--emit-obj', obj]
         sp.run(arm, check=True)
         raw = obj.read_bytes()
-        asm = sp.check_output([args.objdump, '-d', obj], text=True)
+        bodies = disassemble(args.objdump, obj)
         if not args.baseline:
             for jobs in (1, 4):
                 run = sp.run([*arm, '--optimization-report=json', f'--jobs={jobs}'],
@@ -42,18 +66,18 @@ def main():
             assert any(row['status'] == 'scalar' for row in rows)
             assert any(row['status'] == 'explicit' for row in rows)
             assert all(row['function'] and row['path'] and row['reason'] for row in rows)
-    functions = re.split(r'(?m)^\w+ <([^>]+)>:\n', asm)
-    bodies = dict(zip(functions[1::2], functions[2::2]))
+            assert not any(row['function'].endswith('count_and_sum') and row['status'] == 'vectorized'
+                           for row in rows), 'count prefix dropped a live recurrence'
     for name in COUNTS + SEARCHES + ['vector_escape', 'xor_contract', 'dot_contract', 'dot_assert']:
-        body = next(v for k, v in bodies.items() if k == name or k.endswith('.' + name) or k.endswith('_' + name))
+        body = body_for(bodies, name)
         # Check actual vector comparisons / arithmetic, not just Q-register moves.
         vector = re.search(r'\b(?:cm(?:eq|hi|hs)|umull|eor)(?:\.\w+)?\s+v\d+', body) is not None
         print(f'{name:20s}', 'SIMD' if vector else 'scalar')
         if not args.baseline:
             assert vector, name
-            if name in COUNTS + SEARCHES:
-                assert any(row['function'].endswith(name) and row['status'] == 'vectorized'
-                           for row in rows), name
+            status = 'explicit' if name == 'vector_escape' else 'vectorized'
+            assert any(row['function'].endswith(name) and row['status'] == status
+                       for row in rows), name
 
 
 if __name__ == '__main__':

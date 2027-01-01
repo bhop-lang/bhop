@@ -497,7 +497,11 @@ fn vec_entry_ready(f: LirFunc, lp: VecLoop) bool {
         // Empty tail_chk predecessor fed by a CallExternal block.
         if (f.blocks[pi].insts.len() == 0) {
             if let (.BrCond(pbc) = f.blocks[pi].term) {
-                if (pbc.false_bb == lp.exit_bb || pbc.true_bb == lp.exit_bb) {
+                // A prefix can restore the inclusive IV on a split exit edge.
+                let other = if (pbc.true_bb as i64 == lp.body) pbc.false_bb else pbc.true_bb;
+                var exits = other == lp.exit_bb;
+                if let (.Br(to) = f.blocks[other as i64].term) { exits = exits || to.target == lp.exit_bb; }
+                if (exits) {
                     for (ppi in 0..f.blocks.len()) {
                         let pe = successors(f.blocks[ppi].term);
                         var feeds = false;
@@ -1467,11 +1471,58 @@ fn vec_match_acc_writeback(f: LirFunc, bi: i64, after_i: i64, res_v: u32, cnt_v:
 }
 
 // =========================================================================
-// Pass 4: Byte-Equality Count Reduction Vectorization
+// Pass 4: Byte-predicate count reduction
 // =========================================================================
 
-// Vectorize byte-equality counting loops (`for (i in start..=end) if (a[i] == target) count += 1`)
-// into a 16-byte/iter NEON/SSE2 loop calling `__bhop_simd_count_eq_u8x16` plus the original scalar tail.
+// A splat truncates its operand. For ordered comparisons prove that doing
+// so preserves the threshold; a promoted integer need not be a byte.
+fn vec_byte_threshold(f: LirFunc, target: u32) bool {
+    if (target <= f.num_params || target == VREG_NONE) { return false; }
+    var found = false;
+    for (b in f.blocks) {
+        for (x in b.insts) {
+            if (x.dst != target) { continue; }
+            if (found) { return false; }
+            found = true;
+            if (x.op == .ConstI64 && x.imm >= 0 && x.imm <= 255) { continue; }
+            if (x.op == .BitAnd && (vec_is_const(f, x.a, 255) || vec_is_const(f, x.b, 255))) { continue; }
+            return false;
+        }
+    }
+    return found;
+}
+
+// The prefix only reproduces the counter and the unit induction variable.
+// Don't bypass another recurrence, an escaping temporary or a second write
+// to the counter. An inclusive loop exits on the last index, not last+1.
+fn byte_count_closed(f: LirFunc, lp: VecLoop, cnt: u32, load_pos: i64, select_pos: i64) bool {
+    if (cnt == lp.iv || cnt == lp.bound || !vec_body_closed(f, lp, VREG_NONE, VREG_NONE, cnt)) { return false; }
+    var writes: i64 = 0;
+    for (i, x in f.blocks[lp.body].insts) {
+        if (x.dst == cnt) {
+            if (i < select_pos) { return false; }
+            writes += 1;
+        }
+        if (x.dst == lp.iv && (lp.body != lp.latch || i != lp.step_idx || i <= load_pos)) { return false; }
+    }
+    if (writes != 1) { return false; }
+    if (lp.body == lp.latch) {
+        let step = f.blocks[lp.body].insts[lp.step_idx];
+        return step.dst == lp.iv && (step.imm == 0 || (step.imm & 255) == 64);
+    }
+    var steps: i64 = 0;
+    for (x in f.blocks[lp.latch].insts) {
+        if (x.op == .ConstI64 && x.dst == lp.step_v) { continue; }
+        if (x.op != .Add || x.dst != lp.iv || (x.imm != 0 && (x.imm & 255) != 64)) { return false; }
+        steps += 1;
+    }
+    return steps == 1;
+}
+
+fn byte_count_helper(cond: LirCond) str {
+    return if (cond == .Ult) "__bhop_simd_count_lt_u8x16" else "__bhop_simd_count_eq_u8x16";
+}
+
 fn opt_vec_byte_count(f: mut LirFunc) {
     let nb0 = f.blocks.len();
     if (nb0 < 3 || f.asm_sites.len() != 0) { return; }
@@ -1493,7 +1544,7 @@ fn opt_vec_byte_count(f: mut LirFunc) {
             } else if (ci.op == .Select) {
                 if (sel_i >= 0) { ok = false; break; }
                 sel_i = ii as i64;
-            } else if (ci.op == .Store || vec_has_side_effect(ci.op)) {
+            } else if (!lir_inst_is_pure(ci)) {
                 ok = false; break;
             }
         }
@@ -1501,24 +1552,21 @@ fn opt_vec_byte_count(f: mut LirFunc) {
         let ld = f.blocks[bi].insts[ld_i as i64];
         let sel = f.blocks[bi].insts[sel_i as i64];
 
-        // Match `sel`: `ld.dst == target_v ? (acc_in + 1) : acc_in` (or `!=` swapped).
-        var target_v: u32 = VREG_NONE;
-        var inc_cnt_v: u32 = VREG_NONE;
-        var acc_in: u32 = VREG_NONE;
-        if (sel.cond == .Eq && (sel.a == ld.dst || sel.b == ld.dst)) {
-            target_v = if (sel.a == ld.dst) sel.b else sel.a;
-            inc_cnt_v = sel.extra_a;
-            acc_in = sel.extra_b;
-        } else if (sel.cond == .Ne && (sel.a == ld.dst || sel.b == ld.dst)) {
-            target_v = if (sel.a == ld.dst) sel.b else sel.a;
-            inc_cnt_v = sel.extra_b;
-            acc_in = sel.extra_a;
-        } else { continue; }
+        if (sel.a != ld.dst && sel.b != ld.dst) { continue; }
+        let target_v = if (sel.a == ld.dst) sel.b else sel.a;
+        let predicate = if (sel.a == ld.dst) sel.cond else sel.cond.swapped();
+        let flip = predicate == .Ne || predicate == .Uge;
+        let cond = if (flip) predicate.invert() else predicate;
+        if (cond != .Eq && cond != .Ult) { continue; }
+        if (target_v == lp.iv) { continue; }
+        let check_target = !vec_byte_threshold(f, target_v);
+        let inc_cnt_v = if (flip) sel.extra_b else sel.extra_a;
+        let acc_in = if (flip) sel.extra_a else sel.extra_b;
 
         let acc_info = vec_unwrap_sroa_acc(f, bi, sel_i as i64, acc_in);
         let cnt_v = acc_info.cnt_v;
         let wb_mask = vec_match_acc_writeback(f, bi, sel_i as i64, sel.dst, cnt_v);
-        if (wb_mask < 0) { continue; }
+        if (wb_mask < 0 || !byte_count_closed(f, lp, cnt_v, ld_i, sel_i)) { continue; }
 
         // Verify `inc_cnt_v = Add(acc_in_or_cnt_v, 1)`.
         var cnt_add_imm: i64 = -1;
@@ -1540,12 +1588,22 @@ fn opt_vec_byte_count(f: mut LirFunc) {
                 if (ci.op == .ConstI64) { targ_def = ci; } else { ok = false; break; }
             }
         }
-        if (!ok || !vec_entry_ready(f, lp)) { continue; }
+        if (!ok || addr.base == cnt_v || addr.base == lp.iv || !vec_entry_ready(f, lp)) { continue; }
+        // For a promoted key with unknown range, keep the full scalar
+        // comparison unless a runtime guard proves that a splat is exact.
+        if (check_target && targ_def != null) { continue; }
+        let entry = f.blocks.len() as u32;
+        vec_redirect_entries(mut f, lp, entry as i64, entry);
+        if (check_target) {
+            var guard = LirBlock.new(entry);
+            let max_byte = guard.define(.ConstI64, 255, mut f.num_vregs);
+            guard.term = .BrCond{ cond = .Ule, a = target_v, b = max_byte, true_bb = entry + 1, false_bb = bi as u32 };
+            f.blocks.push(move guard);
+        }
 
         let pre_bi = f.blocks.len() as u32;
         let vec_bi = pre_bi + 1;
         let tail_chk_bi = pre_bi + 2;
-        vec_redirect_entries(mut f, lp, pre_bi as i64, pre_bi);
 
         var pre = LirBlock.new(pre_bi);
         var u_base = addr.base;
@@ -1583,7 +1641,7 @@ fn opt_vec_byte_count(f: mut LirFunc) {
         let vp = f.num_vregs; f.num_vregs += 1; vec.insts.push(LirInst.make(.Add, vp, u_base, lp.iv, 0));
         let vc = f.num_vregs; f.num_vregs += 1;
         let args = [_]u32{ vp, u_targ };
-        vec_emit_call(mut f, mut vec, vc, "__bhop_simd_count_eq_u8x16", args[..]);
+        vec_emit_call(mut f, mut vec, vc, byte_count_helper(cond), args[..]);
         if (wb_mask != 0) {
             let tmp_cnt = f.num_vregs; f.num_vregs += 1;
             vec.insts.push(LirInst.make(.Add, tmp_cnt, cnt_v, vc, cnt_add_imm));
@@ -1594,13 +1652,22 @@ fn opt_vec_byte_count(f: mut LirFunc) {
         vec.insts.push(LirInst.make(.Add, lp.iv, lp.iv, c16, 0));
         vec.term = .BrCond{ cond = .Ule, a = lp.iv, b = lim_v, true_bb = vec_bi, false_bb = tail_chk_bi };
 
+        // A full inclusive prefix must leave iv at the final index.
         var tail_chk = LirBlock.new(tail_chk_bi);
-        tail_chk.term = .BrCond{ cond = if (is_excl)(if (lp.is_signed) LirCond.Slt else LirCond.Ult) else .Ule, a = lp.iv, b = lp.bound, true_bb = bi as u32, false_bb = lp.exit_bb };
-
+        let done_id = tail_chk_bi + (if (pre2 != null) 2 else 1);
+        let more = if (is_excl) (if (lp.is_signed) LirCond.Slt else LirCond.Ult) else LirCond.Ule;
+        tail_chk.term = .BrCond{ cond = more, a = lp.iv, b = lp.bound, true_bb = bi as u32,
+            false_bb = if (is_excl) lp.exit_bb else done_id };
         f.blocks.push(move pre);
         f.blocks.push(move vec);
         f.blocks.push(move tail_chk);
         if (pre2 != null) { f.blocks.push(move pre2!); }
+        if (!is_excl) {
+            var done = LirBlock.new(done_id);
+            done.insts.push(LirInst.make(.Copy, lp.iv, lp.bound, VREG_NONE, 0));
+            done.term = .Br{ target = lp.exit_bb };
+            f.blocks.push(move done);
+        }
     }
 }
 
