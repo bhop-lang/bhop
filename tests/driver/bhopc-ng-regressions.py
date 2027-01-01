@@ -756,8 +756,12 @@ def test_x64_projected_reads(compiler):
 struct Big { k: i64; a: [512]i64; }
 @noinline fn Big.get(self, i: i64) i64 { return self.a[i & 511] +% self.k; }
 @noinline fn get(b: Big, i: i64) i64 { return b.a[i & 511]; }
-@export("borrow") fn borrow(p: *Big, i: i64) i64 {
-    unsafe { return (*p).get(i) +% get(*p, i); }
+@noinline fn borrow(b: mut Big, i: i64) i64 {
+    let p = &b;
+    return (*p).get(i) +% get(*p, i);
+}
+@export("entry") fn entry(p: *Big, i: i64) i64 {
+    unsafe { return borrow(mut *p, i); }
 }
 enum Op { A; B; C; D; E; F; G; H; }
 struct Step { op: Op; x: i64; }
