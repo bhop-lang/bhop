@@ -56,7 +56,9 @@ for e in range(-1074, 972):
 # 2m * scale is either integral or > 2^-31 from any last-digit tie.
 narrow = []
 for e in range(-149, 121):
-    _, scale = grid(e, False)
+    k, scale = grid(e, False)
+    if e <= 104:  # Every normal binary32 exponent.
+        assert (e * 1233) >> 12 == -k
     check_spacing(scale, 26, 31)
     x = scale * (1 << 63) / 10
     p = -(-x.numerator // x.denominator)
