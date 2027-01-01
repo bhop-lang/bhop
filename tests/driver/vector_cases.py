@@ -119,7 +119,7 @@ def multi_work():
             body = f'{init}\n    for (i, x in a) {{ {work} }}\n    return ({", ".join(names)});'
             yield Case('dual' if arity == 2 else 'triple', '_'.join(keys), body,
                        lambda a, b, p, q, parts=parts: tuple(r[2](a, b, p, q) for r in parts), arity,
-                       required='last' not in keys)
+                       required=True)
 
 
 def nested():

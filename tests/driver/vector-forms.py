@@ -90,6 +90,10 @@ def main():
             for name in ('total_i16', 'total_u16', 'total_i32', 'total_u32'):
                 assert ('sadalp' if '_i' in name else 'uadalp') in body_for(bodies, name), name
                 assert 'paddq' in body_for(x64, name), name
+            last = body_for(bodies, 'last_and_sum')
+            assert 'cmhs' in last and 'shrn' in last and 'clz' in last and 'uaddlv' in last
+            last = body_for(x64, 'last_and_sum')
+            assert all(op in last for op in ('pmaxub', 'pmovmskb', 'bsr', 'psadbw'))
             transitions = body_for(bodies, 'transitions')
             assert 'umull2' in transitions and 'cmeq' in transitions and 'ext' in transitions
             transitions = body_for(x64, 'transitions')
