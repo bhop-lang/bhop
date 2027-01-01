@@ -1244,7 +1244,7 @@ class DeclGen:
             payload = "%s_%s" % (self.upper(), snake(v.name).upper()) if v.kind == "payload" else "null"
             lines.append("    out.push(%s{ name = %s, aliases = %s, doc = %s, payload = %s, value = %s });" % (
                 vi, v.key(), als, quote(v.doc), payload, "true" if v.kind == "value" else "false"))
-        lines += ["    return out;", "}"]
+        lines += ["    return move out;", "}"]
         self.emit(lines)
         tag_lit = d.attrs["tag"][0] if "tag" in d.attrs else "null"
         self.emit(["once let %s: %s = %s(%s, %s, %s, %s());" % (
@@ -1444,6 +1444,27 @@ class DeclGen:
             return "%s(_)" % v.name
         return "%s(%s)" % (v.name, bind)
 
+    def optional_arm(self, lines, v, op, index=None):
+        # A(name) unwraps one optional layer; it never matches A(null).
+        if v.kind != "value" or v.value.kind != "opt":
+            return False
+        empty = self.pat(v, "null")
+        lines.append(f"        {empty} => {{")
+        if op in ("Eq", "Ord"):
+            same, other = ("true", "false") if op == "Eq" else (".Equal", ".Less")
+            lines += [f"            if let ({empty} = other) {{ return {same}; }}",
+                      f"            return {other};"]
+        elif op == "Hash":
+            lines += [f"            h.write_u64({index});", "            h.write_u64(0);"]
+        elif op == "Clone":
+            lines.append(f"            return .{empty};")
+        elif op == "Format":
+            lines.append(f"            f.write({quote(empty)});")
+        elif op == "Encode":
+            lines += [f"            try e.variant({self.upper()}, {index});", "            try e.none();"]
+        lines.append("        },")
+        return True
+
     def enum_eq(self):
         d = self.d
         lines = [self.head("pure ", "eq", "self, other: %s" % d.self_type(), "bool")]
@@ -1453,14 +1474,15 @@ class DeclGen:
             return
         lines.append("    match (self) {")
         for v in d.variants:
+            optional = self.optional_arm(lines, v, "Eq")
             if v.kind == "unit":
-                lines.append("        %s => return other == .%s," % (v.name, v.name))
+                lines.append("        %s => return other is .%s," % (v.name, v.name))
                 continue
             used = v.kind == "value" or bool(v.fields)
             lines.append("        %s => {" % self.pat(v, "f_a" if used else "_"))
             lines.append("            if let (%s = other) {" % self.pat(v, "f_b" if used else "_"))
             if v.kind == "value":
-                lines += self.g.eq_steps(v.value, "f_a", "f_b", v.line, 16)
+                lines += self.g.eq_steps(v.value.inner if optional else v.value, "f_a", "f_b", v.line, 16)
             else:
                 for fl in v.fields:
                     lines += self.g.eq_steps(fl.ty, "f_a." + fl.name, "f_b." + fl.name, fl.line, 16)
@@ -1490,17 +1512,20 @@ class DeclGen:
         if not all(v.kind == "unit" or (v.kind == "payload" and not v.fields) for v in d.variants):
             lines.append("    match (self) {")
             for v in d.variants:
+                optional = self.optional_arm(lines, v, "Ord")
                 if v.kind == "unit" or (v.kind == "payload" and not v.fields):
                     lines.append("        %s => return .Equal," % self.pat(v, "_"))
                     continue
                 lines.append("        %s => {" % self.pat(v, "f_a"))
                 lines.append("            if let (%s = other) {" % self.pat(v, "f_b"))
                 if v.kind == "value":
-                    lines += self.g.cmp_steps(v.value, "f_a", "f_b", v.line, 16)
+                    lines += self.g.cmp_steps(v.value.inner if optional else v.value, "f_a", "f_b", v.line, 16)
                 else:
                     for fl in v.fields:
                         lines += self.g.cmp_steps(fl.ty, "f_a." + fl.name, "f_b." + fl.name, fl.line, 16)
-                lines += ["            }", "            return .Equal;", "        },"]
+                if optional:
+                    lines.append("                return .Equal;")
+                lines += ["            }", "            return .Greater;" if optional else "            return .Equal;", "        },"]
             lines.append("    }")
         else:
             lines.append("    return .Equal;")
@@ -1516,12 +1541,15 @@ class DeclGen:
         lines = [self.head("hermetic ", "hash", "self, h: mut %s" % self.g.q("hash", "Hasher"), ""),
                  "    match (self) {"]
         for i, v in enumerate(d.variants):
+            optional = self.optional_arm(lines, v, "Hash", i)
             if v.kind == "unit" or (v.kind == "payload" and not v.fields):
                 lines.append("        %s => h.write_u64(%d)," % (self.pat(v, "_"), i))
                 continue
             lines += ["        %s => {" % self.pat(v, "f_a"), "            h.write_u64(%d);" % i]
+            if optional:
+                lines.append("            h.write_u64(1);")
             if v.kind == "value":
-                lines += self.g.hash_steps(v.value, "f_a", v.line, 12)
+                lines += self.g.hash_steps(v.value.inner if optional else v.value, "f_a", v.line, 12)
             else:
                 for fl in v.fields:
                     lines += self.g.hash_steps(fl.ty, "f_a." + fl.name, fl.line, 12)
@@ -1538,12 +1566,13 @@ class DeclGen:
             return
         lines.append("    match (self) {")
         for v in d.variants:
+            optional = self.optional_arm(lines, v, "Clone")
             if v.kind == "unit":
                 lines.append("        %s => return .%s," % (v.name, v.name))
             elif v.kind == "payload" and not v.fields:
                 lines.append("        %s => return .%s{}," % (self.pat(v, "_"), v.name))
             elif v.kind == "value":
-                s, ex = self.g.clone_of(v.value, "f_a", v.line, 12)
+                s, ex = self.g.clone_of(v.value.inner if optional else v.value, "f_a", v.line, 12)
                 lines += ["        %s => {" % self.pat(v, "f_a")] + s + \
                          ["            return .%s(%s);" % (v.name, ex), "        },"]
             else:
@@ -1557,6 +1586,7 @@ class DeclGen:
         d = self.d
         lines = [self.head("", "format", "self, f: mut Formatter", ""), "    match (self) {"]
         for v in d.variants:
+            optional = self.optional_arm(lines, v, "Format")
             if v.kind == "unit":
                 lines.append("        %s => f.write(%s)," % (v.name, quote(v.name)))
             elif v.kind == "payload" and not v.fields:
@@ -1564,7 +1594,7 @@ class DeclGen:
             elif v.kind == "value":
                 lines += ["        %s => {" % self.pat(v, "f_a"),
                           "            f.write(%s);" % quote(v.name + "(")]
-                lines += self.g.fmt_steps(v.value, "f_a", v.line, 12)
+                lines += self.g.fmt_steps(v.value.inner if optional else v.value, "f_a", v.line, 12)
                 lines += ['            f.write(")");', "        },"]
             else:
                 lines.append("        %s => {" % self.pat(v, "f_a"))
@@ -1579,6 +1609,7 @@ class DeclGen:
                            "void ! %s" % g.q("encoding", "EncodeError")),
                  "    match (self) {"]
         for i, v in enumerate(d.variants):
+            optional = self.optional_arm(lines, v, "Encode", i)
             if v.kind == "unit":
                 lines.append("        %s => try e.variant(%s, %d)," % (v.name, self.upper(), i))
                 continue
@@ -1587,7 +1618,7 @@ class DeclGen:
             lines += ["        %s => {" % self.pat(v, "f_a" if used else "_"),
                       "            try e.variant(%s, %d);" % (self.upper(), i)]
             if v.kind == "value":
-                lines += g.enc_steps(v.value, "f_a", v.line, 12)
+                lines += g.enc_steps(v.value.inner if optional else v.value, "f_a", v.line, 12)
             else:
                 lines += self.enc_record("%s_%s" % (self.upper(), snake(v.name).upper()), ef, "f_a", 12)
             lines.append("        },")

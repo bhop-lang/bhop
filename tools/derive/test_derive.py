@@ -233,6 +233,36 @@ pub fn main() {
             self.assertEqual(invoke(src).returncode, 0)
             self.assertFalse(out.exists())
 
+    def test_optional_variant(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d, 'model.bhop')
+            src.write_text('''import "pkg/json";
+import "std/fmt";
+pub enum E: Eq, Ord, Hash, Clone, Format, Encode, Decode { A(?i64); B; }
+fn check(x: E, text: str) {
+    assert(x.eq(x.clone()));
+    assert(x.cmp(x) == .Equal);
+    let rendered = fmt.str("{}", x);
+    assert(rendered == text);
+    let encoded = json.encode[E](x, .{}) catch panic("encode");
+    let y = json.decode[E](encoded, .{}) catch panic("decode");
+    assert(x.eq(y));
+}
+pub fn main() {
+    let a: E = .A(null);
+    let b: E = .A(7);
+    check(a, "A(null)");
+    check(b, "A(7)");
+    assert(!a.eq(b) && !b.eq(a) && !a.eq(.B));
+    assert(a.cmp(b) == .Less && b.cmp(a) == .Greater && b.cmp(.B) == .Less);
+}
+''')
+            for command in ([COMPILER, 'derive'], [sys.executable, Path(HERE, 'derive.py')]):
+                with self.subTest(generator=command[0]):
+                    subprocess.run([*command, src], check=True)
+                    subprocess.run([COMPILER, 'run', d], check=True)
+                    Path(d, 'model_derived.bhop').unlink()
+
     def test_decode_slots(self):
         with tempfile.TemporaryDirectory() as d:
             src = Path(d, 'slots.bhop')
