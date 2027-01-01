@@ -18,6 +18,8 @@ struct wire {
     BIO_METHOD *method;
     int fd;
     bool connecting;
+    bool required;
+    unsigned char alpn[256];
 };
 
 // A custom socket BIO uses MSG_NOSIGNAL without changing process-wide signal
@@ -50,7 +52,7 @@ static long wire_ctrl(BIO *bio, int cmd, long value, void *ptr)
     return cmd == BIO_CTRL_FLUSH ? 1 : 0;
 }
 
-void bhop_http_tls_close(void *handle)
+void bhop_tls_close(void *handle)
 {
     struct wire *wire = handle;
     SSL_free(wire->ssl);
@@ -59,14 +61,15 @@ void bhop_http_tls_close(void *handle)
     free(wire);
 }
 
-int bhop_http_tls_resolve_first(void) { return 1; }
+int bhop_tls_resolve_first(void) { return 1; }
 
-void *bhop_http_tls_open(const uint8_t *host, size_t len, uint16_t port,
-                        const struct native_addr *addr, int *ready)
+void *bhop_tls_open(const uint8_t *host, size_t len, uint16_t port,
+                        const struct native_addr *addr, const uint8_t *alpn, size_t alpn_len,
+                        int required, const uint8_t *root, size_t root_len, int *ready)
 {
     (void)port;
     *ready = -EINVAL;
-    if (!addr || !len || len > 253) return NULL;
+    if (!addr || !len || len > 253 || alpn_len > 255 || (required && !alpn_len)) return NULL;
     char name[254];
     memcpy(name, host, len);
     name[len] = 0;
@@ -74,13 +77,24 @@ void *bhop_http_tls_open(const uint8_t *host, size_t len, uint16_t port,
     if (!wire) { *ready = -ENOMEM; return NULL; }
     *ready = -EPROTO;
     wire->ctx = SSL_CTX_new(TLS_client_method());
-    if (!wire->ctx || !SSL_CTX_set_min_proto_version(wire->ctx, TLS1_2_VERSION) ||
-        !SSL_CTX_set_default_verify_paths(wire->ctx)) goto fail;
+    if (!wire->ctx || !SSL_CTX_set_min_proto_version(wire->ctx, TLS1_2_VERSION)) goto fail;
+    if (root) {
+        const unsigned char *cursor = root;
+        X509 *cert = d2i_X509(NULL, &cursor, (long)root_len);
+        bool ok = cert && cursor == root + root_len &&
+            X509_STORE_add_cert(SSL_CTX_get_cert_store(wire->ctx), cert) == 1;
+        X509_free(cert);
+        if (!ok) goto fail;
+    } else if (!SSL_CTX_set_default_verify_paths(wire->ctx)) goto fail;
     SSL_CTX_set_verify(wire->ctx, SSL_VERIFY_PEER, NULL);
     wire->ssl = SSL_new(wire->ctx);
     if (!wire->ssl) goto fail;
-    static const unsigned char alpn[] = "\x08" "http/1.1";
-    if (SSL_set_alpn_protos(wire->ssl, alpn, sizeof alpn - 1) != 0) goto fail;
+    wire->required = required != 0;
+    if (alpn_len) {
+        wire->alpn[0] = (unsigned char)alpn_len;
+        memcpy(wire->alpn + 1, alpn, alpn_len);
+        if (SSL_set_alpn_protos(wire->ssl, wire->alpn, (unsigned int)alpn_len + 1) != 0) goto fail;
+    }
     struct in_addr v4;
     struct in6_addr v6;
     if (inet_pton(AF_INET, name, &v4) == 1 || inet_pton(AF_INET6, name, &v6) == 1) {
@@ -89,7 +103,7 @@ void *bhop_http_tls_open(const uint8_t *host, size_t len, uint16_t port,
         SSL_set_hostflags(wire->ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
         if (!SSL_set1_host(wire->ssl, name) || !SSL_set_tlsext_host_name(wire->ssl, name)) goto fail;
     }
-    wire->method = BIO_meth_new(BIO_TYPE_SOURCE_SINK, "BunnyHopper HTTP socket");
+    wire->method = BIO_meth_new(BIO_TYPE_SOURCE_SINK, "BunnyHopper TLS socket");
     if (!wire->method || !BIO_meth_set_read(wire->method, wire_read) ||
         !BIO_meth_set_write(wire->method, wire_write) || !BIO_meth_set_ctrl(wire->method, wire_ctrl)) goto fail;
     BIO *bio = BIO_new(wire->method);
@@ -109,11 +123,11 @@ void *bhop_http_tls_open(const uint8_t *host, size_t len, uint16_t port,
     *ready = wire->fd;
     return wire;
 fail:
-    bhop_http_tls_close(wire);
+    bhop_tls_close(wire);
     return NULL;
 }
 
-int bhop_http_tls_step(void *handle, int op, uint8_t *dst, const uint8_t *src, size_t len)
+int bhop_tls_step(void *handle, int op, uint8_t *dst, const uint8_t *src, size_t len)
 {
     struct wire *wire = handle;
     if (wire->connecting) {
@@ -130,6 +144,13 @@ int bhop_http_tls_step(void *handle, int op, uint8_t *dst, const uint8_t *src, s
         int result = bhop_pkg_net_connect_result(wire->fd);
         if (result < 0) return result;
         n = SSL_connect(wire->ssl);
+        if (n == 1) {
+            const unsigned char *selected = NULL;
+            unsigned int size = 0;
+            SSL_get0_alpn_selected(wire->ssl, &selected, &size);
+            if (!size) return wire->required ? -EPROTO : 0;
+            if (size != wire->alpn[0] || memcmp(selected, wire->alpn + 1, size)) return -EPROTO;
+        }
         break;
     }
     case BHOP_TLS_READ: n = SSL_read(wire->ssl, dst, (int)len); break;

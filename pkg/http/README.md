@@ -21,23 +21,10 @@ connections across origins for reuse within 30 seconds; expiry is checked on
 pool operations. A stale connection can fail a send; no request is replayed.
 A client is not a shared pool across tasks.
 
-Build an HTTPS application with `sh pkg/http/build.sh app.bhop path/to/app`
-(the output directory must already exist). On macOS the helper builds a
-companion dylib with Apple's Network, Security, and Foundation frameworks;
-keep the library at its build path when running the executable. On Linux it
-links the distribution's OpenSSL 3 libraries (development headers required).
-Both backends use their platform's default trust paths, verify the URL
-hostname or IP, require TLS 1.2 or later, and offer only HTTP/1.1 via ALPN.
-A plaintext-only build explicitly links `pkg/net/shim.c`
-and `pkg/http/tls-disabled.c`; HTTPS fails before dialing, never downgrades.
-This helper is for native builds, not cross-compilation.
-
-The private TLS adapter adopts one readiness descriptor and owns one native
-connection. It retries only when the runtime signals readiness, stops waiting
-on scope cancellation, and drops the native connection on failure. Apple
-callbacks never retain BunnyHopper buffers. The loopback tests use a separate
-fixture build with a private trust root; ordinary builds do not read that
-fixture's environment variable. Low-level experiment helpers are not stable API.
+HTTPS uses [pkg/tls](../tls/README.md) with optional `http/1.1` ALPN and
+system trust. `Client.with_root(move der)` instead trusts one private DER CA
+for the lifetime of that client's pool. Build normally with `bhopc build`;
+`pkg/http/build.sh` is a compatibility wrapper around the same command.
 
 Run the scripted exchange without networking:
 
