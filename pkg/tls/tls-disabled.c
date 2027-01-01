@@ -5,8 +5,10 @@ int bhop_tls_resolve_first(void) { return 0; }
 
 void *bhop_tls_open(const uint8_t *host, size_t len, uint16_t port,
                         const struct native_addr *addr, const uint8_t *alpn, size_t alpn_len,
-                        int required, const uint8_t *root, size_t root_len, int *ready)
+                        int required, const uint8_t *root, size_t root_len,
+                        const uint8_t *hello, size_t hello_len, uint8_t accept, int *ready)
 {
+    (void)hello; (void)hello_len; (void)accept;
     (void)addr; (void)alpn; (void)alpn_len; (void)required; (void)root; (void)root_len;
     (void)host; (void)len; (void)port;
     *ready = -ENOSYS;

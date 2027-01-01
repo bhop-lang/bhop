@@ -15,7 +15,7 @@ import tls_loopback as https
 
 
 def exercise(client, context, ca, mode):
-    context.set_alpn_protocols(['example/1'] if mode == 'required' else [])
+    context.set_alpn_protocols(['example/1'] if mode in ('required', 'upgrade') else [])
     with socket.socket() as listener, ThreadPoolExecutor(1) as pool:
         listener.bind(('127.0.0.1', 0))
         listener.listen(1)
@@ -25,8 +25,15 @@ def exercise(client, context, ca, mode):
             sock, _ = listener.accept()
             with sock:
                 sock.settimeout(5)
+                if mode in ('upgrade', 'refused'):
+                    assert sock.recv(6, socket.MSG_WAITALL) == b'TLS?\x00\xff'
+                    if mode == 'refused':
+                        sock.sendall(b'N')
+                        assert not sock.recv(1), 'client continued after refusal'
+                        return
+                    sock.sendall(b'Y')
                 with context.wrap_socket(sock, server_side=True) as stream:
-                    assert stream.selected_alpn_protocol() == ('example/1' if mode == 'required' else None)
+                    assert stream.selected_alpn_protocol() == ('example/1' if mode in ('required', 'upgrade') else None)
                     if mode == 'missing':
                         try:
                             assert not stream.recv(1), 'sent application data before ALPN verification'
@@ -41,7 +48,7 @@ def exercise(client, context, ca, mode):
         future = pool.submit(serve)
         result = subprocess.run([client, str(listener.getsockname()[1]), ca, mode], timeout=6)
         future.result()
-        assert result.returncode == (1 if mode == 'missing' else 0), mode
+        assert result.returncode == (1 if mode in ('missing', 'refused') else 0), mode
         print('PASS ALPN', mode)
 
 
@@ -58,7 +65,7 @@ def main():
             shutil.copyfile(template, source)
             subprocess.run([args.compiler, 'build', source, '-o', client], check=True)
             if template.parent == HERE:
-                for mode in ('required', 'missing', 'optional'):
+                for mode in ('required', 'missing', 'optional', 'upgrade', 'refused'):
                     exercise(client, context, ca, mode)
             else:
                 context.set_alpn_protocols(['http/1.1'])
