@@ -2098,7 +2098,7 @@ and a server that is production-ready without third-party code.
 
 #### Client transport
 
-The outbound stream interface is distinct from the socket API. The HTTP
+The `pkg/tls` outbound stream interface is distinct from the socket API. The HTTP
 client hands it the original URL host and port and whether it needs plain
 TCP or authenticated TLS. The transport owns resolution and address
 selection, delegating them to the platform when it can. It gets back an owned,
@@ -2130,9 +2130,9 @@ and uses the system CA configuration. Its
 build must not compile any Apple source or link any Apple frameworks; the
 macOS build must not depend on the Linux TLS library. A build that enables
 HTTPS must diagnose a missing backend or dependency, not silently fall
-back to plaintext. Bootstrap currently links native inputs explicitly.
-The `pkg/http/build.sh` helper selects the backend for a native build; it
-is not a cross-compiler or a package manifest.
+back to plaintext. Both compilers select native inputs through the
+`pkg/tls` package manifest. HTTP chooses `http/1.1` ALPN and delegates
+the authenticated connection to the shared package.
 
 The public package API and HTTP implementation are shared. Backend types
 and native errors stay private; socket- and callback-based implementations

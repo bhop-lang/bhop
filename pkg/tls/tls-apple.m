@@ -9,7 +9,7 @@
 
 // Network callbacks run on queue. The BunnyHopper task owns the operation cursor;
 // only the completion mailbox and its one-byte pipe token cross threads.
-@interface HttpTls : NSObject {
+@interface BhopTlsStream : NSObject {
 @public
     dispatch_queue_t queue;
     nw_connection_t conn;
@@ -26,7 +26,7 @@
 - (void)receive:(uint32_t)cap;
 @end
 
-@implementation HttpTls
+@implementation BhopTlsStream
 - (void)dealloc
 {
     close(notify);
@@ -83,10 +83,12 @@ static int pipe_reader(const int ends[2])
     return fcntl(ends[0], F_DUPFD_CLOEXEC, 0);
 }
 
-int bhop_http_tls_resolve_first(void) { return 0; }
+int bhop_tls_resolve_first(void) { return 0; }
 
-void *bhop_http_tls_open(const uint8_t *host, size_t len, uint16_t port,
-                        const struct native_addr *addr, int *ready)
+void *bhop_tls_open(const uint8_t *host, size_t len, uint16_t port,
+                        const struct native_addr *addr, const uint8_t *alpn, size_t alpn_len,
+                        int required, const uint8_t *root, size_t root_len,
+                        const uint8_t *hello, size_t hello_len, uint8_t accept, int *ready)
 {
     (void)addr;
     @autoreleasepool {
@@ -96,28 +98,24 @@ void *bhop_http_tls_open(const uint8_t *host, size_t len, uint16_t port,
         memcpy(name, host, len);
         name[len] = 0;
         snprintf(service, sizeof(service), "%u", (unsigned)port);
-        dispatch_queue_t queue = dispatch_queue_create("bhop.http.tls", DISPATCH_QUEUE_SERIAL);
-#ifdef BHOP_HTTP_TLS_TEST_ROOT
-        // Test binaries only; production does not read this environment variable.
+        dispatch_queue_t queue = dispatch_queue_create("bhop.tls", DISPATCH_QUEUE_SERIAL);
         NSString *hostname = [NSString stringWithUTF8String:name];
+        if (!hostname || alpn_len > 255 || (required && !alpn_len)) return NULL;
+        NSString *protocol = [[NSString alloc] initWithBytes:alpn length:alpn_len encoding:NSASCIIStringEncoding];
+        if (!protocol) return NULL;
         NSArray *anchors = nil;
-        const char *path = getenv("BHOP_HTTP_TLS_TEST_CA_DER");
-        if (path) {
-            NSString *file = [NSString stringWithUTF8String:path];
-            NSData *der = file ? [NSData dataWithContentsOfFile:file] : nil;
-            if (!der) return NULL;
-            SecCertificateRef root = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)der);
-            if (!root) return NULL;
-            anchors = @[(__bridge_transfer id)root];
+        if (root) {
+            NSData *der = [NSData dataWithBytes:root length:root_len];
+            SecCertificateRef cert = SecCertificateCreateWithData(NULL, (__bridge CFDataRef)der);
+            if (!cert) return NULL;
+            anchors = @[(__bridge_transfer id)cert];
         }
-#endif
         nw_endpoint_t endpoint = nw_endpoint_create_host(name, service);
-        nw_parameters_t params = nw_parameters_create_secure_tcp(^(nw_protocol_options_t options) {
+        nw_parameters_configure_protocol_block_t configure = ^(nw_protocol_options_t options) {
             sec_protocol_options_t tls = nw_tls_copy_sec_protocol_options(options);
             sec_protocol_options_set_peer_authentication_required(tls, true);
             sec_protocol_options_set_min_tls_protocol_version(tls, tls_protocol_version_TLSv12);
-            sec_protocol_options_add_tls_application_protocol(tls, "http/1.1");
-#ifdef BHOP_HTTP_TLS_TEST_ROOT
+            if (protocol.length) sec_protocol_options_add_tls_application_protocol(tls, protocol.UTF8String);
             if (anchors) sec_protocol_options_set_verify_block(tls,
                 ^(sec_protocol_metadata_t metadata, sec_trust_t peer, sec_protocol_verify_complete_t done) {
                     (void)metadata;
@@ -132,8 +130,43 @@ void *bhop_http_tls_open(const uint8_t *host, size_t len, uint16_t port,
                     if (trust) CFRelease(trust);
                     done(ok);
                 }, queue);
-#endif
-        }, NW_PARAMETERS_DEFAULT_CONFIGURATION);
+        };
+        nw_parameters_t params;
+        if (!hello_len) {
+            params = nw_parameters_create_secure_tcp(configure, NW_PARAMETERS_DEFAULT_CONFIGURATION);
+        } else {
+            // Network.framework owns the TCP connection. Insert the verified TLS
+            // protocol above a fixed preamble framer before it becomes ready.
+            NSData *request = [NSData dataWithBytes:hello length:hello_len];
+            params = nw_parameters_create_secure_tcp(NW_PARAMETERS_DISABLE_PROTOCOL, NW_PARAMETERS_DEFAULT_CONFIGURATION);
+            nw_protocol_definition_t definition = nw_framer_create_definition("bhop.tls.preamble",
+                NW_FRAMER_CREATE_FLAGS_DEFAULT, ^nw_framer_start_result_t(nw_framer_t framer) {
+                    nw_framer_set_input_handler(framer, ^size_t(nw_framer_t f) {
+                        __block bool approved = false;
+                        bool parsed = nw_framer_parse_input(f, 1, 1, NULL,
+                            ^size_t(uint8_t *bytes, size_t length, bool complete) {
+                                approved = length == 1 && bytes && bytes[0] == accept && !complete;
+                                return length;
+                            });
+                        if (!parsed) return 1;
+                        if (!approved) { nw_framer_mark_failed_with_error(f, EPROTO); return 0; }
+                        nw_protocol_options_t security = nw_tls_create_options();
+                        configure(security);
+                        if (!nw_framer_prepend_application_protocol(f, security)) {
+                            nw_framer_mark_failed_with_error(f, EPROTO);
+                            return 0;
+                        }
+                        nw_framer_pass_through_input(f);
+                        nw_framer_pass_through_output(f);
+                        nw_framer_mark_ready(f);
+                        return 0;
+                    });
+                    nw_framer_write_output(framer, request.bytes, request.length);
+                    return nw_framer_start_result_will_mark_ready;
+                });
+            nw_protocol_stack_t stack = nw_parameters_copy_default_protocol_stack(params);
+            nw_protocol_stack_prepend_application_protocol(stack, nw_framer_create_options(definition));
+        }
         nw_connection_t conn = nw_connection_create(endpoint, params);
         if (!conn) { *ready = -EIO; return NULL; }
         int ends[2];
@@ -145,21 +178,41 @@ void *bhop_http_tls_open(const uint8_t *host, size_t len, uint16_t port,
             close(ends[1]);
             return NULL;
         }
-        HttpTls *wire = [HttpTls new];
+        BhopTlsStream *wire = [BhopTlsStream new];
         if (pthread_mutex_init(&wire->lock, NULL) != 0) abort();
         wire->input = ends[0];
         wire->notify = ends[1];
         wire->queue = queue;
         wire->conn = conn;
         nw_connection_set_queue(conn, queue);
-        __weak HttpTls *weak = wire;
+        __weak BhopTlsStream *weak = wire;
         __block bool connected = false;
         nw_connection_set_state_changed_handler(conn, ^(nw_connection_state_t state, nw_error_t error) {
-            HttpTls *strong = weak;
+            BhopTlsStream *strong = weak;
             if (!strong || strong->stopping) return;
             if (state == nw_connection_state_ready && !connected) {
                 connected = true;
-                [strong finish:0 data:nil];
+                nw_protocol_metadata_t info = nw_connection_copy_protocol_metadata(strong->conn, nw_protocol_copy_tls_definition());
+                sec_protocol_metadata_t metadata = info ? nw_tls_copy_sec_protocol_metadata(info) : nil;
+                const char *selected = NULL;
+                const char *owned = NULL;
+                if (metadata) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150500
+                    if (@available(macOS 15.5, *)) {
+                        owned = sec_protocol_metadata_copy_negotiated_protocol(metadata);
+                        selected = owned;
+                    } else
+#endif
+                    {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                        selected = sec_protocol_metadata_get_negotiated_protocol(metadata);
+#pragma clang diagnostic pop
+                    }
+                }
+                bool valid = metadata && (selected ? strcmp(selected, protocol.UTF8String) == 0 : !required);
+                free((void *)owned);
+                [strong finish:valid ? 0 : -EPROTO data:nil];
             } else if (state == nw_connection_state_failed || state == nw_connection_state_cancelled ||
                        (!connected && state == nw_connection_state_waiting && error &&
                         nw_error_get_error_domain(error) == nw_error_domain_tls)) {
@@ -174,10 +227,10 @@ void *bhop_http_tls_open(const uint8_t *host, size_t len, uint16_t port,
     }
 }
 
-int bhop_http_tls_step(void *handle, int op, uint8_t *dst, const uint8_t *src, size_t len)
+int bhop_tls_step(void *handle, int op, uint8_t *dst, const uint8_t *src, size_t len)
 {
     @autoreleasepool {
-        HttpTls *wire = (__bridge HttpTls *)handle;
+        BhopTlsStream *wire = (__bridge BhopTlsStream *)handle;
         if (!wire->pending) {
             if (op != BHOP_TLS_HANDSHAKE && (!len || len > BHOP_TLS_CHUNK)) return -EINVAL;
             NSData *bytes = src ? [NSData dataWithBytes:src length:len] : nil;
@@ -225,9 +278,9 @@ int bhop_http_tls_step(void *handle, int op, uint8_t *dst, const uint8_t *src, s
     }
 }
 
-void bhop_http_tls_close(void *handle)
+void bhop_tls_close(void *handle)
 {
-    HttpTls *wire = (__bridge_transfer HttpTls *)handle;
+    BhopTlsStream *wire = (__bridge_transfer BhopTlsStream *)handle;
     dispatch_async(wire->queue, ^{
         wire->stopping = true;
         nw_connection_cancel(wire->conn);
