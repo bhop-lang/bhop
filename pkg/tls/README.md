@@ -12,6 +12,9 @@ operation after cancellation or an I/O failure: drop the stream instead.
 - `alpn` offers one printable ASCII protocol identifier. An empty identifier
   means no offer. Set `require_alpn` to reject a server that does not select
   that identifier before sending any application data.
+- `preamble` optionally sends 1–1,024 public bytes and requires a specific
+  one-byte reply before starting TLS. A refusal aborts the connection. Never
+  put secrets in this unencrypted request. This is not a general socket upgrade.
 - macOS uses Network.framework and Security.framework, including platform
   resolution. Linux uses OpenSSL 3 with `pkg/net` and needs development
   headers. The package manifest selects the native sources. There is no

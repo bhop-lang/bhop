@@ -18,6 +18,9 @@ struct wire {
     BIO_METHOD *method;
     int fd;
     bool connecting;
+    bool connected;
+    uint8_t hello[1024], accept;
+    size_t hello_len, sent;
     bool required;
     unsigned char alpn[256];
 };
@@ -65,7 +68,8 @@ int bhop_tls_resolve_first(void) { return 1; }
 
 void *bhop_tls_open(const uint8_t *host, size_t len, uint16_t port,
                         const struct native_addr *addr, const uint8_t *alpn, size_t alpn_len,
-                        int required, const uint8_t *root, size_t root_len, int *ready)
+                        int required, const uint8_t *root, size_t root_len,
+                        const uint8_t *hello, size_t hello_len, uint8_t accept, int *ready)
 {
     (void)port;
     *ready = -EINVAL;
@@ -75,6 +79,10 @@ void *bhop_tls_open(const uint8_t *host, size_t len, uint16_t port,
     name[len] = 0;
     struct wire *wire = calloc(1, sizeof *wire);
     if (!wire) { *ready = -ENOMEM; return NULL; }
+    if (hello_len > sizeof wire->hello) { free(wire); return NULL; }
+    if (hello_len) memcpy(wire->hello, hello, hello_len);
+    wire->hello_len = hello_len;
+    wire->accept = accept;
     *ready = -EPROTO;
     wire->ctx = SSL_CTX_new(TLS_client_method());
     if (!wire->ctx || !SSL_CTX_set_min_proto_version(wire->ctx, TLS1_2_VERSION)) goto fail;
@@ -127,6 +135,25 @@ fail:
     return NULL;
 }
 
+// Only the application-selected public preamble may precede the handshake.
+static int preamble(struct wire *wire)
+{
+    while (wire->sent < wire->hello_len) {
+        ssize_t n = send(wire->fd, wire->hello + wire->sent, wire->hello_len - wire->sent, MSG_NOSIGNAL);
+        if (n > 0) { wire->sent += (size_t)n; continue; }
+        if (!n) return -EPIPE;
+        if (errno == EINTR) continue;
+        return errno == EAGAIN || errno == EWOULDBLOCK ? BHOP_TLS_WANT_WRITE : -errno;
+    }
+    uint8_t reply;
+    ssize_t n;
+    do { n = recv(wire->fd, &reply, 1, 0); } while (n < 0 && errno == EINTR);
+    if (n < 0) return errno == EAGAIN || errno == EWOULDBLOCK ? BHOP_TLS_WANT_READ : -errno;
+    if (!n || reply != wire->accept) return -EPROTO;
+    wire->hello_len = 0;
+    return 0;
+}
+
 int bhop_tls_step(void *handle, int op, uint8_t *dst, const uint8_t *src, size_t len)
 {
     struct wire *wire = handle;
@@ -141,8 +168,15 @@ int bhop_tls_step(void *handle, int op, uint8_t *dst, const uint8_t *src, size_t
     int n;
     switch (op) {
     case BHOP_TLS_HANDSHAKE: {
-        int result = bhop_pkg_net_connect_result(wire->fd);
-        if (result < 0) return result;
+        if (!wire->connected) {
+            int result = bhop_pkg_net_connect_result(wire->fd);
+            if (result < 0) return result;
+            wire->connected = true;
+        }
+        if (wire->hello_len) {
+            int result = preamble(wire);
+            if (result) return result;
+        }
         n = SSL_connect(wire->ssl);
         if (n == 1) {
             const unsigned char *selected = NULL;
