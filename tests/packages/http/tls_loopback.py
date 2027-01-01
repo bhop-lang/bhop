@@ -48,11 +48,10 @@ def request(conn, path):
 
 def exercise(client, context, ca, case):
     env = os.environ.copy()
-    env.pop("BHOP_HTTP_TLS_TEST_CA_DER", None)
+    env.pop("BHOP_TEST_CA", None)
     env.pop("SSL_CERT_FILE", None)
     if case in ("success", "wrong-host"):
-        env["BHOP_HTTP_TLS_TEST_CA_DER"] = str(ca)
-        env["SSL_CERT_FILE"] = str(ca.with_suffix(".pem"))
+        env["BHOP_TEST_CA"] = str(ca)
     host = "127.0.0.1" if case == "wrong-host" else "localhost"
     with socket.socket() as listener, ThreadPoolExecutor(1) as worker:
         listener.bind(("127.0.0.1", 0))

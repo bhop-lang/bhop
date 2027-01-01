@@ -50,6 +50,8 @@ def run(names, compiler):
     if set(names) & (DEVICE_PACKAGES | {'compute'}):
         commands.append([sys.executable, 'tests/run.py', '--compiler', compiler,
                          'tests/conformance/12-kernels'])
+    if set(names) & {'tls', 'http'}:
+        commands.append([sys.executable, 'tests/packages/tls/loopback.py', '--compiler', compiler])
     for name in names:
         package_commands = list(suites(name, compiler))
         if not package_commands:
