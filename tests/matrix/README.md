@@ -48,9 +48,8 @@ in a batch can also mean an earlier error prevented further checking.
 Each negative case expects a specific diagnostic on its source line. Cases
 of different polarities are never batched together. `tests/run.py` checks
 missing, extra, duplicate and wrong diagnostics and actual runtime output.
-CI validates full generation and runs the explicit and implicit conversion
-suites against both compilers. The wider compiler matrix is a separate,
-strict command while operator and constant discrepancies remain open.
+CI validates full generation and runs the full matrix against both the
+Stage 3 compiler and the seed on Linux. Either compiler can fail the gate.
 
 ## Editing the tables
 
