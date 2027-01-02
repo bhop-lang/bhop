@@ -791,6 +791,29 @@ struct Step { op: Op; x: i64; }
             assert any(b"\xff\xe0" in code for code in elf64_functions(obj.read_bytes())), "missing jump table (jmp rax)"
 
 
+def test_x64_block_copies(compiler):
+    """Large structs are copied 64 bytes per round, and below two rounds without a loop."""
+    source = (
+        "struct Small { a: [15]i64; }\n"
+        "struct Large { a: [100]i64; }\n"
+        '@export("small") fn small(to: *Small, from: *Small) { unsafe { *to = *from; } }\n'
+        '@export("large") fn large(to: *Large, from: *Large) { unsafe { *to = *from; } }\n'
+    )
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "main.bhop").write_text(source, encoding="utf-8")
+        obj = d / "out.o"
+        r = subprocess.run([
+            str(compiler), "build", "--target=x86_64-none", "--opt=2", "--allow-simd",
+            "--emit-obj", str(obj), str(d / "main.bhop"),
+        ], cwd=str(d), capture_output=True, text=True)
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        code = b"".join(elf64_functions(obj.read_bytes()))
+        # dec rcx ends a round: one loop, which adds 64 to the source (rdx)
+        assert code.count(b"\x48\xff\xc9") == 1, "loops"
+        assert re.search(rb"\x48(\x83\xc2\x40|\x81\xc2\x40\0\0\0)", code), "not 64 bytes per round"
+
+
 def test_parallel_uses_thread_pool(compiler):
     """Spec 11.6: a hosted `parallel` statement runs on the runtime thread pool.
 
@@ -1116,6 +1139,7 @@ def main():
     test_x64_packed_vectors(compiler)
     test_x64_values_stay_in_registers(compiler)
     test_x64_projected_reads(compiler)
+    test_x64_block_copies(compiler)
     test_parallel_uses_thread_pool(compiler)
     test_gles_kernels(compiler)
     test_unevaluated_constant(compiler)
