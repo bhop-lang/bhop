@@ -173,6 +173,29 @@ def run_static_library(compiler, root, host):
         subprocess.run([exe], check=True)
 
 
+def test_x64_block_copies(compiler):
+    """Large structs are copied 64 bytes per round, and below two rounds without a loop."""
+    source = (
+        "struct Small { a: [15]i64; }\n"
+        "struct Large { a: [100]i64; }\n"
+        '@export("small") fn small(to: *Small, from: *Small) { unsafe { *to = *from; } }\n'
+        '@export("large") fn large(to: *Large, from: *Large) { unsafe { *to = *from; } }\n'
+    )
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "main.bhop").write_text(source, encoding="utf-8")
+        obj = d / "out.o"
+        r = subprocess.run([
+            str(compiler), "build", "--target=x86_64-none", "--opt=2", "--allow-simd",
+            "--emit-obj", str(obj), str(d / "main.bhop"),
+        ], cwd=str(d), capture_output=True, text=True)
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        code = b"".join(elf64_functions(obj.read_bytes()))
+        # dec rcx ends a round: one loop, which adds 64 to the source (rdx)
+        assert code.count(b"\x48\xff\xc9") == 1, "loops"
+        assert re.search(rb"\x48(\x83\xc2\x40|\x81\xc2\x40\0\0\0)", code), "not 64 bytes per round"
+
+
 def test_library_private_symbols(compiler):
     if platform.system() not in ('Linux', 'Darwin'):
         return
@@ -1105,6 +1128,7 @@ def main():
     test_issue_67_test_discovery(compiler)
     test_issue_277_test_signatures(compiler)
     test_derive_bare_filename(compiler)
+    test_x64_block_copies(compiler)
     test_library_private_symbols(compiler)
     test_library_linux_environment(compiler)
     test_native_package_root(compiler)
