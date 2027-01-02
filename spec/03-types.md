@@ -850,10 +850,13 @@ block a mutable place. Like a function type's parameter types, they may be
 parameter-only types (3.6): `do([]u8)`. It has no result type: calling a
 block gives a `bool` (5.15).
 
-A named function converts to `fn` and to `shared fn`, and to `extern fn`
-only if it is marked `@export` (see
-[13.5](13-c-interop.md#135-exporting-to-c)), since only those functions use
-the C calling convention. A named function, and a function literal that
+A non-variadic `extern fn` declaration already has the corresponding
+`extern fn` type when named as a value, even without an expected type.
+A variadic C function must be called directly (`type-mismatch`).
+
+A named BunnyHopper function converts to `fn` and to `shared fn`, and to
+`extern fn` only if it is marked `@export` (see
+[13.5](13-c-interop.md#135-exporting-to-c)). A named BunnyHopper function, and a function literal that
 uses nothing of the enclosing function, converts to `shared fn` as a static
 object: nothing is allocated. A named function with no expected type, as
 in `let f = twice;`, is a `shared fn` with the function's parameters,

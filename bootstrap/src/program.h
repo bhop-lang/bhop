@@ -646,6 +646,8 @@ typedef enum Builtin {
                                                    task runtime of milestone 8 part 2
                                                    provides: code generation of it is not
                                                    implemented yet */
+    BI_ATOMIC_LOAD, BI_ATOMIC_STORE, BI_ATOMIC_SWAP, BI_ATOMIC_FETCH_ADD,
+    BI_ATOMIC_CAS, BI_ATOMIC_FENCE,             /* unsafe std/atomic primitives */
     BI_EXPECT_BOOL_RAW,                         /* `builtin.expect_bool_raw(c, exp)` (std/hint) */
     BI_SELECT_UNPREDICTABLE_RAW,                /* `builtin.select_unpredictable_raw(c, t, f)` (std/hint) */
     BI_CLOCK_NS,                                /* `builtin.clock_ns()`: the monotonic clock,

@@ -100,14 +100,14 @@ fn_modifier     = "unsafe" | "kernel" "?"? ;
 function_name   = IDENT generic_params? ( "." IDENT generic_params? )?
                   ( ":" ":" type_args )? ;
 
-params          = param ( "," param )* ;
+params          = param ( "," param )* ","? ;
 param           = ( "mut" | "move" )? "self"
                 | IDENT ":" mode? type
                 | IDENT ":" ".." "dyn" type ;
 mode            = "mut" | "move" | "uninit" ;
 
 extern_function = "extern" "kernel"? "fn" IDENT
-                  "(" ( param ( "," param )* ( "," ".." )? | ".." )? ")"
+                  "(" ( param ( "," param )* ( "," ".."? )? | ".." )? ")"
                   return_type? ";" ;
 
 extern_global   = "extern" ( "var" | "const" ) IDENT ":" type ";" ;

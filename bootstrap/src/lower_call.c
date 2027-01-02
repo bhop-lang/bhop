@@ -1223,6 +1223,26 @@ KirOperand lower_call(Lower *L, NodeId e)
             runtime_call(L, "bhop_set_pinned_limit", &o, 1, e);
             return kir_const(c, L->b, TY_VOID, (ConstValue){ 0 });
         }
+        case BI_ATOMIC_LOAD: case BI_ATOMIC_STORE: case BI_ATOMIC_SWAP:
+        case BI_ATOMIC_FETCH_ADD: case BI_ATOMIC_CAS: case BI_ATOMIC_FENCE: {
+            /* std/atomic dispatches the public Ordering to literal memory orders.
+             * Keep them as immediates: C atomics require compile-time orders. */
+            uint32_t count = na - (r.id == BI_ATOMIC_CAS ? 2 : 1);
+            KirOperand ops[3];
+            for (uint32_t i = 0; i < count; i++)
+                ops[i] = stable(L, value(L, args[i]), args[i]);
+            KirRvalue rv = rv_ops(L, KR_ATOMIC, rt, ops, count);
+            rv.op = r.id;
+            for (uint32_t i = count; i < na; i++) {
+                ConstValue order = L->cb->node_const[args[i]];
+                if (order.kind != CV_INT || order.mag > 4) {
+                    diag_at(c, L->ast, args[i], "type-mismatch", "atomic ordering must be a constant in 0..=4");
+                    break;
+                }
+                rv.aux |= (uint32_t)order.mag << (8 * (i - count));
+            }
+            return to_temp(L, rv, e);
+        }
         case BI_EXPECT_BOOL_RAW: {
             KirOperand cond = lower_expr(L, args[0]);
             (void)lower_expr(L, args[1]);

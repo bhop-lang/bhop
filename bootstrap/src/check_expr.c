@@ -1646,7 +1646,20 @@ static TypeId fn_value_with(Checker *k, NodeId e, DeclId d, TypeId owner, TypeId
         return bad(k, e);
     }
     uint32_t fflags = ast_node(file_ast(c, dp->file), dp->node)->flags;
-    if ((dp->attrs & DA_EXTERN) || (fflags & NF_UNSAFE)) {
+    if (dp->attrs & DA_EXTERN) {
+        if (fflags & NF_VARIADIC) {
+            kerr(k, e, "type-mismatch", "a variadic C function must be called directly");
+            return bad(k, e);
+        }
+        /* An import is a link-time C address, not a BunnyHopper closure. */
+        TypeId *ps = arena_alloc(&c->arena, (dp->count + 1) * sizeof *ps);
+        for (uint32_t i = 0; i < dp->count; i++)
+            ps[i] = type_list(c, dp->type)[1 + 2 * i];
+        TypeId t = type_extfn(c, dp->base, ps, dp->count);
+        const_done(k, e, (ConstValue){ .kind = CV_CFN, .mag = d });
+        return set_type(k, e, t);
+    }
+    if (fflags & NF_UNSAFE) {
         not_implemented(c, k->ast, e, "this function as a value");
         return bad(k, e);
     }
@@ -3276,9 +3289,12 @@ static TypeId check_binary(Checker *k, NodeId e, TypeId expected)
                        && (fn->op == BOP_EQ || fn->op == BOP_NE);
         if (lt == TY_ERROR || rt == TY_ERROR) {
             bad(k, first);
-        } else if (!null_eq && !supports(k, (BinaryOp)fn->op, lt, 0)) {
-            kerr(k, x, "invalid-operand-type", "`%s` is not defined for `%s`",
-                 op_text((BinaryOp)fn->op), tname(k, lt));
+        } else if (!null_eq && !supports(k, op0, lt, 0)) {
+            kerr(k, x, "invalid-operand-type", "`%s` is not defined for `%s`", op_text(op0), tname(k, lt));
+            bad(k, first);
+        } else if (!(null_eq && is_null_lit(k, x)) && type_kind(c, rt) != TY_VAR && !supports(k, op0, rt, 0)) {
+            /* A contextual .Variant does not confer equality on its source type. */
+            kerr(k, fn->b, "invalid-operand-type", "`%s` is not defined for `%s`", op_text(op0), tname(k, rt));
             bad(k, first);
         } else if (!unify(k, lt, rt)
                    && !(null_eq && type_kind(c, rt) == TY_OPTIONAL && coerce_to(k, x, lt, rt))) {
@@ -5987,8 +6003,9 @@ static TypeId check_target_call(Checker *k, NodeId e, DeclId d, TypeId expected)
     ct.targs[1] = xt;
     ct.sig = type_subst(c, decl_get(c, d)->type, d, ct.targs, 2);
     call_effects(k, e, d);
+    /* Only the target was written. generic_finish must still check the
+     * declaration's bounds on the complete pair, including the source. */
     use_generic(k, e, n->a, d, ct.targs);
-    k->uses.items[k->uses.len - 1].written = true;
     TypeId rt = set_type(k, e, type_fn_ret(c, ct.sig));
     if (!strcmp(sym(k, ct.name), "try_as") && rt != TY_ERROR) {
         TypeId from = find_type(k, ct.targs[1]);
