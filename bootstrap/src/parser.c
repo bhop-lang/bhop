@@ -2200,7 +2200,7 @@ name:
     if (!at(P, T_RPAREN)) {
         do {
             push(P, parse_param(P));
-        } while (accept(P, T_COMMA));
+        } while (accept(P, T_COMMA) && !at(P, T_RPAREN));
     }
     ListId params = finish(P, m);
     expect(P, T_RPAREN);
@@ -2233,7 +2233,7 @@ static NodeId parse_extern_function(Parser *P, Span from)
         flags |= NF_VARIADIC;
     } else if (!at(P, T_RPAREN)) {
         push(P, parse_param(P));
-        while (accept(P, T_COMMA)) {
+        while (accept(P, T_COMMA) && !at(P, T_RPAREN)) {
             if (accept(P, T_DOTDOT)) {
                 flags |= NF_VARIADIC;
                 break;
