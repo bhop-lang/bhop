@@ -5990,8 +5990,9 @@ static TypeId check_target_call(Checker *k, NodeId e, DeclId d, TypeId expected)
     ct.targs[1] = xt;
     ct.sig = type_subst(c, decl_get(c, d)->type, d, ct.targs, 2);
     call_effects(k, e, d);
+    /* Only the target was written. generic_finish must still check the
+     * declaration's bounds on the complete pair, including the source. */
     use_generic(k, e, n->a, d, ct.targs);
-    k->uses.items[k->uses.len - 1].written = true;
     TypeId rt = set_type(k, e, type_fn_ret(c, ct.sig));
     if (!strcmp(sym(k, ct.name), "try_as") && rt != TY_ERROR) {
         TypeId from = find_type(k, ct.targs[1]);
