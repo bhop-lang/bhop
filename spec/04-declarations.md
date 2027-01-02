@@ -267,11 +267,13 @@ was given (see [7.6](07-memory.md#76-results)).
 
 Each parameter has a passing mode, written before its type:
 
+<!-- matrix:modes -->
 | Mode | Syntax | Meaning | At the call site |
 |---|---|---|---|
 | read | `x: T` | the callee sees the argument's value as it was at the call | `f(v)` |
 | mut | `x: mut T` | the callee's changes are the argument's new value when the call returns | `f(mut v)` |
-| move | `x: move T` | the callee owns the value | `f(v)`; `v` is moved, or copied if plain |
+| move | `x: move T` | the callee owns the value | `f(move v)` to transfer a place; `f(v)` for a copy or a fresh value (7.2) |
+<!-- /matrix -->
 
 These are meanings. How each argument is passed is fixed by
 [7.3](07-memory.md#73-parameters-and-arguments): a place given to a read or

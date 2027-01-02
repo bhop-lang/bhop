@@ -216,6 +216,7 @@ ABI defines them, not a header. So an
 converts to other integer types like any `i32`. On LP64 targets (Linux and
 macOS on x86-64 and AArch64), they are:
 
+<!-- matrix:c-aliases -->
 | C | BunnyHopper alias | LP64 type |
 |---|---|---|
 | `char` | `c_char` | `i8` or `u8`, with the signedness of the target's `char` |
@@ -226,6 +227,7 @@ macOS on x86-64 and AArch64), they are:
 | `long long`, `unsigned long long` | `c_longlong`, `c_ulonglong` | `i64`, `u64` |
 | `size_t`, `ssize_t` | `c_size_t`, `c_ssize_t` | `usize`, `isize` |
 | `float`, `double` | `c_float`, `c_double` | `f32`, `f64` |
+<!-- /matrix -->
 
 On other data models the sizes differ: on LLP64 (Windows), `c_long` and
 `c_ulong` are `i32` and `u32`.

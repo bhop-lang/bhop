@@ -446,10 +446,13 @@ A numeric literal that takes type `T` in a generic body must fit every type
 that `T`'s constraints admit, which is checked at the declaration
 (`constant-does-not-fit`, reported at the literal):
 
-- under `Integer`, an integer literal from 0 to 127;
-- under `Float`, a literal that fits both `f16` and `bf16` (2.7);
-- under `Number`, an integer literal from 0 to 127. For a complex type it is
-  the real part.
+<!-- matrix:bounds -->
+| Bound | Admitted families | Fit rule |
+|---|---|---|
+| `Integer` | signed unsigned | integer from 0 to 127 |
+| `Float` | float | fits both `f16` and `bf16` (2.7) |
+| `Number` | signed unsigned float complex | integer from 0 to 127; the real part for a complex type |
+<!-- /matrix -->
 
 So `let x: T = 1;` is valid under each of them, and `let x: T = 300;` under
 `Integer`, `-1` under `Integer` or `Number` and `0.5` under `Number` are not.

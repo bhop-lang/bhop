@@ -219,6 +219,23 @@ an `f64`, and so is `let x = 1 + 0.5;`. A constant beside a typed value, as
 an operand or as a `match` pattern, takes that value's type: after
 `let k = 3;`, `k + 1.5` is `float-constant-to-integer`.
 
+For example, the following rules apply to the numeric comparisons of
+5.4 in either operand order. A *typed* operand includes a typed `const`
+or a `let` whose type was inferred. The integer constant in the third
+row must fit the float type exactly (otherwise `constant-does-not-fit`).
+
+<!-- matrix:numeric-comparisons -->
+| Floating-point operand | Integer operand | Outcome | Example |
+|---|---|---|---|
+| untyped | untyped | valid | `1.0 > 2` is `false` |
+| untyped | typed | `float-constant-to-integer` | `1.0 > (2 as i64)` |
+| typed | untyped | valid | `(1.0 as f64) > 2` is `false` |
+| typed | typed | `operand-type-mismatch` | `(1.0 as f64) > (2 as i64)` |
+<!-- /matrix -->
+
+In the first row neither operand converts from one type to another.
+In the last row a conversion must be written explicitly (5.6).
+
 ```c
 let a: u8 = 255;     // ok
 let b: u8 = 256;     // error: 256 does not fit in u8
