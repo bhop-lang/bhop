@@ -3706,6 +3706,50 @@ def case_project_manifest(compiler, tmp):
         raise Failure(f"expected dependency cycle error, got rc={r.returncode} stderr={r.stderr!r}")
 
 
+def case_project_module_identity(compiler, tmp):
+    """The two spellings of a library directory share globals and nominal types."""
+    from pathlib import Path
+
+    root = Path(tmp)
+    (root / "bhop.manifest").write_text(
+        "package demo 0.1.0\ntarget lib src\ntarget bin d shell\n"
+    )
+    for subdir in ("src/count", "src/api", "shell/other", "src/other"):
+        (root / subdir).mkdir(parents=True)
+    (root / "src/count/count.bhop").write_text(
+        'pub struct V { pub n: i64; }\n'
+        'var n: i64 = 0;\n'
+        'pub fn bump() { unsafe { n += 1; } }\n'
+        'pub fn get() V { return V{ n = unsafe { n } }; }\n'
+    )
+    # The short name can also resolve to a different directory under the bin root.
+    (root / "shell/other/main.bhop").write_text('pub fn number() i64 { return 7; }\n')
+    (root / "src/other/main.bhop").write_text('pub fn number() i64 { return 8; }\n')
+    for inner, outer in (("count", "demo/count"), ("demo/count", "count")):
+        (root / "src/api/api.bhop").write_text(
+            f'import "{inner}";\n'
+            'pub fn bump() { count.bump(); }\n'
+            'pub fn get() count.V { return count.get(); }\n'
+        )
+        (root / "shell/main.bhop").write_text(
+            'import "std/io";\nimport "demo/api";\n'
+            f'import "{outer}";\n'
+            'import "other";\nimport "demo/other" as lib;\n'
+            'fn number(v: count.V) i64 { return v.n; }\n'
+            'pub fn main() {\n'
+            '    api.bump();\n    api.bump();\n'
+            '    io.print("{} {} {} {}\\n", number(api.get()), count.get().n, other.number(), lib.number());\n'
+            '}\n'
+        )
+        for name, driver in (("native", compiler), ("seed", C_COMPILER)):
+            if not driver or (name == "seed" and driver == compiler):
+                continue
+            exe = build(driver, tmp, ".", name + ".exe", ["--bin", "d"])
+            status, out, err = run_exe(exe, tmp)
+            if status or out.strip() != b"2 2 7 8":
+                raise Failure(f"{name} {inner}/{outer}: status={status} out={out!r} err={err!r}")
+
+
 def case_project_run_test_git(compiler, tmp):
     import os
     import shutil
@@ -5012,6 +5056,7 @@ CASES = [
     ("reachable-code", case_reachable_code),
     ("lexical-forward", case_lexical_forward),
     ("project-manifest", case_project_manifest),
+    ("project-module-identity", case_project_module_identity),
     ("project-run-test-git", case_project_run_test_git),
     ("fetch-cache-paths", case_fetch_cache_paths),
     ("check-unicode-path", case_check_unicode_path),

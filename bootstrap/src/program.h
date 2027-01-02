@@ -369,6 +369,7 @@ typedef struct Program {
     uint32_t root_main_file;        /* main.bhop, or the single file */
     Vec(Module *) modules;          /* [0] is the root module */
     U32Map module_by_path;          /* Sym (import path) -> ModuleId + 1 */
+    U32Map module_by_dir;           /* Sym (selected package directory) -> ModuleId + 1 */
     Vec(FileInfo) files;            /* indexed by SourceFile id */
     Vec(Decl) decls;                /* [0] is a placeholder */
     Vec(Field) fields;
