@@ -877,17 +877,20 @@ const char *deref_hint(Checker *k, TypeId t)
     return tk == TY_BORROW || tk == TY_SHARED ? "; `*` reaches the target of a reference (7.3)" : "";
 }
 
+static TypeId literal_hint(Checker *k, TypeId expected);
+
 void report_mismatch(Checker *k, NodeId e, TypeId got, TypeId want, const char *slug)
 {
     Compiler *c = k->c;
     TypeId fw = find_type(k, want);
     /* 8.4: under Integer without Float, every admitted type is an
      * integer type. */
-    bool int_param = type_kind(c, fw) == TY_PARAM && param_provides_pred(k, fw, PI_INTEGER)
-                     && !param_provides_pred(k, fw, PI_FLOAT);
-    if (var_class(k, got) == VC_FLOAT && (int_param || type_is_integer(type_underlying(c, fw))))
+    TypeId numeric = literal_hint(k, fw);
+    bool int_param = numeric && type_kind(c, numeric) == TY_PARAM && param_provides_pred(k, numeric, PI_INTEGER)
+                     && !param_provides_pred(k, numeric, PI_FLOAT);
+    if (var_class(k, got) == VC_FLOAT && numeric && (int_param || type_is_integer(type_underlying(c, numeric))))
         kerr(k, e, "float-constant-to-integer", "a floating-point value cannot have type `%s`",
-             tname(k, want));
+             tname(k, numeric));
     else if (type_is_block(c, find_type(k, got)) && !type_is_block(c, fw))
         kerr(k, e, "parameter-only-type",
              "a block is the type of a parameter only: it is called or passed on as a block, and cannot become "
@@ -4459,7 +4462,7 @@ static void check_arg0(Checker *k, NodeId a, TypeId pt, ParamMode mode, bool str
              * mutable place (docs/diagnostics.md, Compile-time errors). */
             if (g == TY_ERROR)
                 ;
-            else if (g == TY_NEVER || (!mutref && unify(k, g, pk)))
+            else if ((!mutref && unify(k, g, pk)) || g == TY_NEVER)
                 t = pt;
             /* A `&mut T` converts to `dyn mut I` as its target does
              * (3.10 rule 4, 8.6); coerce_to refuses a `&T` and a
@@ -4905,6 +4908,18 @@ static uint8_t untyped_const_arg(Checker *k, NodeId a, int depth)
         uint8_t l = untyped_const_arg(k, n->a, depth + 1), r = l ? untyped_const_arg(k, n->b, depth + 1) : 0;
         return !r ? 0 : l == VC_FLOAT || r == VC_FLOAT ? VC_FLOAT : VC_INT;
     }
+    case N_MEMBER: {
+        const Node *base = ast_node(k->ast, n->a);
+        uint32_t local, d;
+        if (base->kind != N_NAME || lookup_local(k, base->a, &local))
+            return 0;
+        NameRef r = lookup_file_name(c, k->file, base->a);
+        if (r.kind != NK_MODULE || !u32map_get(&c->prog->modules.items[r.id]->names, n->b, &d)
+            || decl_get(c, d)->kind != DK_CONST)
+            return 0;
+        TypeId t = decl_get(c, d)->type;
+        return !type_is_untyped(t) ? 0 : t == TY_UNTYPED_FLOAT ? VC_FLOAT : VC_INT;
+    }
     case N_NAME: {
         uint32_t l;
         if (n->flags & NF_OUTER)
@@ -5161,17 +5176,19 @@ TypeId check_call_to(Checker *k, NodeId e, const CallTo *ct)
     }
     /* Give arguments their parameter context and bind unresolved
      * variables before the caller can supply any result context.
-     * Defer bare integer literals whose parameter is an unconstrained type
+     * Defer untyped numeric constants whose parameter is an unconstrained type
      * variable until concrete arguments have constrained it. */
-    uint32_t deferred_ints[32];
-    uint32_t n_deferred_ints = 0;
+    uint32_t *deferred_numbers = NULL;
+    uint32_t n_deferred_numbers = 0;
     for (uint32_t i = 0; i < na; i++) {
         NodeId a = ast_list(k->ast, n->b)[i];
         ParamMode mode = type_fn_param_mode(c, sig, i + off);
         TypeId pt = type_fn_param(c, sig, i + off);
         if (ct->infer && mode == PM_BORROW && type_kind(c, find_type(k, pt)) == TY_VAR
-            && ast_node(k->ast, ast_unparen(k->ast, a))->kind == N_INT_LIT && n_deferred_ints < 32) {
-            deferred_ints[n_deferred_ints++] = i;
+            && untyped_const_arg(k, a, 0)) {
+            if (!deferred_numbers)
+                deferred_numbers = arena_alloc(&c->arena, na * sizeof *deferred_numbers);
+            deferred_numbers[n_deferred_numbers++] = i;
             continue;
         }
         if (type_kind(c, pt) == TY_BORROW) {
@@ -5215,8 +5232,8 @@ TypeId check_call_to(Checker *k, NodeId e, const CallTo *ct)
         if (mode == PM_MOVE)
             note_move(k, a, false);
     }
-    for (uint32_t di = 0; di < n_deferred_ints; di++) {
-        uint32_t i = deferred_ints[di];
+    for (uint32_t di = 0; di < n_deferred_numbers; di++) {
+        uint32_t i = deferred_numbers[di];
         NodeId a = ast_list(k->ast, n->b)[i];
         ParamMode mode = type_fn_param_mode(c, sig, i + off);
         TypeId pt = type_fn_param(c, sig, i + off);
