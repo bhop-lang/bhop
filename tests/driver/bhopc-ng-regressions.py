@@ -1075,6 +1075,33 @@ def test_gles_kernels(compiler):
         assert proc.returncode == 0 and proc.stdout == "GLES kernels agree with the CPU\n", (proc.stdout, proc.stderr)
 
 
+def test_x64_inlined_read_operands(compiler):
+    """Inlining a function that reads a large struct does not copy it, whatever else it writes or calls."""
+    source = """
+struct Big { k: i64; a: [512]i64; }
+@noinline fn note(n: mut i64) { n +%= 1; }
+fn Big.add(self, n: mut i64) i64 { n +%= self.a[3]; return n +% self.k; }
+fn Big.count(self, n: mut i64) i64 { note(mut n); return self.k; }
+@noinline fn adds(b: mut Big, n: mut i64) i64 { b.k +%= 1; let r = b.add(mut n); b.a[3] = r; return r; }
+@noinline fn counts(b: mut Big, n: mut i64) i64 { b.k +%= 1; let r = b.count(mut n); b.a[3] = r; return r; }
+@export("entry") fn entry(p: *Big, n: *i64) i64 {
+    unsafe { return adds(mut *p, mut *n) +% counts(mut *p, mut *n); }
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "main.bhop").write_text(source, encoding="utf-8")
+        for opt in (1, 2, 3):
+            r = subprocess.run([
+                str(compiler), "build", "--target=x86_64-none", f"--opt={opt}", "--stats=json",
+                "--emit-obj", str(d / "out.o"), str(d / "main.bhop"),
+            ], cwd=str(d), capture_output=True, text=True)
+            assert r.returncode == 0, (r.stdout, r.stderr)
+            frames = {fn["name"]: fn["stack_bytes"] for fn in json.loads(r.stderr)["functions"]}
+            large = {name: size for name, size in frames.items() if size >= 4096}
+            assert not large, ("Big copied onto the stack", opt, large)
+
+
 def test_unevaluated_constant(compiler):
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -1142,6 +1169,7 @@ def main():
     test_x64_projected_reads(compiler)
     test_parallel_uses_thread_pool(compiler)
     test_gles_kernels(compiler)
+    test_x64_inlined_read_operands(compiler)
     test_unevaluated_constant(compiler)
     print("bhopc-ng-regressions: all passed")
 
