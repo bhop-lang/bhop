@@ -469,6 +469,31 @@ def test_issue_77_backend_selection(compiler):
             assert "unsupported backend" in r.stderr, (cmd, r.stderr)
 
 
+def test_x64_return_try_in_place(compiler):
+    """`return try f();` lets `f` write the caller's result: no copy of it in the frame (#314)."""
+    source = """
+struct Big { a: [64]i64; }
+enum Failure { Bad(i64); }
+@noinline fn make(n: i64) Big ! Failure { if (n < 0) { fail .Bad(n); } var b = Big{ a = [64]i64{} }; b.a[n & 63] = n; return b; }
+@noinline fn pass(n: i64) Big ! Failure { return try make(n); }
+pub fn main() {
+    for (n in 0..3) { let b = pass(n) catch return; if (b.a[1] == 7) { return; } }
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "main.bhop").write_text(source, encoding="utf-8")
+        for opt in (1, 2, 3):
+            r = subprocess.run([
+                str(compiler), "build", "--target=x86_64-linux", f"--opt={opt}", "--stats=json",
+                "--emit-obj", str(d / "out.o"), str(d / "main.bhop"),
+            ], cwd=str(d), capture_output=True, text=True)
+            assert r.returncode == 0, (r.stdout, r.stderr)
+            frames = {fn["name"]: fn["stack_bytes"] for fn in json.loads(r.stderr)["functions"]}
+            frame = next(size for name, size in frames.items() if name.endswith("pass"))
+            assert frame < 512, ("result copied through the frame", opt, frame)
+
+
 def test_native_package_root(compiler):
     # The C shim and the package intentionally define the same local API.
     with tempfile.TemporaryDirectory() as tmp:
@@ -1158,6 +1183,7 @@ def main():
     test_x64_block_copies(compiler)
     test_library_private_symbols(compiler)
     test_library_linux_environment(compiler)
+    test_x64_return_try_in_place(compiler)
     test_native_package_root(compiler)
     test_issue_69_lsp_module_context(compiler)
     test_issue_70_lsp_positions(compiler)
