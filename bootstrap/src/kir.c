@@ -1284,7 +1284,7 @@ static void dump_rvalue(Compiler *c, const KirBody *b, const KirRvalue *rv, FILE
         [KR_DISCRIMINANT] = "Discriminant", [KR_CALL] = "Call", [KR_RANGE] = "Range",
         [KR_FN_VALUE] = "FnValue", [KR_DYN] = "Dyn", [KR_DYN_UPCAST] = "Upcast",
         [KR_DYN_CALL] = "DynCall", [KR_DYN_SLICE] = "UpcastSlice", [KR_BUF] = "",
-        [KR_GPU_OP] = "GpuOp",
+        [KR_ATOMIC] = "Atomic", [KR_GPU_OP] = "GpuOp",
         [KR_VIEW] = "", [KR_LANES] = "", [KR_MANAGED] = "",
     };
     static const char *const lane_names[] = {

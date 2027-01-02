@@ -217,6 +217,7 @@ typedef enum KirRvalueKind {
      * a pointer (or null for a named function). A copy of a handle
      * retains it (KRF_RETAIN). */
     KR_MANAGED,                 /* op: KirManagedOp */
+    KR_ATOMIC,                  /* op: BI_ATOMIC_*, aux: success and failure orders (one byte each) */
     KR_GPU_OP,                  /* op: KirGpuOp, kernel subgroup/workgroup collective (12.5) */
 } KirRvalueKind;
 

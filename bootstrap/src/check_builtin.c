@@ -508,6 +508,38 @@ TypeId check_builtin_call(Checker *k, NodeId e, Builtin b, TypeId expected)
         purity_call(k, e, 0);
         return set_type(k, e, TY_VOID);
     }
+    case BI_ATOMIC_LOAD: case BI_ATOMIC_STORE: case BI_ATOMIC_SWAP:
+    case BI_ATOMIC_FETCH_ADD: case BI_ATOMIC_CAS: case BI_ATOMIC_FENCE: {
+        uint32_t want = b == BI_ATOMIC_CAS ? 5 : b == BI_ATOMIC_LOAD || b == BI_ATOMIC_FENCE ? 2 : 3;
+        if (na != want) {
+            for (uint32_t i = 0; i < na; i++)
+                check_expr(k, args[i], TY_NONE);
+            kerr(k, e, "argument-count", "wrong argument count for atomic intrinsic");
+            return bad(k, e);
+        }
+        if (!k->unsafe_depth)
+            kerr(k, e, "unsafe-required", "raw atomic access requires `unsafe`");
+        purity_call(k, e, 0);
+        TypeId elem = TY_VOID;
+        if (b == BI_ATOMIC_FENCE) {
+            check_expect(k, args[0], TY_BOOL);
+        } else {
+            TypeId pt = find_type(k, check_expr(k, args[0], TY_NONE));
+            if (type_kind(c, pt) != TY_PTR || (type_get(c, pt)->flags & TYF_CONST)) {
+                kerr(k, args[0], "type-mismatch", "expected a writable raw pointer");
+                return bad(k, e);
+            }
+            elem = type_elem(c, pt);
+            if (type_kind(c, elem) != TY_PARAM && (!type_is_integer(elem) || elem == TY_I128 || elem == TY_U128)) {
+                kerr(k, args[0], "type-mismatch", "expected an integer of at most 64 bits");
+                return bad(k, e);
+            }
+        }
+        uint32_t orders = b == BI_ATOMIC_CAS ? 2 : 1;
+        for (uint32_t i = 1; i < na; i++)
+            check_expect(k, args[i], i < na - orders ? elem : TY_U8);
+        return set_type(k, e, b == BI_ATOMIC_STORE ? TY_VOID : elem);
+    }
     case BI_EXPECT_BOOL_RAW: {
         if (na != 2) {
             for (uint32_t i = 0; i < na; i++)

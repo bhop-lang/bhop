@@ -2550,6 +2550,45 @@ static void emit_assign(Cgen *g, const KirStmt *st)
     case KR_MANAGED:
         emit_managed(g, st);
         return;
+    case KR_ATOMIC: {
+        static const char *const orders[] = { "__ATOMIC_RELAXED", "__ATOMIC_ACQUIRE", "__ATOMIC_RELEASE",
+                                              "__ATOMIC_ACQ_REL", "__ATOMIC_SEQ_CST" };
+        const char *order = orders[rv->aux & 255];
+        const KirOperand *ops = op_at(g, rv->first_op, 0);
+        if (rv->op == BI_ATOMIC_FENCE) {
+            emit(g, "    if (");
+            emit_operand(g, ops);
+            emit(g, ") __atomic_thread_fence(%s); else __atomic_signal_fence(%s);\n", order, order);
+            return;
+        }
+        emit(g, "    ");
+        if (!void_dest) {
+            emit_place(g, &st->place);
+            emit(g, " = ");
+        }
+        if (rv->op == BI_ATOMIC_CAS) {
+            /* C writes back the observed value on failure and leaves the
+             * expected value alone on success. Both are the required result. */
+            emit_operand(g, ops + 1);
+            emit(g, ";\n    (void)__atomic_compare_exchange_n(");
+            emit_operand(g, ops);
+            emit(g, ", &");
+            emit_place(g, &st->place);
+            emit(g, ", ");
+            emit_operand(g, ops + 2);
+            emit(g, ", 0, %s, %s);\n", order, orders[rv->aux >> 8]);
+            return;
+        }
+        const char *op = rv->op == BI_ATOMIC_LOAD ? "load_n" : rv->op == BI_ATOMIC_STORE ? "store_n"
+                       : rv->op == BI_ATOMIC_SWAP ? "exchange_n" : "fetch_add";
+        emit(g, "__atomic_%s(", op);
+        for (uint32_t i = 0; i < rv->nops; i++) {
+            emit_operand(g, ops + i);
+            emit(g, ", ");
+        }
+        emit(g, "%s);\n", order);
+        return;
+    }
     case KR_GPU_OP: {
         const KirOperand *ops = &g->b->operands.items[rv->first_op];
         if (rv->op >= KG_TILE_ZERO && rv->op <= KG_TILE_CAST_F16) {
