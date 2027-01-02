@@ -791,6 +791,27 @@ struct Step { op: Op; x: i64; }
             assert any(b"\xff\xe0" in code for code in elf64_functions(obj.read_bytes())), "missing jump table (jmp rax)"
 
 
+def test_constants_across_files(compiler):
+    """Another file's scalar constants are immediates: no code refers to their storage."""
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        (d / "k.bhop").write_text("const MASK: i64 = 0x1234567;\nconst STEP: u8 = 3;\nconst ON: bool = MASK > 5;\n", encoding="utf-8")
+        (d / "main.bhop").write_text("""
+@export("entry") fn entry(x: i64) i64 {
+    if (ON) { return (x & MASK) +% STEP as i64; }
+    return x;
+}
+""", encoding="utf-8")
+        obj = d / "out.o"
+        for opt in (1, 2):
+            r = subprocess.run([
+                str(compiler), "build", "--target=x86_64-none", f"--opt={opt}", "--emit-obj", str(obj), str(d),
+            ], cwd=str(d), capture_output=True, text=True)
+            assert r.returncode == 0, (r.stdout, r.stderr)
+            code = list(elf64_functions(obj.read_bytes()))
+            assert any(bytes.fromhex("67452301") in c for c in code), ("MASK is loaded", opt)
+
+
 def test_parallel_uses_thread_pool(compiler):
     """Spec 11.6: a hosted `parallel` statement runs on the runtime thread pool.
 
@@ -1116,6 +1137,7 @@ def main():
     test_x64_packed_vectors(compiler)
     test_x64_values_stay_in_registers(compiler)
     test_x64_projected_reads(compiler)
+    test_constants_across_files(compiler)
     test_parallel_uses_thread_pool(compiler)
     test_gles_kernels(compiler)
     test_unevaluated_constant(compiler)
