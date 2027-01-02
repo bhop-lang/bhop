@@ -839,6 +839,56 @@ struct Step { op: Op; x: i64; }
             assert any(b"\xff\xe0" in code for code in elf64_functions(obj.read_bytes())), "missing jump table (jmp rax)"
 
 
+def test_aligned_locals_in_debugger(compiler):
+    """A debugger finds the variables of a frame that holds one aligned to more than the stack."""
+    if platform.system() != "Linux" or platform.machine() != "x86_64" or not shutil.which("gdb"):
+        return
+    from run import build, gdb, section
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "wide.bhop").write_text(
+            "@align(256) struct Wide { a: i64; b: i64; }\n"
+            "@noinline fn total(w: Wide, k: i64) i64 { return w.a + w.b + k; }\n"
+            "@noinline fn work(first: i64, second: i64) i64 {\n"
+            "    var near: i64 = first * 2;\n"
+            "    var wide = Wide{ a = first, b = second };\n"
+            "    near += 1;\n"
+            "    return total(wide, near);\n"
+            "}\n"
+            "pub fn main() { if (work(20, 30) != 91) { panic(\"wrong\"); } }\n", encoding="utf-8")
+        exe = build([str(compiler)], tmp, "wide.bhop", "wide", ["--opt=debug"])
+        out = gdb(exe, ["tbreak wide.bhop:7", "run", "echo @@in\\n", "info args", "info locals",
+                        "echo @@up\\n", "tbreak wide.bhop:2", "continue", "up", "info locals", "print wide.b", "echo @@end\\n"], tmp)
+        for at in (section(out, "@@in\n", "@@up\n"), section(out, "@@up\n", "@@end\n")):
+            assert re.search(r"near = 41\b", at) and re.search(r"wide = \{a = 20, b = 30\}", at), out
+        assert re.search(r"first = 20\b", out) and re.search(r"second = 30\b", out) and "= 30\n" in out, out
+
+
+def test_aarch64_realigns_only_wide_frames(compiler):
+    """A frame with a slot that needs more alignment than SP has rounds SP down, and gives it back
+    from X29. Other frames do neither."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "main.bhop").write_text(
+            "@align(64) struct Wide { v: [8]i64; }\n"
+            "struct Plain { v: [8]i64; }\n"
+            "extern fn seen(p: *i64);\n"
+            '@export("wide") fn wide(n: i64) i64 { unsafe { var w = Wide{ v = [8]i64{} }; w.v[1] = n; seen(ptr_of(mut w.v[0])); return w.v[1] + n; } }\n'
+            '@export("plain") fn plain(n: i64) i64 { unsafe { var w = Plain{ v = [8]i64{} }; w.v[1] = n; seen(ptr_of(mut w.v[0])); return w.v[1] + n; } }\n',
+            encoding="utf-8")
+        for opt in ("debug", 1, 2, 3):
+            r = subprocess.run([
+                str(compiler), "build", "--target=aarch64-none", f"--opt={opt}", "--emit-obj", str(d / "out.o"), str(d / "main.bhop"),
+            ], cwd=tmp, capture_output=True, text=True)
+            assert r.returncode == 0, (r.stdout, r.stderr)
+            codes = [[w for w, in struct.iter_unpack("<I", code)] for code in elf64_functions((d / "out.o").read_bytes()) if code]
+            codes = [words for words in codes if len(words) > 4]
+            # and sp, xn, #-64  and  mov sp, x29
+            rounds = [sum(w & 0xfffffc1f == 0x927ae41f for w in words) for words in codes]
+            returns = [words.count(0x910003bf) for words in codes]
+            assert sorted(rounds) == [0, 1], ("SP rounded", opt, rounds)
+            assert all((a > 0) == (b > 0) for a, b in zip(rounds, returns)), ("SP given back", opt, rounds, returns)
+
+
 def test_parallel_uses_thread_pool(compiler):
     """Spec 11.6: a hosted `parallel` statement runs on the runtime thread pool.
 
@@ -1193,6 +1243,8 @@ def main():
     test_x64_packed_vectors(compiler)
     test_x64_values_stay_in_registers(compiler)
     test_x64_projected_reads(compiler)
+    test_aligned_locals_in_debugger(compiler)
+    test_aarch64_realigns_only_wide_frames(compiler)
     test_parallel_uses_thread_pool(compiler)
     test_gles_kernels(compiler)
     test_x64_inlined_read_operands(compiler)
