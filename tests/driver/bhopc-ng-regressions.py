@@ -196,6 +196,21 @@ def test_x64_block_copies(compiler):
         assert re.search(rb"\x48(\x83\xc2\x40|\x81\xc2\x40\0\0\0)", code), "not 64 bytes per round"
 
 
+def test_projected_export_is_not_c_entry(compiler):
+    """Only a direct reference can select the C entry, not a projected closure (#329)."""
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "main.bhop"
+        src.write_text("""
+type Entry = extern fn(c_int) c_int;
+@export("entry") pub fn entry(x: c_int) c_int { return x; }
+fn call(f: Entry) c_int { return unsafe { f(7) }; }
+pub fn main() { _ = call((entry, 0).0); }
+""", encoding="utf-8")
+        r = subprocess.run([str(compiler), "check", str(src)], cwd=td, capture_output=True, text=True)
+        # The seed rejects the tuple element; the self-hosted checker rejects the argument.
+        assert r.returncode == 1 and re.search(r"error\[(type-mismatch|parameter-only-type)\]", r.stderr), r.stderr
+
+
 def test_library_private_symbols(compiler):
     if platform.system() not in ('Linux', 'Darwin'):
         return
@@ -1181,6 +1196,7 @@ def main():
     test_issue_277_test_signatures(compiler)
     test_derive_bare_filename(compiler)
     test_x64_block_copies(compiler)
+    test_projected_export_is_not_c_entry(compiler)
     test_library_private_symbols(compiler)
     test_library_linux_environment(compiler)
     test_x64_return_try_in_place(compiler)
