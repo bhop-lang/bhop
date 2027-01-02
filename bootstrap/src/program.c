@@ -565,17 +565,28 @@ static uint32_t import_module(Compiler *c, const char *path, size_t len, bool du
     const char *dir = program_import_dir(c, p->root_dir, p->std_dir, text, &files, &nfiles);
     if (!dir || !nfiles)
         return 0;
+    /* A short and a package-qualified import can select the same library
+     * directory. Bind the second spelling before loading any files or stubs. */
+    Sym dir_key = 0;
+    if (c->lib_root && strncmp(text, "std/", 4)) {
+        dir_key = intern(&c->names, dir, strlen(dir));
+        if (u32map_get(&p->module_by_dir, dir_key, &id)) {
+            u32map_put(&c->arena, &p->module_by_path, key, id);
+            return id;
+        }
+    }
+    Module *m = new_module(c, key, dir);
+    if (dir_key)
+        u32map_put(&c->arena, &p->module_by_dir, dir_key, m->id + 1);
     /* The build cache may load a module from its stubs (incr.h). */
     if (c->incr && incr_load_mode(c, text) == INCR_LOAD_STUB) {
         Stubs st;
         if (read_stubs(c, text, &st)) {
-            Module *m = new_module(c, key, dir);
             add_stubs(c, m, &st, dump_ast);
             return m->id + 1;
         }
         incr_load_failed(c, text);
     }
-    Module *m = new_module(c, key, dir);
     for (uint32_t i = 0; i < nfiles; i++)
         if (!add_file(c, m, files[i], dump_ast))
             *io_error = true;
