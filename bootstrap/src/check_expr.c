@@ -1646,7 +1646,20 @@ static TypeId fn_value_with(Checker *k, NodeId e, DeclId d, TypeId owner, TypeId
         return bad(k, e);
     }
     uint32_t fflags = ast_node(file_ast(c, dp->file), dp->node)->flags;
-    if ((dp->attrs & DA_EXTERN) || (fflags & NF_UNSAFE)) {
+    if (dp->attrs & DA_EXTERN) {
+        if (fflags & NF_VARIADIC) {
+            kerr(k, e, "type-mismatch", "a variadic C function must be called directly");
+            return bad(k, e);
+        }
+        /* An import is a link-time C address, not a BunnyHopper closure. */
+        TypeId *ps = arena_alloc(&c->arena, (dp->count + 1) * sizeof *ps);
+        for (uint32_t i = 0; i < dp->count; i++)
+            ps[i] = type_list(c, dp->type)[1 + 2 * i];
+        TypeId t = type_extfn(c, dp->base, ps, dp->count);
+        const_done(k, e, (ConstValue){ .kind = CV_CFN, .mag = d });
+        return set_type(k, e, t);
+    }
+    if (fflags & NF_UNSAFE) {
         not_implemented(c, k->ast, e, "this function as a value");
         return bad(k, e);
     }

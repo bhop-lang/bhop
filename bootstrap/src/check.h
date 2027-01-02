@@ -111,13 +111,13 @@ enum { SEL_OP, SEL_DEFAULT, SEL_CANCELLED };
  * intermediates beyond them are the checker's business (it uses exact
  * arithmetic for them and stores only final, typed values here). */
 typedef enum ConstKind { CV_NONE, CV_INT, CV_FLOAT, CV_BOOL, CV_CHAR, CV_STR,
-                         CV_AGGREGATE } ConstKind;
+                         CV_AGGREGATE, CV_CFN } ConstKind;
 
 typedef struct ConstValue {
     uint8_t kind;           /* ConstKind */
     bool neg;               /* CV_INT: the value is -mag */
     unsigned __int128 mag;  /* CV_INT magnitude; CV_BOOL, CV_CHAR: the value;
-                               CV_AGGREGATE of an enum: the variant index */
+                               CV_CFN: the imported DeclId; CV_AGGREGATE of an enum: the variant index */
     double f;               /* CV_FLOAT, already rounded to its type (f32 values
                                are exactly representable as double) */
     Sym str;                /* CV_STR: the decoded bytes, interned */

@@ -883,6 +883,7 @@ static void emit_const(Cgen *g, TypeId t, const ConstValue *v)
             emit_int(g, t, v->neg, v->mag);
         }
         break;
+    case CV_CFN: emit(g, "(void *)&%s", cfn_ref(g, (DeclId)v->mag)); break;
     case CV_FLOAT: emit_float(g, t, v->f); break;
     case CV_BOOL: emit(g, v->mag ? "true" : "false"); break;
     case CV_CHAR: emit(g, "UINT32_C(%u)", (unsigned)v->mag); break;
