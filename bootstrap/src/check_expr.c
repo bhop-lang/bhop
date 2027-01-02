@@ -3276,9 +3276,12 @@ static TypeId check_binary(Checker *k, NodeId e, TypeId expected)
                        && (fn->op == BOP_EQ || fn->op == BOP_NE);
         if (lt == TY_ERROR || rt == TY_ERROR) {
             bad(k, first);
-        } else if (!null_eq && !supports(k, (BinaryOp)fn->op, lt, 0)) {
-            kerr(k, x, "invalid-operand-type", "`%s` is not defined for `%s`",
-                 op_text((BinaryOp)fn->op), tname(k, lt));
+        } else if (!null_eq && !supports(k, op0, lt, 0)) {
+            kerr(k, x, "invalid-operand-type", "`%s` is not defined for `%s`", op_text(op0), tname(k, lt));
+            bad(k, first);
+        } else if (!(null_eq && is_null_lit(k, x)) && type_kind(c, rt) != TY_VAR && !supports(k, op0, rt, 0)) {
+            /* A contextual .Variant does not confer equality on its source type. */
+            kerr(k, fn->b, "invalid-operand-type", "`%s` is not defined for `%s`", op_text(op0), tname(k, rt));
             bad(k, first);
         } else if (!unify(k, lt, rt)
                    && !(null_eq && type_kind(c, rt) == TY_OPTIONAL && coerce_to(k, x, lt, rt))) {
