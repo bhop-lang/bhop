@@ -74,16 +74,26 @@ importers can already see.
 
 ## 3.2 Primitive types
 
-| Type | Description |
-|---|---|
-| `bool` | `true` or `false`, one byte |
-| `i8 i16 i32 i64 i128` | signed two's-complement integers |
-| `u8 u16 u32 u64 u128` | unsigned integers |
-| `isize usize` | pointer-sized integers |
-| `f16 bf16 f32 f64` | IEEE 754 binary16, bfloat16, binary32, binary64 |
-| `char` | a Unicode scalar value, 4 bytes |
-| `void` | the type with one value; the return type of functions that return nothing |
-| `never` | the type with no values; the result type of `panic`, `return`, `break` |
+<!-- matrix:primitives -->
+| Family | Types | Description |
+|---|---|---|
+| bool | `bool` | `true` or `false`, one byte |
+| signed | `i8 i16 i32 i64 i128 isize` | signed two's-complement integers; `isize` is pointer-sized |
+| unsigned | `u8 u16 u32 u64 u128 usize` | unsigned integers; `usize` is pointer-sized |
+| float | `f16 bf16 f32 f64` | IEEE 754 binary16, bfloat16, binary32, binary64 |
+| char | `char` | a Unicode scalar value, 4 bytes |
+| void | `void` | the type with one value; the return type of functions that return nothing |
+| never | `never` | the type with no values; the result type of `panic`, `return`, `break` |
+<!-- /matrix -->
+
+Two further built-in names denote strings, not primitive types:
+
+<!-- matrix:strings -->
+| Family | Types | Description |
+|---|---|---|
+| str | `str` | counted UTF-8 string (3.5) |
+| cstr | `cstr` | C string (13.1) |
+<!-- /matrix -->
 
 `void` is a type like the others, and its one value can be used as any
 plain value can. A call of a function that returns nothing has that
@@ -150,6 +160,7 @@ Each integer type `T` of `B` bits has these methods, which work on the
 bits of a value's two's complement form. None traps, and none is a
 constant expression.
 
+<!-- matrix:integer-methods -->
 | Method | Result |
 |---|---|
 | `x.count_ones() u32` | the number of 1 bits |
@@ -158,6 +169,7 @@ constant expression.
 | `x.rotate_left(n: u32) T` | the bits rotated toward the most significant end by `n % B` places |
 | `x.rotate_right(n: u32) T` | the bits rotated toward the least significant end by `n % B` places |
 | `x.swap_bytes() T` | the bytes in reverse order; `x` itself for a one-byte `T` |
+<!-- /matrix -->
 
 A distinct type has none of them, since it has only the methods declared
 for it (3.3): its value converts to its underlying type first,
@@ -215,9 +227,21 @@ constant expressions of type `i64`, like an array length. An argument
 outside its range, such as `vec[f32, 1]`, `vec[str, 4]`, `mat[i32, 2, 2]` or
 `complex[i64]`, is an error (`invalid-builtin-type-argument`).
 
+These are the built-in numeric constructors. The element families are those
+of 3.2. Each dimension independently takes any integer in the inclusive
+range shown. For `vec`, the `TxN` aliases use only signed, unsigned and
+float elements at the listed sizes. For `mat`, `TxRxC` covers every shape.
+
+<!-- matrix:constructors -->
+| Constructor | Elements | Dimensions | Alias sizes or names |
+|---|---|---|---|
+| `vec` | signed unsigned float bool | `N=2..64` | `2 3 4 8 16 32 64` |
+| `mat` | float | `R=2..4 C=2..4` | all |
+| `complex` | float | none | `f32=c32 f64=c64` |
+<!-- /matrix -->
+
 #### Vectors: `vec[T, N]`
 
-`T` is an integer, floating-point or `bool` type, and `N` is between 2 and 64.
 In generic code, a type parameter as `T` must be constrained by `Integer` or
 `Float`, and a constant parameter as `N` is checked when the generic is
 instantiated (see [8.4](08-generics.md#84-checking-generic-code)).
@@ -291,9 +315,7 @@ let any_neg = any(neg);
 let unchanged = clamped == v;        // bool: every lane equal
 ```
 
-Aliases are predeclared for every integer and floating-point type with `N` of
-2, 3, 4, 8, 16, 32 and 64: `f32x3`, `f32x8`, `i32x4`, `u8x16`, `f16x8`, and so
-on.
+Examples of the vector aliases: `f32x3`, `f32x8`, `i32x4`, `u8x16`, `f16x8`.
 
 The size of `vec[T, N]` is `N` rounded up to a power of two, times the size of
 `T`, and its alignment equals its size (up to a target maximum). So `f32x3` is
@@ -309,9 +331,8 @@ the wrapping operators `+% -% *%`.
 
 #### Matrices: `mat[T, R, C]`
 
-`T` is a floating-point type, and `R` and `C` (rows and columns) are between 2
-and 4. Matrices are stored in column-major order, as columns of type
-`vec[T, R]`, matching Metal and common GPU conventions. A matrix has the
+`R` and `C` count rows and columns. Matrices are stored in column-major
+order, as columns of type `vec[T, R]`, matching Metal and common GPU conventions. A matrix has the
 alignment of its column type. Aliases: `f32x4x4`, `f32x3x3`, `f16x4x4`, and
 so on (`TxRxC`).
 
@@ -353,7 +374,7 @@ element-wise multiplication (`hadamard`).
 
 #### Complex numbers: `complex[T]`
 
-`T` is a floating-point type. `complex[T]` has the layout and alignment of
+`complex[T]` has the layout and alignment of
 C99 `_Complex T`: the real part, then the imaginary part, aligned as `T`.
 Aliases: `c32` (`complex[f32]`) and `c64` (`complex[f64]`).
 
@@ -658,16 +679,18 @@ handle itself.
 
 The following types are the types of parameters and of nothing else:
 
-| Type | Description |
-|---|---|
-| `[]T` | read-only slice: pointer and length |
-| `[]mut T` | mutable slice |
-| `[rank 2]T`, `[rank 3]T`, … | read-only N-dimensional view of rank at least 2 (see below) |
-| `[rank 2]mut T`, `[rank 3]mut T`, … | mutable N-dimensional view |
-| `dyn I` | a value of any type that conforms to `I`, with its methods (see [8.6](08-generics.md#86-dynamic-dispatch)); a `d: mut dyn I` parameter may also call its `mut self` methods |
-| `fn(A, B) R` | a function, or a function literal that may use the caller's variables (3.7) |
-| `do(A, B)` | a block (3.7, [5.15](05-expressions.md#515-block-arguments)) |
-| `Scope` | a task scope, bound by `scope (s)` and passed on to functions that spawn in it ([11.2](11-concurrency.md#112-scopes-and-spawn)); the binding of `scope (s)` is its one other occurrence |
+<!-- matrix:parameter-only -->
+| Type | Modes | Argument marker for read | Description |
+|---|---|---|---|
+| `[]T` | read | none | read-only slice: pointer and length |
+| `[]mut T` | read | `mut` | mutable slice |
+| `[rank N]T` | read | none | read-only N-dimensional view of rank at least 2 (see below) |
+| `[rank N]mut T` | read | `mut` | mutable N-dimensional view of rank at least 2 |
+| `dyn I` | read mut | none | a value of any type that conforms to `I`, with its methods (see [8.6](08-generics.md#86-dynamic-dispatch)); a `d: mut dyn I` parameter may also call its `mut self` methods |
+| `fn(A, B) R` | read | none | a function, or a function literal that may use the caller's variables (3.7) |
+| `do(A, B)` | read | none | a block (3.7, [5.15](05-expressions.md#515-block-arguments)) |
+| `Scope` | read | none | a task scope, bound by `scope (s)` and passed on to functions that spawn in it ([11.2](11-concurrency.md#112-scopes-and-spawn)); the binding of `scope (s)` is its one other occurrence |
+<!-- /matrix -->
 
 Such a type may be the whole type of a parameter of a function, a method,
 an interface method, a function literal, a function type or a block type:

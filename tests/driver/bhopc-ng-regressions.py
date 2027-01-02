@@ -1127,22 +1127,29 @@ fn Big.count(self, n: mut i64) i64 { note(mut n); return self.k; }
             assert not large, ("Big copied onto the stack", opt, large)
 
 
-def test_unevaluated_constant(compiler):
+def test_imported_constants(compiler):
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         (root / "values").mkdir()
-        (root / "values" / "values.bhop").write_text("pub const CHOSEN: f32 = if (1 < 2) 1.5 else 2.5;\n")
+        (root / "values" / "values.bhop").write_text(
+            "pub const CHOSEN: f32 = if (1 < 2) 1.5 else 2.5;\n"
+            "const B = 2; pub const X: i64 = if (B > 1) 5 else 6;\n"
+            "const TOP: u64 = 18446744073709551615;\n"
+            "pub const R = if (TOP > 1) 5 else 6;\n"
+            "pub const REM = 7.5 % 2.0;\n"
+        )
         (root / "main.bhop").write_text(
             'import "std/fmt";\nimport "std/io";\nimport "values";\n\n'
-            'pub fn main() {\n    io.print(fmt.str("{}\\n", values.CHOSEN));\n}\n'
+            'pub fn main() {\n    io.print(fmt.str("{} {} {} {}\\n", values.CHOSEN, '
+            'values.X, values.R, values.REM));\n}\n'
         )
         exe = root / "main"
         proc = subprocess.run(
             [str(compiler), "build", "-o", str(exe), str(root)],
             capture_output=True, text=True, timeout=60,
         )
-        assert proc.returncode != 0 and not exe.exists(), (proc.returncode, proc.stdout, proc.stderr)
-        assert "main.bhop:6:30: error[unsupported-lowering]: this constant's initializer" in proc.stderr, proc.stderr
+        assert proc.returncode == 0, (proc.stdout, proc.stderr)
+        assert subprocess.check_output([str(exe)], text=True, timeout=10) == "1.5 5 5 1.5\n"
 
 
 def test_native_debug_scopes(compiler):
@@ -1196,7 +1203,7 @@ def main():
     test_parallel_uses_thread_pool(compiler)
     test_gles_kernels(compiler)
     test_x64_inlined_read_operands(compiler)
-    test_unevaluated_constant(compiler)
+    test_imported_constants(compiler)
     print("bhopc-ng-regressions: all passed")
 
 

@@ -88,6 +88,36 @@ applies to every lane-wise binary operator, lane-wise comparisons included,
 so `v .< 0.0` is a mask. There is no integer promotion and no mixing of signed and
 unsigned.
 
+The following table gives the operator domains for two operands of the
+**same** type (one operand for a prefix operator). `signed`, `unsigned`
+and `float` denote the families of 3.2. `vec` uses the indicated lane
+family; `mat` here is square. `same` means the operand type, `mask` a
+boolean vector of the same length. The two forms of `-` are separate.
+For these types an unlisted operation is invalid (`invalid-operand-type`).
+
+<!-- matrix:operators -->
+| Form | Operators | Operand families | Result |
+|---|---|---|---|
+| prefix | `-` | signed float complex mat vec.signed vec.float | same |
+| prefix | `~` | signed unsigned vec.signed vec.unsigned | same |
+| prefix | `!` | bool vec.bool | same |
+| binary | `+` | signed unsigned float complex mat str vec.signed vec.unsigned vec.float | same |
+| binary | `- *` | signed unsigned float complex mat vec.signed vec.unsigned vec.float | same |
+| binary | `/` | signed unsigned float complex vec.signed vec.unsigned vec.float | same |
+| binary | `%` | signed unsigned float vec.signed vec.unsigned vec.float | same |
+| binary | `+% -% *% & \| ^ << >>` | signed unsigned vec.signed vec.unsigned | same |
+| binary | `&& \|\|` | bool vec.bool | same |
+| binary | `== !=` | signed unsigned float bool char str complex mat vec.signed vec.unsigned vec.float vec.bool | bool |
+| binary | `< <= > >=` | signed unsigned float char str | bool |
+| binary | `.== .!=` | vec.signed vec.unsigned vec.float vec.bool | mask |
+| binary | `.< .<= .> .>=` | vec.signed vec.unsigned vec.float | mask |
+<!-- /matrix -->
+
+This table covers the primitives, strings and numeric constructors of
+3.2–3.3, not operations specific to other types (e.g. pointer subtraction).
+See 3.3 for distinct types, broadcasts and rectangular products, below for
+mixed shift amounts, and 5.4 for other equality and ordering rules.
+
 ### Integer overflow
 
 | Operation | On overflow |
@@ -383,19 +413,20 @@ In kernel code, an unwrap of a null traps like an out-of-range index
 types, and vectors. The target `T` is a named type, possibly with generic arguments; it is
 never a pointer, optional or function type, so `x as T * y` multiplies:
 
-| From → To | Behavior |
-|---|---|
-| integer → integer that can hold every value (`u8` → `i16`, `i32` → `i64`) | exact |
-| integer → integer that cannot hold every value | traps if the value is out of range |
-| integer → float | rounds to nearest, ties to even; never traps, and a value too large for the float type becomes `inf` |
-| float → integer | truncates toward zero, then traps if the result is out of range; traps on NaN |
-| float → float | rounds to nearest |
-| `bool` → integer | `false` is 0, `true` is 1 |
-| `char` → integer | the scalar value; traps if it is out of range, as integer → integer |
-| integer → `char` | traps if the value is not a Unicode scalar value |
-| C-style enum → integer | the variant's value; traps if it is out of range, as integer → integer |
-| integer → C-style enum | traps if no variant has the value |
-| `T` ↔ `distinct T` | exact |
+<!-- matrix:casts -->
+| From | To | Behavior |
+|---|---|---|
+| integer | integer | exact if the target holds every source value (`u8` → `i16`, `i32` → `i64`); otherwise traps if the value is out of range |
+| integer | float | rounds to nearest, ties to even; never traps, and a value too large for the float type becomes `inf` |
+| float | integer | truncates toward zero, then traps if the result is out of range; traps on NaN |
+| float | float | rounds to nearest |
+| `bool` | integer | `false` is 0, `true` is 1 |
+| `char` | integer | the scalar value; traps if it is out of range, as integer → integer |
+| integer | `char` | traps if the value is not a Unicode scalar value |
+| C-style enum | integer | the variant's value; traps if it is out of range, as integer → integer |
+| integer | C-style enum | traps if no variant has the value |
+| `T` | `distinct T` | exact in both directions |
+<!-- /matrix -->
 
 Since a float is truncated before the range check, `-0.9 as u8` is 0,
 `255.5 as u8` is 255 and `-128.5 as i8` is -128, while `256.0 as u8` traps.

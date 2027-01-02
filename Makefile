@@ -44,6 +44,8 @@ make test-driver PATTERN=... Run matching driver cases
 make test-build PATTERN=...  Run matching incremental-build scenarios
 make refinement-conformance  Check refinement conformance tests at opt 1 and 3
 make conformance PATTERN=... Run conformance tests against build/bhopc
+make test-matrix-spec        Validate spec tables and generated test coverage (no compiler)
+make test-matrix             Run generated conformance tests (MATRIX_ARGS=--full for all)
 make web                     Build the browser playground into build/web
 make test-wasm               Test the wasm64 JavaScript host (needs Node 24 or later)
 make conformance-wasm        Run conformance tests on wasm64 under Node
@@ -91,10 +93,17 @@ sanitize: STAGE_DEBUG = -g
 sanitize: compiler
 	$(PYTHON) tools/sanitize.py $(SANITIZE_ARGS)
 
-test: test-grammar test-host-bundle test-host-cache test-host-path test-host-process test-host-target test-driver test-build
+test: test-grammar test-matrix-spec test-host-bundle test-host-cache test-host-path test-host-process test-host-target test-driver test-build
 
+.PHONY: test-grammar test-matrix-spec test-matrix
 test-grammar:
 	$(PYTHON) tools/grammar/check.py
+
+test-matrix-spec:
+	$(PYTHON) tests/matrix/matrix.py --validate --full
+
+test-matrix:
+	$(PYTHON) tests/matrix/matrix.py $(MATRIX_ARGS)
 
 test-host-bundle:
 	@$(MKHOST)
